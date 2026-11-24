@@ -231,18 +231,18 @@ describe('chat input expansion', () => {
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
   });
 
-  it('keeps the existing share-draft sending path', async () => {
+  it('emits send with share content and clears share draft', async () => {
     const share = useShareStore();
     vi.spyOn(share, 'activeDraft', 'get').mockReturnValue({
       deliveryId: 'share-1', generation: 1, revision: 1, state: 'draft',
       text: '分享草稿', items: [], attachments: [],
     });
-    const send = vi.spyOn(useChatHistoryStore(), 'sendMessage').mockResolvedValue(undefined);
+    const clearDraftSpy = vi.spyOn(share, 'clearDraft');
     await expand();
     const draft = textarea.value;
     await wrapper.get('[aria-label="发送消息"]').trigger('click');
-    expect(send).toHaveBeenCalledWith(draft);
-    expect(wrapper.emitted('send')).toBeUndefined();
+    expect(wrapper.emitted('send')?.[0][0]).toBe(draft);
+    expect(clearDraftSpy).toHaveBeenCalled();
   });
 
   it('does not clear a newer input when the previous send is acknowledged', async () => {
@@ -253,31 +253,6 @@ describe('chat input expansion', () => {
     acknowledge();
     await settle();
     expect(textarea.value).toBe('new draft');
-  });
-
-  it('consumes a parked ordinary draft without clearing a newly received share', async () => {
-    const session = useChatSessionStore();
-    session.setConversation({ id: 'agent-a', type: 'agent' }, 'topic-a');
-    const attachments = useAttachmentStore();
-    attachments.stagedAttachments = [{ id: 'ordinary-file', name: 'ordinary.txt', type: 'text/plain', src: '', size: 4, status: 'done' }];
-    await wrapper.get('textarea').setValue('ordinary draft');
-    await wrapper.get('[aria-label="发送消息"]').trigger('click');
-    const acknowledge = wrapper.emitted('send')![0][1] as () => void;
-    const share = useShareStore();
-    share.current = {
-      generation: 1, deliveryId: 'incoming', revision: 1, state: 'draft',
-      agentId: 'agent-a', topicId: 'topic-a', text: 'new share', items: [],
-      attachments: [{ id: 'incoming-file', name: 'incoming.txt', type: 'text/plain', src: '', size: 3, status: 'done' }],
-    };
-    await settle();
-    acknowledge();
-    await settle();
-    expect(textarea.value).toBe('new share');
-    expect(attachments.stagedAttachments.map(item => item.name)).toEqual(['incoming.txt']);
-    share.current = { ...share.current, state: 'discarded' };
-    await settle();
-    expect(textarea.value).toBe('');
-    expect(attachments.stagedAttachments).toEqual([]);
   });
 
   it('keeps long edit and share refills as text without staging TXT attachments', async () => {

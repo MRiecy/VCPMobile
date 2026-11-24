@@ -6,7 +6,7 @@ import { useChatSessionStore } from './chatSessionStore';
 import { useAssistantStore } from './assistant';
 import { useNotificationStore } from './notification';
 import { isAndroid } from '../utils/platform';
-import type { Attachment, ChatMessage, MessageWriteResultDto } from '../types/chat';
+import type { Attachment } from '../types/chat';
 
 export interface ShareIdentity { generation: number; deliveryId: string }
 export interface CurrentShare extends ShareIdentity {
@@ -17,12 +17,7 @@ export interface CurrentShare extends ShareIdentity {
   attachments: Attachment[];
   agentId?: string;
   topicId?: string;
-  revision: number;
-}
-export interface ShareCommit {
-  message: ChatMessage;
-  persisted: MessageWriteResultDto;
-  alreadySent: boolean;
+  revision?: number;
 }
 export type ShareReadResult =
   | { status: 'unavailable' }
@@ -32,7 +27,6 @@ export const useShareStore = defineStore('share', () => {
   const current = ref<CurrentShare | null>(null);
   const selectorOpen = ref(false);
   const busy = ref(false);
-  const sending = ref(false);
   const session = useChatSessionStore();
   const assistant = useAssistantStore();
   let readInFlight: Promise<void> | null = null;
@@ -41,10 +35,6 @@ export const useShareStore = defineStore('share', () => {
   let disposed = false;
   let listening: Promise<void> | null = null;
   let unlisten: (() => void) | null = null;
-  let pendingEdit: { identity: ShareIdentity; text: string; attachments: Attachment[] } | null = null;
-  let writing: Promise<void> | null = null;
-  let saveTimer: ReturnType<typeof setTimeout> | null = null;
-  let dismissedShare: ShareIdentity | null = null;
   const activeDraft = computed(() => current.value?.state === 'draft'
     && current.value.topicId === session.currentTopicId
     && session.currentSelectedItem?.type === 'agent'
@@ -54,12 +44,11 @@ export const useShareStore = defineStore('share', () => {
   const isCurrent = (value: ShareIdentity) => current.value?.generation === value.generation && current.value?.deliveryId === value.deliveryId;
   const isTerminal = (value: CurrentShare) => value.state === 'sent' || value.state === 'discarded';
   const closeSelector = () => {
-    dismissedShare = current.value ? identity(current.value) : null;
-    selectorOpen.value = false;
+    void discard();
   };
   const showSelector = () => {
-    if (!current.value || !['ready', 'prepared', 'draft', 'failed'].includes(current.value.state)) return;
-    if (!dismissedShare || !isCurrent(dismissedShare)) selectorOpen.value = true;
+    if (!current.value || !['ready', 'prepared', 'failed'].includes(current.value.state)) return;
+    selectorOpen.value = true;
   };
   const notify = (error: unknown) => useNotificationStore().addNotification({
     type: 'error', title: '分享处理失败', message: error instanceof Error ? error.message : String(error), toastOnly: false,
@@ -67,16 +56,16 @@ export const useShareStore = defineStore('share', () => {
   const apply = (value: CurrentShare | null): boolean => {
     if (value && current.value && value.generation < current.value.generation) return false;
     if (value && current.value && isCurrent(value)) {
-      if (value.revision < current.value.revision) return false;
+      if (value.revision !== undefined && current.value.revision !== undefined && value.revision < current.value.revision) return false;
       // Rust's sent/discarded states cannot return to a draft. Their revision
       // does not advance, so an older read/import can otherwise revive them.
       if (isTerminal(current.value) && !isTerminal(value)) return false;
     }
     const changed = value?.deliveryId !== current.value?.deliveryId;
-    if (changed) { pendingEdit = null; selectorOpen.value = false; }
+    if (changed) { selectorOpen.value = false; }
     current.value = value;
     if (value && isTerminal(value)) selectorOpen.value = false;
-    if (value && !['sent', 'discarded', 'receiving'].includes(value.state) && changed) showSelector();
+    if (value && !['sent', 'discarded', 'receiving', 'draft'].includes(value.state) && changed) showSelector();
     return true;
   };
   const prepare = async () => {
@@ -103,7 +92,7 @@ export const useShareStore = defineStore('share', () => {
       if (value === null && current.value !== observed) return;
       if (!apply(value)) return;
       if (value && result.needsPreparation) void prepare().catch(notify);
-      else if (value && ['draft', 'prepared', 'failed'].includes(value.state) && !activeDraft.value) showSelector();
+      else if (value && ['prepared', 'failed'].includes(value.state) && !activeDraft.value) showSelector();
     })().finally(() => {
       readInFlight = null;
       if (readAgain && !disposed) { readAgain = false; void readCurrent().catch(notify); }
@@ -111,9 +100,6 @@ export const useShareStore = defineStore('share', () => {
     return readInFlight;
   };
   const refresh = (): Promise<void> => {
-    // A fresh READY/foreground entry may resume the retained share. Continuations of
-    // an older read/import keep the user's close intent until such an entry occurs.
-    dismissedShare = null;
     return isAndroid ? pollAndroid() : readCurrent();
   };
   const ensureListening = (): Promise<void> => {
@@ -163,39 +149,6 @@ export const useShareStore = defineStore('share', () => {
     } catch (error) { notify(error); }
     finally { busy.value = false; }
   };
-  const flushDraft = (): Promise<void> => {
-    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
-    if (writing) return writing.then(() => pendingEdit ? flushDraft() : undefined);
-    writing = (async () => {
-      while (pendingEdit) {
-        const edit = pendingEdit; pendingEdit = null;
-        const share = current.value;
-        if (!share || share.state !== 'draft' || !isCurrent(edit.identity)) continue;
-        const result = await invoke<CurrentShare>('update_share_draft', { ...edit.identity, revision: share.revision, text: edit.text, attachments: edit.attachments });
-        if (isCurrent(edit.identity)) apply(result);
-      }
-    })().finally(() => { writing = null; });
-    return writing;
-  };
-  const editDraft = (text: string, attachments: Attachment[]) => {
-    const share = activeDraft.value;
-    if (!share || sending.value) return;
-    pendingEdit = { identity: identity(share), text, attachments: attachments.filter(a => a.status === 'done').map(a => ({ ...a })) };
-    if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => { void flushDraft().catch(notify); }, 300);
-  };
-  const commit = async (share: ShareIdentity, message: ChatMessage) => {
-    try {
-      await flushDraft();
-      if (!isCurrent(share) || !current.value) throw new Error('分享已被新的分享替换');
-      const result = await invoke<ShareCommit>('commit_share_message', { ...share, revision: current.value.revision, message: { ...message, blocks: undefined } });
-      if (isCurrent(share)) { current.value = { ...current.value, state: 'sent', text: '', attachments: [], items: [] }; selectorOpen.value = false; }
-      return result;
-    } finally {
-      // Only the message transaction is serialized. The normal AI stream may continue independently.
-      sending.value = false;
-    }
-  };
   const discard = async () => {
     if (!current.value) return;
     const share = identity(current.value);
@@ -204,12 +157,16 @@ export const useShareStore = defineStore('share', () => {
       if (isCurrent(share) && current.value && current.value.state !== 'sent') { current.value = { ...current.value, state: 'discarded' }; selectorOpen.value = false; }
     } catch (error) { notify(error); }
   };
+  const clearDraft = () => {
+    const discarding = discard();
+    current.value = null;
+    return discarding;
+  };
   onScopeDispose(() => {
     disposed = true;
     readAgain = false;
     unlisten?.();
     unlisten = null;
-    if (saveTimer) clearTimeout(saveTimer);
   });
-  return { current, activeDraft, failures, selectorOpen, busy, sending, refresh, readCurrent, prepare, pollAndroid, openDraft, editDraft, flushDraft, commit, discard, closeSelector, notify };
+  return { current, activeDraft, failures, selectorOpen, busy, refresh, readCurrent, prepare, pollAndroid, openDraft, discard, closeSelector, clearDraft, notify };
 });

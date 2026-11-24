@@ -1,10 +1,8 @@
 //! A single durable share slot. Its file lock is also used by the iOS extension.
 //! Copy/render work happens before the short identity + SQLite commit boundary.
 use crate::vcp_modules::{
-    chat_manager::{Attachment, ChatMessage},
+    chat_manager::Attachment,
     db_manager::DbState,
-    message_repository::{compile_and_serialize_render_async, MessageRepository},
-    message_service::{normalize_attachments_from_local_cas, MessageWriteResultDto},
     sync_hash::HashAggregator,
     topic_types::TopicKey,
 };
@@ -80,8 +78,6 @@ pub struct CurrentShare {
     topic_id: Option<String>,
     #[serde(default)]
     revision: u64,
-    #[serde(default)]
-    message: Option<ChatMessage>,
 }
 
 #[derive(Serialize)]
@@ -269,14 +265,10 @@ async fn refresh_share_attachment_paths<R: tauri::Runtime>(
     app: &AppHandle<R>,
     share: &mut CurrentShare,
 ) {
-    let message_attachments = share
-        .message
-        .as_mut()
-        .and_then(|message| message.attachments.as_mut());
     // One file may occur in both the original items and the editable draft.
     // Reuse only its path projection, preserving each copy's other fields.
     let mut paths: HashMap<_, (String, String, Option<String>, Option<String>)> = HashMap::new();
-    for (attachment, composer) in share
+    for attachment in share
         .attachments
         .iter_mut()
         .chain(
@@ -284,13 +276,6 @@ async fn refresh_share_attachment_paths<R: tauri::Runtime>(
                 .items
                 .iter_mut()
                 .filter_map(|item| item.attachment.as_mut()),
-        )
-        .map(|attachment| (attachment, true))
-        .chain(
-            message_attachments
-                .into_iter()
-                .flatten()
-                .map(|attachment| (attachment, false)),
         )
     {
         let key = (
@@ -320,7 +305,7 @@ async fn refresh_share_attachment_paths<R: tauri::Runtime>(
         }
         // The composer consumes import status (`done`); stored messages use
         // the generic local-availability status (`ready`).
-        if composer && attachment.status.as_deref() == Some("ready") {
+        if attachment.status.as_deref() == Some("ready") {
             attachment.status = Some("done".into());
         }
     }
@@ -363,7 +348,6 @@ fn from_slot(slot: &Slot) -> CurrentShare {
         agent_id: None,
         topic_id: None,
         revision: 0,
-        message: None,
     }
 }
 
@@ -861,53 +845,25 @@ pub async fn prepare_current_share(
             }
             Err(error) => share.items[index].error = Some(error),
         }
-        let mut tx = db.write_transaction("share.import-item").await?;
-        let guard = lock(&root).await?;
-        assert_current(&root, generation, &delivery_id)?;
-        let mut stored = load(&mut tx).await?.ok_or("分享记录丢失")?;
-        if terminal(&stored) {
-            return Ok(stored);
-        }
-        // Imports update only their item. A concurrent editor owns text, revision and removal.
-        let item = share.items[index].clone();
-        if stored.state == "draft" {
-            if let Some(imported) = &item.attachment {
-                for attachment in &mut stored.attachments {
-                    if attachment.hash == imported.hash {
-                        *attachment = imported.clone();
-                    }
-                }
-            }
-        }
-        if let Some(target) = stored
-            .items
-            .iter_mut()
-            .find(|target| target.item_id == item.item_id)
-        {
-            *target = item;
-        }
-        share = stored;
-        save(&mut tx, &share).await?;
-        tx.commit().await.map_err(|e| e.to_string())?;
-        drop(guard);
     }
     let mut tx = db.write_transaction("share.prepared").await?;
     let guard = lock(&root).await?;
     assert_current(&root, generation, &delivery_id)?;
-    let stored = load(&mut tx).await?.ok_or("分享记录丢失")?;
+    let mut stored = load(&mut tx).await?.ok_or("分享记录丢失")?;
     if terminal(&stored) {
         return Ok(stored);
     }
-    share = stored;
-    if share.state != "draft" {
-        share.state = "prepared".into();
-        share.attachments = share
+    stored.items = share.items;
+    if stored.state != "draft" {
+        stored.state = "prepared".into();
+        stored.attachments = stored
             .items
             .iter()
             .filter_map(|item| item.attachment.clone())
             .collect();
-        save(&mut tx, &share).await?;
     }
+    share = stored;
+    save(&mut tx, &share).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     drop(guard);
     drop(lease);
@@ -1400,6 +1356,7 @@ async fn remove_handoff_file(path: &Path) {
 pub async fn bind_current_share(
     app: AppHandle,
     db: State<'_, DbState>,
+    state: State<'_, ShareInboxState>,
     generation: u64,
     delivery_id: String,
     agent_id: String,
@@ -1457,42 +1414,11 @@ pub async fn bind_current_share(
     save(&mut tx, &share).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     drop(guard);
+    cleanup_finished(root, delivery_id, &state).await;
     refresh_share_attachment_paths(&app, &mut share).await;
     Ok(share)
 }
 
-#[tauri::command]
-pub async fn update_share_draft(
-    app: AppHandle,
-    db: State<'_, DbState>,
-    generation: u64,
-    delivery_id: String,
-    revision: u64,
-    text: String,
-    attachments: Vec<Attachment>,
-) -> Result<CurrentShare, String> {
-    if text.len() > MAX_TEXT {
-        return Err("分享文字超过 1 MiB".into());
-    }
-    let root = root(&app).await?;
-    let mut tx = db.write_transaction("share.draft").await?;
-    let guard = lock(&root).await?;
-    assert_current(&root, generation, &delivery_id)?;
-    let mut share = load(&mut tx).await?.ok_or("分享记录丢失")?;
-    if !matches(&share, generation, &delivery_id)
-        || share.state != "draft"
-        || share.revision != revision
-    {
-        return Err("分享草稿版本已变化".into());
-    }
-    share.text = text;
-    share.attachments = attachments;
-    share.revision += 1;
-    save(&mut tx, &share).await?;
-    tx.commit().await.map_err(|e| e.to_string())?;
-    drop(guard);
-    Ok(share)
-}
 
 #[tauri::command]
 pub async fn discard_current_share(
@@ -1520,133 +1446,10 @@ pub async fn discard_current_share(
     Ok(())
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ShareCommit {
-    pub message: ChatMessage,
-    pub persisted: MessageWriteResultDto,
-    pub already_sent: bool,
-}
-
-async fn store_message(
-    db: &mut sqlx::SqliteConnection,
-    share: &mut CurrentShare,
-    message: &mut ChatMessage,
-    render: &[u8],
-) -> Result<i64, String> {
-    let key = TopicKey::new(
-        "agent",
-        share.agent_id.as_deref().ok_or("分享助手缺失")?,
-        share.topic_id.as_deref().ok_or("分享话题缺失")?,
-    );
-    message.id = format!("msg_share_{}", share.delivery_id);
-    message.role = "user".into();
-    let activity = MessageRepository::upsert_message(db, message, &key, render, false).await?;
-    let activity = match activity {
-        Some(value) => value,
-        None => HashAggregator::load_topic_activity(db, &key).await?,
-    };
-    share.state = "sent".into();
-    share.message = Some(message.clone());
-    share.text.clear();
-    share.items.clear();
-    share.attachments.clear();
-    save(db, share).await?;
-    Ok(activity.updated_at)
-}
-
-#[tauri::command]
-pub async fn commit_share_message(
-    app: AppHandle,
-    db: State<'_, DbState>,
-    state: State<'_, ShareInboxState>,
-    generation: u64,
-    delivery_id: String,
-    revision: u64,
-    mut message: ChatMessage,
-) -> Result<ShareCommit, String> {
-    if message.content.len() > MAX_TEXT {
-        return Err("分享文字超过 1 MiB".into());
-    }
-    let root = root(&app).await?;
-    // Read a sent receipt before touching the retried payload or already-cleaned files.
-    {
-        let mut tx = db.write_transaction("share.send-status").await?;
-        let guard = lock(&root).await?;
-        assert_current(&root, generation, &delivery_id)?;
-        let share = load(&mut tx)
-            .await?
-            .filter(|s| matches(s, generation, &delivery_id))
-            .ok_or("分享已被替换")?;
-        if let Some(saved) = share.message {
-            let key = TopicKey::new(
-                "agent",
-                share.agent_id.as_deref().ok_or("分享助手缺失")?,
-                share.topic_id.as_deref().ok_or("分享话题缺失")?,
-            );
-            let activity = HashAggregator::load_topic_activity(&mut tx, &key).await?;
-            tx.commit().await.map_err(|e| e.to_string())?;
-            drop(guard);
-            let (blocks, _) = compile_and_serialize_render_async(saved.content.clone()).await?;
-            return Ok(ShareCommit {
-                message: saved,
-                persisted: MessageWriteResultDto {
-                    blocks,
-                    topic_updated_at: activity.updated_at,
-                },
-                already_sent: true,
-            });
-        }
-        tx.commit().await.map_err(|e| e.to_string())?;
-        drop(guard);
-    }
-    normalize_attachments_from_local_cas(&app, &db.pool, &mut message).await?;
-    let (blocks, render) = compile_and_serialize_render_async(message.content.clone()).await?;
-    let mut tx = db.write_transaction("share.send").await?;
-    let guard = lock(&root).await?;
-    assert_current(&root, generation, &delivery_id)?;
-    let mut share = load(&mut tx).await?.ok_or("分享记录丢失")?;
-    if !matches(&share, generation, &delivery_id) {
-        return Err("分享已被替换".into());
-    }
-    let agent = share.agent_id.as_deref().ok_or("分享尚未绑定助手")?;
-    let topic = share.topic_id.as_deref().ok_or("分享尚未绑定话题")?;
-    let key = TopicKey::new("agent", agent, topic);
-    if let Some(saved) = share.message {
-        let activity = HashAggregator::load_topic_activity(&mut tx, &key).await?;
-        tx.commit().await.map_err(|e| e.to_string())?;
-        drop(guard);
-        let (blocks, _) = compile_and_serialize_render_async(saved.content.clone()).await?;
-        return Ok(ShareCommit {
-            message: saved,
-            persisted: MessageWriteResultDto {
-                blocks,
-                topic_updated_at: activity.updated_at,
-            },
-            already_sent: true,
-        });
-    }
-    if share.state != "draft" || share.revision != revision {
-        return Err("分享草稿版本已变化，请重试".into());
-    }
-    let topic_updated_at = store_message(&mut tx, &mut share, &mut message, &render).await?;
-    tx.commit().await.map_err(|e| e.to_string())?;
-    drop(guard);
-    cleanup_finished(root, delivery_id, &state).await;
-    Ok(ShareCommit {
-        message,
-        persisted: MessageWriteResultDto {
-            blocks,
-            topic_updated_at,
-        },
-        already_sent: false,
-    })
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::Connection;
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::oneshot;
@@ -2104,79 +1907,6 @@ mod tests {
         drop(guard);
     }
 
-    async fn database() -> sqlx::SqliteConnection {
-        let mut db = sqlx::SqliteConnection::connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
-            .execute(&mut db)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("../../../migrations/0101_current_share.sql"))
-            .execute(&mut db)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO agents(owner_type,agent_id,name,model,updated_at) VALUES('agent','agent','Agent','model',1)").execute(&mut db).await.unwrap();
-        sqlx::query("INSERT INTO topics(owner_type,owner_id,topic_id,title,created_at,updated_at) VALUES('agent','agent','topic','Share',1,1)").execute(&mut db).await.unwrap();
-        db
-    }
-
-    #[tokio::test]
-    async fn draft_survives_reopen_and_message_receipt_rolls_back_with_message() {
-        let mut db = database().await;
-        let mut share = from_slot(&test_slot(7, "delivery"));
-        share.state = "draft".into();
-        share.agent_id = Some("agent".into());
-        share.topic_id = Some("topic".into());
-        share.text = "edited draft".into();
-        share.revision = 4;
-        save(&mut db, &share).await.unwrap();
-        let recovered = load(&mut db).await.unwrap().unwrap();
-        assert_eq!(
-            (recovered.text.as_str(), recovered.revision),
-            ("edited draft", 4)
-        );
-        // Force the receipt write to fail after MessageRepository has written the user message.
-        sqlx::query("CREATE TRIGGER fail_receipt BEFORE UPDATE ON current_share BEGIN SELECT RAISE(ABORT,'disk write failed'); END").execute(&mut db).await.unwrap();
-        let mut message = ChatMessage {
-            content: "final edit".into(),
-            timestamp: 1234,
-            ..Default::default()
-        };
-        let (_, render) = compile_and_serialize_render_async(message.content.clone())
-            .await
-            .unwrap();
-        let mut tx = db.begin().await.unwrap();
-        assert!(store_message(&mut tx, &mut share, &mut message, &render)
-            .await
-            .is_err());
-        tx.rollback().await.unwrap();
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
-            .fetch_one(&mut db)
-            .await
-            .unwrap();
-        assert_eq!(count, 0);
-        assert_eq!(load(&mut db).await.unwrap().unwrap().state, "draft");
-        sqlx::query("DROP TRIGGER fail_receipt")
-            .execute(&mut db)
-            .await
-            .unwrap();
-        let mut share = load(&mut db).await.unwrap().unwrap();
-        let mut tx = db.begin().await.unwrap();
-        store_message(&mut tx, &mut share, &mut message, &render)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
-        let receipt = load(&mut db).await.unwrap().unwrap();
-        assert_eq!(receipt.state, "sent");
-        assert_eq!(receipt.message.unwrap().id, "msg_share_delivery");
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE msg_id='msg_share_delivery'")
-                .fetch_one(&mut db)
-                .await
-                .unwrap();
-        assert_eq!(count, 1);
-    }
 
     async fn share_wal_database(root: &Path) -> DbState {
         let path = root.join("share-read.sqlite");

@@ -61,9 +61,8 @@ describe('persisted voice message projection', () => {
       || command === 'handle_agent_chat_message' || command.includes('haptic') || command.includes('tts'))).toBe(false);
     expect(attachments.stagedAttachments[0].id).toBe('upload');
     expect(share.activeDraft?.text).toBe('未发送草稿');
-    expect(share.sending).toBe(false);
     expect(history.editingMessage).toEqual(editing);
-    expect(invokeMock.mock.calls.some(([command]) => command === 'truncate_history_after_message' || command.includes('commit_share'))).toBe(false);
+    expect(invokeMock.mock.calls.some(([command]) => command === 'truncate_history_after_message')).toBe(false);
   });
 
   it('does not insert a late message or dispatch generation after its frozen conversation changes', async () => {

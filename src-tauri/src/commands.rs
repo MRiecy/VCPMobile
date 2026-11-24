@@ -120,8 +120,8 @@ macro_rules! app_command_handler {
             update_settings,
         };
         use crate::vcp_modules::infra::share_inbox::{
-            bind_current_share, commit_share_message, discard_current_share,
-            prepare_current_share, read_current_share, receive_android_share, update_share_draft,
+            bind_current_share, discard_current_share,
+            prepare_current_share, read_current_share, receive_android_share,
         };
         use crate::vcp_modules::sync_service::{
             clear_old_sync_logs, list_sync_log_files, prepare_sync_log_share_file,
@@ -369,11 +369,11 @@ macro_rules! app_command_handler {
                 // ── 当前一次分享（share_inbox）──
                 receive_android_share,
                 bind_current_share,
-                commit_share_message,
+
                 discard_current_share,
                 prepare_current_share,
                 read_current_share,
-                update_share_draft,
+
                 // ── 系统维护（maintenance_manager）──
                 clear_webview_cache,
                 reconstruct_system_cache,

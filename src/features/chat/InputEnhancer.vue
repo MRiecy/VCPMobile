@@ -5,8 +5,6 @@ import { useChatSessionStore } from '../../core/stores/chatSessionStore';
 import { useShareStore } from '../../core/stores/shareStore';
 import { useChatStreamStore } from '../../core/stores/chatStreamStore';
 import { useAttachmentStore } from '../../core/stores/attachmentStore';
-import { useNotificationStore } from '../../core/stores/notification';
-import type { Attachment } from '../../core/types/chat';
 import { useOverlayStore } from '../../core/stores/overlay';
 import { Phone } from '@lucide/vue';
 import { useTarvenStore } from '../../core/stores/tarvenStore';
@@ -54,7 +52,6 @@ const sessionStore = useChatSessionStore();
 const shareStore = useShareStore();
 const streamStore = useChatStreamStore();
 const attachmentStore = useAttachmentStore();
-const notificationStore = useNotificationStore();
 const { handlePaste, handleBeforeInput, setProgrammaticInput } = useLongTextPaste(
   input, () => !historyStore.editingMessage && !historyStore.isSubmitting,
 );
@@ -172,7 +169,7 @@ const hasContent = computed(() => input.value.trim() !== '' || attachmentStore.s
 const attachmentsReady = computed(() =>
   attachmentStore.stagedAttachments.every(attachment => attachment.status === 'done'),
 );
-const canSend = computed(() => hasContent.value && attachmentsReady.value && !props.disabled && !props.suspended && !shareStore.sending && !historyStore.isSubmitting && !isPreparing.value);
+const canSend = computed(() => hasContent.value && attachmentsReady.value && !props.disabled && !props.suspended && !historyStore.isSubmitting && !isPreparing.value);
 const actionIsStopNarration = computed(() =>
   !isGenerating.value && isNarrating.value && !hasContent.value && !isPreparing.value && !isExpanded.value
 );
@@ -229,21 +226,8 @@ watch(() => historyStore.editingMessage, async (intent, previousIntent) => {
   }
 });
 
-// Park text and attachments together so a late commit can consume the original
-// draft even when a newly received share is now displayed in the composer.
-let ordinaryDraft: { text: string; attachments: Attachment[]; revision: number } | null = null;
-watch(() => shareStore.activeDraft?.deliveryId, async (deliveryId, previous) => {
+watch(() => shareStore.activeDraft?.deliveryId, async (deliveryId) => {
   if (deliveryId) {
-    if (!previous) {
-      ordinaryDraft = {
-        text: input.value,
-        attachments: attachmentStore.stagedAttachments.filter(item => item.status === 'done').map(item => ({ ...item })),
-        revision: inputRevision,
-      };
-      if (attachmentStore.stagedAttachments.some(item => item.status !== 'done')) {
-        notificationStore.addNotification({ type: 'info', message: '已取消原输入中尚未完成的附件，已完成附件会在结束分享后保留。', toastOnly: true });
-      }
-    }
     inputEditingIntent = null;
     attachmentStore.clearStaged();
     attachmentStore.stagedAttachments = (shareStore.activeDraft?.attachments ?? []).map((item, index) => ({ ...item, id: `share_${deliveryId}_${index}` }));
@@ -253,34 +237,21 @@ watch(() => shareStore.activeDraft?.deliveryId, async (deliveryId, previous) => 
       textareaRef.value.focus();
       textareaRef.value.dispatchEvent(new Event('input', { bubbles: true }));
     }
-  } else if (previous) {
-    attachmentStore.clearStaged();
-    attachmentStore.stagedAttachments = ordinaryDraft?.attachments ?? [];
-    setProgrammaticInput(ordinaryDraft?.text ?? '');
-    ordinaryDraft = null;
   }
 }, { immediate: true });
-watch([input, () => attachmentStore.stagedAttachments], () => {
-  shareStore.editDraft(input.value, attachmentStore.stagedAttachments);
-}, { deep: true });
 
-const handleSend = async () => {
+const handleSend = () => {
   if (canSend.value) {
     collapseEditor();
+    const revision = inputRevision;
+    const conversation = sessionStore.currentConversationKey;
+    emit('send', input.value, () => {
+      if (inputRevision === revision && sessionStore.isConversationCurrent(conversation)) {
+        setProgrammaticInput('');
+      }
+    });
     if (shareStore.activeDraft) {
-      await historyStore.sendMessage(input.value);
-    } else {
-      const revision = inputRevision;
-      const conversation = sessionStore.currentConversationKey;
-      const attachmentIds = new Set(attachmentStore.stagedAttachments.map(item => item.id));
-      emit('send', input.value, () => {
-        if (ordinaryDraft) {
-          if (ordinaryDraft.revision === revision) ordinaryDraft.text = '';
-          ordinaryDraft.attachments = ordinaryDraft.attachments.filter(item => !attachmentIds.has(item.id));
-        } else if (inputRevision === revision && sessionStore.isConversationCurrent(conversation)) {
-          setProgrammaticInput('');
-        }
-      });
+      shareStore.clearDraft();
     }
     attachMenuOpen.value = false;
   }

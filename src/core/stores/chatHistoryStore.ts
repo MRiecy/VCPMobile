@@ -10,7 +10,6 @@ import { useSettingsStore } from "./settings";
 import { SETTINGS_DEFAULTS } from "../config/generated/defaults";
 import { useTopicStore } from "./topicListManager";
 import { useNotificationStore } from "./notification";
-import { useShareStore, type ShareIdentity } from "./shareStore";
 import { clearMessageCache } from "../utils/astRenderer";
 import { extractMentionedMemberIds } from "../utils/mention";
 import { triggerMessageHaptic } from "../utils/nativeHaptics";
@@ -72,7 +71,6 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
   const settingsStore = useSettingsStore();
   const topicStore = useTopicStore();
   const notificationStore = useNotificationStore();
-  const shareStore = useShareStore();
   const chatPreferences = useChatPreferencesStore();
 
   const errorMessage = (error: unknown) =>
@@ -256,21 +254,14 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
   const triggerGeneration = async (
     userMsg: ChatMessage,
     frozenKey?: ConversationKey,
-    shareIdentity?: ShareIdentity,
     commit: { persisted?: MessageWriteResultDto; onCommitted?: () => void } = {},
   ): Promise<number | null> => {
     const key = frozenKey || captureLoadedConversation();
     if (!key) return null;
     const releaseOperation = streamStore.beginConversationOperation(key.ownerId, key.ownerType, key.topicId);
     let topicUpdatedAt: number;
-    let alreadySent = false;
     try {
-      const shareResult = shareIdentity ? await shareStore.commit(shareIdentity, userMsg) : null;
-      if (shareResult) {
-        Object.assign(userMsg, shareResult.message);
-        alreadySent = shareResult.alreadySent;
-      }
-      const persisted = commit.persisted ?? shareResult?.persisted ?? await invoke<MessageWriteResultDto>("append_single_message", {
+      const persisted = commit.persisted ?? await invoke<MessageWriteResultDto>("append_single_message", {
         ownerId: key.ownerId,
         ownerType: key.ownerType,
         topicId: key.topicId,
@@ -303,10 +294,6 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
 
     // This receipt belongs to persistence, independently of the model request.
     commit.onCommitted?.();
-    if (alreadySent) {
-      releaseOperation();
-      return topicUpdatedAt;
-    }
     try {
       const settings = settingsStore.settings;
       if (!settings) throw new Error("应用尚未完成初始化");
@@ -403,16 +390,11 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
     };
     isSubmitting.value = true;
     try {
-      const shareAtSend = shareStore.activeDraft ? {
-        generation: shareStore.activeDraft.generation,
-        deliveryId: shareStore.activeDraft.deliveryId,
-      } : undefined;
       if ((window.anchored.value || window.pinned.value || hasEvictedNewer.value) && !editingMessage.value) {
         const latest = await returnToLatest();
         if (latest.error || latest.aborted || window.anchored.value || window.pinned.value || hasEvictedNewer.value) return;
       }
-      if (!canCommitConversation(key) || editingMessage.value !== intentAtSend
-        || shareStore.activeDraft?.deliveryId !== shareAtSend?.deliveryId) return;
+      if (!canCommitConversation(key) || editingMessage.value !== intentAtSend) return;
 
       if (editingMessage.value) {
         const intent = editingMessage.value;
@@ -458,7 +440,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
             }
           }
           if (editingMessage.value === intent) editingMessage.value = null;
-          await triggerGeneration(targetMsg, key, undefined, {
+          await triggerGeneration(targetMsg, key, {
             persisted,
             onCommitted: () => {
               if (currentStaged.length > 0) {
@@ -483,15 +465,12 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
         return;
       }
 
-      const shareIdentity = shareAtSend;
-      if (shareIdentity && shareStore.sending) return;
       if (chatPreferences.messageHapticsEnabled) triggerMessageHaptic('send');
-      if (shareIdentity) shareStore.sending = true;
 
       const now = Date.now();
       const userName = settingsStore.settings?.identity.userName ?? SETTINGS_DEFAULTS.identity.userName;
       const userMsg: ChatMessage = {
-        id: shareIdentity ? `msg_share_${shareIdentity.deliveryId}` : `msg_${now}_user_${Math.random().toString(36).substring(2, 9)}`,
+        id: `msg_${now}_user_${Math.random().toString(36).substring(2, 9)}`,
         role: "user",
         name: userName,
         content,
@@ -505,13 +484,11 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
         projectLiveMessage(key, userMsg);
       }
       topicStore.incrementTopicMsgCount(key.ownerId, key.ownerType, key.topicId);
-      const topicUpdatedAt = await triggerGeneration(userMsg, key, shareIdentity, {
+      const topicUpdatedAt = await triggerGeneration(userMsg, key, {
         onCommitted: () => {
-          if (!shareIdentity) {
-            attachmentStore.stagedAttachments = attachmentStore.stagedAttachments.filter(item =>
-              !stagedAtSend.some(sent => sent.id ? sent.id === item.id : sent === item),
-            );
-          }
+          attachmentStore.stagedAttachments = attachmentStore.stagedAttachments.filter(item =>
+            !stagedAtSend.some(sent => sent.id ? sent.id === item.id : sent === item),
+          );
           committed();
         },
       });

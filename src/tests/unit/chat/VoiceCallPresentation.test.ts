@@ -77,7 +77,6 @@ function mountComposer(component: Component = InputEnhancer) {
     history.currentChatHistory = [{ id: 'existing-message', role: 'assistant', content: '已有消息', timestamp: 1, blocks: [] }];
     vi.spyOn(history, 'ensureWindow').mockResolvedValue({ addedCount: 0 });
     vi.spyOn(useTopicStore(), 'markTopicAsRead').mockResolvedValue(undefined);
-    vi.spyOn(useShareStore(), 'editDraft').mockImplementation(() => {});
   });
   return wrapper;
 }
@@ -192,7 +191,7 @@ describe('voice entry from the existing composer', () => {
     expect(view.emitted('send')).toBeUndefined();
   });
 
-  it('does not focus the suspended composer when a share draft arrives or is removed', async () => {
+  it('does not focus the suspended composer when a share draft arrives', async () => {
     const view = mountComposer();
     await view.get('textarea').setValue('通话前草稿');
     await view.setProps({ suspended: true });
@@ -206,7 +205,6 @@ describe('voice entry from the existing composer', () => {
     expect(focus).not.toHaveBeenCalled();
     share.current = null;
     await settle();
-    expect(textarea.value).toBe('通话前草稿');
     expect(focus).not.toHaveBeenCalled();
   });
 
