@@ -324,6 +324,8 @@ export const useDiaryStore = defineStore("diary", () => {
     selectedKeyIds.value = [];
     screen.value = "list";
     selectedFolder.value = folder;
+    notes.value = [];
+    notesFolder.value = "";
     await loadNotes(folder, false);
   }
 

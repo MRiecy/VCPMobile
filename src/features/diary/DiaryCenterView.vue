@@ -321,6 +321,14 @@ watch(
 );
 
 watch(
+  () => [diaryStore.selectedFolder, diaryStore.searchMode] as const,
+  () => {
+    listScrollTop.value = 0;
+    void noteList.value?.restoreScrollTop(0);
+  },
+);
+
+watch(
   () => props.isOpen,
   (open) => {
     if (open) void diaryStore.initialize();
