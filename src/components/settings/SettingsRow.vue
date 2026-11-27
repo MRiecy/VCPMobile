@@ -39,7 +39,7 @@ const hasStackedLayout = computed(() => Boolean(props.description && props.value
             {{ title }}
             <slot name="title-suffix" />
           </span>
-          <span v-if="description && !hasStackedLayout" class="settings-row-description text-[12px] leading-[18px] text-[var(--secondary-text)] mt-0.5">
+          <span v-if="description && !hasStackedLayout" class="settings-row-description text-[11px] leading-tight text-[var(--secondary-text)] opacity-80 mt-0.5">
             {{ description }}
           </span>
         </div>
@@ -57,7 +57,7 @@ const hasStackedLayout = computed(() => Boolean(props.description && props.value
       </div>
     </div>
 
-    <span v-if="description && hasStackedLayout" class="settings-row-description text-[12px] leading-[18px] text-[var(--secondary-text)] mt-0.5">
+    <span v-if="description && hasStackedLayout" class="settings-row-description text-[11px] leading-tight text-[var(--secondary-text)] opacity-80 mt-0.5">
       {{ description }}
     </span>
   </component>

@@ -187,7 +187,7 @@ onScopeDispose(() => fluidBgRef.value?.setActive(false));
         <!-- 主页 -->
         <div :inert="!!displayedVisit || !props.isOpen"
           class="h-full overflow-y-auto no-rubber-band">
-          <div class="mx-auto flex min-h-full w-full max-w-3xl min-w-0 flex-col px-3 pt-3 pb-[calc(16px+var(--vcp-safe-bottom,0px))] sm:px-5">
+          <div class="mx-auto flex min-h-full w-full max-w-3xl min-w-0 flex-col px-3 pt-[10px] pb-[calc(16px+var(--vcp-safe-bottom,0px))] sm:px-5">
             <p v-if="settingsStore.error" role="alert" class="shrink-0 px-1 text-sm text-red-500 break-words">
               {{ settingsStore.error }}
               <button type="button" class="ml-2 underline" :disabled="!homeActive || settingsStore.loading" @click="reloadSettings">重新加载</button>
@@ -204,7 +204,7 @@ onScopeDispose(() => fluidBgRef.value?.setActive(false));
             </div>
 
             <!-- Footer -->
-            <div class="mt-auto shrink-0 px-1 pt-6 text-center break-words opacity-15 text-[8px] font-mono uppercase tracking-[0.25em] select-none">
+            <div class="mt-auto shrink-0 px-1 pt-6 pb-3 text-center break-words opacity-45 text-[8px] font-mono uppercase tracking-[0.25em] select-none">
               VCP MOBILE // PROJECT AVATAR // 2026.04.07
             </div>
           </div>
