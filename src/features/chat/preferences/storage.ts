@@ -3,6 +3,8 @@ import {
   CHAT_PREFERENCE_DEFAULTS,
   normalizeChatBoolean,
   normalizeChatPresentationMode,
+  normalizeToolExpansionMode,
+  normalizeToolPresentationStyle,
   type ChatPreferences,
 } from './model';
 
@@ -10,7 +12,8 @@ const KEYS: Record<keyof ChatPreferences, string> = {
   presentationMode: 'vcp-chat-presentation-mode',
   smoothStreamingEnabled: 'vcp-smooth-streaming-enabled',
   messageHapticsEnabled: 'vcp-message-haptics-enabled',
-  collapseToolsWhileStreaming: 'vcp-collapse-tools-while-streaming',
+  toolPresentation: 'vcp-tool-presentation',
+  toolExpansion: 'vcp-tool-expansion',
 };
 
 function restore<K extends keyof ChatPreferences>(
@@ -39,8 +42,8 @@ export function readChatPreferences(): ChatPreferences {
       normalizeChatBoolean(raw, CHAT_PREFERENCE_DEFAULTS.smoothStreamingEnabled)),
     messageHapticsEnabled: restore('messageHapticsEnabled', (raw) =>
       normalizeChatBoolean(raw, CHAT_PREFERENCE_DEFAULTS.messageHapticsEnabled)),
-    collapseToolsWhileStreaming: restore('collapseToolsWhileStreaming', (raw) =>
-      normalizeChatBoolean(raw, CHAT_PREFERENCE_DEFAULTS.collapseToolsWhileStreaming)),
+    toolPresentation: restore('toolPresentation', normalizeToolPresentationStyle),
+    toolExpansion: restore('toolExpansion', normalizeToolExpansionMode),
   };
 }
 

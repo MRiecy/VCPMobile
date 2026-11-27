@@ -92,6 +92,9 @@ provide('vcp-settings-canvas', true);
   opacity: 0.78;
 }
 .settings-canvas :deep(.settings-row) { width: 100%; min-height: 44px; padding: 0; align-items: flex-start; border: 0; border-radius: 0; background: transparent; text-align: left; transition: opacity 120ms ease; }
+.settings-canvas :deep(.settings-row--stacked) { align-items: stretch; padding-block: 12px; }
+.settings-canvas :deep(.settings-row--stacked .settings-row-copy) { padding-block: 0; }
+.settings-canvas :deep(.settings-row--stacked .settings-row-action) { min-height: 0; }
 .settings-canvas :deep(.settings-row + .settings-row) { border-top: 1px solid var(--settings-row-divider); }
 .settings-canvas :deep(.settings-row:active) { transform: none; }
 .settings-canvas :deep(button.settings-row:active) { opacity: 0.65; }

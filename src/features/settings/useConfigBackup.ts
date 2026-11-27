@@ -175,7 +175,8 @@ export function captureBackupPreferences(): ConfigBackupFile['preferences'] {
       presentationMode: chat.presentationMode,
       smoothStreamingEnabled: chat.smoothStreamingEnabled,
       messageHapticsEnabled: chat.messageHapticsEnabled,
-      collapseToolsWhileStreaming: chat.collapseToolsWhileStreaming,
+      toolPresentation: chat.toolPresentation,
+      toolExpansion: chat.toolExpansion,
     },
     topic: {
       sortMode: topic.sortMode,
@@ -216,7 +217,8 @@ export async function restoreBackupPreferences(
       { key: 'presentationMode', label: '消息呈现', apply: () => owner.setPresentationMode(chat!.presentationMode!) },
       { key: 'smoothStreamingEnabled', label: '流式平滑动效', apply: () => owner.setSmoothStreamingEnabled(chat!.smoothStreamingEnabled!) },
       { key: 'messageHapticsEnabled', label: '消息震动', apply: () => owner.setMessageHapticsEnabled(chat!.messageHapticsEnabled!) },
-      { key: 'collapseToolsWhileStreaming', label: '流式工具折叠', apply: () => owner.setCollapseToolsWhileStreaming(chat!.collapseToolsWhileStreaming!) },
+      { key: 'toolPresentation', label: '工具显示样式', apply: () => owner.setToolPresentation(chat!.toolPresentation!) },
+      { key: 'toolExpansion', label: '工具默认展开', apply: () => owner.setToolExpansion(chat!.toolExpansion!) },
     ] as const;
     for (const field of fields) {
       if (!Object.prototype.hasOwnProperty.call(chat, field.key) || chat[field.key] === undefined) continue;
@@ -418,7 +420,8 @@ export function buildBackupPayload(
         presentationMode: preferences.chat.presentationMode,
         smoothStreamingEnabled: preferences.chat.smoothStreamingEnabled,
         messageHapticsEnabled: preferences.chat.messageHapticsEnabled,
-        collapseToolsWhileStreaming: preferences.chat.collapseToolsWhileStreaming,
+        toolPresentation: preferences.chat.toolPresentation,
+        toolExpansion: preferences.chat.toolExpansion,
       },
       topic: {
         sortMode: preferences.topic?.sortMode ?? 'created',

@@ -1,16 +1,68 @@
 <script setup lang="ts">
-import { reactive } from 'vue';
+import { computed, onBeforeUnmount, reactive, shallowRef, watch } from 'vue';
 import SettingsSection from '../../../components/settings/SettingsSection.vue';
 import SettingsRow from '../../../components/settings/SettingsRow.vue';
 import SettingsSwitch from '../../../components/settings/SettingsSwitch.vue';
 import { useNotificationStore } from '../../../core/stores/notification';
-import { CHAT_PRESENTATION_OPTIONS, type ChatPresentationMode } from '../preferences/model';
+import { useOverlayStore } from '../../../core/stores/overlay';
+import type { ContextMenuConfig, OverlayActionItem } from '../../../core/types/overlay';
+import {
+  CHAT_PRESENTATION_OPTIONS,
+  TOOL_EXPANSION_OPTIONS,
+  TOOL_PRESENTATION_OPTIONS,
+  type ChatPresentationMode,
+  type ToolExpansionMode,
+  type ToolPresentationStyle,
+} from '../preferences/model';
 import { useChatPreferencesStore } from '../preferences/store';
 
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true });
 const preferences = useChatPreferencesStore();
 const notifications = useNotificationStore();
-const errors = reactive({ presentation: '', smoothStreaming: '', haptics: '', collapseTools: '' });
+const overlay = useOverlayStore();
+const menu = shallowRef<ContextMenuConfig | null>(null);
+const errors = reactive({
+  presentation: '',
+  toolPresentation: '',
+  toolExpansion: '',
+  smoothStreaming: '',
+  haptics: '',
+});
+
+const currentToolPresentation = computed(
+  () => TOOL_PRESENTATION_OPTIONS.find((option) => option.value === preferences.toolPresentation) ?? TOOL_PRESENTATION_OPTIONS[0],
+);
+const currentToolExpansion = computed(
+  () => TOOL_EXPANSION_OPTIONS.find((option) => option.value === preferences.toolExpansion) ?? TOOL_EXPANSION_OPTIONS[0],
+);
+const toolSettingRows = computed(() => [
+  {
+    testId: 'tool-presentation-row',
+    title: '显示样式',
+    value: currentToolPresentation.value.title,
+    description: currentToolPresentation.value.description,
+    onClick: () => openOptionSheet('工具显示样式', TOOL_PRESENTATION_OPTIONS, preferences.toolPresentation, selectToolPresentation),
+  },
+  {
+    testId: 'tool-expansion-row',
+    title: '默认展开',
+    value: currentToolExpansion.value.title,
+    description: currentToolExpansion.value.description,
+    onClick: () => openOptionSheet('工具默认展开', TOOL_EXPANSION_OPTIONS, preferences.toolExpansion, selectToolExpansion),
+  },
+]);
+
+const closeMenu = () => {
+  if (menu.value && overlay.contextMenuConfig === menu.value) {
+    overlay.closeContextMenu();
+  }
+  menu.value = null;
+};
+
+watch(() => props.active, (active) => {
+  if (!active) closeMenu();
+}, { flush: 'sync' });
+onBeforeUnmount(closeMenu);
 
 function reportResult(key: keyof typeof errors, title: string, result: { ok: boolean; error?: string }) {
   errors[key] = result.ok ? '' : result.error || '设置保存失败，请重试';
@@ -26,6 +78,34 @@ function selectPresentationMode(mode: ChatPresentationMode) {
   if (!props.active) return;
   reportResult('presentation', '消息呈现切换失败', preferences.setPresentationMode(mode));
 }
+function selectToolPresentation(style: ToolPresentationStyle) {
+  if (!props.active) return;
+  reportResult('toolPresentation', '工具显示样式切换失败', preferences.setToolPresentation(style));
+}
+function selectToolExpansion(mode: ToolExpansionMode) {
+  if (!props.active) return;
+  reportResult('toolExpansion', '工具默认展开切换失败', preferences.setToolExpansion(mode));
+}
+function openOptionSheet<T extends string>(
+  title: string,
+  options: readonly { value: T; title: string }[],
+  current: T,
+  apply: (value: T) => void,
+) {
+  if (!props.active) return;
+  const actions: OverlayActionItem[] = options.map((option) => ({
+    id: option.value,
+    label: option.title,
+    selected: option.value === current,
+    handler: () => {
+      if (props.active && overlay.contextMenuConfig?.actions === actions) {
+        apply(option.value);
+      }
+    },
+  }));
+  overlay.openContextMenu(actions, title);
+  menu.value = overlay.contextMenuConfig;
+}
 function updateSmoothStreaming(enabled: boolean) {
   if (!props.active) return;
   reportResult('smoothStreaming', '流式平滑动效设置失败', preferences.setSmoothStreamingEnabled(enabled));
@@ -33,10 +113,6 @@ function updateSmoothStreaming(enabled: boolean) {
 function updateHaptics(enabled: boolean) {
   if (!props.active) return;
   reportResult('haptics', '消息震动设置失败', preferences.setMessageHapticsEnabled(enabled));
-}
-function updateCollapseTools(enabled: boolean) {
-  if (!props.active) return;
-  reportResult('collapseTools', '流式工具折叠设置失败', preferences.setCollapseToolsWhileStreaming(enabled));
 }
 </script>
 
@@ -63,24 +139,37 @@ function updateCollapseTools(enabled: boolean) {
       </template>
     </SettingsSection>
 
-    <SettingsSection title="生成与流式" title-id="streaming-title" aria-labelledby="streaming-title">
+    <SettingsSection title="工具调用" title-id="tool-settings-title"
+      description="配置工具请求与结果的展示形式及默认展开规则。"
+      aria-labelledby="tool-settings-title" data-testid="tool-settings">
       <div class="divide-y divide-[var(--vcp-border-subtle)]">
-        <SettingsRow title="流式平滑动效" description="让实时生成的文字柔和淡入，减少跳字感；系统减弱动态效果时自动停用。">
-          <template #action>
-            <SettingsSwitch data-testid="smooth-streaming-switch" aria-label="流式平滑动效" :disabled="!active"
-              :model-value="preferences.smoothStreamingEnabled" @update:model-value="updateSmoothStreaming" />
-          </template>
-        </SettingsRow>
-        <SettingsRow title="流式中折叠工具" description="生成过程中自动收起工具详情；用户手动展开的内容保持展开。">
-          <template #action>
-            <SettingsSwitch data-testid="collapse-tools-switch" aria-label="流式中折叠工具" :disabled="!active"
-              :model-value="preferences.collapseToolsWhileStreaming" @update:model-value="updateCollapseTools" />
-          </template>
-        </SettingsRow>
+        <SettingsRow
+          v-for="row in toolSettingRows"
+          :key="row.testId"
+          :data-testid="row.testId"
+          :title="row.title"
+          :description="row.description"
+          :value="row.value"
+          clickable
+          :disabled="!active"
+          @click="row.onClick"
+        />
       </div>
-      <template v-if="errors.smoothStreaming || errors.collapseTools" #footer>
-        <p v-if="errors.smoothStreaming" class="preference-error" role="alert">{{ errors.smoothStreaming }}</p>
-        <p v-if="errors.collapseTools" class="preference-error" role="alert">{{ errors.collapseTools }}</p>
+      <template v-if="errors.toolPresentation || errors.toolExpansion" #footer>
+        <p v-if="errors.toolPresentation" class="preference-error" role="alert">{{ errors.toolPresentation }}</p>
+        <p v-if="errors.toolExpansion" class="preference-error" role="alert">{{ errors.toolExpansion }}</p>
+      </template>
+    </SettingsSection>
+
+    <SettingsSection title="生成与流式" title-id="streaming-title" aria-labelledby="streaming-title">
+      <SettingsRow title="流式平滑动效" description="让实时生成的文字柔和淡入，减少跳字感；系统减弱动态效果时自动停用。">
+        <template #action>
+          <SettingsSwitch data-testid="smooth-streaming-switch" aria-label="流式平滑动效" :disabled="!active"
+            :model-value="preferences.smoothStreamingEnabled" @update:model-value="updateSmoothStreaming" />
+        </template>
+      </SettingsRow>
+      <template v-if="errors.smoothStreaming" #footer>
+        <p class="preference-error" role="alert">{{ errors.smoothStreaming }}</p>
       </template>
     </SettingsSection>
 

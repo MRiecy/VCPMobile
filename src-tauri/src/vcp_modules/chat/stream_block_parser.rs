@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::vcp_modules::content_parser::{
-    extract_tool_name, find_tool_request_end, parse_daily_note_tool_request,
-    parse_jev_tool_request, parse_legacy_daily_note, BlockType, ParsedDailyNote,
+    extract_tool_name, find_tool_batch_end, find_tool_request_end, find_tool_result_end,
+    parse_daily_note_tool_request, parse_jev_tool_request, parse_legacy_daily_note,
+    scan_tool_batch_segments, BatchInnerSegment, BlockType, ParsedDailyNote,
     ToolCallSummaryItem, ToolResultDetail, BUTTON_CLICK, DIARY_END, DIARY_START,
-    GENERIC_CODE_FENCE_START, HTML_DOC_END, HTML_DOC_START, KV_REGEX, ROLE_DIVIDER, STYLE_TAG_END,
-    STYLE_TAG_START, THINK_END, THINK_START, THOUGHT_END, THOUGHT_START, TOOL_RESULT_END,
+    GENERIC_CODE_FENCE_START, HTML_DOC_END, HTML_DOC_START, ROLE_DIVIDER, STYLE_TAG_END,
+    STYLE_TAG_START, THINK_END, THINK_START, THOUGHT_END, THOUGHT_START, TOOL_BATCH_START,
     TOOL_RESULT_START, TOOL_START, VOICE_GUIDANCE_END, VOICE_GUIDANCE_START,
 };
 use crate::vcp_modules::pre_renderer::MarkdownNode;
@@ -452,9 +453,12 @@ impl StreamBlockParser {
                         let from = match p.block_type {
                             BlockType::CodeFence
                             | BlockType::Thought
-                            | BlockType::ToolResult
                             | BlockType::Diary
                             | BlockType::ToolCallSummary => line_start_of(remaining, rel),
+                            BlockType::ToolBatch => floor_char_boundary(
+                                remaining,
+                                rel.saturating_sub(p.marker_len),
+                            ),
                             BlockType::Think => floor_char_boundary(
                                 remaining,
                                 rel.saturating_sub(THINK_END_LOOKBEHIND),
@@ -484,15 +488,19 @@ impl StreamBlockParser {
                     #[cfg(test)]
                     println!("[DIAG] Found end marker for {:?} at pos + {}: relative start: {}, relative end: {}", block_type, pos + content_start, end_start, end_end);
                     let inner_content = &search_area[..end_start];
-                    let block = build_stream_block(
-                        &block_type,
-                        inner_content,
-                        remaining,
-                        start,
-                        end,
-                        end_end,
-                    );
-                    blocks.push(block);
+                    if matches!(block_type, BlockType::ToolBatch) {
+                        blocks.extend(build_tool_batch_stream_blocks(inner_content, true));
+                    } else {
+                        let block = build_stream_block(
+                            &block_type,
+                            inner_content,
+                            remaining,
+                            start,
+                            end,
+                            end_end,
+                        );
+                        blocks.push(block);
+                    }
                     pos += content_start + end_end;
                     // 块已闭合，书签失效；后续游标位置必须重新做起始标记识别
                     pending = None;
@@ -547,9 +555,16 @@ impl StreamBlockParser {
         (blocks, "", None)
     }
 
-    /// 流结束：强制处理剩余 tail 为最后一个 Markdown 块
+    /// 流结束：强制处理剩余 tail 为最后一个 Markdown 块；
+    /// 未闭合的 ToolBatch 仍按原子边界隔离，不降级为 Markdown。
     pub fn finalize(&mut self, full_text: &str) -> Vec<StreamBlock> {
         let (mut blocks, tail, tail_type) = self.process(full_text);
+        if tail_type == Some(BlockType::ToolBatch) {
+            if let Some(m) = TOOL_BATCH_START.find(&tail) {
+                blocks.extend(build_tool_batch_stream_blocks(&tail[m.end()..], false));
+                return blocks;
+            }
+        }
         let trimmed = tail.trim();
         if !trimmed.is_empty() {
             let nodes = if tail_type == Some(BlockType::HtmlContainer) {
@@ -616,8 +631,9 @@ fn find_earliest_start_marker(
     at_message_start: bool,
 ) -> Option<(usize, usize, BlockType)> {
     // 行首锚定、匹配必落在单行内的模式（含 THINK_START）
-    let bounded: [(&regex::Regex, BlockType); 7] = [
+    let bounded: [(&regex::Regex, BlockType); 8] = [
         (&TOOL_START, BlockType::Tool),
+        (&TOOL_BATCH_START, BlockType::ToolBatch),
         (&THINK_START, BlockType::Think),
         (&TOOL_RESULT_START, BlockType::ToolResult),
         (&DIARY_START, BlockType::Diary),
@@ -690,13 +706,18 @@ fn find_end_marker(
     if *block_type == BlockType::Tool {
         return find_tool_request_end(search_area);
     }
+    if *block_type == BlockType::ToolBatch {
+        return find_tool_batch_end(search_area, &remaining[start..end], scan_from);
+    }
+    if *block_type == BlockType::ToolResult {
+        return find_tool_result_end(search_area);
+    }
 
     let m = match block_type {
-        BlockType::Tool => unreachable!(),
+        BlockType::Tool | BlockType::ToolBatch | BlockType::ToolResult => unreachable!(),
         BlockType::Thought => THOUGHT_END.find_at(search_area, scan_from),
         BlockType::Think => THINK_END.find_at(search_area, scan_from),
         BlockType::VoiceGuidance => VOICE_GUIDANCE_END.find_at(search_area, scan_from),
-        BlockType::ToolResult => TOOL_RESULT_END.find_at(search_area, scan_from),
         BlockType::Diary => DIARY_END.find_at(search_area, scan_from),
         BlockType::ToolCallSummary => crate::vcp_modules::content_parser::TOOL_CALL_SUMMARY_END
             .find_at(search_area, scan_from),
@@ -775,6 +796,31 @@ fn build_daily_note_stream_block(note: ParsedDailyNote) -> StreamBlock {
     }
 }
 
+fn build_tool_batch_stream_blocks(inner_content: &str, closed: bool) -> Vec<StreamBlock> {
+    scan_tool_batch_segments(inner_content, closed)
+        .into_iter()
+        .map(|segment| match segment {
+            BatchInnerSegment::ToolResult(content) => {
+                build_stream_block(&BlockType::ToolResult, content, "", 0, 0, 0)
+            }
+            BatchInnerSegment::ToolCallSummary(content) => {
+                build_stream_block(&BlockType::ToolCallSummary, content, "", 0, 0, 0)
+            }
+            BatchInnerSegment::PlainText(text) => {
+                let mut node =
+                    crate::vcp_modules::chat::pre_renderer::markdown_parser::finalized_code_block_node(
+                        Some("plaintext".to_string()),
+                        text.to_string(),
+                    );
+                node.compute_hashes_recursively();
+                let hash = HashAggregator::compute_content_hash(&format!("tool-batch-text:{text}"));
+                // content 置空，避免批次残留纯文本被语音投影朗读
+                StreamBlock::markdown(String::new(), Some(vec![node]), hash)
+            }
+        })
+        .collect()
+}
+
 fn build_stream_block(
     block_type: &BlockType,
     inner_content: &str,
@@ -784,6 +830,7 @@ fn build_stream_block(
     end_end: usize,
 ) -> StreamBlock {
     match block_type {
+        BlockType::ToolBatch => unreachable!("ToolBatch expands via build_tool_batch_stream_blocks"),
         BlockType::Tool => {
             if let Some(note) = parse_daily_note_tool_request(inner_content) {
                 build_daily_note_stream_block(note)
@@ -1039,50 +1086,7 @@ fn extract_inline_buttons(mut blocks: Vec<StreamBlock>) -> Vec<StreamBlock> {
 }
 
 fn parse_tool_result(content: &str) -> (String, String, Vec<ToolResultDetail>, String) {
-    let mut tool_name = "Unknown Tool".to_string();
-    let mut status = "Unknown Status".to_string();
-    let mut details = Vec::new();
-    let mut footer_lines = Vec::new();
-
-    let mut current_key: Option<String> = None;
-    let mut current_value_lines: Vec<String> = Vec::new();
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some(captures) = KV_REGEX.captures(trimmed) {
-            if let Some(key) = current_key.take() {
-                let val = current_value_lines.join("\n").trim().to_string();
-                if key == "工具名称" {
-                    tool_name = val;
-                } else if key == "执行状态" {
-                    status = val;
-                } else {
-                    details.push(ToolResultDetail { key, value: val });
-                }
-            }
-            if let (Some(key_match), Some(val_match)) = (captures.get(1), captures.get(2)) {
-                current_key = Some(key_match.as_str().trim().to_string());
-                current_value_lines = vec![val_match.as_str().trim().to_string()];
-            }
-        } else if current_key.is_some() {
-            current_value_lines.push(line.to_string());
-        } else if !trimmed.is_empty() {
-            footer_lines.push(line.to_string());
-        }
-    }
-
-    if let Some(key) = current_key {
-        let val = current_value_lines.join("\n").trim().to_string();
-        if key == "工具名称" {
-            tool_name = val;
-        } else if key == "执行状态" {
-            status = val;
-        } else {
-            details.push(ToolResultDetail { key, value: val });
-        }
-    }
-
-    (tool_name, status, details, footer_lines.join("\n"))
+    crate::vcp_modules::content_parser::parse_tool_result(content)
 }
 
 #[cfg(test)]
@@ -1626,5 +1630,44 @@ mod tests {
         assert!(blocks2.is_empty());
         assert!(tail2.is_empty());
         assert_eq!(tail_type2, None);
+    }
+
+    #[test]
+    fn tool_batch_streams_incrementally_and_matches_final_content_parser() {
+        let batch_id = "2026-11-28T00:00:00.123+08:00";
+        let raw = format!(
+            "开始\n\n<<<[VCP_TOOL_BATCH_START:{batch_id}]>>>\n[[VCP调用结果信息汇总:\n- 工具名称: ReadFile\n- 执行状态: 成功\n- 返回内容: line1\n<<<[TOOL_REQUEST]>>>\nVCP调用结果结束]]\n[本轮工具调用摘要:]\nReadFile 调用成功\n[本轮工具调用摘要结束]\n<<<[VCP_TOOL_BATCH_END:{batch_id}]>>>\n\n结束正文"
+        );
+        let mut parser = StreamBlockParser::new();
+        let mut streamed = Vec::new();
+        let mut fed = String::new();
+        for chunk in raw.as_bytes().chunks(13) {
+            let s = std::str::from_utf8(chunk);
+            if let Ok(piece) = s {
+                fed.push_str(piece);
+                streamed.extend(parser.process(&fed).0);
+            }
+        }
+        // Fallback char-aligned streaming to test split UTF-8 safely
+        let mut parser = StreamBlockParser::new();
+        streamed.clear();
+        fed.clear();
+        for ch in raw.chars() {
+            fed.push(ch);
+            if fed.len() % 11 == 0 {
+                streamed.extend(parser.process(&fed).0);
+            }
+        }
+        streamed.extend(parser.finalize(&fed));
+
+        assert!(streamed.iter().any(|b| matches!(b, StreamBlock::ToolResult { tool_name, .. } if tool_name == "ReadFile")));
+        assert!(streamed.iter().any(|b| matches!(b, StreamBlock::ToolCallSummary { items, .. } if items.len() == 1)));
+        assert!(!streamed.iter().any(|b| matches!(b, StreamBlock::Tool { .. })));
+        assert!(matches!(streamed.last(), Some(StreamBlock::Markdown { content, .. }) if content == "结束正文"));
+
+        let mut speech_parser = StreamBlockParser::new();
+        let truncated = "<<<[VCP_TOOL_BATCH_START:2026-11-28T00:00:00.999+08:00]>>>\n秘钥原文不应朗读";
+        let (_, terminal) = speech_parser.finish_for_speech(truncated);
+        assert_eq!(terminal.unwrap().unclosed_block, Some(BlockType::ToolBatch));
     }
 }

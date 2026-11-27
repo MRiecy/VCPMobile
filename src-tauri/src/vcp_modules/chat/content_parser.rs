@@ -309,6 +309,7 @@ impl ContentBlock {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum BlockType {
     Tool,
+    ToolBatch,
     Thought,
     Think,
     VoiceGuidance,
@@ -353,6 +354,7 @@ lazy_static! {
     // 这将彻底消除因正文提及 `<<<[TOOL_REQUEST]>>>` 等内联代码而引发的 AST 错误截断
     pub(crate) static ref TOOL_START: Regex = Regex::new(r"(?im)^[ \t]*<<<\[TOOL_REQUEST\]>>>").unwrap();
     pub(crate) static ref TOOL_END: Regex = Regex::new(r"(?im)^[ \t]*<<<\[END_TOOL_REQUEST\]>>>").unwrap();
+    pub(crate) static ref TOOL_BATCH_START: Regex = Regex::new(r"(?im)^[ \t]*<<<\[VCP_TOOL_BATCH_START:([^\]\r\n]+)\]>>>").unwrap();
     pub(crate) static ref TOOL_NAME_XML: Regex = Regex::new(r"(?is)<tool_name>(.*?)</tool_name>").unwrap();
     static ref MARKED_FIELD_START: Regex = Regex::new(r"(?i)[「{]始(?:escape|exp)?[」}]").unwrap();
     static ref MARKED_FIELD_END: Regex = Regex::new(r"(?i)[「{]末(?:escape|exp)?[」}]").unwrap();
@@ -442,21 +444,35 @@ fn is_vcp_marker(s: &str) -> bool {
 pub fn de_indent_misinterpreted_code_blocks(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
 
-    // 预先检测所有代码围栏的行索引范围
+    // 预先检测所有代码围栏与原子工具批次的行索引范围
     let lines: Vec<&str> = text.lines().collect();
     let num_lines = lines.len();
-    let mut is_inside_fence = vec![false; num_lines];
+    let mut is_protected_line = vec![false; num_lines];
     let mut open_fence: Option<(char, usize)> = None;
+    let mut open_batch_end: Option<String> = None;
 
     for i in 0..num_lines {
-        if let Some(marker) = open_fence {
-            is_inside_fence[i] = true; // 围栏行本身也算作围栏内
+        if let Some(ref end_token) = open_batch_end {
+            is_protected_line[i] = true;
+            if lines[i].contains(end_token.as_str()) {
+                open_batch_end = None;
+            }
+        } else if let Some(marker) = open_fence {
+            is_protected_line[i] = true; // 围栏行本身也算作围栏内
             if is_matching_fence_close(lines[i], marker) {
                 open_fence = None;
             }
+        } else if let Some(caps) = TOOL_BATCH_START.captures(lines[i]) {
+            if let Some(batch_id) = caps.get(1) {
+                let end_token = format!("<<<[VCP_TOOL_BATCH_END:{}]>>>", batch_id.as_str());
+                is_protected_line[i] = true;
+                if !lines[i][caps.get(0).unwrap().end()..].contains(end_token.as_str()) {
+                    open_batch_end = Some(end_token);
+                }
+            }
         } else if GENERIC_CODE_FENCE_START.is_match(lines[i]) {
             open_fence = fence_marker(lines[i].trim_start_matches(' '));
-            is_inside_fence[i] = true;
+            is_protected_line[i] = true;
         }
     }
 
@@ -465,8 +481,8 @@ pub fn de_indent_misinterpreted_code_blocks(text: &str) -> String {
             result.push('\n');
         }
 
-        // 如果是代码围栏内部的行，绝对不进行任何去缩进清洗，原样保留
-        if is_inside_fence[i] {
+        // 如果是代码围栏或工具批次内部的行，绝对不进行任何去缩进清洗，原样保留
+        if is_protected_line[i] {
             result.push_str(line);
             continue;
         }
@@ -570,7 +586,7 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
 
     // 预编译主匹配正则（包含所有特种块起始标记，利用捕获组编号识别类型）
     // html 围栏不再是特例：与普通代码围栏共用组 9 命中，由 CodeFence 分支统一走 pulldown 识别
-    // 1: TOOL, 2: THOUGHT, 3: THINK, 4: TOOL_RESULT, 5: DIARY, 6: HTML_DOC, 7: ROLE_DIVIDER, 8: STYLE, 9: CODE_FENCE, 10: HTML_CONTAINER, 12: TOOL_CALL_SUMMARY, 13: VOICE_GUIDANCE
+    // 1: TOOL, 2: THOUGHT, 3: THINK, 4: TOOL_RESULT, 5: DIARY, 6: HTML_DOC, 7: ROLE_DIVIDER, 8: STYLE, 9: CODE_FENCE, 10: HTML_CONTAINER, 12: TOOL_CALL_SUMMARY, 13: VOICE_GUIDANCE, 14: TOOL_BATCH
     lazy_static! {
         static ref MASTER_START: Regex = Regex::new(concat!(
             r"(?im)",
@@ -585,7 +601,8 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
             r"(^ {0,3}(?:`{3,}|~{3,})[a-zA-Z0-9-]*[ \t]*\r?$)|",    // 9
             r"(^[ \t]*<(div|section|article|header|footer|main|aside|figure|figcaption)\b[^>]*>)|", // 10
             r"(^[ \t]*\[本轮工具调用摘要:\])|",                         // 12
-            r"(\A[ \t]*<voice_guidance>)"                            // 13
+            r"(\A[ \t]*<voice_guidance>)|",                             // 13
+            r"(^[ \t]*<<<\[VCP_TOOL_BATCH_START:[^\]\r\n]+\]>>>)"     // 14
         )).unwrap();
     }
 
@@ -639,6 +656,8 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
                 BlockType::ToolCallSummary
             } else if caps.get(13).is_some() {
                 BlockType::VoiceGuidance
+            } else if caps.get(14).is_some() {
+                BlockType::ToolBatch
             } else {
                 container_tag = caps.get(11).unwrap().as_str().to_lowercase();
                 BlockType::HtmlContainer
@@ -683,6 +702,10 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
                     .map_or((None, None, false), |(start, end)| {
                         (Some(start), Some(end), true)
                     }),
+                BlockType::ToolBatch => find_tool_batch_end(search_area, start_marker_text, 0)
+                    .map_or((None, None, false), |(start, end)| {
+                        (Some(start), Some(end), true)
+                    }),
                 BlockType::Thought => THOUGHT_END
                     .find(search_area)
                     .map_or((None, None, false), |m| {
@@ -698,10 +721,9 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
                     .map_or((None, None, false), |m| {
                         (Some(m.start()), Some(m.end()), true)
                     }),
-                BlockType::ToolResult => TOOL_RESULT_END
-                    .find(search_area)
-                    .map_or((None, None, false), |m| {
-                        (Some(m.start()), Some(m.end()), true)
+                BlockType::ToolResult => find_tool_result_end(search_area)
+                    .map_or((None, None, false), |(start, end)| {
+                        (Some(start), Some(end), true)
                     }),
                 BlockType::Diary => DIARY_END
                     .find(search_area)
@@ -731,11 +753,13 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
                 BlockType::CodeFence => find_matching_fence_end(search_area, start_marker_text, 0),
             };
 
-            // 容错处理：未闭合的块（流式中断）降级为普通 Markdown
+            // 容错处理：未闭合的块（流式中断）降级为普通 Markdown；
+            // ToolBatch 属于原子隔离边界，缺失结束符时保守隔离到文末，禁止内部标记泄漏。
             if !is_complete
                 && !matches!(
                     block_type,
-                    BlockType::HtmlDoc
+                    BlockType::ToolBatch
+                        | BlockType::HtmlDoc
                         | BlockType::HtmlContainer
                         | BlockType::CodeFence
                         | BlockType::RoleDivider
@@ -758,8 +782,19 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
                 search_area
             };
 
+            if matches!(block_type, BlockType::ToolBatch) {
+                blocks.extend(parse_tool_batch_content_blocks(inner_content, is_complete));
+                if let Some(end_end) = end_marker_end {
+                    current_pos += content_start + end_end;
+                } else {
+                    break;
+                }
+                continue;
+            }
+
             // 3. 解析具体的块内容
             let block = match block_type {
+                BlockType::ToolBatch => unreachable!(),
                 BlockType::Tool => {
                     if let Some(note) = parse_daily_note_tool_request(inner_content) {
                         content_block_from_daily_note(note)
@@ -1263,7 +1298,243 @@ fn content_block_from_daily_note(note: ParsedDailyNote) -> ContentBlock {
     }
 }
 
-fn parse_tool_result(content: &str) -> (String, String, Vec<ToolResultDetail>, String) {
+const TOOL_RESULT_START_MARKER: &str = "[[VCP调用结果信息汇总:";
+const TOOL_RESULT_END_MARKER: &str = "VCP调用结果结束]]";
+const TOOL_BATCH_END_PREFIX: &str = "<<<[VCP_TOOL_BATCH_END:";
+
+fn is_tool_result_line_leading_blank(text: &str, index: usize) -> bool {
+    let line_start = text[..index].rfind('\n').map_or(0, |nl| nl + 1);
+    let mut rest = &text[line_start..index];
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '\r']);
+        if rest.is_empty() {
+            return true;
+        }
+        if let Some(m) = ROLE_DIVIDER.find(rest) {
+            if m.start() == 0 {
+                rest = &rest[m.end()..];
+                continue;
+            }
+        }
+        if rest.starts_with("<!--VCP_THOUGHT_CHAIN_") {
+            if let Some(close) = rest.find("-->") {
+                rest = &rest[close + 3..];
+                continue;
+            }
+        }
+        return false;
+    }
+}
+
+fn is_tool_result_line_trailing_blank(text: &str, after_index: usize) -> bool {
+    for byte in text[after_index..].bytes() {
+        match byte {
+            b'\n' | b'\r' => return true,
+            b' ' | b'\t' => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn find_next_protocol_tool_result_start(text: &str, from: usize) -> Option<usize> {
+    let mut cursor = from.min(text.len());
+    while !text.is_char_boundary(cursor) {
+        cursor += 1;
+    }
+    while let Some(rel) = text[cursor..].find(TOOL_RESULT_START_MARKER) {
+        let idx = cursor + rel;
+        if is_tool_result_line_leading_blank(text, idx) {
+            return Some(idx);
+        }
+        cursor = idx + TOOL_RESULT_START_MARKER.len();
+    }
+    None
+}
+
+fn find_next_protocol_tool_result_end(text: &str, from: usize) -> Option<usize> {
+    let mut cursor = from.min(text.len());
+    while !text.is_char_boundary(cursor) {
+        cursor += 1;
+    }
+    while let Some(rel) = text[cursor..].find(TOOL_RESULT_END_MARKER) {
+        let idx = cursor + rel;
+        let after = idx + TOOL_RESULT_END_MARKER.len();
+        if is_tool_result_line_trailing_blank(text, after) {
+            return Some(idx);
+        }
+        cursor = after;
+    }
+    None
+}
+
+/// 嵌套感知地查找工具结果结束标记（相对于已消费外层起始标记后的 search_area）。
+pub(crate) fn find_tool_result_end(search_area: &str) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    let mut cursor = 0usize;
+    let mut next_start = find_next_protocol_tool_result_start(search_area, cursor);
+
+    while cursor <= search_area.len() && depth > 0 {
+        let next_end = find_next_protocol_tool_result_end(search_area, cursor)?;
+        if let Some(start_idx) = next_start {
+            if start_idx < next_end {
+                depth += 1;
+                cursor = start_idx + TOOL_RESULT_START_MARKER.len();
+                next_start = find_next_protocol_tool_result_start(search_area, cursor);
+                continue;
+            }
+        }
+        depth -= 1;
+        let end_after = next_end + TOOL_RESULT_END_MARKER.len();
+        if depth == 0 {
+            return Some((next_end, end_after));
+        }
+        cursor = end_after;
+        if next_start.is_some_and(|start_idx| start_idx < cursor) {
+            next_start = find_next_protocol_tool_result_start(search_area, cursor);
+        }
+    }
+    None
+}
+
+/// 精确配对原子批次结束标记 `<<<[VCP_TOOL_BATCH_END:<id>]>>>`；不递归解析嵌套批次。
+pub(crate) fn find_tool_batch_end(
+    search_area: &str,
+    start_marker_text: &str,
+    from: usize,
+) -> Option<(usize, usize)> {
+    let batch_id = TOOL_BATCH_START
+        .captures(start_marker_text)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str())?;
+    let end_token = format!("{TOOL_BATCH_END_PREFIX}{batch_id}]>>>");
+    let mut from = from.min(search_area.len());
+    while from > 0 && !search_area.is_char_boundary(from) {
+        from -= 1;
+    }
+    search_area[from..]
+        .find(&end_token)
+        .map(|rel| (from + rel, from + rel + end_token.len()))
+}
+
+pub(crate) enum BatchInnerSegment<'a> {
+    ToolResult(&'a str),
+    ToolCallSummary(&'a str),
+    PlainText(&'a str),
+}
+
+/// 在批次载荷内部扫描权威工具结果与本轮工具调用摘要，屏蔽一切其他协议语法。
+pub(crate) fn scan_tool_batch_segments(body: &str, closed: bool) -> Vec<BatchInnerSegment<'_>> {
+    let mut segments = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < body.len() {
+        let rest = &body[cursor..];
+        let next_result = TOOL_RESULT_START.find(rest).map(|m| (m.start(), m.end()));
+        let next_summary = TOOL_CALL_SUMMARY_START
+            .find(rest)
+            .map(|m| (m.start(), m.end()));
+
+        let next = match (next_result, next_summary) {
+            (Some(r), Some(s)) => {
+                if r.0 <= s.0 {
+                    Some((true, r.0, r.1))
+                } else {
+                    Some((false, s.0, s.1))
+                }
+            }
+            (Some(r), None) => Some((true, r.0, r.1)),
+            (None, Some(s)) => Some((false, s.0, s.1)),
+            (None, None) => None,
+        };
+
+        let Some((is_result, rel_start, rel_marker_end)) = next else {
+            let tail = rest.trim();
+            if !tail.is_empty() {
+                segments.push(BatchInnerSegment::PlainText(tail));
+            }
+            break;
+        };
+
+        let prefix = rest[..rel_start].trim();
+        if !prefix.is_empty() {
+            segments.push(BatchInnerSegment::PlainText(prefix));
+        }
+
+        let content_start = cursor + rel_marker_end;
+        let search_area = &body[content_start..];
+        if is_result {
+            if let Some((end_start, end_end)) = find_tool_result_end(search_area) {
+                segments.push(BatchInnerSegment::ToolResult(&search_area[..end_start]));
+                cursor = content_start + end_end;
+            } else if closed {
+                // 已闭合批次内部若出现未闭合旧结果，按最后结束符回收边界，避免吞掉同批后续内容。
+                if let Some(last_end) = find_last_protocol_tool_result_end(search_area) {
+                    segments.push(BatchInnerSegment::ToolResult(&search_area[..last_end]));
+                    cursor = content_start + last_end + TOOL_RESULT_END_MARKER.len();
+                } else {
+                    segments.push(BatchInnerSegment::ToolResult(search_area));
+                    break;
+                }
+            } else {
+                segments.push(BatchInnerSegment::ToolResult(search_area));
+                break;
+            }
+        } else if let Some(end_match) = TOOL_CALL_SUMMARY_END.find(search_area) {
+            segments.push(BatchInnerSegment::ToolCallSummary(
+                &search_area[..end_match.start()],
+            ));
+            cursor = content_start + end_match.end();
+        } else {
+            segments.push(BatchInnerSegment::ToolCallSummary(search_area));
+            break;
+        }
+    }
+
+    segments
+}
+
+fn find_last_protocol_tool_result_end(text: &str) -> Option<usize> {
+    let mut cursor = 0usize;
+    let mut last = None;
+    while let Some(idx) = find_next_protocol_tool_result_end(text, cursor) {
+        last = Some(idx);
+        cursor = idx + TOOL_RESULT_END_MARKER.len();
+    }
+    last
+}
+
+pub(crate) fn parse_tool_batch_content_blocks(
+    inner_content: &str,
+    closed: bool,
+) -> Vec<ContentBlock> {
+    scan_tool_batch_segments(inner_content, closed)
+        .into_iter()
+        .map(|segment| match segment {
+            BatchInnerSegment::ToolResult(content) => {
+                let (tool_name, status, details, footer) = parse_tool_result(content);
+                ContentBlock::tool_result(tool_name, status, details, footer)
+            }
+            BatchInnerSegment::ToolCallSummary(content) => {
+                let items = parse_tool_call_summary(content);
+                ContentBlock::tool_call_summary(items, content.to_string())
+            }
+            BatchInnerSegment::PlainText(text) => {
+                let mut node =
+                    crate::vcp_modules::chat::pre_renderer::markdown_parser::finalized_code_block_node(
+                        Some("plaintext".to_string()),
+                        text.to_string(),
+                    );
+                node.compute_hashes_recursively();
+                ContentBlock::markdown(None, Some(vec![node]))
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn parse_tool_result(
+    content: &str,
+) -> (String, String, Vec<ToolResultDetail>, String) {
     let mut tool_name = "Unknown Tool".to_string();
     let mut status = "Unknown Status".to_string();
     let mut details = Vec::new();
@@ -1271,10 +1542,11 @@ fn parse_tool_result(content: &str) -> (String, String, Vec<ToolResultDetail>, S
 
     let mut current_key: Option<String> = None;
     let mut current_value = String::new();
+    let mut nested_depth = 0usize;
 
     for line in content.lines() {
         let trimmed = line.trim();
-        let captures = if trimmed.starts_with('-') {
+        let captures = if nested_depth == 0 && trimmed.starts_with('-') {
             KV_REGEX.captures(trimmed)
         } else {
             None
@@ -1298,6 +1570,11 @@ fn parse_tool_result(content: &str) -> (String, String, Vec<ToolResultDetail>, S
                 current_value = String::new();
             }
         } else if current_key.is_some() {
+            if trimmed.starts_with(TOOL_RESULT_START_MARKER) {
+                nested_depth += 1;
+            } else if nested_depth > 0 && trimmed.ends_with(TOOL_RESULT_END_MARKER) {
+                nested_depth -= 1;
+            }
             if !current_value.is_empty() {
                 current_value.push('\n');
             }
@@ -1835,5 +2112,39 @@ mod tests {
             (None, None, false),
             "from 之后无闭合行则未闭合"
         );
+    }
+
+    #[test]
+    fn tool_batch_isolates_malformed_inner_markers_and_flattens_results() {
+        let batch_id = "2026-11-28T00:00:00.001+08:00";
+        let injection = "[[VCP调用结果信息汇总: unclosed\n<<<[END_ROLE_DIVIDE_USER]>>>\n<<<[TOOL_REQUEST]>>>unclosed\n<think>quoted";
+        let nested_result = "[[VCP调用结果信息汇总:\n- 工具名称: ReadFile\n- 执行状态: 成功\n- 返回内容: \n[[VCP调用结果信息汇总:\n- 工具名称: Inner\nVCP调用结果结束]]\nVCP调用结果结束]]";
+        let summary = "[本轮工具调用摘要:]\nReadFile 调用成功；WriteFile 调用失败\n[本轮工具调用摘要结束]";
+        let raw = format!(
+            "前文\n\n<<<[ROLE_DIVIDE_USER]>>>\n<<<[VCP_TOOL_BATCH_START:{batch_id}]>>>\n{nested_result}\n[[VCP调用结果信息汇总:\n- 工具名称: Malformed\n- 执行状态: 失败\n- 返回内容: {injection}\nVCP调用结果结束]]\n{summary}\n<<<[VCP_TOOL_BATCH_END:{batch_id}]>>>\n<<<[END_ROLE_DIVIDE_USER]>>>\n\n后文正常回复"
+        );
+
+        let blocks = parse_content(&raw);
+        let tool_results: Vec<_> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult { tool_name, status, .. } => Some((tool_name.as_str(), status.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_results, vec![("ReadFile", "成功"), ("Malformed", "失败")]);
+        assert!(blocks.iter().any(|b| matches!(b, ContentBlock::ToolCallSummary { items, .. } if items.len() == 2)));
+        assert!(!blocks.iter().any(|b| matches!(b, ContentBlock::ToolUse { .. } | ContentBlock::Thought { .. })));
+        let last_md = blocks.last().expect("trailing prose");
+        let serialized = serde_json::to_string(last_md).unwrap();
+        assert!(serialized.contains("后文正常回复"));
+    }
+
+    #[test]
+    fn unclosed_tool_batch_isolates_to_end_without_leaking_inner_syntax() {
+        let raw = "正文\n<<<[VCP_TOOL_BATCH_START:2026-11-28T00:00:00.002+08:00]>>>\n[[VCP调用结果信息汇总:\n- 工具名称: Shell\n- 执行状态: 成功\n- 返回内容: ok\nVCP调用结果结束]]\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」Leaked「末」";
+        let blocks = parse_content(raw);
+        assert!(blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { tool_name, .. } if tool_name == "Shell")));
+        assert!(!blocks.iter().any(|b| matches!(b, ContentBlock::ToolUse { .. })));
     }
 }

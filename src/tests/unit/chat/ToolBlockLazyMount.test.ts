@@ -4,6 +4,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { marked } from 'marked';
 import ToolBlock from '@/features/chat/blocks/ToolBlock.vue';
 import MessageRenderer from '@/features/chat/MessageRenderer.vue';
+import { useChatPreferencesStore } from '@/features/chat/preferences/store';
 import type { ChatMessage, ContentBlock } from '@/core/types/chat';
 
 const { renderDiagram } = vi.hoisted(() => ({
@@ -61,6 +62,7 @@ describe('ToolBlock lazy content mounting', () => {
   });
 
   it('hands the newly mounted body to the message renderer for rich-content rendering', async () => {
+    useChatPreferencesStore().setToolPresentation('legacy');
     const block: ContentBlock = {
       type: 'tool-result', tool_name: 'Diagram', status: 'success', footer: '',
       details: [{ key: 'diagram', value: '<pre class="mermaid">flowchart LR\nA --> B</pre>' }],

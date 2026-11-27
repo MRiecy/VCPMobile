@@ -79,19 +79,36 @@ describe('theme and chat presentation store contracts', () => {
   });
 
 
-  it.each([
-    ['vcp-message-haptics-enabled', 'messageHapticsEnabled', 'setMessageHapticsEnabled', false, true],
-    ['vcp-collapse-tools-while-streaming', 'collapseToolsWhileStreaming', 'setCollapseToolsWhileStreaming', true, false],
-  ] as const)('does not publish %s when storage rejects a change', (key, field, setter, next, previous) => {
+  it('keeps the previous tool presentation and expansion when storage rejects a change', () => {
+    const store = useChatPreferencesStore();
+    expect(store.setToolPresentation('grouped').ok).toBe(true);
+    expect(store.setToolExpansion('all').ok).toBe(true);
+
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    vi.spyOn(localStorage, 'setItem').mockImplementation((storageKey, value) => {
+      if (storageKey === 'vcp-tool-presentation' || storageKey === 'vcp-tool-expansion') {
+        throw new Error('quota exceeded');
+      }
+      return originalSetItem(storageKey, value);
+    });
+
+    expect(store.setToolPresentation('legacy')).toMatchObject({ ok: false, changed: false, style: 'grouped' });
+    expect(store.setToolExpansion('none')).toMatchObject({ ok: false, changed: false, mode: 'all' });
+    expect(store.toolPresentation).toBe('grouped');
+    expect(store.toolExpansion).toBe('all');
+    store.$dispose();
+  });
+
+  it('does not publish vcp-message-haptics-enabled when storage rejects a change', () => {
     const store = useChatPreferencesStore();
     const originalSetItem = localStorage.setItem.bind(localStorage);
     vi.spyOn(localStorage, 'setItem').mockImplementation((storageKey, value) => {
-      if (storageKey === key) throw new Error('quota exceeded');
+      if (storageKey === 'vcp-message-haptics-enabled') throw new Error('quota exceeded');
       return originalSetItem(storageKey, value);
     });
-    expect(store[setter](next)).toMatchObject({ ok: false, changed: false, enabled: previous });
-    expect(store[field]).toBe(previous);
-    expect(localStorage.getItem(key)).toBeNull();
+    expect(store.setMessageHapticsEnabled(false)).toMatchObject({ ok: false, changed: false, enabled: true });
+    expect(store.messageHapticsEnabled).toBe(true);
+    expect(localStorage.getItem('vcp-message-haptics-enabled')).toBeNull();
     store.$dispose();
   });
 
@@ -103,7 +120,8 @@ describe('theme and chat presentation store contracts', () => {
     expect(store.presentationMode).toBe('bubble');
     expect(store.smoothStreamingEnabled).toBe(false);
     expect(store.messageHapticsEnabled).toBe(true);
-    expect(store.collapseToolsWhileStreaming).toBe(false);
+    expect(store.toolPresentation).toBe('inline');
+    expect(store.toolExpansion).toBe('attention');
     expect(write).not.toHaveBeenCalled();
     store.$dispose();
   });

@@ -111,12 +111,17 @@ impl MessageSpeech {
             let (blocks, terminal) = self.parser.finish_for_speech(&self.text);
             self.accept_blocks(blocks);
             if let Some(terminal) = terminal {
-                let readable = if terminal.unclosed_block.is_some() {
-                    readable::project_terminal_contents(&terminal.content)
-                } else {
-                    readable::project_markdown_block(&terminal.content)
-                };
-                self.append_readable(&readable);
+                if !matches!(
+                    terminal.unclosed_block,
+                    Some(crate::vcp_modules::content_parser::BlockType::ToolBatch)
+                ) {
+                    let readable = if terminal.unclosed_block.is_some() {
+                        readable::project_terminal_contents(&terminal.content)
+                    } else {
+                        readable::project_markdown_block(&terminal.content)
+                    };
+                    self.append_readable(&readable);
+                }
             }
             self.guidance_locked = true;
         } else {

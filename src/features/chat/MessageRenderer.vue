@@ -47,13 +47,21 @@ import StreamingTag from "./components/StreamingTag.vue";
 import AttachmentPreview from "./attachment/AttachmentPreview.vue";
 
 // Interactive Block Components
-import ToolBlock from "./blocks/ToolBlock.vue";
 import ThoughtBlock from "./blocks/ThoughtBlock.vue";
 import VoiceGuidanceBlock from "./blocks/VoiceGuidanceBlock.vue";
 import HtmlPreviewBlock from "./blocks/HtmlPreviewBlock.vue";
-import ToolSummaryBlock from "./blocks/ToolSummaryBlock.vue";
-import DiaryBlock from "./blocks/DiaryBlock.vue";
 import MermaidFullScreenViewer from "./blocks/MermaidFullScreenViewer.vue";
+import MessageRegularBlock from "./tool-presentation/MessageRegularBlock.vue";
+import ToolPresentationRow from "./tool-presentation/ToolPresentationRow.vue";
+import ToolProcessGroup from "./tool-presentation/ToolProcessGroup.vue";
+import { extractResultMeta, shouldExpandByDefault } from "./tool-presentation/metadata";
+import {
+  projectBubbleBlocks,
+  type ProjectedBubbleItem,
+  type ProjectedToolCall,
+  type ProjectedToolGroup,
+  type ProjectedToolSummary,
+} from "./tool-presentation/projector";
 
 const props = defineProps<{
   message: ChatMessage;
@@ -168,9 +176,14 @@ const isStreaming = computed(() => {
   );
 });
 
-const expandToolsByDefault = computed(() =>
-  isMessageInActiveStream.value && !chatPreferences.collapseToolsWhileStreaming,
-);
+function isLegacyToolDefaultExpanded(block: ContentBlock): boolean {
+  const expansion = chatPreferences.toolExpansion;
+  if (block.type === "tool-result") {
+    const meta = extractResultMeta(block);
+    return shouldExpandByDefault(expansion, meta.status, meta.hasRichMedia);
+  }
+  return shouldExpandByDefault(expansion, "request", false);
+}
 
 // 终态渲染失败时继续展示已收到的尾部；展示引用不延长生成活动或操作占用。
 const showMessageTail = computed(() => isStreaming.value || Boolean(
@@ -498,7 +511,85 @@ const guidanceKey = (ordinal: number) => `${props.message.id}-voice-guidance-${o
 const tailGuidanceKey = computed(() => guidanceKey(
   props.message.blocks?.filter(block => block.type === "voice-guidance").length ?? 0,
 ));
-watch(() => props.message.id, () => { guidanceExpansion.value = {}; });
+const manualToolExpansion = ref<Map<string, boolean>>(new Map());
+watch(() => props.message.id, () => {
+  guidanceExpansion.value = {};
+  manualToolExpansion.value = new Map();
+});
+
+function setManualToolExpansion(key: string, expanded: boolean): void {
+  const next = new Map(manualToolExpansion.value);
+  next.set(key, expanded);
+  manualToolExpansion.value = next;
+}
+
+function isToolItemExpanded(item: ProjectedToolCall | ProjectedToolSummary): boolean {
+  const manual = manualToolExpansion.value.get(item.key);
+  if (manual !== undefined) return manual;
+  if (item.kind === "tool-call" && item.resultKey) {
+    const resultManual = manualToolExpansion.value.get(item.resultKey);
+    if (resultManual !== undefined) return resultManual;
+  }
+  const expansion = chatPreferences.toolExpansion;
+  if (item.kind === "tool-summary") {
+    return shouldExpandByDefault(expansion, item.meta.hasFailure ? "failed" : "summary", false);
+  }
+  return shouldExpandByDefault(expansion, item.status, item.row.hasRichMedia);
+}
+
+function toggleToolItem(item: ProjectedToolCall | ProjectedToolSummary): void {
+  setManualToolExpansion(item.key, !isToolItemExpanded(item));
+}
+
+function isToolGroupExpanded(group: ProjectedToolGroup): boolean {
+  const manual = manualToolExpansion.value.get(group.key);
+  if (manual !== undefined) return manual;
+  const expansion = chatPreferences.toolExpansion;
+  if (group.variant === "turn") {
+    return expansion === "all" || group.hasWaiting;
+  }
+  return (
+    expansion === "all" ||
+    (expansion === "attention" &&
+      (group.hasProblem || group.hasWaiting || group.hasRunning || group.hasRichMedia))
+  );
+}
+
+function toggleToolGroup(group: ProjectedToolGroup): void {
+  setManualToolExpansion(group.key, !isToolGroupExpanded(group));
+}
+
+function openGroupRichMedia(group: ProjectedToolGroup): void {
+  const next = new Map(manualToolExpansion.value);
+  next.set(group.key, true);
+  for (const child of group.items) {
+    if (child.kind === "tool-call" && child.row.hasRichMedia) {
+      next.set(child.key, true);
+    }
+  }
+  manualToolExpansion.value = next;
+}
+
+const projectedBubbleItems = computed(() => {
+  const style = chatPreferences.toolPresentation;
+  const streaming = isStreaming.value;
+  const map = new Map<string, ProjectedBubbleItem[]>();
+  for (const bubble of messageBubbles.value) {
+    map.set(
+      bubble.id,
+      projectBubbleBlocks(bubble.blocks ?? [], {
+        style,
+        isStreaming: streaming,
+        getBlockKey: (block, index) => getBlockKey(block, index, bubble.id),
+      }),
+    );
+  }
+  return map;
+});
+
+function getBubbleProjectedItems(bubbleId: string): ProjectedBubbleItem[] {
+  return projectedBubbleItems.value.get(bubbleId) ?? [];
+}
 
 function getBlockKey(block: ContentBlock, index: number, bubbleId: string): string {
   const markdownKey = markdownPresentation.getKey(block);
@@ -516,13 +607,12 @@ function getBlockKey(block: ContentBlock, index: number, bubbleId: string): stri
   return `${bubbleId}-${block.type}-idx-${index}`;
 }
 
-function getStableBlockMemo(block: ContentBlock, index: number, bubbleId: string): unknown[] {
-  const key = getBlockKey(block, index, bubbleId);
+function getStableBlockMemo(block: ContentBlock, key: string): unknown[] {
   const memo: unknown[] = [key, block, shouldRevealStableBlock(block)];
   if (block.type === 'html-preview') memo.push(isStreaming.value);
   else if (block.type === 'thought') memo.push(isMessageInActiveStream.value);
   else if (block.type === 'tool-use' || block.type === 'jev-tool-use' || block.type === 'tool-result') {
-    memo.push(expandToolsByDefault.value);
+    memo.push(chatPreferences.toolExpansion);
   } else if (block.type === 'voice-guidance') memo.push(guidanceExpansion.value[key]);
   return memo;
 }
@@ -1058,67 +1148,101 @@ onUnmounted(() => {
 
           <div class="vcp-content-blocks space-y-2 min-w-0 w-full overflow-hidden">
             <template v-if="bubble.blocks && bubble.blocks.length > 0">
+              <template v-for="item in getBubbleProjectedItems(bubble.id)" :key="item.key">
                 <!-- memo 与循环位于同一节点，按列表项缓存；保留所有实际展示输入。 -->
                 <!-- eslint-disable vue/valid-v-memo -- The rule tracks the outer bubble loop; Vue compiles memo on this inner v-for into renderList's per-item cache. -->
                 <div
-                  v-for="(block, index) in bubble.blocks"
-                  :key="getBlockKey(block, index, bubble.id)"
-                  v-memo="getStableBlockMemo(block, index, bubble.id)"
+                  v-if="item.kind === 'block'"
+                  v-memo="getStableBlockMemo(item.block, item.key)"
                   data-message-render-region="stable"
-                  :class="{ [STREAM_ELEMENT_REVEAL_CLASS]: shouldRevealStableBlock(block) }"
-                  @animationend.self="finishStableBlockReveal($event, block)"
-                  @animationcancel.self="finishStableBlockReveal($event, block)"
+                  :class="{ [STREAM_ELEMENT_REVEAL_CLASS]: shouldRevealStableBlock(item.block) }"
+                  @animationend.self="finishStableBlockReveal($event, item.block)"
+                  @animationcancel.self="finishStableBlockReveal($event, item.block)"
                 >
                   <!-- eslint-enable vue/valid-v-memo -->
-                  <DiaryBlock
-                    v-if="block.type === 'diary' || block.type === 'diary-update'"
-                    :block="block"
-                    :message-id="message.id"
-                  />
-
-                  <!-- eslint-disable vue/no-v-html -- Generated AST escapes fields and filters URLs; embedded HTML uses the shared guard. Divider/button markup uses parser roles and escaped text. -->
-                  <div
-                    v-else-if="isInlineHtmlBlock(block.type)"
-                    data-message-content
-                    v-html="renderStableBlockHtml(block)"
-                  />
-                  <!-- eslint-enable vue/no-v-html -->
-
-                  <ToolBlock
-                    v-else-if="block.type === 'tool-use' || block.type === 'jev-tool-use' || block.type === 'tool-result'"
-                    :type="block.type"
-                    :content="block.content"
-                    :block="block"
-                    :default-expanded="expandToolsByDefault"
-                    @content-mounted="renderHeavyContent()"
-                  />
-
-                  <ThoughtBlock
-                    v-else-if="block.type === 'thought'"
-                    :block="block"
-                    :message-id="message.id"
-                    :default-expanded="isMessageInActiveStream"
-                  />
-
-                  <VoiceGuidanceBlock
-                    v-else-if="block.type === 'voice-guidance'"
-                    :block="block"
-                    v-model:expanded="guidanceExpansion[getBlockKey(block, index, bubble.id)]"
-                  />
-
-                  <HtmlPreviewBlock
-                    v-else-if="block.type === 'html-preview'"
-                    :content="block.content || ''"
-                    :highlighted-content="block.highlighted_content"
+                  <MessageRegularBlock
+                    :block="item.block"
                     :message-id="message.id"
                     :is-streaming="isStreaming"
-                  />
-
-                  <ToolSummaryBlock
-                    v-else-if="block.type === 'tool-call-summary'"
-                    :block="block"
+                    :is-active-stream="isMessageInActiveStream"
+                    :tool-default-expanded="isLegacyToolDefaultExpanded(item.block)"
+                    :guidance-expanded="Boolean(guidanceExpansion[item.key])"
+                    :is-inline-html="isInlineHtmlBlock(item.block.type)"
+                    :inline-html="isInlineHtmlBlock(item.block.type) ? renderStableBlockHtml(item.block) : ''"
+                    @update:guidance-expanded="guidanceExpansion[item.key] = $event"
+                    @content-mounted="renderHeavyContent()"
                   />
                 </div>
+
+                <!-- eslint-disable vue/valid-v-memo -- Memoized per projected tool item key. -->
+                <div
+                  v-else-if="item.kind === 'tool-call' || item.kind === 'tool-summary'"
+                  v-memo="[item.key, item, isStreaming, isToolItemExpanded(item), chatPreferences.toolPresentation]"
+                  data-message-render-region="stable"
+                >
+                  <!-- eslint-enable vue/valid-v-memo -->
+                  <ToolPresentationRow
+                    :item="item"
+                    :style-mode="chatPreferences.toolPresentation === 'legacy' ? 'inline' : chatPreferences.toolPresentation"
+                    :is-streaming="isStreaming"
+                    :expanded="isToolItemExpanded(item)"
+                    @toggle="toggleToolItem(item)"
+                    @content-mounted="renderHeavyContent()"
+                  />
+                </div>
+
+                <ToolProcessGroup
+                  v-else
+                  :group="item"
+                  :expanded="isToolGroupExpanded(item)"
+                  @toggle="toggleToolGroup(item)"
+                  @open-rich-media="openGroupRichMedia(item)"
+                  @content-mounted="renderHeavyContent()"
+                >
+                  <template v-for="child in item.items" :key="child.key">
+                    <!-- eslint-disable vue/valid-v-memo -- Memoized per nested child block inside group. -->
+                    <div
+                      v-if="child.kind === 'block'"
+                      v-memo="getStableBlockMemo(child.block, child.key)"
+                      data-message-render-region="stable"
+                      :class="{ [STREAM_ELEMENT_REVEAL_CLASS]: shouldRevealStableBlock(child.block) }"
+                      @animationend.self="finishStableBlockReveal($event, child.block)"
+                      @animationcancel.self="finishStableBlockReveal($event, child.block)"
+                    >
+                      <!-- eslint-enable vue/valid-v-memo -->
+                      <MessageRegularBlock
+                        :block="child.block"
+                        :message-id="message.id"
+                        :is-streaming="isStreaming"
+                        :is-active-stream="isMessageInActiveStream"
+                        :tool-default-expanded="false"
+                        :guidance-expanded="Boolean(guidanceExpansion[child.key])"
+                        :is-inline-html="isInlineHtmlBlock(child.block.type)"
+                        :inline-html="isInlineHtmlBlock(child.block.type) ? renderStableBlockHtml(child.block) : ''"
+                        @update:guidance-expanded="guidanceExpansion[child.key] = $event"
+                        @content-mounted="renderHeavyContent()"
+                      />
+                    </div>
+                    <!-- eslint-disable vue/valid-v-memo -- Memoized per grouped tool item. -->
+                    <div
+                      v-else
+                      v-memo="[child.key, child, isStreaming, isToolItemExpanded(child), chatPreferences.toolPresentation]"
+                      data-message-render-region="stable"
+                    >
+                      <!-- eslint-enable vue/valid-v-memo -->
+                      <ToolPresentationRow
+                        :item="child"
+                        :style-mode="chatPreferences.toolPresentation === 'legacy' ? 'inline' : chatPreferences.toolPresentation"
+                        :is-streaming="isStreaming"
+                        :expanded="isToolItemExpanded(child)"
+                        in-group
+                        @toggle="toggleToolItem(child)"
+                        @content-mounted="renderHeavyContent()"
+                      />
+                    </div>
+                  </template>
+                </ToolProcessGroup>
+              </template>
             </template>
             <template v-else-if="bubbleIndex === 0 && message.content && !showMessageTail">
               <div class="vcp-markdown-block select-text">

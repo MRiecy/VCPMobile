@@ -128,7 +128,8 @@ describe('配置恢复的真实领域状态与失败边界', () => {
     const theme = useThemeStore();
     await theme.restorePreferences({ themeKey: 'themes-bear-holiday.ts', mode: 'dark' });
     const chat = useChatPreferencesStore();
-    chat.setCollapseToolsWhileStreaming(true);
+    chat.setToolPresentation('grouped');
+    chat.setToolExpansion('all');
     const normalized = normalizeParsedConfigBackup({
       domains: {}, exportedAt: '', preferences: {
         theme: { mode: null, ignored: true },
@@ -150,7 +151,8 @@ describe('配置恢复的真实领域状态与失败边界', () => {
     expect(chat.presentationMode).toBe('bubble');
     expect(chat.smoothStreamingEnabled).toBe(false);
     expect(chat.messageHapticsEnabled).toBe(false);
-    expect(chat.collapseToolsWhileStreaming).toBe(true);
+    expect(chat.toolPresentation).toBe('grouped');
+    expect(chat.toolExpansion).toBe('all');
   });
 
   it('坏偏好组回退该owner默认，缺失或仅含未知字段不生成恢复项', () => {
@@ -177,11 +179,12 @@ describe('配置恢复的真实领域状态与失败边界', () => {
     const applySettings = vi.fn(async () => ({ missingGroups: false, missingAgents: false }));
     const result = await applyConfigBackup({
       domains: { conversation: { topicSummaryModel: 'new-model' } }, exportedAt: '',
-      preferences: { chat: { presentationMode: 'immersive', messageHapticsEnabled: false, collapseToolsWhileStreaming: true } },
+      preferences: { chat: { presentationMode: 'immersive', messageHapticsEnabled: false, toolPresentation: 'grouped', toolExpansion: 'all' } },
     }, applySettings);
     expect(result.applied).toContain('话题总结模型');
     expect(result.applied).toContain('聊天偏好 · 消息呈现');
-    expect(result.applied).toContain('聊天偏好 · 流式工具折叠');
+    expect(result.applied).toContain('聊天偏好 · 工具显示样式');
+    expect(result.applied).toContain('聊天偏好 · 工具默认展开');
     expect(result.failed).toEqual([{ scope: '聊天偏好 · 消息震动', message: expect.stringContaining('storage full') }]);
     expect(chat.messageHapticsEnabled).toBe(true);
     chat.$dispose();
@@ -189,7 +192,8 @@ describe('配置恢复的真实领域状态与失败边界', () => {
     const reopened = useChatPreferencesStore();
     expect(reopened.presentationMode).toBe('immersive');
     expect(reopened.messageHapticsEnabled).toBe(true);
-    expect(reopened.collapseToolsWhileStreaming).toBe(true);
+    expect(reopened.toolPresentation).toBe('grouped');
+    expect(reopened.toolExpansion).toBe('all');
     expect(reopened.smoothStreamingEnabled).toBe(false);
   });
 

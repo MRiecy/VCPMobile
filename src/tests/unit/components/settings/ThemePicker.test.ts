@@ -155,13 +155,22 @@ describe('ThemePicker draft, preview and presentation controls', () => {
     expect(localStorage.getItem('vcp-chat-presentation-mode')).toBe('immersive');
   });
 
-  it('persists feedback and folding commands and keeps the old controls when a write fails', async () => {
+  it('persists tool presentation, tool expansion, and feedback commands and keeps old controls when a write fails', async () => {
     const store = useChatPreferencesStore();
     wrapper = mount(ChatPreferencesPage, { global: { plugins: [pinia] } });
     await wrapper.get('[data-testid="message-haptics-switch"]').trigger('click');
-    await wrapper.get('[data-testid="collapse-tools-switch"]').trigger('click');
+    await wrapper.get('[data-testid="tool-presentation-row"]').trigger('click');
+    const overlay = useOverlayStore();
+    expect(overlay.contextMenuConfig?.title).toBe('工具显示样式');
+    overlay.contextMenuConfig?.actions.find((action) => action.id === 'process')?.handler();
+    overlay.closeContextMenu();
+    await wrapper.get('[data-testid="tool-expansion-row"]').trigger('click');
+    expect(overlay.contextMenuConfig?.title).toBe('工具默认展开');
+    overlay.contextMenuConfig?.actions.find((action) => action.id === 'none')?.handler();
+    overlay.closeContextMenu();
     expect(store.messageHapticsEnabled).toBe(false);
-    expect(store.collapseToolsWhileStreaming).toBe(true);
+    expect(store.toolPresentation).toBe('process');
+    expect(store.toolExpansion).toBe('none');
 
     vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('quota exceeded'); });
     await wrapper.get('[data-testid="message-haptics-switch"]').trigger('click');
@@ -174,6 +183,8 @@ describe('ThemePicker draft, preview and presentation controls', () => {
     wrapper = mount(ChatPreferencesPage, { props: { active: false }, global: { plugins: [pinia] } });
     await wrapper.get('[data-presentation-value="panel"]').trigger('click');
     await wrapper.get('[data-testid="message-haptics-switch"]').trigger('click');
+    await wrapper.get('[data-testid="tool-presentation-row"]').trigger('click');
+    expect(useOverlayStore().contextMenuConfig).toBeNull();
     expect(useChatPreferencesStore().presentationMode).toBe('bubble');
     expect(useChatPreferencesStore().messageHapticsEnabled).toBe(true);
   });

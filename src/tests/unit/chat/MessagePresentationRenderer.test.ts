@@ -82,7 +82,8 @@ function installRunningAnimationMock(): () => void {
 
 beforeEach(() => {
   localStorage.removeItem('vcp-smooth-streaming-enabled');
-  localStorage.removeItem('vcp-collapse-tools-while-streaming');
+  localStorage.removeItem('vcp-tool-presentation');
+  localStorage.removeItem('vcp-tool-expansion');
 });
 
 function deferred<T>() {
@@ -282,7 +283,8 @@ describe('MessageRenderer presentation shell', () => {
     const pinia = createPinia();
     setActivePinia(pinia);
     const preferences = useChatPreferencesStore();
-    preferences.setCollapseToolsWhileStreaming(true);
+    preferences.setToolPresentation('legacy');
+    preferences.setToolExpansion('none');
     const stream = useChatStreamStore();
     useChatSessionStore().setConversation({ id: 'agent-a', type: 'agent' }, 'topic-a');
     const context = { ownerId: 'agent-a', ownerType: 'agent' as const, topicId: 'topic-a', agentId: 'agent-a' };
@@ -317,14 +319,15 @@ describe('MessageRenderer presentation shell', () => {
 
     await wrapper.findAll('.vcp-tool-block > .tool-header-content:first-child')[0].trigger('click');
     expect(expanded()).toEqual([true, false, false]);
-    preferences.setCollapseToolsWhileStreaming(false);
+    preferences.setToolExpansion('all');
     await nextTick();
     expect(expanded()).toEqual([true, true, true]);
     await wrapper.findAll('.vcp-tool-block > .tool-header-content:first-child')[2].trigger('click');
-    preferences.setCollapseToolsWhileStreaming(true);
+    preferences.setToolPresentation('legacy');
+    preferences.setToolExpansion('none');
     await nextTick();
     expect(expanded()).toEqual([true, false, false]);
-    preferences.setCollapseToolsWhileStreaming(false);
+    preferences.setToolExpansion('all');
     await nextTick();
     expect(expanded()).toEqual([true, true, false]);
 
@@ -341,10 +344,14 @@ describe('MessageRenderer presentation shell', () => {
     });
     await nextTick();
     expect(wrapper.findAll('.vcp-tool-block').map(tool => tool.element)).toEqual(toolElements);
+    expect(expanded()).toEqual([true, true, false]);
+    preferences.setToolExpansion('none');
+    await nextTick();
     expect(expanded()).toEqual([true, false, false]);
     wrapper.unmount();
+    preferences.setToolExpansion('all');
     const remounted = mountTools();
-    expect(remounted.findAll<HTMLElement>('.vcp-tool-block .tool-content-scrollable').every(content => content.element.style.display === 'none')).toBe(true);
+    expect(remounted.findAll<HTMLElement>('.vcp-tool-block .tool-content-scrollable').every(content => content.element.style.display !== 'none')).toBe(true);
     remounted.unmount();
   });
 
@@ -352,6 +359,7 @@ describe('MessageRenderer presentation shell', () => {
     const pinia = createPinia();
     setActivePinia(pinia);
     const raw = "JEV:「始」使用 &#039;B站获取&#039;\n<img src=x onerror=alert(1)>「末」";
+    useChatPreferencesStore().setToolPresentation('legacy');
     const { ToolBlock: _toolStub, ...stubs } = streamRendererStubs;
     const wrapper = mount(MessageRenderer, {
       props: {
@@ -389,6 +397,7 @@ describe('MessageRenderer presentation shell', () => {
       shell: { avatarColor: '#64748b', displayName: 'Agent', isUser: false },
       blocks: [{ type: 'tool-use', tool_name: 'Search', content: 'request', hash: 1 }],
     });
+    useChatPreferencesStore().setToolPresentation('legacy');
     const { ToolBlock: _toolStub, ...stubs } = streamRendererStubs;
     const wrapper = mount(MessageRenderer, {
       props: { message },
@@ -408,12 +417,14 @@ describe('MessageRenderer presentation shell', () => {
     setActivePinia(pinia);
     const stream = useChatStreamStore();
     useChatSessionStore().setConversation({ id: 'agent-a', type: 'agent' }, 'topic-a');
+    useChatPreferencesStore().setToolExpansion('all');
     stream.addSessionStream('agent-a', 'agent', 'topic-a', 'tool-default');
     const message = reactive<ChatMessage>({
       id: 'tool-default', role: 'assistant', timestamp: 1,
       shell: { avatarColor: '#64748b', displayName: 'Agent', isUser: false },
       blocks: [{ type: 'tool-use', tool_name: 'Search', content: 'original', hash: 'original' }],
     });
+    useChatPreferencesStore().setToolPresentation('legacy');
     const { ToolBlock: _toolStub, ...stubs } = streamRendererStubs;
     const wrapper = mount(MessageRenderer, {
       props: { message },
@@ -426,6 +437,9 @@ describe('MessageRenderer presentation shell', () => {
     await nextTick();
     expect(wrapper.get<HTMLElement>('.tool-content-scrollable').element.style.display).not.toBe('none');
     stream.removeSessionStream('agent-a', 'agent', 'topic-a', 'tool-default');
+    await nextTick();
+    expect(wrapper.get<HTMLElement>('.tool-content-scrollable').element.style.display).not.toBe('none');
+    useChatPreferencesStore().setToolExpansion('none');
     await nextTick();
     expect(wrapper.get<HTMLElement>('.tool-content-scrollable').element.style.display).toBe('none');
     wrapper.unmount();
@@ -447,6 +461,7 @@ describe('MessageRenderer presentation shell', () => {
       shell: { avatarColor: '#64748b', displayName: 'Agent', isUser: false },
       blocks: [resultBlock(image, 'stream-hash')],
     });
+    useChatPreferencesStore().setToolPresentation('legacy');
     const { ToolBlock: _toolStub, ...stubs } = streamRendererStubs;
     const wrapper = mount(MessageRenderer, {
       props: { message },
@@ -470,6 +485,7 @@ describe('MessageRenderer presentation shell', () => {
     setActivePinia(pinia);
     const stream = useChatStreamStore();
     useChatSessionStore().setConversation({ id: 'agent-a', type: 'agent' }, 'topic-a');
+    useChatPreferencesStore().setToolExpansion('all');
     const makeMessage = (id: string): ChatMessage => ({
       id, role: 'assistant', timestamp: 1,
       shell: { avatarColor: '#64748b', displayName: 'Agent', isUser: false },
@@ -477,6 +493,7 @@ describe('MessageRenderer presentation shell', () => {
     });
     stream.addSessionStream('agent-a', 'agent', 'topic-a', 'previous-message');
     stream.addSessionStream('agent-a', 'agent', 'topic-a', 'next-message');
+    useChatPreferencesStore().setToolPresentation('legacy');
     const { ToolBlock: _toolStub, ...stubs } = streamRendererStubs;
     const wrapper = mount(MessageRenderer, {
       props: { message: makeMessage('previous-message') },

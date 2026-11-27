@@ -100,7 +100,8 @@ describe("Backup payload and application contracts", () => {
       chat.setPresentationMode("panel");
       chat.setMessageHapticsEnabled(true);
       chat.setSmoothStreamingEnabled(false);
-      chat.setCollapseToolsWhileStreaming(true);
+      chat.setToolPresentation("grouped");
+      chat.setToolExpansion("all");
 
       const topicStore = useTopicStore();
       topicStore.sortMode = "updated";
@@ -119,7 +120,8 @@ describe("Backup payload and application contracts", () => {
       expect(capturedPrefs.chat.presentationMode).toBe("panel");
       expect(capturedPrefs.chat.messageHapticsEnabled).toBe(true);
       expect(capturedPrefs.chat.smoothStreamingEnabled).toBe(false);
-      expect(capturedPrefs.chat.collapseToolsWhileStreaming).toBe(true);
+      expect(capturedPrefs.chat.toolPresentation).toBe("grouped");
+      expect(capturedPrefs.chat.toolExpansion).toBe("all");
 
       expect(capturedPrefs.topic).toEqual({ sortMode: "updated", pinnedTopicKeys: topicStore.pinnedTopicKeys });
       expect(capturedPrefs.diary).toEqual({ hiddenFolders: ["archive", "drafts"], folderOrder: ["work", "personal"], collapsedCategories: ["cluster"] });

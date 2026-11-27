@@ -906,6 +906,7 @@ impl AuroraBuffer {
                         BlockType::CodeFence
                             | BlockType::HtmlDoc
                             | BlockType::Tool
+                            | BlockType::ToolBatch
                             | BlockType::ToolResult
                             | BlockType::ToolCallSummary
                     )
@@ -933,7 +934,12 @@ impl AuroraBuffer {
                     )])
                 } else if matches!(
                     raw_tail_type,
-                    Some(BlockType::Tool | BlockType::ToolResult | BlockType::ToolCallSummary)
+                    Some(
+                        BlockType::Tool
+                            | BlockType::ToolBatch
+                            | BlockType::ToolResult
+                            | BlockType::ToolCallSummary
+                    )
                 ) {
                     // 未闭合协议块 tail：与桌面端 VCPChat 的「封印」语义对齐——转义原文包在
                     // 等宽 pre 里逐字显示（此处借 plaintext 代码节点走增量高亮的纯文本路径）。

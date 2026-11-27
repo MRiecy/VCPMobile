@@ -1318,3 +1318,311 @@ html:not(.dark) .vcp-tool-call-summary-chip.status-unknown {
   animation: vcp-anchor-flash 1.5s ease-out 1;
   border-radius: 8px;
 }
+
+/* --- 6. 现代工具调用呈现样式（极简行 / 过程折叠 / 列表面板，移动端优化） --- */
+
+.vcp-tool-presented {
+  margin: 2px 0;
+  min-width: 0;
+  color: var(--primary-text);
+}
+
+.vcp-tool-row-toggle,
+.vcp-tool-process-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--secondary-text);
+  font: inherit;
+  font-size: 0.8125rem;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  transition: opacity 0.12s ease, background-color 0.12s ease;
+}
+
+.vcp-tool-row-toggle:active,
+.vcp-tool-process-toggle:active {
+  opacity: 0.7;
+}
+
+.vcp-tool-row-icon {
+  color: var(--secondary-text);
+  opacity: 0.85;
+}
+
+.vcp-tool-row-title,
+.vcp-tool-process-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-weight: 500;
+  color: var(--primary-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vcp-tool-row-resource,
+.vcp-tool-process-stats {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 0.75rem;
+  color: var(--secondary-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vcp-tool-row-resource.is-error {
+  color: var(--vcp-error-text, #ef4444);
+}
+
+.vcp-tool-row-diff {
+  flex: none;
+  font-size: 0.7rem;
+}
+
+.vcp-tool-row-diff-add {
+  color: #22c55e;
+}
+
+.vcp-tool-row-diff-del {
+  color: #ef4444;
+}
+
+.vcp-tool-row-state {
+  flex: none;
+  font-size: 0.75rem;
+  color: var(--secondary-text);
+  white-space: nowrap;
+}
+
+.vcp-tool-presented[data-vcp-tool-state="success"] .vcp-tool-row-state {
+  color: #22c55e;
+}
+
+.vcp-tool-presented[data-vcp-tool-state="failed"] .vcp-tool-row-state {
+  color: var(--vcp-error-text, #ef4444);
+}
+
+.vcp-tool-presented[data-vcp-tool-state="waiting"] .vcp-tool-row-state,
+.vcp-tool-presented[data-vcp-tool-state="stopped"] .vcp-tool-row-state {
+  color: #f59e0b;
+}
+
+.vcp-tool-presented[data-vcp-tool-state="running"] .vcp-tool-row-state {
+  color: var(--highlight-text);
+}
+
+/* 移动端常驻轻量箭头（不依赖 :hover） */
+.vcp-tool-row-chevron {
+  margin-left: auto;
+  color: var(--secondary-text);
+  opacity: 0.45;
+  transition: transform 0.18s ease, opacity 0.18s ease;
+}
+
+.vcp-tool-row-toggle[aria-expanded="true"] > .vcp-tool-row-chevron,
+.vcp-tool-process-toggle[aria-expanded="true"] > .vcp-tool-row-chevron {
+  transform: rotate(90deg);
+  opacity: 0.9;
+}
+
+/* 展开详情体：轻量边框、≤8px 圆角、无 backdrop-filter */
+.vcp-tool-presented-body {
+  margin: 2px 0 8px 22px;
+  padding: 8px 10px;
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--vcp-border-subtle);
+  border-radius: 8px;
+  background-color: var(--secondary-bg);
+  color: var(--primary-text);
+  font-size: 0.75rem;
+  line-height: 1.55;
+}
+
+.vcp-tool-presented-body.is-failed {
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.vcp-tool-presented-section + .vcp-tool-presented-section {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--vcp-border-subtle);
+}
+
+.vcp-tool-presented-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.vcp-tool-presented-section-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--secondary-text);
+  margin-bottom: 4px;
+}
+
+.vcp-tool-presented-section-head .vcp-tool-presented-section-label {
+  margin-bottom: 0;
+}
+
+.vcp-tool-presented-status-pill {
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--vcp-border-subtle);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.65rem;
+  color: var(--primary-text);
+}
+
+.vcp-tool-presented-fullscreen-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border: 1px solid var(--vcp-border-subtle);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--secondary-text);
+  font-size: 0.7rem;
+}
+
+.vcp-tool-presented-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.7rem;
+  line-height: 1.5;
+  color: var(--primary-text);
+}
+
+/* 分组容器：列表面板 / 极简同类归组 / 整轮过程折叠 */
+.vcp-tool-process {
+  margin: 4px 0;
+  min-width: 0;
+}
+
+.vcp-tool-process.is-inline-family > .vcp-tool-process-body {
+  margin: 2px 0 4px 7px;
+  padding-left: 10px;
+  border-left: 1px solid var(--vcp-border-subtle);
+}
+
+.vcp-tool-process.is-turn > .vcp-tool-process-toggle {
+  min-height: 38px;
+  padding: 6px 2px;
+  border-bottom: 1px solid var(--vcp-border-subtle);
+  border-radius: 0;
+}
+
+.vcp-tool-process.is-turn.has-problem > .vcp-tool-process-toggle .vcp-tool-process-stats {
+  color: var(--vcp-error-text, #ef4444);
+}
+
+.vcp-tool-process.is-turn > .vcp-tool-process-body {
+  padding-top: 6px;
+}
+
+.vcp-tool-process.is-panel > .vcp-tool-process-toggle {
+  min-height: 36px;
+  padding: 4px 2px;
+}
+
+.vcp-tool-process.is-panel > .vcp-tool-process-body {
+  margin-top: 2px;
+  border: 1px solid var(--vcp-border-subtle);
+  border-radius: 8px;
+  background-color: var(--secondary-bg);
+  overflow: hidden;
+}
+
+.vcp-tool-process.is-panel > .vcp-tool-process-body > [data-message-render-region] + [data-message-render-region] {
+  border-top: 1px solid var(--vcp-border-subtle);
+}
+
+.vcp-tool-presented.is-in-group[data-vcp-tool-style="grouped"] {
+  margin: 0;
+}
+
+.vcp-tool-presented.is-in-group[data-vcp-tool-style="grouped"] > .vcp-tool-row-toggle {
+  min-height: 40px;
+  padding: 6px 12px;
+  border-radius: 0;
+}
+
+.vcp-tool-presented.is-in-group[data-vcp-tool-style="grouped"] > .vcp-tool-presented-body {
+  margin: 0 12px 10px;
+  background-color: var(--primary-bg);
+}
+
+.vcp-tool-process-artifact {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--highlight-text);
+  font-size: 0.75rem;
+}
+
+/* 安全扫光动效：仅在流式等待结果时挂载于短动作词 span，纯 transform 驱动 + paint 隔离 */
+.vcp-tool-verb-shimmer {
+  position: relative;
+  display: inline-block;
+  overflow: hidden;
+  contain: paint;
+}
+
+.vcp-tool-verb-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    105deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.42) 50%,
+    transparent 80%
+  );
+  transform: translateX(-120%);
+  animation: vcp-tool-verb-sweep 1.5s linear infinite;
+}
+
+html:not(.dark) .vcp-tool-verb-shimmer::after {
+  background: linear-gradient(
+    105deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.7) 50%,
+    transparent 80%
+  );
+}
+
+@keyframes vcp-tool-verb-sweep {
+  from { transform: translateX(-120%); }
+  to { transform: translateX(120%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vcp-tool-verb-shimmer::after {
+    display: none;
+    animation: none;
+  }
+}
