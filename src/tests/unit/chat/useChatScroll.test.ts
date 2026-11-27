@@ -349,6 +349,132 @@ describe("useChatScroll streaming follow intent", () => {
     }
   });
 
+  it("does not snap back to a stale readingAnchor when content resizes during upward scroll", async () => {
+    const resizeObserver = installControllableResizeObserver();
+    const list = document.createElement("div");
+    const inner = document.createElement("div");
+    inner.className = "messages-inner-container";
+    const oldBottomMsg = document.createElement("article");
+    oldBottomMsg.dataset.messageId = "msg-bottom";
+    const upperMsg = document.createElement("article");
+    upperMsg.dataset.messageId = "msg-upper";
+    inner.append(upperMsg, oldBottomMsg);
+    list.appendChild(inner);
+
+    let scrollHeight = 1200;
+    const clientHeight = 400;
+    let bottomTop = 500;
+    const upperTop = 100;
+    Object.defineProperties(list, {
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+      clientHeight: { configurable: true, get: () => clientHeight },
+      scrollTop: { configurable: true, writable: true, value: 0 },
+    });
+    list.getBoundingClientRect = () => new DOMRect(0, 0, 300, clientHeight);
+    oldBottomMsg.getBoundingClientRect = () => new DOMRect(0, bottomTop - list.scrollTop, 300, 150);
+    upperMsg.getBoundingClientRect = () => new DOMRect(0, upperTop - list.scrollTop, 300, 150);
+    list.scrollTo = vi.fn((options?: ScrollToOptions | number, y?: number) => {
+      list.scrollTop = Math.min(
+        scrollTopArgument(options, y),
+        Math.max(0, scrollHeight - clientHeight),
+      );
+    });
+    const scroll = createLayoutScroll(list);
+
+    try {
+      await nextTick();
+      resizeObserver.trigger();
+      await settleInitialRendering();
+      expect(list.scrollTop).toBe(800);
+
+      // Scroll up far enough to record a readingAnchor, then return to bottom via touchend.
+      list.dispatchEvent(createTouchEvent("touchstart", 100));
+      list.dispatchEvent(createTouchEvent("touchmove", 140));
+      list.scrollTop = 450;
+      list.dispatchEvent(new Event("scroll"));
+      await flushFrames();
+      list.dispatchEvent(createTouchEvent("touchend"));
+
+      list.dispatchEvent(createTouchEvent("touchstart", 300));
+      list.dispatchEvent(createTouchEvent("touchmove", 200));
+      list.scrollTop = 800;
+      list.dispatchEvent(createTouchEvent("touchend"));
+      await flushFrames();
+
+      // Now drag up again and have off-screen content-visibility height change before scroll RAF.
+      list.dispatchEvent(createTouchEvent("touchstart", 100));
+      list.dispatchEvent(createTouchEvent("touchmove", 130));
+      list.scrollTop = 300;
+      list.dispatchEvent(new Event("scroll"));
+      scrollHeight = 1350;
+      bottomTop = 650;
+      resizeObserver.trigger();
+      await flushFrames();
+      list.dispatchEvent(createTouchEvent("touchend"));
+
+      expect(list.scrollTop).toBe(300);
+      expect(scroll.followingLatest.value).toBe(false);
+    } finally {
+      scroll.dispose();
+      resizeObserver.restore();
+    }
+  });
+
+  it("stays detached when a quick upward flick releases inside the bottom proximity buffer", async () => {
+    const resizeObserver = installControllableResizeObserver();
+    const list = document.createElement("div");
+    const inner = document.createElement("div");
+    inner.className = "messages-inner-container";
+    list.appendChild(inner);
+    let scrollHeight = 1000;
+    const clientHeight = 400;
+    Object.defineProperties(list, {
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+      clientHeight: { configurable: true, get: () => clientHeight },
+      scrollTop: { configurable: true, writable: true, value: 0 },
+    });
+    const scrollTo = vi.fn((options?: ScrollToOptions | number, y?: number) => {
+      list.scrollTop = Math.min(
+        scrollTopArgument(options, y),
+        Math.max(0, scrollHeight - clientHeight),
+      );
+    });
+    list.scrollTo = scrollTo;
+    const scroll = createLayoutScroll(list);
+
+    try {
+      await nextTick();
+      resizeObserver.trigger();
+      await settleInitialRendering();
+      scrollTo.mockClear();
+
+      // Finger lifts while still within 150px of bottom, then momentum carries scrollTop upward.
+      list.dispatchEvent(createTouchEvent("touchstart", 100));
+      list.dispatchEvent(createTouchEvent("touchmove", 125));
+      list.scrollTop = 560;
+      list.dispatchEvent(createTouchEvent("touchend"));
+
+      list.scrollTop = 520;
+      list.dispatchEvent(new Event("scroll"));
+      await flushFrames();
+      expect(scroll.followingLatest.value).toBe(false);
+
+      list.scrollTop = 300;
+      list.dispatchEvent(new Event("scroll"));
+      await flushFrames();
+
+      scrollHeight = 1200;
+      resizeObserver.trigger();
+      await flushFrames();
+      expect(list.scrollTop).toBe(300);
+      expect(scrollTo).not.toHaveBeenCalled();
+      expect(scroll.showScrollToBottom.value).toBe(true);
+    } finally {
+      scroll.dispose();
+      resizeObserver.restore();
+    }
+  });
+
   it("re-applies bottom following when the scroll viewport height changes", async () => {
     const resizeObserver = installControllableResizeObserver();
     const list = document.createElement("div");

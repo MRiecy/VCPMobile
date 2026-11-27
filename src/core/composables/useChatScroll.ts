@@ -71,6 +71,9 @@ export function useChatScroll(options: UseChatScrollOptions) {
   let layoutChangeGeneration = 0;
   let isLayoutChanging = false;
   let isUserDetaching = false;
+  let isTouching = false;
+  let pendingScrollSample = false;
+  let lastObservedScrollTop = 0;
   const layoutFrameResolvers = new Map<number, () => void>();
 
   const isNearBottom = (list: HTMLElement) =>
@@ -80,10 +83,12 @@ export function useChatScroll(options: UseChatScrollOptions) {
     const list = messageListRef.value;
     if (!list) return;
     isUserDetaching = false;
+    readingAnchor = null;
     list.scrollTo({
       top: list.scrollHeight,
       behavior: smooth ? "smooth" : "auto",
     });
+    if (!smooth) lastObservedScrollTop = list.scrollTop;
   };
 
   const waitForLayoutFrame = () => new Promise<void>((resolve) => {
@@ -159,9 +164,12 @@ export function useChatScroll(options: UseChatScrollOptions) {
     }
 
     const nearBottom = isNearBottom(list);
+    lastObservedScrollTop = list.scrollTop;
     showScrollToBottom.value = !nearBottom;
     if (scrollScene.value !== "loading-top") {
-      scrollScene.value = nearBottom && !options.anchored?.value ? "following" : "free";
+      const nextScene = nearBottom && !options.anchored?.value ? "following" : "free";
+      scrollScene.value = nextScene;
+      if (nextScene === "following") readingAnchor = null;
     }
   };
 
@@ -217,6 +225,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
     if (el) {
       messageListRef.value.scrollTop =
         (el as HTMLElement).offsetTop - loadAnchor.offsetFromTop;
+      lastObservedScrollTop = messageListRef.value.scrollTop;
     }
     loadAnchor = null;
   };
@@ -306,8 +315,14 @@ export function useChatScroll(options: UseChatScrollOptions) {
     lastScrollHeight = currentScrollHeight;
     lastClientHeight = currentClientHeight;
     if (scrollScene.value === 'free' && readingAnchor?.messageId) {
-      restoreViewportAnchor(readingAnchor);
-      readingAnchor = captureViewportAnchor();
+      if (isTouching || pendingScrollSample) {
+        // User is actively scrolling or scroll position hasn't been sampled yet;
+        // refresh the anchor instead of pulling back to an outdated position.
+        readingAnchor = captureViewportAnchor();
+      } else {
+        restoreViewportAnchor(readingAnchor);
+        readingAnchor = scrollScene.value === 'free' ? captureViewportAnchor() : null;
+      }
     }
 
     // 场景1：首屏加载完成（initial → following/free）
@@ -395,32 +410,42 @@ export function useChatScroll(options: UseChatScrollOptions) {
   // --- scroll 事件 ---
   const onScroll = () => {
     if (isLayoutChanging) return;
+    pendingScrollSample = true;
     if (scrollThrottleId) return; // 已调度，节流中
     scrollThrottleId = requestAnimationFrame(() => {
       scrollThrottleId = null;
+      pendingScrollSample = false;
       const list = messageListRef.value;
       if (!list) return;
+      const currentScrollTop = list.scrollTop;
+      const movedTowardHistory = currentScrollTop < lastObservedScrollTop - 1;
+      lastObservedScrollTop = currentScrollTop;
+
       if (scrollScene.value === 'free') readingAnchor = captureViewportAnchor();
 
       // 如果首屏渲染尚未彻底完成稳定（高度还在持续图片加载增长），屏蔽自由滚动，防止状态机提前叛逃
       if (isInitialRendering.value && !options.anchored?.value) {
         showScrollToBottom.value = false;
         scrollScene.value = "following";
+        readingAnchor = null;
         return;
       }
 
-      const nearTop = list.scrollTop < 100;
+      const nearTop = currentScrollTop < 100;
       const nearBottom = isNearBottom(list);
 
       // following 表示用户仍希望跟随。程序置底后的延迟 scroll 事件，
       // 或下一批内容到达造成的几何偏离，都不得将它误判为 free。
+      // 但若用户正在上滑惯性滚动（scrollTop 仍在减小），即使尚未离开 150px 缓冲区也不得抢先回正为 following。
       if (
         nearBottom
         && !options.anchored?.value
         && scrollScene.value === "free"
         && !isUserDetaching
+        && !movedTowardHistory
       ) {
         scrollScene.value = "following";
+        readingAnchor = null;
       }
       showScrollToBottom.value = scrollScene.value === "following"
         ? false
@@ -440,9 +465,12 @@ export function useChatScroll(options: UseChatScrollOptions) {
 
   // --- 手势与鼠标滚轮物理置顶继续滑动判定 ---
   let startY = 0;
+  let lastTouchY = 0;
+  let lastTouchMovedTowardHistory = false;
 
   const detachFromBottom = () => {
     if (scrollScene.value !== "following") return;
+    readingAnchor = null;
     scrollScene.value = "free";
     showScrollToBottom.value = true;
   };
@@ -460,9 +488,12 @@ export function useChatScroll(options: UseChatScrollOptions) {
   };
 
   const onTouchStart = (e: TouchEvent) => {
+    isTouching = true;
     isUserDetaching = false;
+    lastTouchMovedTowardHistory = false;
     if (e.touches.length > 0) {
       startY = e.touches[0].pageY;
+      lastTouchY = startY;
     }
   };
 
@@ -470,9 +501,14 @@ export function useChatScroll(options: UseChatScrollOptions) {
     const list = messageListRef.value;
     if (!list) return;
 
-    const deltaY = e.touches.length > 0
-      ? e.touches[0].pageY - startY
-      : 0;
+    const currentY = e.touches.length > 0 ? e.touches[0].pageY : startY;
+    const deltaY = e.touches.length > 0 ? currentY - startY : 0;
+    const stepY = e.touches.length > 0 ? currentY - lastTouchY : 0;
+    if (e.touches.length > 0) {
+      lastTouchY = currentY;
+      if (stepY > 0) lastTouchMovedTowardHistory = true;
+      else if (stepY < 0) lastTouchMovedTowardHistory = false;
+    }
     if (deltaY > TOUCH_DETACH_DISTANCE_PX) {
       isUserDetaching = true;
       detachFromBottom();
@@ -487,14 +523,21 @@ export function useChatScroll(options: UseChatScrollOptions) {
   };
 
   const onTouchEnd = () => {
+    isTouching = false;
     const wasDetaching = isUserDetaching;
     isUserDetaching = false;
     if (!wasDetaching) return;
 
     const list = messageListRef.value;
     if (!list) return;
-    if (scrollScene.value === "free" && isNearBottom(list) && !options.anchored?.value) {
+    if (
+      scrollScene.value === "free"
+      && !lastTouchMovedTowardHistory
+      && isNearBottom(list)
+      && !options.anchored?.value
+    ) {
       scrollScene.value = "following";
+      readingAnchor = null;
       showScrollToBottom.value = false;
     } else if (scrollScene.value === "free") {
       showScrollToBottom.value = true;
@@ -562,12 +605,16 @@ export function useChatScroll(options: UseChatScrollOptions) {
   // --- 话题切换/消息清空时重置状态 ---
   watch(messageCount, (newCount) => {
     if (newCount === 0) {
+      readingAnchor = null;
       scrollScene.value = "initial";
       showScrollToBottom.value = false;
       loadAnchor = null;
       lastScrollHeight = 0;
       lastClientHeight = 0;
       isUserDetaching = false;
+      isTouching = false;
+      pendingScrollSample = false;
+      lastObservedScrollTop = 0;
       isInitialRendering.value = true;
     }
   });
@@ -586,6 +633,11 @@ export function useChatScroll(options: UseChatScrollOptions) {
     lastScrollHeight = 0;
     lastClientHeight = 0;
     isUserDetaching = false;
+    isTouching = false;
+    pendingScrollSample = false;
+    lastObservedScrollTop = 0;
+    lastTouchY = 0;
+    lastTouchMovedTowardHistory = false;
     isInitialRendering.value = true;
     if (scrollRafId) {
       cancelAnimationFrame(scrollRafId);
@@ -639,6 +691,9 @@ export function useChatScroll(options: UseChatScrollOptions) {
       list.removeEventListener("wheel", onWheel);
     }
     isUserDetaching = false;
+    isTouching = false;
+    pendingScrollSample = false;
+    lastObservedScrollTop = 0;
     loadAnchor = null;
   };
 
