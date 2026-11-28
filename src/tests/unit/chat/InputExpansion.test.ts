@@ -51,7 +51,13 @@ beforeEach(() => {
     attachTo: document.body,
     global: {
       directives: { longpress: {}, guide: {} },
-      stubs: { GroupStopAllButton: true, GroupInviteBar: true, StagedAttachmentPreview: true, VcpAvatar: true },
+      stubs: {
+        GroupStopAllButton: true,
+        GroupInviteBar: { template: '<div class="group-invite-bar-stub"></div>' },
+        StagedAttachmentPreview: true,
+        VcpAvatar: true,
+        ModelSelector: true,
+      },
     },
   });
   textarea = wrapper.get('textarea').element as HTMLTextAreaElement;
@@ -320,5 +326,99 @@ describe('chat input expansion', () => {
     expect(history.editingMessage).toBeNull();
     expect(wrapper.find('.editing-message-bar').exists()).toBe(false);
     expect(wrapper.find('[aria-label="添加附件"]').exists()).toBe(true);
+  });
+
+  it('orders context bars above input shell and hides all of them when expanded', async () => {
+    const assistant = useAssistantStore();
+    assistant.agents = [{ id: 'agent-a', name: 'Nova', model: 'anthropic/claude-3.7-sonnet', avatarCalculatedColor: null }];
+    const session = useChatSessionStore();
+    session.setConversation({ id: 'agent-a', type: 'agent', name: 'Nova' }, 'topic-a');
+    const history = useChatHistoryStore();
+    history.editingMessage = {
+      key: { conversation: session.currentConversationKey!, messageId: 'msg-1' },
+      initialContent: '第一行\n第二行\n第三行\n第四行\n第五行',
+    };
+    useAttachmentStore().stagedAttachments = [
+      { id: 'att-1', name: 'note.txt', type: 'text/plain', size: 10, status: 'done' } as any,
+    ];
+    await settle();
+
+    const contextChildren = Array.from(wrapper.get('.input-context').element.children).map((el) => el.className);
+    const editIdx = contextChildren.findIndex((c) => c.includes('editing-message-bar'));
+    const attachIdx = contextChildren.findIndex((c) => c.includes('input-attachments'));
+    const inviteIdx = contextChildren.findIndex((c) => c.includes('group-invite-bar-stub'));
+    const modelIdx = contextChildren.findIndex((c) => c.includes('model-quick-bar'));
+    expect(editIdx).toBeGreaterThanOrEqual(0);
+    expect(editIdx).toBeLessThan(attachIdx);
+    expect(attachIdx).toBeLessThan(inviteIdx);
+    expect(inviteIdx).toBeLessThan(modelIdx);
+
+    const rootChildren = Array.from(wrapper.get('.input-enhancer').element.children).map((el) => el.className);
+    expect(rootChildren.findIndex((c) => c.includes('input-context'))).toBeLessThan(
+      rootChildren.findIndex((c) => c.includes('input-shell')),
+    );
+
+    await wrapper.get('[aria-label="展开输入框"]').trigger('click');
+    await settle();
+
+    expect(wrapper.find('.input-context').exists()).toBe(false);
+    expect(wrapper.find('.editing-message-bar').exists()).toBe(false);
+    expect(wrapper.find('.input-attachments').exists()).toBe(false);
+    expect(wrapper.find('.group-invite-bar-stub').exists()).toBe(false);
+    expect(wrapper.find('.model-quick-bar').exists()).toBe(false);
+
+    await wrapper.get('[aria-label="缩小输入框"]').trigger('click');
+    await settle();
+
+    expect(wrapper.find('.input-context').exists()).toBe(true);
+    expect(wrapper.find('.editing-message-bar').exists()).toBe(true);
+    expect(wrapper.find('.input-attachments').exists()).toBe(true);
+    expect(wrapper.find('.model-quick-bar').exists()).toBe(true);
+  });
+
+  it('shows expanded overlay scrollbar on scroll and fades it out after 2 seconds', async () => {
+    vi.useFakeTimers();
+    try {
+      let clientHeight = 200;
+      let scrollTop = 0;
+      contentHeight = 600;
+      Object.defineProperty(textarea, 'clientHeight', { configurable: true, get: () => clientHeight });
+      Object.defineProperty(textarea, 'scrollTop', {
+        configurable: true,
+        get: () => scrollTop,
+        set: (value: number) => { scrollTop = value; },
+      });
+
+      await expand();
+      const track = wrapper.get('.expanded-scrollbar-track');
+      expect(track.classes()).toContain('opacity-0');
+
+      scrollTop = 120;
+      await wrapper.get('textarea').trigger('scroll');
+      await settle();
+      expect(wrapper.get('.expanded-scrollbar-track').classes()).toContain('opacity-100');
+
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(wrapper.get('.expanded-scrollbar-track').classes()).toContain('opacity-100');
+
+      // 再次滚动重置 2s 计时器
+      scrollTop = 200;
+      await wrapper.get('textarea').trigger('scroll');
+      await settle();
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(wrapper.get('.expanded-scrollbar-track').classes()).toContain('opacity-100');
+
+      await vi.advanceTimersByTimeAsync(500);
+      await settle();
+      expect(wrapper.get('.expanded-scrollbar-track').classes()).toContain('opacity-0');
+
+      // 收起后滚动条卸载
+      clientHeight = 36;
+      await wrapper.get('[aria-label="缩小输入框"]').trigger('click');
+      await settle();
+      expect(wrapper.find('.expanded-scrollbar-track').exists()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

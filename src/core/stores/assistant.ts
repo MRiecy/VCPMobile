@@ -231,6 +231,8 @@ export const useAssistantStore = defineStore("assistant", () => {
           members: canonical.members,
           // 群聊模式独立保存，同步的 mode 不参与运行或列表呈现。
           mode: canonical.chatMode,
+          useUnifiedModel: canonical.useUnifiedModel,
+          unifiedModel: canonical.unifiedModel,
           avatarCalculatedColor: canonical.avatarCalculatedColor || updated[index].avatarCalculatedColor,
         };
         groups.value = updated;
@@ -245,6 +247,85 @@ export const useAssistantStore = defineStore("assistant", () => {
       return canonical;
     } catch (e: any) {
       error.value = e.toString();
+      throw e;
+    }
+  };
+
+  /** 快速切换单个助手的模型并点对点刷新轻量列表缓存。 */
+  const updateAgentModel = async (agentId: string, model: string): Promise<AgentConfigDto> => {
+    try {
+      const canonical = await invoke<AgentConfigDto>("update_agent_config", {
+        agentId,
+        updates: { model },
+      });
+      invalidateSnapshotLoads();
+
+      const index = agents.value.findIndex((a) => a.id === agentId);
+      if (index !== -1) {
+        const updated = [...agents.value];
+        updated[index] = {
+          ...updated[index],
+          model: canonical.model,
+        };
+        agents.value = updated;
+      }
+
+      notificationStore.addNotification({
+        type: "success",
+        title: "模型已切换",
+        message: canonical.model || "已清空模型配置",
+        toastOnly: true,
+      });
+      return canonical;
+    } catch (e: any) {
+      const message = e?.toString?.() || "请稍后重试";
+      error.value = message;
+      notificationStore.addNotification({
+        type: "error",
+        title: "模型切换失败",
+        message,
+        toastOnly: true,
+      });
+      throw e;
+    }
+  };
+
+  /** 快速切换群组统一模型并点对点刷新轻量列表缓存。 */
+  const updateGroupUnifiedModel = async (groupId: string, unifiedModel: string): Promise<GroupConfigDto> => {
+    try {
+      const canonical = await invoke<GroupConfigDto>("update_group_config", {
+        groupId,
+        updates: { unifiedModel },
+      });
+      invalidateSnapshotLoads();
+
+      const index = groups.value.findIndex((g) => g.id === groupId);
+      if (index !== -1) {
+        const updated = [...groups.value];
+        updated[index] = {
+          ...updated[index],
+          useUnifiedModel: canonical.useUnifiedModel,
+          unifiedModel: canonical.unifiedModel,
+        };
+        groups.value = updated;
+      }
+
+      notificationStore.addNotification({
+        type: "success",
+        title: "群统一模型已切换",
+        message: canonical.unifiedModel || "已清空统一模型配置",
+        toastOnly: true,
+      });
+      return canonical;
+    } catch (e: any) {
+      const message = e?.toString?.() || "请稍后重试";
+      error.value = message;
+      notificationStore.addNotification({
+        type: "error",
+        title: "群模型切换失败",
+        message,
+        toastOnly: true,
+      });
       throw e;
     }
   };
@@ -295,6 +376,8 @@ export const useAssistantStore = defineStore("assistant", () => {
     deleteGroup,
     saveAgent,
     saveGroup,
+    updateAgentModel,
+    updateGroupUnifiedModel,
     saveAvatar,
     refreshUnreadCounts,
   };

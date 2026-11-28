@@ -103,6 +103,8 @@ export interface GroupListItemDto {
   avatarCalculatedColor: string | null;
   members: string[];
   mode: string;
+  useUnifiedModel?: boolean;
+  unifiedModel?: string | null;
 }
 
 export interface AssistantsSnapshotDto {

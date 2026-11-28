@@ -694,7 +694,7 @@ async fn build_assistants_snapshot(pool: &sqlx::SqlitePool) -> Result<Assistants
     // 2. 获取 groups，同样只生成列表快照而不预热实体缓存。
     // 列表只暴露本机有效模式，实体与同步仍保留 groups.mode 的共享值。
     let group_rows = sqlx::query(
-        "SELECT g.group_id, g.name, av.dominant_color, local.settings_json
+        "SELECT g.group_id, g.name, g.use_unified_model, g.unified_model, av.dominant_color, local.settings_json
          FROM groups g
          LEFT JOIN avatars av ON av.owner_id = g.group_id AND av.owner_type = 'group' AND av.deleted_at IS NULL
          LEFT JOIN group_local_settings local ON local.group_id = g.group_id
@@ -746,6 +746,16 @@ async fn build_assistants_snapshot(pool: &sqlx::SqlitePool) -> Result<Assistants
             Err(sqlx::Error::ColumnDecode { .. }) => None,
             Err(error) => return Err(error.to_string()),
         };
+        let use_unified_model = match row.try_get::<Option<i64>, _>("use_unified_model") {
+            Ok(Some(1)) => true,
+            Ok(_) | Err(sqlx::Error::ColumnDecode { .. }) => false,
+            Err(error) => return Err(error.to_string()),
+        };
+        let unified_model = match row.try_get::<Option<String>, _>("unified_model") {
+            Ok(value) => value,
+            Err(sqlx::Error::ColumnDecode { .. }) => None,
+            Err(error) => return Err(error.to_string()),
+        };
         let local_settings =
             crate::vcp_modules::group_types::parse_group_local_settings(settings_json.as_deref());
         let mode = local_settings.effective_mode();
@@ -756,6 +766,8 @@ async fn build_assistants_snapshot(pool: &sqlx::SqlitePool) -> Result<Assistants
             avatar_calculated_color,
             members,
             mode,
+            use_unified_model,
+            unified_model,
         });
     }
 
@@ -986,7 +998,7 @@ mod cache_generation_tests {
         sqlx::query(
             "CREATE TABLE agents (owner_type TEXT, agent_id TEXT, name TEXT, model TEXT, deleted_at INTEGER, PRIMARY KEY (owner_type, agent_id));
              CREATE TABLE avatars (owner_id TEXT, owner_type TEXT, dominant_color TEXT, deleted_at INTEGER);
-             CREATE TABLE groups (owner_type TEXT, group_id TEXT, name TEXT, mode TEXT, deleted_at INTEGER, PRIMARY KEY (owner_type, group_id));
+             CREATE TABLE groups (owner_type TEXT, group_id TEXT, name TEXT, mode TEXT, use_unified_model INTEGER DEFAULT 0, unified_model TEXT, deleted_at INTEGER, PRIMARY KEY (owner_type, group_id));
              CREATE TABLE group_local_settings (group_id TEXT PRIMARY KEY, settings_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
              CREATE TABLE group_members (group_id TEXT, agent_id TEXT, sort_order INTEGER);
              CREATE TABLE topics (owner_type TEXT, owner_id TEXT, unread_count INTEGER, unread INTEGER, deleted_at INTEGER);",
@@ -997,8 +1009,8 @@ mod cache_generation_tests {
 
         sqlx::query(
             "INSERT INTO agents (owner_type, agent_id, name, model) VALUES ('agent', 'a1', 'Nova', 'm');
-             INSERT INTO groups (owner_type, group_id, name, mode) VALUES ('group', 'g1', '邀约群', 'invite_only');
-             INSERT INTO groups (owner_type, group_id, name, mode) VALUES ('group', 'g2', '老群', NULL);
+             INSERT INTO groups (owner_type, group_id, name, mode, use_unified_model, unified_model) VALUES ('group', 'g1', '邀约群', 'invite_only', 1, 'openai/gpt-4.1');
+             INSERT INTO groups (owner_type, group_id, name, mode, use_unified_model, unified_model) VALUES ('group', 'g2', '老群', NULL, 0, NULL);
              INSERT INTO group_members (group_id, agent_id, sort_order) VALUES ('g1', 'a1', 0);",
         )
         .execute(&pool)
@@ -1010,10 +1022,14 @@ mod cache_generation_tests {
         let g1 = snapshot.groups.iter().find(|g| g.id == "g1").expect("g1");
         assert_eq!(g1.mode, GroupChatMode::Sequential);
         assert_eq!(g1.members, vec!["a1".to_string()]);
+        assert!(g1.use_unified_model);
+        assert_eq!(g1.unified_model.as_deref(), Some("openai/gpt-4.1"));
 
         // 没有本机设置的群使用手机默认，不读取共享 mode。
         let g2 = snapshot.groups.iter().find(|g| g.id == "g2").expect("g2");
         assert_eq!(g2.mode, GroupChatMode::Sequential);
+        assert!(!g2.use_unified_model);
+        assert_eq!(g2.unified_model, None);
 
         sqlx::query("INSERT INTO group_local_settings VALUES ('g1', ?, 1)")
             .bind(r#"{"chatMode":"jev"}"#)

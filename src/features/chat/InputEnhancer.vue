@@ -5,8 +5,10 @@ import { useChatSessionStore } from '../../core/stores/chatSessionStore';
 import { useShareStore } from '../../core/stores/shareStore';
 import { useChatStreamStore } from '../../core/stores/chatStreamStore';
 import { useAttachmentStore } from '../../core/stores/attachmentStore';
+import { useAssistantStore } from '../../core/stores/assistant';
 import { useOverlayStore } from '../../core/stores/overlay';
-import { Phone } from '@lucide/vue';
+import { ChevronDown, Loader2, Phone } from '@lucide/vue';
+import ModelSelector from '../../components/ModelSelector.vue';
 import { useTarvenStore } from '../../core/stores/tarvenStore';
 import { isAndroid, isIOS } from '../../core/utils/platform';
 import { useLongTextPaste } from './composables/useLongTextPaste';
@@ -52,6 +54,7 @@ const sessionStore = useChatSessionStore();
 const shareStore = useShareStore();
 const streamStore = useChatStreamStore();
 const attachmentStore = useAttachmentStore();
+const assistantStore = useAssistantStore();
 const { handlePaste, handleBeforeInput, setProgrammaticInput } = useLongTextPaste(
   input, () => !historyStore.editingMessage && !historyStore.isSubmitting,
 );
@@ -92,14 +95,145 @@ const handleAttachToggle = () => {
   toggleAttachMenu();
 };
 
-watch(() => props.disabled, (disabled) => {
-  if (disabled) collapseEditor();
+const activeOwner = computed(() => {
+  const item = sessionStore.currentSelectedItem;
+  if (!item) return null;
+  if (item.type === 'agent') {
+    const agent = assistantStore.agents.find((a) => a.id === item.id);
+    return agent ? { type: 'agent' as const, id: agent.id, model: agent.model } : null;
+  }
+  const group = assistantStore.groups.find((g) => g.id === item.id);
+  return group
+    ? {
+        type: 'group' as const,
+        id: group.id,
+        useUnifiedModel: Boolean(group.useUnifiedModel),
+        unifiedModel: group.unifiedModel ?? '',
+      }
+    : null;
 });
-watch(() => sessionStore.currentConversationKey?.epoch, collapseEditor);
+
+const showModelQuickBar = computed(() => {
+  const owner = activeOwner.value;
+  if (!owner) return false;
+  return owner.type === 'agent' || owner.useUnifiedModel;
+});
+
+const isUnifiedGroupModel = computed(
+  () => activeOwner.value?.type === 'group' && activeOwner.value.useUnifiedModel,
+);
+
+const currentModelDisplay = computed(() => {
+  const owner = activeOwner.value;
+  if (!owner) return '';
+  return (owner.type === 'agent' ? owner.model : owner.unifiedModel).trim();
+});
+
+const modelSelectorOpen = ref(false);
+const modelSelectorTarget = ref<{ ownerType: 'agent' | 'group'; ownerId: string } | null>(null);
+const modelSaving = ref(false);
+
+const closeModelSelector = () => {
+  modelSelectorOpen.value = false;
+  modelSelectorTarget.value = null;
+};
+
+const openModelSelector = () => {
+  if (props.disabled || props.suspended || modelSaving.value || !showModelQuickBar.value || !activeOwner.value) return;
+  attachMenuOpen.value = false;
+  dismissMention();
+  textareaRef.value?.blur();
+  modelSelectorTarget.value = { ownerType: activeOwner.value.type, ownerId: activeOwner.value.id };
+  modelSelectorOpen.value = true;
+};
+
+const handleModelSelect = async (modelId: string) => {
+  const target = modelSelectorTarget.value;
+  closeModelSelector();
+  if (!target || modelSaving.value) return;
+
+  const currentModel = target.ownerType === 'agent'
+    ? assistantStore.agents.find((a) => a.id === target.ownerId)?.model ?? ''
+    : assistantStore.groups.find((g) => g.id === target.ownerId)?.unifiedModel ?? '';
+  if (modelId === currentModel) return;
+
+  modelSaving.value = true;
+  try {
+    if (target.ownerType === 'agent') {
+      await assistantStore.updateAgentModel(target.ownerId, modelId);
+    } else {
+      await assistantStore.updateGroupUnifiedModel(target.ownerId, modelId);
+    }
+  } catch (err) {
+    console.error('[InputEnhancer] Failed to persist quick model selection:', err);
+  } finally {
+    modelSaving.value = false;
+  }
+};
+
+watch(modelSelectorOpen, (open) => {
+  if (!open) modelSelectorTarget.value = null;
+});
+
+const scrollbarScrollable = ref(false);
+const scrollbarVisible = ref(false);
+const scrollbarThumbHeight = ref(28);
+const scrollbarThumbTop = ref(0);
+let scrollbarHideTimer: ReturnType<typeof setTimeout> | null = null;
+
+const clearScrollbarTimer = () => {
+  if (scrollbarHideTimer !== null) {
+    clearTimeout(scrollbarHideTimer);
+    scrollbarHideTimer = null;
+  }
+};
+
+const updateExpandedScrollbar = (show = false) => {
+  const el = textareaRef.value;
+  if (!isExpanded.value || !el) {
+    scrollbarScrollable.value = false;
+    scrollbarVisible.value = false;
+    clearScrollbarTimer();
+    return;
+  }
+  const maxScroll = el.scrollHeight - el.clientHeight;
+  if (maxScroll <= 1 || el.clientHeight <= 0) {
+    scrollbarScrollable.value = false;
+    scrollbarVisible.value = false;
+    clearScrollbarTimer();
+    return;
+  }
+  scrollbarScrollable.value = true;
+  const thumbH = Math.min(el.clientHeight, Math.max(28, (el.clientHeight / el.scrollHeight) * el.clientHeight));
+  const maxOffset = Math.max(0, el.clientHeight - thumbH);
+  scrollbarThumbHeight.value = thumbH;
+  scrollbarThumbTop.value = maxOffset * Math.min(1, Math.max(0, el.scrollTop / maxScroll));
+
+  if (show) {
+    scrollbarVisible.value = true;
+    clearScrollbarTimer();
+    scrollbarHideTimer = setTimeout(() => {
+      scrollbarVisible.value = false;
+      scrollbarHideTimer = null;
+    }, 2000);
+  }
+};
+
+watch(() => props.disabled, (disabled) => {
+  if (disabled) {
+    collapseEditor();
+    closeModelSelector();
+  }
+});
+watch(() => sessionStore.currentConversationKey?.epoch, () => {
+  collapseEditor();
+  closeModelSelector();
+});
 
 // 通话切换与卸载只收起瞬时交互，保留草稿和附件。
 const suspendComposer = () => {
   attachMenuOpen.value = false;
+  closeModelSelector();
   collapseEditor();
   dismissMention();
   textareaRef.value?.blur();
@@ -151,9 +285,11 @@ watch([input, isExpanded], () => {
   nextTick(() => {
     autoResize();
     syncHighlightScroll();
+    updateExpandedScrollbar(false);
   });
 });
-watch(isExpanded, () => {
+watch(isExpanded, (expanded) => {
+  if (expanded) closeModelSelector();
   if (isIOS) void nextTick(refreshIOSWindowGeometry);
 });
 
@@ -357,6 +493,11 @@ const syncHighlightScroll = () => {
   }
 };
 
+const handleTextareaScroll = () => {
+  syncHighlightScroll();
+  if (isExpanded.value) updateExpandedScrollbar(true);
+};
+
 // textarea 没有 DOM caret rect；仅在尺寸改变时测量当前选区端点，
 // 不重设选区、不重新 focus，也不打断输入法。普通输入仍交给浏览器滚动。
 const revealCursorAfterResize = () => {
@@ -484,6 +625,7 @@ onMounted(() => {
       measuredHeight = el.clientHeight;
       if (geometryChanged) revealCursorAfterResize();
       syncHighlightScroll();
+      updateExpandedScrollbar(false);
     });
     if (textareaRef.value) textareaObserver.observe(textareaRef.value);
     if (isIOS) {
@@ -496,6 +638,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   suspendComposer();
+  clearScrollbarTimer();
   textareaObserver?.disconnect();
   unregisterModal(expandedModalId);
   document.removeEventListener('click', handleClickOutside, true);
@@ -514,11 +657,11 @@ onUnmounted(() => {
     <!-- 展开时由底部同一停止操作承接，避免重复按钮悬出编辑外壳。 -->
     <GroupStopAllButton v-if="!isExpanded" />
 
-    <div class="input-context">
+    <div v-if="!isExpanded" class="input-context">
     <!-- 编辑重发状态横条 -->
     <div
-      v-if="historyStore.editingMessage && !isExpanded"
-      class="editing-message-bar flex items-center justify-between px-3 py-1.5 mb-2 mx-1 rounded-xl bg-blue-500/10 border border-blue-500/20 text-xs text-blue-500 dark:text-blue-400"
+      v-if="historyStore.editingMessage"
+      class="editing-message-bar flex items-center justify-between px-3 py-1.5 mx-1 rounded-xl bg-blue-500/10 border border-blue-500/20 text-xs text-blue-500 dark:text-blue-400"
     >
       <div class="flex items-center gap-1.5 min-w-0">
         <span class="i-heroicons-pencil-square text-sm shrink-0"></span>
@@ -533,11 +676,8 @@ onUnmounted(() => {
       </button>
     </div>
 
-    <!-- 群组邀请与 JEV 会话控制 -->
-    <GroupInviteBar />
-
     <!-- 暂存附件预览区 -->
-    <div v-if="attachmentStore.stagedAttachments.length > 0" class="input-attachments flex items-center gap-2 mb-2 px-2 overflow-x-auto pb-1 pt-2">
+    <div v-if="attachmentStore.stagedAttachments.length > 0" class="input-attachments flex items-center gap-2 px-2 overflow-x-auto pb-1 pt-2">
       <TransitionGroup name="list">
         <StagedAttachmentPreview 
           v-for="(file, idx) in attachmentStore.stagedAttachments" 
@@ -548,12 +688,46 @@ onUnmounted(() => {
         />
       </TransitionGroup>
     </div>
+
+    <!-- 群组邀请与 JEV 会话控制 -->
+    <GroupInviteBar />
+
+    <!-- 模型选择微栏（紧贴输入主框上沿，右侧留空） -->
+    <div v-if="showModelQuickBar" class="model-quick-bar flex items-center px-2.5 select-none">
+      <button
+        type="button"
+        :disabled="disabled || suspended || modelSaving"
+        :aria-label="isUnifiedGroupModel ? '切换群组统一模型' : '切换助手模型'"
+        @click="openModelSelector"
+        class="flex items-center gap-1.5 min-w-[25%] max-w-[75%] h-7 text-[var(--primary-text)] active:opacity-60 disabled:opacity-40 transition-opacity"
+      >
+        <Loader2 v-if="modelSaving" :size="12" class="shrink-0 animate-spin opacity-60" aria-hidden="true" />
+        <svg
+          v-else
+          width="12"
+          height="12"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-linejoin="round"
+          class="model-star-icon shrink-0 opacity-60"
+          aria-hidden="true"
+        >
+          <path d="M12 2.5Q13.2 10.8 21.5 12Q13.2 13.2 12 21.5Q10.8 13.2 2.5 12Q10.8 10.8 12 2.5Z" />
+        </svg>
+        <span v-if="isUnifiedGroupModel" class="shrink-0 text-[10px] font-semibold opacity-55">统一</span>
+        <span class="model-name-label min-w-0 truncate font-mono text-[11px] leading-normal" :class="currentModelDisplay ? 'opacity-85' : 'opacity-45'">
+          {{ currentModelDisplay || '未选择模型' }}
+        </span>
+        <ChevronDown :size="12" class="model-chevron-icon ml-auto shrink-0 opacity-45" aria-hidden="true" />
+      </button>
+    </div>
     </div>
 
     <!-- 框体主容器 -->
-    <div class="input-shell flex items-end gap-2 px-1">
-      <div class="input-box flex-1 min-w-0 flex items-end gap-1.5 bg-[var(--secondary-bg)] border border-[var(--border-color)] rounded-2xl px-2 py-1 shadow-sm relative overflow-visible"
-      >
+    <div class="input-shell flex px-1">
+      <div class="input-box flex-1 min-w-0 flex items-end gap-1.5 bg-[var(--secondary-bg)] border border-[var(--border-color)] rounded-2xl px-2 py-1 shadow-sm relative">
         <span v-if="isExpanded" class="input-editor-title text-sm text-[var(--primary-text)] opacity-60">编辑消息</span>
         <button v-if="canExpand || isExpanded"
           type="button" class="input-expand-toggle absolute right-1 top-1 z-local w-11 h-11 flex items-center justify-center rounded-lg text-[var(--primary-text)] opacity-60 active:opacity-100"
@@ -566,7 +740,7 @@ onUnmounted(() => {
         </button>
         
         <!-- 文字输入与提及交互区 -->
-        <div data-vcp-keyboard-editor class="input-writing-area flex-1 min-w-0 flex flex-col justify-end relative min-h-[36px] py-[1px] overflow-visible">
+        <div data-vcp-keyboard-editor class="input-writing-area flex-1 min-w-0 flex flex-col justify-end relative min-h-[36px] py-[1px]">
 
           <!-- @提及 成员选择浮层（锚定于输入框上方，z-local 局部悬浮） -->
           <Transition name="fade">
@@ -626,7 +800,7 @@ onUnmounted(() => {
             @input="syncMentionCursor"
             @keyup="syncMentionCursor"
             @click="syncMentionCursor"
-            @scroll="syncHighlightScroll"
+            @scroll="handleTextareaScroll"
             @compositionstart="isComposing = true"
             @compositionend="isComposing = false"
             @paste="handlePaste"
@@ -649,10 +823,23 @@ onUnmounted(() => {
           >
             <span class="opacity-40">输入 </span><span class="text-blue-500 font-bold">@</span><span class="opacity-40"> 提及成员或 Tag …</span>
           </div>
+
+          <!-- 展开态覆盖式滚动条：滚动显现，停滚 2s 后渐进淡出 -->
+          <div
+            v-if="isExpanded && scrollbarScrollable"
+            aria-hidden="true"
+            class="expanded-scrollbar-track"
+            :class="scrollbarVisible ? 'opacity-100' : 'opacity-0'"
+          >
+            <div
+              class="expanded-scrollbar-thumb bg-black/25 dark:bg-white/30"
+              :style="{ height: `${scrollbarThumbHeight}px`, transform: `translate3d(0, ${scrollbarThumbTop}px, 0)` }"
+            ></div>
+          </div>
         </div>
 
         <!-- 右侧操作区：展开编辑时仅保留发送/中止按钮。 -->
-        <div class="input-actions flex items-center shrink-0 mb-0.5 relative gap-1.5">
+        <div class="input-actions flex items-center shrink-0 mb-0.5 gap-1.5">
           <!-- 展开附件按钮 -->
           <button
             v-if="!isExpanded"
@@ -738,78 +925,64 @@ onUnmounted(() => {
         :class="attachMenuOpen ? 'translate-y-0 opacity-100 scale-100' : 'translate-y-4 opacity-0 scale-95'"
       >
         <!-- 拍摄按钮 -->
-        <button v-if="isAndroid || isIOS" @click="triggerFilePick('camera')"
-          class="group flex flex-col items-center gap-1.5 active:scale-95 transition-all outline-none"
-        >
-          <div class="w-13 h-13 flex items-center justify-center rounded-2xl bg-black/5 dark:bg-white/5 border border-[var(--border-color)]/30 group-hover:border-[var(--highlight-text)]/40 transition-all shadow-inner">
+        <button v-if="isAndroid || isIOS" @click="triggerFilePick('camera')" class="attach-menu-item group active:scale-95 transition-all">
+          <div class="attach-menu-tile bg-black/5 dark:bg-white/5 border border-[var(--border-color)]/30 group-hover:border-[var(--highlight-text)]/40">
             <div class="i-heroicons-camera text-2xl text-blue-500/80 group-hover:text-blue-500 group-hover:scale-105 transition-all"></div>
           </div>
-          <span class="text-[11px] font-semibold text-[var(--primary-text)]/70 group-hover:text-[var(--primary-text)] transition-colors">拍摄</span>
+          <span class="attach-menu-label">拍摄</span>
         </button>
 
         <!-- 相册按钮 -->
-        <button @click="triggerFilePick('gallery')" 
-          class="group flex flex-col items-center gap-1.5 active:scale-95 transition-all outline-none"
-        >
-          <div class="w-13 h-13 flex items-center justify-center rounded-2xl bg-black/5 dark:bg-white/5 border border-[var(--border-color)]/30 group-hover:border-[var(--highlight-text)]/40 transition-all shadow-inner">
+        <button @click="triggerFilePick('gallery')" class="attach-menu-item group active:scale-95 transition-all">
+          <div class="attach-menu-tile bg-black/5 dark:bg-white/5 border border-[var(--border-color)]/30 group-hover:border-[var(--highlight-text)]/40">
             <div class="i-heroicons-photo text-2xl text-purple-500/80 group-hover:text-purple-500 group-hover:scale-105 transition-all"></div>
           </div>
-          <span class="text-[11px] font-semibold text-[var(--primary-text)]/70 group-hover:text-[var(--primary-text)] transition-colors">相册</span>
+          <span class="attach-menu-label">相册</span>
         </button>
 
         <!-- 文件按钮 -->
-        <button @click="triggerFilePick('file')" 
-          class="group flex flex-col items-center gap-1.5 active:scale-95 transition-all outline-none"
-        >
-          <div class="w-13 h-13 flex items-center justify-center rounded-2xl bg-black/5 dark:bg-white/5 border border-[var(--border-color)]/30 group-hover:border-[var(--highlight-text)]/40 transition-all shadow-inner">
+        <button @click="triggerFilePick('file')" class="attach-menu-item group active:scale-95 transition-all">
+          <div class="attach-menu-tile bg-black/5 dark:bg-white/5 border border-[var(--border-color)]/30 group-hover:border-[var(--highlight-text)]/40">
             <div class="i-heroicons-document-text text-2xl text-orange-500/80 group-hover:text-orange-500 group-hover:scale-105 transition-all"></div>
           </div>
-          <span class="text-[11px] font-semibold text-[var(--primary-text)]/70 group-hover:text-[var(--primary-text)] transition-colors">文件</span>
+          <span class="attach-menu-label">文件</span>
         </button>
 
         <button type="button" aria-label="开始语音通话" :disabled="disabled || suspended"
           @click="emit('start-call')"
-          class="group flex flex-col items-center gap-1.5 transition-opacity active:opacity-60 disabled:opacity-40">
-          <span class="w-13 h-13 flex items-center justify-center rounded-2xl bg-black/5 dark:bg-white/5 border border-[var(--border-color)]/30">
+          class="attach-menu-item group transition-opacity active:opacity-60 disabled:opacity-40">
+          <span class="attach-menu-tile bg-black/5 dark:bg-white/5 border border-[var(--border-color)]/30">
             <Phone :size="24" :stroke-width="1.8" class="text-emerald-500/80 group-hover:text-emerald-500 transition-colors" aria-hidden="true" />
           </span>
-          <span class="text-[11px] font-semibold text-[var(--primary-text)]/70">通话</span>
+          <span class="attach-menu-label">通话</span>
         </button>
       </div>
     </div>
   </div>
+  <ModelSelector
+    v-model="modelSelectorOpen"
+    :current-model="currentModelDisplay"
+    :title="isUnifiedGroupModel ? '切换群组统一模型' : '切换助手模型'"
+    @select="handleModelSelect"
+  />
   </div>
 </template>
 
 <style scoped>
-/* 朗读彩虹音波淡入淡出 */
-.wave-flow-enter-active,
-.wave-flow-leave-active {
-  transition: opacity 0.28s cubic-bezier(0.22, 1, 0.36, 1), transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.wave-flow-enter-from,
-.wave-flow-leave-to {
-  opacity: 0;
-  transform: translateY(2px) scaleY(0.7);
-}
-
-/* 隐藏滚动条 */
-.overflow-x-auto {
+/* 1. 滚动条与基础输入布局 */
+.overflow-x-auto,
+.scrollbar-hide {
   scrollbar-width: none;
   -ms-overflow-style: none;
 }
 
-.overflow-x-auto::-webkit-scrollbar {
-  display: none;
-}
-
+.overflow-x-auto::-webkit-scrollbar,
 .scrollbar-hide::-webkit-scrollbar {
   display: none;
 }
-.scrollbar-hide {
-  -ms-overflow-style: none;
-  scrollbar-width: none;
+
+.input-context {
+  display: contents;
 }
 
 /* 优化 Android WebView 中 textarea 的点击与 focus 行为 */
@@ -820,6 +993,38 @@ onUnmounted(() => {
   cursor: text;
 }
 
+.attach-menu-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.375rem;
+  outline: none;
+}
+
+.attach-menu-tile {
+  width: 3.25rem;
+  height: 3.25rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 1rem;
+  box-shadow: inset 0 2px 4px 0 rgb(0 0 0 / 0.05);
+  transition: border-color 150ms ease;
+}
+
+.attach-menu-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--primary-text);
+  opacity: 0.7;
+  transition: opacity 150ms ease;
+}
+
+.attach-menu-item:hover .attach-menu-label {
+  opacity: 1;
+}
+
+/* 2. 展开编辑态与悬浮键盘几何槽位 */
 /* 同一编辑节点原地展开；Android IME 净增量与 iOS 可用矩形只各消费一次。 */
 .input-expanded {
   position: fixed;
@@ -829,44 +1034,21 @@ onUnmounted(() => {
   height: min(80vh, calc(var(--vcp-viewport-height, 100%) - var(--vcp-safe-top, 24px) - var(--vcp-ime-offset, 0px) - 12px));
   min-height: 0;
   box-sizing: border-box;
-  padding: 8px calc(var(--vcp-safe-right, 0px) + 20px) calc(var(--vcp-safe-bottom, 48px) + 10px) calc(var(--vcp-safe-left, 0px) + 20px);
+  overflow: hidden;
+  padding: 8px calc(var(--vcp-safe-right, 0px) + 16px) calc(var(--vcp-safe-bottom, 48px) + 10px) calc(var(--vcp-safe-left, 0px) + 16px);
   border-top: 1px solid var(--border-color);
   border-radius: 24px 24px 0 0;
   background: var(--secondary-bg);
 }
 
-.input-enhancer.input-expanded {
-  overflow: hidden;
-}
-
-.input-expanded > :not(.input-shell):not(.input-context) {
+.input-expanded > :not(.input-shell) {
   flex-shrink: 0;
-}
-
-.input-context {
-  display: contents;
-}
-
-.input-expanded .input-context {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-height: 0;
-  max-height: 25%;
-  overflow-y: auto;
-}
-
-.input-expanded .input-context > * {
-  flex-shrink: 0;
-}
-
-.input-expanded .input-context:empty {
-  display: none;
 }
 
 .input-expanded .input-shell {
   flex: 1;
   min-height: 0;
+  padding-inline: 0;
 }
 
 .input-expanded .input-box {
@@ -876,9 +1058,15 @@ onUnmounted(() => {
   height: 100%;
   min-height: 0;
   width: 100%;
+  padding-inline: 0;
   border-color: transparent;
   border-radius: 0;
   box-shadow: none;
+}
+
+.input-expanded .input-expand-toggle {
+  right: 0;
+  top: 0;
 }
 
 .input-editor-title {
@@ -898,6 +1086,21 @@ onUnmounted(() => {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+.expanded-scrollbar-track {
+  pointer-events: none;
+  position: absolute;
+  top: 0.25rem;
+  bottom: 0.25rem;
+  right: -0.625rem;
+  width: 3px;
+  transition: opacity 300ms ease;
+}
+
+.expanded-scrollbar-thumb {
+  width: 100%;
+  border-radius: 9999px;
 }
 
 /* The geometry owner keeps before + height + after equal to this grid/flex
@@ -948,7 +1151,18 @@ onUnmounted(() => {
   }
 }
 
-/* 通话 / 发送 / 停止 常驻主按钮：高对比底色 + 同心圆充能过渡 */
+/* 3. 主按钮形态过渡与朗读音波动效 */
+.wave-flow-enter-active,
+.wave-flow-leave-active {
+  transition: opacity 0.28s cubic-bezier(0.22, 1, 0.36, 1), transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.wave-flow-enter-from,
+.wave-flow-leave-to {
+  opacity: 0;
+  transform: translateY(2px) scaleY(0.7);
+}
+
 .primary-action-btn {
   background-color: var(--primary-text);
   color: var(--secondary-bg);
@@ -972,7 +1186,6 @@ onUnmounted(() => {
 .primary-action-btn.is-send .primary-action-fill {
   transform: scale(1);
   opacity: 1;
-  background-color: #3b82f6;
 }
 
 .primary-action-btn.is-stop .primary-action-fill {
@@ -1038,11 +1251,13 @@ onUnmounted(() => {
   transform: translate(0, 0) scale(1);
 }
 
+/* 4. 减弱动态效果 */
 @media (prefers-reduced-motion: reduce) {
   .primary-action-btn,
   .primary-action-fill,
   .primary-action-icon,
-  .voice-wave-bar {
+  .voice-wave-bar,
+  .expanded-scrollbar-track {
     transition-duration: 0ms !important;
     transition-delay: 0ms !important;
   }

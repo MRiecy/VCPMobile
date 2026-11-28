@@ -545,4 +545,8 @@ pub struct GroupListItem {
     /// invite_only 群在重启后永远识别不到（血训：曾被快照 DTO 丢弃）。
     #[serde(default)]
     pub mode: GroupChatMode,
+    #[serde(default)]
+    pub use_unified_model: bool,
+    #[serde(default)]
+    pub unified_model: Option<String>,
 }
