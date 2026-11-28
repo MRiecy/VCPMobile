@@ -121,7 +121,7 @@ const runExport = async (target: TopicExportTarget) => {
       type: 'success',
       title: target === 'save' ? '导出成功' : '已打开分享',
       message: `${result.fileName}（${result.messageCount} 条消息）`,
-      toastOnly: true,
+      toastOnly: target !== 'save',
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

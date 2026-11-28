@@ -130,6 +130,7 @@ describe('TopicExportSheet', () => {
 
     const notifications = useNotificationStore();
     expect(notifications.activeToasts.some((item) => item.title === '导出成功')).toBe(true);
+    expect(notifications.historyList.some((item) => item.title === '导出成功' && item.toastOnly === false)).toBe(true);
 
     // 切到独立网页并点击「分享文件」
     document.body.querySelector<HTMLButtonElement>('[data-format-id="html"]')!.click();
@@ -151,6 +152,8 @@ describe('TopicExportSheet', () => {
         },
       },
     });
+    expect(notifications.activeToasts.some((item) => item.title === '已打开分享')).toBe(true);
+    expect(notifications.historyList.some((item) => item.title === '已打开分享')).toBe(false);
   });
 
   it('locks both action buttons while exporting and surfaces non-cancel errors', async () => {
