@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, watch, ref } from "vue";
 import { useModalHistory } from "../../../core/composables/useModalHistory";
+import { useImageZoomPan } from "../../../core/composables/useImageZoomPan";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { X, ExternalLink, Download, Share2, FileDown } from "@lucide/vue";
 import { saveImageFromPath } from "tauri-plugin-vcp-mobile";
 import { useNotificationStore } from "../../../core/stores/notification";
+import { useOverlayStore } from "../../../core/stores/overlay";
 import { isAndroid, isIOS } from "../../../core/utils/platform";
 import type { Attachment } from "../../../core/types/chat";
 
@@ -19,6 +21,7 @@ const { registerModal, unregisterModal } = useModalHistory();
 const modalId = 'AttachmentViewer';
 const surfaceRef = ref<HTMLElement | null>(null);
 const notificationStore = useNotificationStore();
+const overlayStore = useOverlayStore();
 const hasLocalCapability = computed(() =>
   !!props.file &&
   props.file.status !== "desktop_only" &&
@@ -66,6 +69,17 @@ const isText = computed(() => {
 
 const renderSrc = ref("");
 const previewError = ref("");
+const imageContainerRef = ref<HTMLElement | null>(null);
+const imageRef = ref<HTMLImageElement | null>(null);
+const {
+  imageStyle,
+  resetGestureState,
+  handleDoubleClick,
+  handleTouchStart,
+  handleTouchMove,
+  handleTouchEnd,
+} = useImageZoomPan(imageContainerRef, imageRef);
+
 const close = () => emit("close");
 watch([() => props.isOpen, () => props.file], async ([open, file], _old, onCleanup) => {
   let active = true;
@@ -81,6 +95,7 @@ watch([() => props.isOpen, () => props.file], async ([open, file], _old, onClean
   previewError.value = "";
   isTextTruncated.value = false;
   isLoading.value = false;
+  resetGestureState();
   if (!open || !file) return;
   if (!hasLocalCapability.value) { close(); return; }
   registerModal(modalId, close, () => surfaceRef.value);
@@ -99,9 +114,8 @@ watch([() => props.isOpen, () => props.file], async ([open, file], _old, onClean
       previewText.value = result.text;
       isTextTruncated.value = result.truncated;
     } else if (isImage.value) {
-      const target = Math.min(2048, Math.ceil(Math.max(window.innerWidth, window.innerHeight) * window.devicePixelRatio));
       const image = await invoke<{ path: string; owned: boolean }>("get_attachment_image", {
-        hash: file.hash, purpose: "display", maxDimension: target,
+        hash: file.hash, purpose: "display",
       });
       if (!active) {
         if (image.owned) await invoke("release_attachment_image", { path: image.path }).catch(console.warn);
@@ -119,8 +133,23 @@ watch([() => props.isOpen, () => props.file], async ([open, file], _old, onClean
 
 const isSaving = ref(false);
 
+const requestExportFile = async () => {
+  if (!props.file || !hasLocalCapability.value) return;
+  const confirmed = await overlayStore.showConfirm({
+    title: "导出到文件",
+    message: `将「${props.file.name}」保存到${isIOS ? "所选文件位置" : "手机下载目录"}，确认继续？`,
+  });
+  if (!confirmed || !props.isOpen || !props.file) return;
+  emit("export-file");
+};
+
 const saveToAlbum = async () => {
   if (!props.file || !hasLocalCapability.value || isSaving.value) return;
+  const confirmed = await overlayStore.showConfirm({
+    title: "保存到相册",
+    message: `将图片「${props.file.name}」保存到系统相册，确认继续？`,
+  });
+  if (!confirmed || !props.isOpen || !props.file) return;
   isSaving.value = true;
   try {
     const sourceUrl = props.file.internalPath || props.file.src;
@@ -172,51 +201,80 @@ const saveToAlbum = async () => {
             file?.type
           }}</span>
         </div>
-        <div class="flex items-center gap-1">
+        <div class="flex items-center gap-1 shrink-0">
           <button
             v-if="hasLocalCapability && (isAndroid || isIOS)"
-            class="min-h-11 min-w-11 flex items-center justify-center text-gray-500 active:opacity-60"
+            class="p-2 rounded-full text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 transition-colors active:bg-black/5 dark:active:bg-white/5"
             title="分享文件"
             aria-label="分享文件"
             @click="emit('share-file')"
           ><Share2 :size="20" /></button>
           <button
             v-if="hasLocalCapability && (isAndroid || isIOS)"
-            class="min-h-11 min-w-11 flex items-center justify-center text-gray-500 active:opacity-60"
+            class="p-2 rounded-full text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 transition-colors active:bg-black/5 dark:active:bg-white/5"
             title="导出到文件"
             aria-label="导出到文件"
-            @click="emit('export-file')"
+            @click="requestExportFile"
           ><FileDown :size="20" /></button>
           <button
             v-if="isImage && hasLocalCapability && (isAndroid || isIOS)"
             @click="saveToAlbum"
             :disabled="isSaving"
-            class="p-2 -mr-1 rounded-full text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 transition-colors active:bg-black/5 dark:active:bg-white/5 disabled:opacity-40"
+            class="p-2 rounded-full text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 transition-colors active:bg-black/5 dark:active:bg-white/5 disabled:opacity-40"
             title="保存到相册"
+            aria-label="保存到相册"
           >
             <Download :size="20" />
           </button>
           <button
-            v-if="hasLocalCapability && (isAndroid || isIOS)"
+            v-if="!isImage && hasLocalCapability && (isAndroid || isIOS)"
             @click="$emit('open-external', file?.internalPath || file?.src)"
-            class="p-2 -mr-1 rounded-full text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 transition-colors active:bg-black/5 dark:active:bg-white/5"
+            class="p-2 rounded-full text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 transition-colors active:bg-black/5 dark:active:bg-white/5"
+            title="系统预览"
+            aria-label="系统预览"
           >
             <ExternalLink :size="20" />
           </button>
           <button
             @click="close"
             class="p-2 -mr-2 rounded-full text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 transition-colors active:bg-black/5 dark:active:bg-white/5"
+            title="关闭"
+            aria-label="关闭"
           >
             <X :size="24" />
           </button>
         </div>
       </div>
 
-      <!-- Main Content -->
+      <!-- Image Viewer -->
       <div
+        v-if="!previewError && isImage"
+        ref="imageContainerRef"
+        class="relative flex-1 overflow-hidden flex items-center justify-center p-2 pb-[calc(var(--vcp-safe-bottom,48px)+16px)] select-none"
+        @touchstart="handleTouchStart"
+        @touchmove="handleTouchMove"
+        @touchend="handleTouchEnd"
+        @touchcancel="handleTouchEnd"
+        @dblclick="handleDoubleClick"
+      >
+        <img
+          v-if="renderSrc"
+          ref="imageRef"
+          :src="renderSrc"
+          :alt="file?.name || '附件图片'"
+          class="max-w-full max-h-full object-contain attachment-viewer__image"
+          :style="imageStyle"
+          draggable="false"
+          @click.stop
+        />
+        <span v-else-if="isLoading" class="text-xs opacity-50">正在准备图片...</span>
+      </div>
+
+      <!-- Text/Code/MD & Error Viewer -->
+      <div
+        v-else
         class="flex-1 overflow-auto vcp-scrollable no-rubber-band pb-[calc(var(--vcp-safe-bottom,48px))]"
       >
-        <!-- Text/Code/MD Viewer -->
         <p v-if="previewError" class="px-4 py-6 text-sm text-red-500 select-text">{{ previewError }}</p>
         <div
           v-else-if="isText"
@@ -248,22 +306,6 @@ const saveToAlbum = async () => {
             class="flex-1 font-mono text-[13px] whitespace-pre-wrap select-text leading-relaxed opacity-90 p-4 break-all overflow-x-auto"
           >{{ previewText }}</pre>
         </div>
-
-        <!-- Image Viewer -->
-        <div
-          v-else-if="isImage"
-          class="h-full w-full flex items-center justify-center p-4"
-        >
-          <img
-            v-if="renderSrc"
-            :src="renderSrc"
-            class="max-w-full max-h-full object-contain"
-            @click.stop
-          />
-          <span v-else-if="isLoading" class="text-xs opacity-50">正在准备图片...</span>
-        </div>
-
-
       </div>
     </div>
   </Transition>
@@ -273,6 +315,12 @@ const saveToAlbum = async () => {
 .vcp-attachment-viewer {
   background: linear-gradient(145deg, #f9f9fb, #f2f2f7);
   color: #333;
+}
+
+.attachment-viewer__image {
+  transform-origin: center center;
+  will-change: transform;
+  touch-action: none;
 }
 
 html.dark .vcp-attachment-viewer {

@@ -55,6 +55,7 @@ export default defineConfig({
       sheet: '50',
       dialog: '60',
       viewer: '80',
+      confirm: '85',
       editor: '70',
       toast: '90',
       guide: '95',

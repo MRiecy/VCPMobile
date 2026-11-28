@@ -55,7 +55,7 @@ const handleCancel = () => {
   <Teleport to="body">
     <Transition name="fade">
       <div v-if="isOpen" ref="surfaceRef" v-bind="$attrs" role="dialog" aria-modal="true" :aria-label="title"
-        class="vcp-viewport-surface fixed inset-0 z-dialog flex items-start justify-center pt-[15vh] bg-black/40"
+        class="vcp-viewport-surface fixed inset-0 z-confirm flex items-start justify-center pt-[15vh] bg-black/40"
         @click.self="onlyConfirm ? handleConfirm() : handleCancel()">
         <div
           class="vcp-confirm-modal bg-white dark:bg-[#1a2a30] w-11/12 max-w-sm rounded-2xl shadow-2xl border border-black/10 dark:border-white/10 p-5 transform transition-all relative overflow-hidden">

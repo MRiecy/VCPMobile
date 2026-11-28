@@ -94,6 +94,7 @@ pub fn derive_image<R: Runtime>(
     max_dimension: u32,
     max_pixels: u64,
     max_bytes: u64,
+    quality: f64,
 ) -> Result<DerivedImage, String> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -108,7 +109,7 @@ pub fn derive_image<R: Runtime>(
             max_dimension,
             max_pixels,
             max_bytes,
-            IMAGE_QUALITY,
+            quality,
             IMAGE_PRESERVE_ALPHA,
         )?;
         let path = std::path::PathBuf::from(&result.path);
@@ -158,6 +159,7 @@ pub fn derive_image<R: Runtime>(
             max_dimension,
             max_pixels,
             max_bytes,
+            quality,
         );
         Err("原生图像派生仅在 Android/iOS 中可用".into())
     }
@@ -191,6 +193,7 @@ pub fn convert_local_image_for_multimodal<R: Runtime>(
         MODEL_IMAGE_MAX_DIMENSION,
         MODEL_IMAGE_MAX_PIXELS,
         MODEL_IMAGE_MAX_BYTES,
+        IMAGE_QUALITY,
     )?;
     let read_result = (|| {
         let file = std::fs::File::open(&image.path).map_err(|e| e.to_string())?;

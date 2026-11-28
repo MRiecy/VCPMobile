@@ -782,6 +782,7 @@ pub async fn generate_thumbnail<R: tauri::Runtime>(
             512,
             512 * 512,
             1024 * 1024,
+            0.82,
         )
     })
     .await

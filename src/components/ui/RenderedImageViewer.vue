@@ -5,7 +5,9 @@ import { saveImageToGallery } from 'tauri-plugin-vcp-mobile';
 import { exportSvg, IMAGE_EXPORT_MAX_BYTES, readBoundedImageBlob, withImageExportQueue } from '../../core/utils/renderedImageExport';
 import { Download, Minus, Plus, RotateCcw, X } from "@lucide/vue";
 import { useModalHistory } from "../../core/composables/useModalHistory";
+import { useImageZoomPan } from "../../core/composables/useImageZoomPan";
 import { useNotificationStore } from "../../core/stores/notification";
+import { useOverlayStore } from "../../core/stores/overlay";
 import {
   useRenderedImageViewer,
   openRenderedImageViewer,
@@ -30,6 +32,7 @@ interface SandboxImageMessage {
 
 const { state, closeRenderedImageViewer } = useRenderedImageViewer();
 const notificationStore = useNotificationStore();
+const overlayStore = useOverlayStore();
 const { registerModal, unregisterModal } = useModalHistory();
 
 const containerRef = ref<HTMLElement | null>(null);
@@ -38,14 +41,15 @@ const surfaceRef = ref<HTMLElement | null>(null);
 const displaySrc = ref('');
 const preparationError = ref('');
 const isPreparing = ref(false);
-interface PreparedImage { path: string; displayPath: string; mime: string; size: number; width: number; height: number; svgMarkup?: string }
+interface PreparedImage { path: string; displayPath: string; displayOwned?: boolean; mime: string; size: number; width: number; height: number; svgMarkup?: string }
 interface ImageLease { image: PreparedImage; temporaryPath?: string; users: number }
 let currentLease: ImageLease | null = null;
 let preparationController: AbortController | null = null;
 
 async function releaseLease(lease: ImageLease) {
   if (--lease.users !== 0) return;
-  await invoke('release_rendered_image', { path: lease.image.path, displayPath: lease.image.displayPath }).catch(console.warn);
+  const displayPath = lease.image.displayOwned === false ? '' : lease.image.displayPath;
+  await invoke('release_rendered_image', { path: lease.image.path, displayPath }).catch(console.warn);
   if (lease.temporaryPath) await invoke('release_temporary_export', { path: lease.temporaryPath }).catch(console.warn);
 }
 
@@ -109,329 +113,34 @@ watch(() => state.revision, async () => {
   } catch (error) {
     if (!controller.signal.aborted) preparationError.value = String(error);
   } finally {
-    if (prepared) await invoke('release_rendered_image', { path: prepared.path, displayPath: prepared.displayPath }).catch(console.warn);
+    if (prepared) {
+      const displayPath = prepared.displayOwned === false ? '' : prepared.displayPath;
+      await invoke('release_rendered_image', { path: prepared.path, displayPath }).catch(console.warn);
+    }
     if (temporaryPath) await invoke('release_temporary_export', { path: temporaryPath }).catch(console.warn);
     if (preparationController === controller) isPreparing.value = false;
   }
 }, { immediate: true });
 
-const zoom = ref(1);
-const panX = ref(0);
-const panY = ref(0);
+const {
+  zoom,
+  imageStyle,
+  resetView,
+  resetGestureState,
+  zoomIn,
+  zoomOut,
+  handleDoubleClick,
+  handleTouchStart,
+  handleTouchMove,
+  handleTouchEnd,
+} = useImageZoomPan(containerRef, imageRef);
+
 const isSaving = ref(false);
-const isAnimating = ref(false);
 const modalId = "RenderedImageViewer";
-
-let touchStartDist = 0;
-let touchStartZoom = 1;
-let touchStartPanX = 0;
-let touchStartPanY = 0;
-let touchStartMidX = 0;
-let touchStartMidY = 0;
-
-let singleTouchStartX = 0;
-let singleTouchStartY = 0;
-let lastTapTime = 0;
-
-type GestureMode = "none" | "pan" | "pinch";
-const gestureMode = ref<GestureMode>("none");
 
 const displayTitle = computed(
   () => state.title || state.alt || state.fileName || "AI 渲染图片",
 );
-const imageStyle = computed(() => ({
-  transform: `translate3d(${panX.value}px, ${panY.value}px, 0) scale(${zoom.value})`,
-  transition: isAnimating.value ? "transform 0.25s cubic-bezier(0.16, 1, 0.3, 1)" : "none",
-}));
-
-function getNaturalImageRenderSize() {
-  if (!imageRef.value || !containerRef.value) return { width: 0, height: 0 };
-  const img = imageRef.value;
-  const container = containerRef.value;
-
-  const cw = container.clientWidth;
-  const ch = container.clientHeight;
-  const iw = img.naturalWidth;
-  const ih = img.naturalHeight;
-
-  if (!iw || !ih) return { width: cw, height: ch };
-
-  const containerRatio = cw / ch;
-  const imageRatio = iw / ih;
-
-  let renderWidth = cw;
-  let renderHeight = ch;
-
-  if (imageRatio > containerRatio) {
-    renderHeight = cw / imageRatio;
-  } else {
-    renderWidth = ch * imageRatio;
-  }
-
-  return { width: renderWidth, height: renderHeight };
-}
-
-function clampPan(animate = true): void {
-  if (!containerRef.value || !imageRef.value) return;
-
-  const { width: iw, height: ih } = getNaturalImageRenderSize();
-  const cw = containerRef.value.clientWidth;
-  const ch = containerRef.value.clientHeight;
-
-  const scaledW = iw * zoom.value;
-  const scaledH = ih * zoom.value;
-
-  let minPanX = 0;
-  let maxPanX = 0;
-  let minPanY = 0;
-  let maxPanY = 0;
-
-  if (scaledW > cw) {
-    maxPanX = (scaledW - cw) / 2;
-    minPanX = -maxPanX;
-  }
-  if (scaledH > ch) {
-    maxPanY = (scaledH - ch) / 2;
-    minPanY = -maxPanY;
-  }
-
-  const targetPanX = Math.min(maxPanX, Math.max(minPanX, panX.value));
-  const targetPanY = Math.min(maxPanY, Math.max(minPanY, panY.value));
-
-  if (targetPanX !== panX.value || targetPanY !== panY.value) {
-    if (animate) {
-      isAnimating.value = true;
-      panX.value = targetPanX;
-      panY.value = targetPanY;
-      setTimeout(() => {
-        isAnimating.value = false;
-      }, 250);
-    } else {
-      panX.value = targetPanX;
-      panY.value = targetPanY;
-    }
-  }
-}
-
-function limitPanDuringMove(px: number, py: number, currentZoom: number) {
-  if (!containerRef.value || !imageRef.value) return { x: px, y: py };
-
-  const { width: iw, height: ih } = getNaturalImageRenderSize();
-  const cw = containerRef.value.clientWidth;
-  const ch = containerRef.value.clientHeight;
-
-  const scaledW = iw * currentZoom;
-  const scaledH = ih * currentZoom;
-
-  let maxX = scaledW > cw ? (scaledW - cw) / 2 : 0;
-  let maxY = scaledH > ch ? (scaledH - ch) / 2 : 0;
-
-  const extraX = cw * 0.3;
-  const extraY = ch * 0.3;
-
-  const limitX = maxX + extraX;
-  const limitY = maxY + extraY;
-
-  return {
-    x: Math.min(limitX, Math.max(-limitX, px)),
-    y: Math.min(limitY, Math.max(-limitY, py)),
-  };
-}
-
-function resetView(): void {
-  isAnimating.value = true;
-  gestureMode.value = "none";
-  zoom.value = 1;
-  panX.value = 0;
-  panY.value = 0;
-  setTimeout(() => {
-    isAnimating.value = false;
-  }, 250);
-}
-
-function zoomIn(): void {
-  isAnimating.value = true;
-  zoom.value = Math.min(5, Number((zoom.value + 0.5).toFixed(1)));
-  clampPan(false);
-  setTimeout(() => {
-    isAnimating.value = false;
-  }, 250);
-}
-
-function zoomOut(): void {
-  isAnimating.value = true;
-  zoom.value = Math.max(1, Number((zoom.value - 0.5).toFixed(1)));
-  if (zoom.value === 1) {
-    panX.value = 0;
-    panY.value = 0;
-  } else {
-    clampPan(false);
-  }
-  setTimeout(() => {
-    isAnimating.value = false;
-  }, 250);
-}
-
-function handleDoubleClick(event: MouseEvent | TouchEvent): void {
-  isAnimating.value = true;
-  if (zoom.value > 1) {
-    resetView();
-  } else {
-    const targetZoom = 2.5;
-    let clickX = 0;
-    let clickY = 0;
-
-    if (window.TouchEvent && event instanceof TouchEvent) {
-      if (event.touches.length > 0) {
-        clickX = event.touches[0].clientX;
-        clickY = event.touches[0].clientY;
-      } else if (event.changedTouches.length > 0) {
-        clickX = event.changedTouches[0].clientX;
-        clickY = event.changedTouches[0].clientY;
-      }
-    } else if (event instanceof MouseEvent) {
-      clickX = event.clientX;
-      clickY = event.clientY;
-    }
-
-    if (clickX && clickY && containerRef.value) {
-      const rect = containerRef.value.getBoundingClientRect();
-      const centerX = rect.left + rect.width / 2;
-      const centerY = rect.top + rect.height / 2;
-
-      const offsetX = clickX - centerX;
-      const offsetY = clickY - centerY;
-
-      zoom.value = targetZoom;
-      panX.value = -offsetX * (targetZoom - 1);
-      panY.value = -offsetY * (targetZoom - 1);
-
-      clampPan(false);
-    } else {
-      zoom.value = targetZoom;
-    }
-  }
-  setTimeout(() => {
-    isAnimating.value = false;
-  }, 250);
-}
-
-function handleTouchStart(event: TouchEvent): void {
-  isAnimating.value = false;
-
-  const now = Date.now();
-  if (event.touches.length === 1 && gestureMode.value === "none") {
-    if (now - lastTapTime < 300) {
-      if (event.cancelable) event.preventDefault();
-      handleDoubleClick(event);
-      lastTapTime = 0;
-      return;
-    }
-    lastTapTime = now;
-  }
-
-  if (event.touches.length === 1) {
-    if (gestureMode.value === "none") {
-      gestureMode.value = "pan";
-      const t = event.touches[0];
-      singleTouchStartX = t.clientX;
-      singleTouchStartY = t.clientY;
-      touchStartPanX = panX.value;
-      touchStartPanY = panY.value;
-    }
-  } else if (event.touches.length >= 2) {
-    gestureMode.value = "pinch";
-    const t1 = event.touches[0];
-    const t2 = event.touches[1];
-    const d = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
-    touchStartDist = d > 20 ? d : 20; // 避免初始距离过小发生抖动
-    touchStartZoom = zoom.value;
-    touchStartMidX = (t1.clientX + t2.clientX) / 2;
-    touchStartMidY = (t1.clientY + t2.clientY) / 2;
-    touchStartPanX = panX.value;
-    touchStartPanY = panY.value;
-  }
-}
-
-function handleTouchMove(event: TouchEvent): void {
-  if (zoom.value > 1 || event.touches.length >= 2 || gestureMode.value !== "none") {
-    if (event.cancelable) event.preventDefault();
-  }
-
-  if (gestureMode.value === "pan") {
-    if (event.touches.length === 1 && zoom.value > 1) {
-      const t = event.touches[0];
-      const deltaX = t.clientX - singleTouchStartX;
-      const deltaY = t.clientY - singleTouchStartY;
-      const targetX = touchStartPanX + deltaX;
-      const targetY = touchStartPanY + deltaY;
-
-      const limited = limitPanDuringMove(targetX, targetY, zoom.value);
-      panX.value = limited.x;
-      panY.value = limited.y;
-    }
-  } else if (gestureMode.value === "pinch") {
-    if (event.touches.length >= 2) {
-      const t1 = event.touches[0];
-      const t2 = event.touches[1];
-      const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
-
-      if (touchStartDist > 20 && containerRef.value) {
-        const sensitivity = 0.6; // 减小缩放灵敏度，使体验更平滑
-        const rawFactor = dist / touchStartDist;
-        const factor = 1 + (rawFactor - 1) * sensitivity;
-
-        let newZoom = touchStartZoom * factor;
-        newZoom = Math.min(6, Math.max(0.8, newZoom));
-
-        const midX = (t1.clientX + t2.clientX) / 2;
-        const midY = (t1.clientY + t2.clientY) / 2;
-
-        zoom.value = newZoom;
-
-        // 获取视口/画布中心坐标（偏移基准）
-        const cw = containerRef.value.clientWidth;
-        const ch = containerRef.value.clientHeight;
-        const vcx = cw / 2;
-        const vcy = ch / 2;
-
-        // 物理精确的以双指中点为轴心的缩放平移算法
-        const targetX = midX - vcx - factor * (touchStartMidX - vcx - touchStartPanX);
-        const targetY = midY - vcy - factor * (touchStartMidY - vcy - touchStartPanY);
-
-        // 引入实时滑动范围硬性保护边界约束，杜绝飞图
-        const limited = limitPanDuringMove(targetX, targetY, newZoom);
-        panX.value = limited.x;
-        panY.value = limited.y;
-      }
-    }
-  }
-}
-
-function handleTouchEnd(event: TouchEvent): void {
-  if (event.touches.length === 0) {
-    gestureMode.value = "none";
-    if (zoom.value < 1.0) {
-      resetView();
-    } else if (zoom.value > 5.0) {
-      isAnimating.value = true;
-      zoom.value = 5.0;
-      clampPan(false);
-      setTimeout(() => {
-        isAnimating.value = false;
-      }, 250);
-    } else {
-      clampPan(true);
-    }
-  } else if (event.touches.length === 1) {
-    gestureMode.value = "pan";
-    const t = event.touches[0];
-    singleTouchStartX = t.clientX;
-    singleTouchStartY = t.clientY;
-    touchStartPanX = panX.value;
-    touchStartPanY = panY.value;
-  }
-}
 
 function normalizeFileName(raw: string): string {
   // eslint-disable-next-line no-control-regex -- Replace control characters that cannot belong in exported file names.
@@ -460,6 +169,11 @@ function guessFileName(): string {
 async function saveImage(): Promise<void> {
   const lease = currentLease;
   if (!lease || isSaving.value) return;
+  const confirmed = await overlayStore.showConfirm({
+    title: "保存到相册",
+    message: `将图片「${displayTitle.value}」保存到系统相册，确认继续？`,
+  });
+  if (!confirmed || currentLease !== lease) return;
   lease.users++;
   isSaving.value = true;
   const requestedName = guessFileName();
@@ -598,12 +312,11 @@ watch(
   () => state.isOpen,
   (isOpen) => {
     if (isOpen) {
-      resetView();
+      resetGestureState();
       registerModal(modalId, close, () => surfaceRef.value);
     } else {
       unregisterModal(modalId);
-      touchStartDist = 0;
-      lastTapTime = 0;
+      resetGestureState();
     }
   },
 );
@@ -629,16 +342,16 @@ onUnmounted(() => {
       <div
         v-if="state.isOpen"
         ref="surfaceRef"
-        class="rendered-image-viewer vcp-viewport-surface vcp-safe-inline fixed inset-0 flex flex-col bg-[#05070a] text-white pointer-events-auto select-none z-viewer"
+        class="rendered-image-viewer vcp-viewport-surface vcp-safe-inline fixed inset-0 flex flex-col bg-[#f5f6f8] text-gray-900 dark:bg-[#05070a] dark:text-white pointer-events-auto select-none z-viewer"
         @click.self="close"
       >
         <div
-          class="flex items-center justify-between gap-3 px-4 pt-[calc(var(--vcp-safe-top,24px)+8px)] pb-3 bg-black/55 border-b border-white/10 shrink-0"
+          class="flex items-center justify-between gap-3 px-4 pt-[calc(var(--vcp-safe-top,24px)+8px)] pb-3 bg-white/95 dark:bg-black/55 border-b border-black/10 dark:border-white/10 shrink-0"
         >
           <div class="min-w-0">
             <div class="text-sm font-semibold truncate">{{ displayTitle }}</div>
             <div
-              class="text-[10px] text-white/45 uppercase tracking-widest truncate"
+              class="text-[10px] text-gray-500 dark:text-white/45 uppercase tracking-widest truncate"
             >
               {{ state.sourceLabel }}
             </div>
@@ -646,33 +359,33 @@ onUnmounted(() => {
 
           <div class="flex items-center gap-1 shrink-0">
             <button
-              class="p-2 rounded-full text-white/70 active:bg-white/10 active:scale-95 transition"
+              class="p-2 rounded-full text-gray-600 hover:text-gray-900 active:bg-black/5 dark:text-white/75 dark:hover:text-white dark:active:bg-white/10 active:scale-95 transition disabled:opacity-40"
               :disabled="zoom <= 1"
               @click="zoomOut"
             >
               <Minus :size="19" />
             </button>
             <button
-              class="p-2 rounded-full text-white/70 active:bg-white/10 active:scale-95 transition"
+              class="p-2 rounded-full text-gray-600 hover:text-gray-900 active:bg-black/5 dark:text-white/75 dark:hover:text-white dark:active:bg-white/10 active:scale-95 transition disabled:opacity-40"
               @click="zoomIn"
             >
               <Plus :size="19" />
             </button>
             <button
-              class="p-2 rounded-full text-white/70 active:bg-white/10 active:scale-95 transition"
+              class="p-2 rounded-full text-gray-600 hover:text-gray-900 active:bg-black/5 dark:text-white/75 dark:hover:text-white dark:active:bg-white/10 active:scale-95 transition disabled:opacity-40"
               @click="resetView"
             >
               <RotateCcw :size="19" />
             </button>
             <button
-              class="p-2 rounded-full text-white/80 active:bg-white/10 active:scale-95 transition disabled:opacity-40"
+              class="p-2 rounded-full text-gray-600 hover:text-gray-900 active:bg-black/5 dark:text-white/75 dark:hover:text-white dark:active:bg-white/10 active:scale-95 transition disabled:opacity-40"
               :disabled="isSaving || isPreparing || !displaySrc"
               @click="saveImage"
             >
               <Download :size="20" />
             </button>
             <button
-              class="p-2 -mr-2 rounded-full text-white/80 active:bg-white/10 active:scale-95 transition"
+              class="p-2 -mr-2 rounded-full text-gray-600 hover:text-gray-900 active:bg-black/5 dark:text-white/75 dark:hover:text-white dark:active:bg-white/10 active:scale-95 transition disabled:opacity-40"
               @click="close"
             >
               <X :size="24" />
@@ -687,9 +400,10 @@ onUnmounted(() => {
           @touchmove="handleTouchMove"
           @touchend="handleTouchEnd"
           @touchcancel="handleTouchEnd"
+          @dblclick="handleDoubleClick"
         >
-          <div v-if="isPreparing" class="text-sm text-white/60">正在准备图片…</div>
-          <div v-else-if="preparationError" class="text-sm text-red-300 break-all p-4">{{ preparationError }}</div>
+          <div v-if="isPreparing" class="text-sm text-gray-500 dark:text-white/60">正在准备图片…</div>
+          <div v-else-if="preparationError" class="text-sm text-red-600 dark:text-red-300 break-all p-4">{{ preparationError }}</div>
           <img
             v-else-if="displaySrc"
             ref="imageRef"

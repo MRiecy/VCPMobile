@@ -2,14 +2,20 @@ use super::*;
 use crate::vcp_modules::media_processor::image_extractor::{derive_image, DerivedImage};
 use tokio::io::AsyncWriteExt;
 
-#[cfg(any(target_os = "android", test))]
 mod avif;
+mod image_header;
 
 const TEXT_PREVIEW_BYTES: u64 = 128 * 1024;
-const DISPLAY_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
-#[cfg(any(target_os = "android", test))]
-const AVIF_DISPLAY_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
-const DISPLAY_IMAGE_PIXELS: u64 = 4 * 1024 * 1024;
+const DIRECT_DISPLAY_MAX_DIMENSION: u32 = 8192;
+const DIRECT_DISPLAY_MAX_PIXELS: u64 = 24 * 1024 * 1024;
+const DIRECT_DISPLAY_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const HD_DERIVE_MAX_DIMENSION: u32 = 8192;
+const HD_DERIVE_MAX_PIXELS: u64 = 16 * 1024 * 1024;
+const HD_DERIVE_MAX_BYTES: u64 = 24 * 1024 * 1024;
+const THUMB_DISPLAY_BYTES: u64 = 8 * 1024 * 1024;
+const THUMB_DISPLAY_PIXELS: u64 = 4 * 1024 * 1024;
+const DISPLAY_HD_QUALITY: f64 = 0.92;
+const DISPLAY_THUMB_QUALITY: f64 = 0.82;
 const REMOTE_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Serialize)]
@@ -82,23 +88,72 @@ async fn display_image(
         .map_err(|e| e.to_string())?;
     let stem = output.join(uuid::Uuid::new_v4().to_string());
     let app = app.clone();
-    let dimension = max_dimension.unwrap_or(2048).clamp(256, 2048);
+    let (dimension, max_pixels, max_bytes, quality) = match max_dimension {
+        Some(d) => {
+            let dim = d.clamp(256, 2048);
+            let pixels = (u64::from(dim) * u64::from(dim)).min(THUMB_DISPLAY_PIXELS);
+            (dim, pixels, THUMB_DISPLAY_BYTES, DISPLAY_THUMB_QUALITY)
+        }
+        None => (
+            HD_DERIVE_MAX_DIMENSION,
+            HD_DERIVE_MAX_PIXELS,
+            HD_DERIVE_MAX_BYTES,
+            DISPLAY_HD_QUALITY,
+        ),
+    };
     tokio::task::spawn_blocking(move || {
         derive_image(
             &app,
             &source,
             &stem,
             dimension,
-            DISPLAY_IMAGE_PIXELS,
-            DISPLAY_IMAGE_BYTES,
+            max_pixels,
+            max_bytes,
+            quality,
         )
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// Display consumers release only images they own. A bounded AVIF original is
-/// borrowed from the CAS and must never enter the temporary-file deletion path.
+async fn prepare_display_image(
+    app: &AppHandle,
+    source: PathBuf,
+    allow_direct: bool,
+    max_dimension: Option<u32>,
+) -> Result<(DerivedImage, bool), String> {
+    if allow_direct && max_dimension.is_none() {
+        let probe_path = source.clone();
+        let header = tokio::task::spawn_blocking(move || {
+            image_header::probe_direct_display(
+                &probe_path,
+                DIRECT_DISPLAY_MAX_BYTES,
+                DIRECT_DISPLAY_MAX_DIMENSION,
+                DIRECT_DISPLAY_MAX_PIXELS,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(header) = header {
+            return Ok((
+                DerivedImage {
+                    path: source.to_string_lossy().into_owned(),
+                    mime: header.mime,
+                    size: header.size,
+                    width: header.width,
+                    height: header.height,
+                },
+                false,
+            ));
+        }
+    }
+    let image = display_image(app, source, max_dimension).await?;
+    Ok((image, true))
+}
+
+/// Display consumers release only images they own. A direct-borrowed original is
+/// read from its source path (CAS or rendered original) and must never enter the
+/// temporary-file deletion path.
 #[derive(Serialize)]
 pub struct AttachmentImage {
     #[serde(flatten)]
@@ -106,9 +161,9 @@ pub struct AttachmentImage {
     owned: bool,
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(test)]
 fn borrow_avif_display(file: &AttachmentCasFile) -> Result<AttachmentImage, String> {
-    let metadata = avif::probe(&file.path, AVIF_DISPLAY_SOURCE_BYTES, DISPLAY_IMAGE_PIXELS)
+    let metadata = avif::probe(&file.path, DIRECT_DISPLAY_MAX_BYTES, DIRECT_DISPLAY_MAX_PIXELS)
         .map_err(|error| format!("此 AVIF 无法在显示预算内预览：{error}。请使用系统预览。"))?;
     if metadata.size != file.size_bytes {
         return Err("AVIF 原件大小发生变化，请重新导入".into());
@@ -137,24 +192,14 @@ pub async fn get_attachment_image(
         return Err("无效的图片用途".into());
     }
     let file = resolve_attachment_cas_file(&app_handle, &db_state.pool, &hash).await?;
-    match display_image(&app_handle, file.path.clone(), max_dimension).await {
-        Ok(image) => Ok(AttachmentImage { image, owned: true }),
-        Err(error) => {
-            #[cfg(target_os = "android")]
-            if purpose == "display"
-                && file.mime_type == "image/avif"
-                && error.contains("image_decode:")
-            {
-                // WebView's AVIF support is independent of the OS decoder. The
-                // encoded-byte and source-pixel budgets are separate: a small
-                // compressed file is not evidence of a small decoded surface.
-                return tokio::task::spawn_blocking(move || borrow_avif_display(&file))
-                    .await
-                    .map_err(|error| format!("AVIF 显示准备失败：{error}"))?;
-            }
-            Err(error)
-        }
-    }
+    let (image, owned) = prepare_display_image(
+        &app_handle,
+        file.path,
+        purpose == "display",
+        max_dimension,
+    )
+    .await?;
+    Ok(AttachmentImage { image, owned })
 }
 
 async fn remove_owned_file(root: PathBuf, path: String) -> Result<(), String> {
@@ -240,6 +285,7 @@ pub async fn release_temporary_export(app_handle: AppHandle, path: String) -> Re
 pub struct RenderedImage {
     path: String,
     display_path: String,
+    display_owned: bool,
     mime: String,
     size: u64,
     width: u32,
@@ -384,6 +430,7 @@ pub async fn prepare_rendered_image(
                 return Ok(RenderedImage {
                     path: path.to_string_lossy().into_owned(),
                     display_path: String::new(),
+                    display_owned: false,
                     mime: "image/svg+xml".into(),
                     size,
                     width: 0,
@@ -398,10 +445,11 @@ pub async fn prepare_rendered_image(
         if !mime.starts_with("image/") {
             return Err("文件不是可识别图片".into());
         }
-        let image = display_image(&app_handle, path.clone(), None).await?;
+        let (image, display_owned) = prepare_display_image(&app_handle, path.clone(), true, None).await?;
         Ok(RenderedImage {
             path: path.to_string_lossy().into_owned(),
             display_path: image.path,
+            display_owned,
             mime,
             size,
             width: image.width,
@@ -429,7 +477,7 @@ pub async fn release_rendered_image(
     path: String,
     display_path: String,
 ) -> Result<(), String> {
-    if !display_path.is_empty() {
+    if !display_path.is_empty() && display_path != path {
         release_attachment_image(app_handle.clone(), display_path).await?;
     }
     let root = rendered_root(&app_handle)?;

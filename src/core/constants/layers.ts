@@ -14,6 +14,7 @@
  *   dialog   (60)  → Prompt、UpdatePrompt、ContextMenu
  *   editor   (70)  → HtmlPreviewBlock（全屏HTML）
  *   viewer   (80)  → AttachmentViewer、FullScreenEditor、AvatarCropper
+ *   confirm  (85)  → VcpConfirm（确认弹窗，可覆盖 Viewer）
  *   toast    (90)  → Toast 通知
  *   guide    (95)  → GuideOverlay（教学引导覆盖层）
  *   boot     (100) → BootScreen（启动屏）
@@ -29,6 +30,7 @@ export const LAYER_SHEET = 50;
 export const LAYER_DIALOG = 60;
 export const LAYER_EDITOR = 70;
 export const LAYER_VIEWER = 80;
+export const LAYER_CONFIRM = 85;
 export const LAYER_TOAST = 90;
 export const LAYER_GUIDE = 95;
 export const LAYER_BOOT = 100;
@@ -57,6 +59,7 @@ export type LayerName =
   | 'dialog'
   | 'sheet'
   | 'viewer'
+  | 'confirm'
   | 'editor'
   | 'boot'
   | 'gate'
@@ -73,6 +76,7 @@ export const LAYER_MAP: Record<LayerName, number> = {
   dialog: LAYER_DIALOG,
   sheet: LAYER_SHEET,
   viewer: LAYER_VIEWER,
+  confirm: LAYER_CONFIRM,
   editor: LAYER_EDITOR,
   boot: LAYER_BOOT,
   gate: LAYER_GATE,

@@ -61,6 +61,7 @@ html.dark {
   --layer-dialog: 60;
   --layer-editor: 70;
   --layer-viewer: 80;
+  --layer-confirm: 85;
   --layer-toast: 90;
   --layer-guide: 95;
   --layer-boot: 100;

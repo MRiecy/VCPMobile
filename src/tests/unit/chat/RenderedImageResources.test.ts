@@ -3,10 +3,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import RenderedImageViewer from '@/components/ui/RenderedImageViewer.vue';
 import { closeRenderedImageViewer, openRenderedImageViewer } from '@/core/composables/useRenderedImageViewer';
 
-const { invoke, save, notify } = vi.hoisted(() => ({ invoke: vi.fn(), save: vi.fn(), notify: vi.fn() }));
+const { invoke, save, notify, showConfirm } = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  save: vi.fn(),
+  notify: vi.fn(),
+  showConfirm: vi.fn(),
+}));
 vi.mock('@tauri-apps/api/core', () => ({ invoke, convertFileSrc: (path: string) => `asset://localhost/${path}` }));
 vi.mock('tauri-plugin-vcp-mobile', () => ({ saveImageToGallery: save }));
 vi.mock('@/core/stores/notification', () => ({ useNotificationStore: () => ({ addNotification: notify }) }));
+vi.mock('@/core/stores/overlay', () => ({ useOverlayStore: () => ({ showConfirm }) }));
 vi.mock('@/core/composables/useModalHistory', () => ({ useModalHistory: () => ({ registerModal: vi.fn(), unregisterModal: vi.fn() }) }));
 
 const prepared = { path: '/original.png', displayPath: '/display.png', mime: 'image/png', size: 100, width: 100, height: 100 };
@@ -14,6 +20,9 @@ let wrapper: VueWrapper;
 
 beforeEach(() => {
   closeRenderedImageViewer();
+  save.mockReset();
+  notify.mockReset();
+  showConfirm.mockReset().mockResolvedValue(true);
   invoke.mockImplementation(async (command: string) => command === 'prepare_rendered_image' ? prepared : undefined);
   wrapper = mount(RenderedImageViewer, { global: { stubs: { Teleport: true, Transition: true } } });
 });
@@ -89,5 +98,26 @@ describe('rendered-image file lifetimes', () => {
     // Removing the preview releases its document-owned work without waiting for a missing reply.
     second.frame.remove();
     await flushPromises();
+  });
+
+  it('does not request deletion of a direct-borrowed display image when displayOwned is false', async () => {
+    const direct = { ...prepared, displayPath: '/original.png', displayOwned: false };
+    invoke.mockImplementation(async (command: string) => command === 'prepare_rendered_image' ? direct : undefined);
+    openRenderedImageViewer({ src: 'https://example.com/direct.png', fileName: 'direct.png' });
+    await flushPromises();
+    expect(wrapper.get('img').attributes('src')).toBe('asset://localhost//original.png');
+    closeRenderedImageViewer();
+    await flushPromises();
+    expect(invoke).toHaveBeenCalledWith('release_rendered_image', { path: '/original.png', displayPath: '' });
+  });
+
+  it('skips saving to gallery when confirmation is cancelled', async () => {
+    showConfirm.mockResolvedValueOnce(false);
+    openRenderedImageViewer({ src: 'https://example.com/cancel.png', fileName: 'cancel.png' });
+    await flushPromises();
+    await wrapper.findAll('button')[3].trigger('click');
+    await flushPromises();
+    expect(showConfirm).toHaveBeenCalledWith(expect.objectContaining({ title: '保存到相册' }));
+    expect(save).not.toHaveBeenCalled();
   });
 });
