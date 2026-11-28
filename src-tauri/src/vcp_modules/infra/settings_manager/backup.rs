@@ -742,6 +742,10 @@ mod tests {
             "version": 2,
             "exportedAt": "2026-10-31T12:00:00Z",
             "domains": {
+                "conversation": {
+                    "topicSummaryModel": "gemini-3.1-flash-lite",
+                    "pdfProcessingMode": "all_images"
+                },
                 "navigation": {
                     "agentOrder": ["agent-1", "agent-2"],
                     "groupOrder": ["group-1"]
@@ -749,7 +753,12 @@ mod tests {
             },
             "preferences": {
                 "theme": { "mode": "dark", "themeKey": "cyberpunk" },
-                "chat": { "presentationMode": "bubble", "smoothStreamingEnabled": true },
+                "chat": {
+                    "presentationMode": "bubble",
+                    "smoothStreamingEnabled": true,
+                    "toolPresentation": "process",
+                    "toolExpansion": "all"
+                },
                 "topic": { "sortMode": "updated", "pinnedTopicKeys": ["t-1"] },
                 "diary": { "hiddenFolders": ["secret"], "folderOrder": ["f-1"], "collapsedCategories": [] },
                 "client": { "autoCheckUpdate": true }
@@ -794,7 +803,14 @@ mod tests {
         let bytes = serde_json::to_vec(&v2_data).unwrap();
         let parsed = parse_backup_bytes(&bytes).unwrap();
 
-        // 1. Domains: navigation exported and parsed
+        // 1. Domains: conversation and navigation exported and parsed
+        assert_eq!(
+            parsed.domains["conversation"],
+            json!({
+                "topicSummaryModel": "gemini-3.1-flash-lite",
+                "pdfProcessingMode": "all_images"
+            })
+        );
         assert_eq!(
             parsed.domains["navigation"]["agentOrder"],
             json!(["agent-1", "agent-2"])
@@ -806,6 +822,8 @@ mod tests {
 
         // 2. Preferences
         assert_eq!(parsed.preferences["theme"]["themeKey"], "cyberpunk");
+        assert_eq!(parsed.preferences["chat"]["toolPresentation"], "process");
+        assert_eq!(parsed.preferences["chat"]["toolExpansion"], "all");
         assert_eq!(parsed.preferences["topic"]["sortMode"], "updated");
         assert_eq!(
             parsed.preferences["topic"]["pinnedTopicKeys"],
@@ -837,5 +855,100 @@ mod tests {
             "system_meta_injection"
         );
         assert!(!parsed.standalone_data.tarven_rules[0].is_enabled);
+    }
+
+    #[test]
+    fn conversation_pdf_processing_mode_round_trips_and_defaults_only_when_invalid() {
+        use super::super::types::PdfProcessingMode;
+
+        for (mode, expected) in [
+            (PdfProcessingMode::Smart, "smart"),
+            (PdfProcessingMode::TextOnly, "text_only"),
+            (PdfProcessingMode::AllImages, "all_images"),
+        ] {
+            let mut snap = snapshot();
+            snap.data.conversation.pdf_processing_mode = mode;
+            let domains = backup_domains(&snap).unwrap();
+            assert_eq!(domains["conversation"]["pdfProcessingMode"], expected);
+            let parsed = parse_backup_bytes(&backup(domains.clone().into())).unwrap();
+            assert_eq!(parsed.domains["conversation"], domains["conversation"]);
+        }
+
+        let pdf_only =
+            parse_backup_bytes(&backup(json!({"conversation":{"pdfProcessingMode":"all_images"}})))
+                .unwrap();
+        assert_eq!(
+            pdf_only.domains["conversation"],
+            json!({"pdfProcessingMode":"all_images"})
+        );
+
+        let model_only = parse_backup_bytes(&backup(
+            json!({"conversation":{"topicSummaryModel":"custom-model"}}),
+        ))
+        .unwrap();
+        assert_eq!(
+            model_only.domains["conversation"],
+            json!({"topicSummaryModel":"custom-model"})
+        );
+
+        for invalid in [json!("unknown"), json!(""), Value::Null, json!(42)] {
+            let parsed = parse_backup_bytes(&backup(json!({
+                "conversation":{
+                    "topicSummaryModel":"keep-model",
+                    "pdfProcessingMode":invalid
+                }
+            })))
+            .unwrap();
+            assert_eq!(
+                parsed.domains["conversation"],
+                json!({
+                    "topicSummaryModel":"keep-model",
+                    "pdfProcessingMode":"smart"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn chat_preferences_parse_tool_fields_and_drop_removed_collapse_flag() {
+        let bytes = serde_json::to_vec(&json!({
+            "app": "vcp-mobile",
+            "kind": "vcp-mobile-settings-backup",
+            "version": 2,
+            "domains": {},
+            "preferences": {
+                "chat": {
+                    "presentationMode": "panel",
+                    "toolPresentation": "grouped",
+                    "toolExpansion": "none",
+                    "collapseToolsWhileStreaming": true
+                }
+            }
+        }))
+        .unwrap();
+        let parsed = parse_backup_bytes(&bytes).unwrap();
+        assert_eq!(
+            parsed.preferences["chat"],
+            json!({
+                "presentationMode": "panel",
+                "toolPresentation": "grouped",
+                "toolExpansion": "none"
+            })
+        );
+
+        let legacy_only = serde_json::to_vec(&json!({
+            "app": "vcp-mobile",
+            "kind": "vcp-mobile-settings-backup",
+            "version": 2,
+            "domains": {},
+            "preferences": {
+                "chat": {
+                    "collapseToolsWhileStreaming": true
+                }
+            }
+        }))
+        .unwrap();
+        let parsed_legacy_only = parse_backup_bytes(&legacy_only).unwrap();
+        assert!(!parsed_legacy_only.preferences.contains_key("chat"));
     }
 }

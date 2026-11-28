@@ -63,6 +63,7 @@ function makeSampleDomains(): BackupDomains {
     server: { url: "https://chat.vcp.internal:8443", apiKey: "sk-vcp-prod-secret" },
     log: { url: "https://log.vcp.internal:9000", key: "log-key" },
     sync: { token: "sync-token-xyz123" },
+    conversation: { topicSummaryModel: "gemini-3.1-flash-lite", pdfProcessingMode: "all_images" },
     navigation: {
       agentOrder: ["agent-001", "agent-002"],
       groupOrder: ["group-dev", "group-life"],
@@ -88,6 +89,10 @@ describe("Backup payload and application contracts", () => {
       expect(payload.app).toBe("vcp-mobile");
       expect(payload.kind).toBe(CONFIG_BACKUP_KIND);
       expect(payload.version).toBe(2);
+      expect(payload.domains.conversation).toEqual({
+        topicSummaryModel: "gemini-3.1-flash-lite",
+        pdfProcessingMode: "all_images",
+      });
       expect(payload.domains.navigation).toBeDefined();
       expect(payload.domains.navigation?.agentOrder).toEqual(["agent-001", "agent-002"]);
       expect(payload.domains.navigation?.groupOrder).toEqual(["group-dev", "group-life"]);

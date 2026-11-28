@@ -1,5 +1,5 @@
 // useConfigBackup: 「服务器连接」页配置备份（导出/导入）
-// 导出范围：用户身份、应用/语音连接、总结模型与已应用的主题/聊天偏好。
+// 导出范围：用户身份、应用/语音连接、对话辅助（总结模型与 PDF 解析）与已应用的主题/聊天偏好。
 // 头像不在导出范围：头像属于数据同步职责，重装后由同步带回
 // 评估与决策记录见 plan/Settings_Import_Export_Evaluation_2026-08-18.md
 import { invoke } from "@tauri-apps/api/core";
@@ -123,7 +123,7 @@ export function normalizeParsedConfigBackup(backup: RawParsedConfigBackup): Pars
 
 const DOMAIN_LABELS: Record<keyof AppSettings, string> = {
   identity: '用户身份', server: '主服务器连接', log: '日志连接', sync: '数据同步',
-  distributed: '分布式系统', conversation: '话题总结模型', voice: '语音服务', navigation: '侧栏排序',
+  distributed: '分布式系统', conversation: '对话辅助', voice: '语音服务', navigation: '侧栏排序',
   jev: 'JEV 设置',
 };
 

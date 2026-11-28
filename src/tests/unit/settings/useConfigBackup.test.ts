@@ -39,7 +39,7 @@ function makeDomains(): BackupDomains {
     log: { url: "ws://192.168.1.10:6005", key: "log-key-1" },
     sync: { serverUrl: "ws://192.168.1.10:5975", httpUrl: "http://192.168.1.10:5974", token: "sync-token-1" },
     distributed: { enabled: true, wsUrl: "ws://192.168.1.10:6005", vcpKey: "dist-key", deviceName: "Pixel" },
-    conversation: { topicSummaryModel: "gemini-3.1-flash-lite" },
+    conversation: { topicSummaryModel: "gemini-3.1-flash-lite", pdfProcessingMode: "smart" },
   };
 }
 
@@ -114,7 +114,7 @@ describe('配置恢复的真实领域状态与失败边界', () => {
       domains: { conversation: { topicSummaryModel: '' } }, exportedAt: '',
       preferences: { theme: { themeKey: 'future-theme.ts', mode: 'light' as const }, chat: { messageHapticsEnabled: false } },
     };
-    expect(configBackupScopes(backup)).toEqual(['话题总结模型', '主题与深浅模式', '聊天偏好']);
+    expect(configBackupScopes(backup)).toEqual(['对话辅助', '主题与深浅模式', '聊天偏好']);
     const result = await applyConfigBackup(backup, applySettings);
     expect(applySettings).toHaveBeenCalledExactlyOnceWith({ 'conversation.topicSummaryModel': '' }, {}, {}, undefined);
     expect(theme.mode).toBe('light');
@@ -181,7 +181,7 @@ describe('配置恢复的真实领域状态与失败边界', () => {
       domains: { conversation: { topicSummaryModel: 'new-model' } }, exportedAt: '',
       preferences: { chat: { presentationMode: 'immersive', messageHapticsEnabled: false, toolPresentation: 'grouped', toolExpansion: 'all' } },
     }, applySettings);
-    expect(result.applied).toContain('话题总结模型');
+    expect(result.applied).toContain('对话辅助');
     expect(result.applied).toContain('聊天偏好 · 消息呈现');
     expect(result.applied).toContain('聊天偏好 · 工具显示样式');
     expect(result.applied).toContain('聊天偏好 · 工具默认展开');
@@ -204,5 +204,48 @@ describe('配置恢复的真实领域状态与失败边界', () => {
     expect(result.applied).toEqual(['聊天偏好 · 消息震动']);
     expect(result.failed).toEqual([{ scope: '主服务器连接、语音服务', message: 'Error: database unavailable' }]);
     expect(localStorage.getItem('vcp-message-haptics-enabled')).toBe('false');
+  });
+
+  it('局部导入 conversation.pdfProcessingMode 不补全总结模型，并归属对话辅助范围', async () => {
+    const applySettings = vi.fn(async () => ({ missingGroups: false, missingAgents: false }));
+    const backup = { domains: { conversation: { pdfProcessingMode: 'all_images' as const } }, exportedAt: '' };
+    expect(configBackupScopes(backup)).toEqual(['对话辅助']);
+    const result = await applyConfigBackup(backup, applySettings);
+    expect(applySettings).toHaveBeenCalledExactlyOnceWith({ 'conversation.pdfProcessingMode': 'all_images' }, {}, {}, undefined);
+    expect(result).toEqual({ applied: ['对话辅助'], skipped: [], failed: [] });
+  });
+
+  it('规范化非法 toolPresentation 与 toolExpansion 回退默认，保留合法兄弟字段并忽略已移除的 collapseToolsWhileStreaming', () => {
+    const normalized = normalizeParsedConfigBackup({
+      domains: {},
+      exportedAt: '',
+      preferences: {
+        chat: {
+          presentationMode: 'panel',
+          toolPresentation: 'unknown-style',
+          toolExpansion: 'invalid-mode',
+          collapseToolsWhileStreaming: true,
+        },
+      },
+    });
+    expect(normalized.preferences).toEqual({
+      chat: {
+        presentationMode: 'panel',
+        toolPresentation: CHAT_PREFERENCE_DEFAULTS.toolPresentation,
+        toolExpansion: CHAT_PREFERENCE_DEFAULTS.toolExpansion,
+      },
+    });
+
+    const legacyOnly = normalizeParsedConfigBackup({
+      domains: {},
+      exportedAt: '',
+      preferences: {
+        chat: {
+          collapseToolsWhileStreaming: true,
+        },
+      },
+    });
+    expect(legacyOnly.preferences).toEqual({});
+    expect(configBackupScopes(legacyOnly)).toEqual([]);
   });
 });
