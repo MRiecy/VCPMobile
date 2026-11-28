@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, computed, nextTick, ref, watch, type WatchStopHandle } from "vue";
+import { defineAsyncComponent, onMounted, onUnmounted, computed, nextTick, ref, watch, type WatchStopHandle } from "vue";
 import { useRouter } from "vue-router";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
@@ -39,7 +39,9 @@ import AgentSidebar from "./components/layout/AgentSidebar.vue";
 import RightSidebar from "./components/layout/RightSidebar.vue";
 import GlobalOverlayManager from "./components/GlobalOverlayManager.vue";
 import FeatureOverlays from "./components/FeatureOverlays.vue";
-import GuideOverlay from "./features/guide/components/GuideOverlay.vue";
+const GuideOverlay = defineAsyncComponent(
+  () => import("./features/guide/components/GuideOverlay.vue"),
+);
 import UpdatePrompt from "./components/ui/UpdatePrompt.vue";
 import ShareAgentSelector from "./features/chat/components/ShareAgentSelector.vue";
 

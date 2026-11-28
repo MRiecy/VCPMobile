@@ -313,6 +313,83 @@ describe('guideStore trigger evaluation', () => {
   });
 });
 
+describe('guideStore trigger isolation and disposal', () => {
+  it('isolates guide trigger watchers so unrelated reactive changes do not re-evaluate other guides', async () => {
+    vi.useFakeTimers();
+    const flagA = trackedFlag();
+    const flagB = trackedFlag();
+    const spyA = vi.fn(() => flagA.value);
+    const spyB = vi.fn(() => flagB.value);
+    defineGuide({
+      id: 'tr-iso-a',
+      title: 'iso-a',
+      description: 'iso-a',
+      trigger: { predicates: [{ name: 'a', check: spyA }] },
+      steps: [{ target: 't1', title: '一', content: 'c1' }],
+    });
+    defineGuide({
+      id: 'tr-iso-b',
+      title: 'iso-b',
+      description: 'iso-b',
+      trigger: { predicates: [{ name: 'b', check: spyB }] },
+      steps: [{ target: 't1', title: '一', content: 'c1' }],
+    });
+
+    const store = createStore();
+    store.init();
+    await nextTick();
+    const initialCallsB = spyB.mock.calls.length;
+
+    flagA.value = true;
+    await nextTick();
+    expect(spyB.mock.calls.length).toBe(initialCallsB);
+
+    vi.advanceTimersByTime(DEFAULT_SETTLE_MS + 100);
+    expect(store.activeGuideId).toBe('tr-iso-a');
+    expect(spyB.mock.calls.length).toBe(initialCallsB);
+  });
+
+  it('disposes a guide watcher after completion and re-subscribes on resetProgress', async () => {
+    vi.useFakeTimers();
+    const flag = trackedFlag();
+    const spy = vi.fn(() => flag.value);
+    defineGuide({
+      id: 'tr-dispose',
+      title: 'dispose',
+      description: 'dispose',
+      trigger: { predicates: [{ name: 'flag', check: spy }] },
+      steps: [{ target: 't1', title: '一', content: 'c1' }],
+    });
+
+    const store = createStore();
+    store.init();
+    await nextTick();
+
+    flag.value = true;
+    await nextTick();
+    vi.advanceTimersByTime(DEFAULT_SETTLE_MS + 100);
+    expect(store.activeGuideId).toBe('tr-dispose');
+
+    store.finish();
+    await nextTick();
+    const callsAfterFinish = spy.mock.calls.length;
+
+    // 完成后修改原依赖不应再唤醒已销毁的监听
+    flag.value = false;
+    await nextTick();
+    flag.value = true;
+    await nextTick();
+    expect(spy.mock.calls.length).toBe(callsAfterFinish);
+
+    // 重置进度后重新订阅并在稳定期后触发
+    store.resetProgress();
+    await nextTick();
+    expect(spy.mock.calls.length).toBeGreaterThan(callsAfterFinish);
+    vi.advanceTimersByTime(DEFAULT_SETTLE_MS + 100);
+    expect(store.activeGuideId).toBe('tr-dispose');
+  });
+});
+
 describe('guideStore replay', () => {
   it('bypasses triggers, runs prepare, and starts after the prepare delay', async () => {
     vi.useFakeTimers();

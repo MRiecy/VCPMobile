@@ -13,6 +13,7 @@
  * 4. 聚光对话目录面板（无手势），告知可自由点击跳转；结束时停留在第 1 轮。
  */
 import { defineGuide, hasTarget } from '../registry';
+import { hasAtLeastNonSystemMessages } from '../predicateHelpers';
 import {
   resetTurnJumpRailGuideState,
   setTurnJumpRailDemoMode,
@@ -83,12 +84,13 @@ defineGuide({
         name: 'messages-ge-6',
         check: () => {
           const sessionStore = useChatSessionStore();
-          const historyStore = useChatHistoryStore();
-          const topicCount = sessionStore.currentTopic?.msgCount ?? 0;
-          const visibleNonSystem = historyStore.currentChatHistory.filter(
-            (m) => m.role !== 'system',
-          ).length;
-          return Math.max(topicCount, visibleNonSystem) >= MIN_MESSAGES_FOR_RAIL_GUIDE;
+          if ((sessionStore.currentTopic?.msgCount ?? 0) >= MIN_MESSAGES_FOR_RAIL_GUIDE) {
+            return true;
+          }
+          return hasAtLeastNonSystemMessages(
+            useChatHistoryStore().currentChatHistory,
+            MIN_MESSAGES_FOR_RAIL_GUIDE,
+          );
         },
       },
       {

@@ -59,7 +59,11 @@ export interface GuideStep {
 export interface GuideTrigger {
   /** 依赖的已完成指引 id 集合。 */
   requires?: string[];
-  /** 状态条件，全部满足才可触发。 */
+  /**
+   * 状态条件，全部满足才可触发。
+   * 性能约定：粗粒度/低频开关（如页面/抽屉显隐）放首位以利用 .every() 短路；
+   * 避免对长列表做全量 .filter() 分配，优先用早停计数；禁止在模块顶层注册常驻监听器。
+   */
   predicates?: { name: string; check: () => boolean }[];
   /** 条件齐备后的稳定期（ms），防抖动。默认 600。 */
   settleMs?: number;

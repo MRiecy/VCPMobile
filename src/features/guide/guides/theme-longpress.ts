@@ -7,6 +7,7 @@
  * 正则与消息计数标准。
  */
 import { defineGuide } from '../registry';
+import { hasAtLeastNonSystemMessages } from '../predicateHelpers';
 import { openPresentationMenu } from '../../chat/presentationMenu';
 import { useChatSessionStore } from '../../../core/stores/chatSessionStore';
 import { useChatHistoryStore } from '../../../core/stores/chatHistoryStore';
@@ -45,8 +46,7 @@ defineGuide({
       {
         name: 'non-system-messages-ge-4',
         check: () =>
-          useChatHistoryStore().currentChatHistory.filter((m) => m.role !== 'system')
-            .length >= 4,
+          hasAtLeastNonSystemMessages(useChatHistoryStore().currentChatHistory, 4),
       },
       {
         name: 'title-not-default',

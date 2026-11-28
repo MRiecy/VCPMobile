@@ -8,7 +8,15 @@
  * - 完成态持久化（persist.pick 仅 completed / lastSeenAppVersion）；
  * - 版本门控：introducedIn > lastSeenAppVersion 的指引入队 + Toast 提示。
  */
-import { computed, ref, watchEffect } from 'vue';
+import {
+  computed,
+  effectScope,
+  onScopeDispose,
+  ref,
+  watch,
+  watchEffect,
+  type EffectScope,
+} from 'vue';
 import { defineStore } from 'pinia';
 import { getVersion } from '@tauri-apps/api/app';
 import { useModalHistory } from '../../../core/composables/useModalHistory';
@@ -53,6 +61,20 @@ export const useGuideStore = defineStore('guide', () => {
   let initialized = false;
   /** guideId → settle 定时器（触发评估期间的条件稳定期）。 */
   const settleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * 挂载于 Pinia store 作用域下的根作用域：每条未完成且含 trigger 的指引
+   * 在其中各自持有独立 child EffectScope，完成即销毁，互不连坐重算。
+   */
+  const triggerRootScope = effectScope();
+  const triggerScopes = new Map<string, EffectScope>();
+
+  const completedSet = computed(() => new Set(completed.value));
+
+  onScopeDispose(() => {
+    for (const timer of settleTimers.values()) clearTimeout(timer);
+    settleTimers.clear();
+    triggerScopes.clear();
+  });
 
   const activeGuide = computed<GuideDefinition | null>(() => {
     if (!activeGuideId.value) return null;
@@ -65,7 +87,7 @@ export const useGuideStore = defineStore('guide', () => {
     return guide.steps[activeStepIndex.value] ?? null;
   });
 
-  const isCompleted = (id: string): boolean => completed.value.includes(id);
+  const isCompleted = (id: string): boolean => completedSet.value.has(id);
 
   const isPlaying = (id: string): boolean =>
     activeGuideId.value === id || pendingQueue.value.includes(id);
@@ -122,6 +144,7 @@ export const useGuideStore = defineStore('guide', () => {
     const id = activeGuideId.value;
     if (id) {
       if (!completed.value.includes(id)) completed.value.push(id);
+      disposeTriggerWatcher(id);
       unregisterModal(`Guide:${id}`);
     }
     activeGuideId.value = null;
@@ -156,6 +179,7 @@ export const useGuideStore = defineStore('guide', () => {
   const finishUnresolvable = () => {
     const id = activeGuideId.value;
     if (id && !completed.value.includes(id)) completed.value.push(id);
+    if (id) disposeTriggerWatcher(id);
     finish();
   };
 
@@ -166,9 +190,17 @@ export const useGuideStore = defineStore('guide', () => {
   const resetProgress = () => {
     // 若有指引在播先清场（finish 会把当前 id 写回 completed，随后整体清空）。
     if (activeGuideId.value) finish();
+    for (const timer of settleTimers.values()) clearTimeout(timer);
+    settleTimers.clear();
     pendingQueue.value = [];
     completed.value = [];
     lastSeenAppVersion.value = null;
+    if (initialized) {
+      for (const id of [...triggerScopes.keys()]) {
+        disposeTriggerWatcher(id);
+      }
+      syncTriggerWatchers();
+    }
   };
 
   // ---------- 前置条件评估 ----------
@@ -176,7 +208,7 @@ export const useGuideStore = defineStore('guide', () => {
   const isTriggerSatisfied = (def: GuideDefinition): boolean => {
     const trigger = def.trigger;
     if (!trigger) return false;
-    const requiresOk = (trigger.requires ?? []).every((r) => completed.value.includes(r));
+    const requiresOk = (trigger.requires ?? []).every((r) => completedSet.value.has(r));
     if (!requiresOk) return false;
     return (trigger.predicates ?? []).every((p) => {
       try {
@@ -196,29 +228,58 @@ export const useGuideStore = defineStore('guide', () => {
     }
   };
 
-  /** 评估所有含 trigger 的未完成指引；任一相关响应式状态变化都会触发重评估。 */
-  const evaluateTriggers = () => {
-    for (const def of allGuides()) {
-      if (!def.trigger) continue;
-      if (completed.value.includes(def.id)) continue;
-      if (isPlaying(def.id)) continue;
+  const disposeTriggerWatcher = (id: string) => {
+    const scope = triggerScopes.get(id);
+    if (scope) {
+      triggerScopes.delete(id);
+      scope.stop();
+    }
+    clearSettleTimer(id);
+  };
 
-      const satisfied = isTriggerSatisfied(def);
-      if (!satisfied) {
-        clearSettleTimer(def.id);
-        continue;
+  const mountTriggerWatcher = (def: GuideDefinition) => {
+    if (!def.trigger || completedSet.value.has(def.id) || triggerScopes.has(def.id)) return;
+    triggerRootScope.run(() => {
+      const scope = effectScope();
+      triggerScopes.set(def.id, scope);
+      scope.run(() => {
+        onScopeDispose(() => clearSettleTimer(def.id));
+        watchEffect(() => {
+          if (completedSet.value.has(def.id) || isPlaying(def.id)) {
+            clearSettleTimer(def.id);
+            return;
+          }
+          if (!isTriggerSatisfied(def)) {
+            clearSettleTimer(def.id);
+            return;
+          }
+          if (settleTimers.has(def.id)) return;
+
+          const settleMs = def.trigger!.settleMs ?? DEFAULT_SETTLE_MS;
+          const timer = setTimeout(() => {
+            settleTimers.delete(def.id);
+            // 触发前复查，防稳定期内条件翻转的竞态。
+            if (!completedSet.value.has(def.id) && isTriggerSatisfied(def) && !isPlaying(def.id)) {
+              start(def.id);
+            }
+          }, settleMs);
+          settleTimers.set(def.id, timer);
+        });
+      });
+    });
+  };
+
+  /** 同步各指引的独立监听作用域：已完成的释放，未完成且含 trigger 的按注册顺序挂载。 */
+  const syncTriggerWatchers = () => {
+    if (!initialized) return;
+    for (const id of [...triggerScopes.keys()]) {
+      if (completedSet.value.has(id)) {
+        disposeTriggerWatcher(id);
       }
-      if (settleTimers.has(def.id)) continue;
-
-      const settleMs = def.trigger.settleMs ?? DEFAULT_SETTLE_MS;
-      const timer = setTimeout(() => {
-        settleTimers.delete(def.id);
-        // 触发前复查，防稳定期内条件翻转的竞态。
-        if (isTriggerSatisfied(def) && !isPlaying(def.id)) {
-          start(def.id);
-        }
-      }, settleMs);
-      settleTimers.set(def.id, timer);
+    }
+    for (const def of allGuides()) {
+      if (!def.trigger || completedSet.value.has(def.id)) continue;
+      mountTriggerWatcher(def);
     }
   };
 
@@ -254,11 +315,14 @@ export const useGuideStore = defineStore('guide', () => {
     }
   };
 
-  /** 幂等初始化：挂载触发评估 watchEffect 并执行一次版本门控。由 GuideOverlay mounted 时调用。 */
+  /** 幂等初始化：为每条未完成指引挂载独立监听作用域并执行一次版本门控。由 GuideOverlay mounted 时调用。 */
   const init = () => {
     if (initialized) return;
     initialized = true;
-    watchEffect(evaluateTriggers);
+    triggerRootScope.run(() => {
+      watch(completed, syncTriggerWatchers, { deep: true });
+    });
+    syncTriggerWatchers();
     void checkVersionGates();
   };
 

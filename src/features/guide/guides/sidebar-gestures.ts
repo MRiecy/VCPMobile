@@ -5,6 +5,7 @@
  * + agents ≥2 + 排位第一个 Agent 的行已挂载。
  * 高亮目标锁定「排位第一个 Agent」（研究第 6 轮裁决）。
  */
+import { getCurrentScope, onScopeDispose } from 'vue';
 import { useMediaQuery } from '@vueuse/core';
 import { defineGuide, hasTarget } from '../registry';
 import { useAgentOrderStore } from '../../agent/agentOrderStore';
@@ -14,8 +15,20 @@ import { useAssistantStore } from '../../../core/stores/assistant';
 import { useLayoutStore } from '../../../core/stores/layout';
 import { useOverlayStore } from '../../../core/stores/overlay';
 
-/** 平板断点常驻栏（与 useSidebarSwipe / AgentSidebar 的 1024px 断点一致）。 */
-const isTabletMin1024 = useMediaQuery('(min-width: 1024px)');
+/** 平板断点常驻栏（与 useSidebarSwipe / AgentSidebar 的 1024px 断点一致），懒初始化并在作用域释放时注销。 */
+let tabletMin1024: ReturnType<typeof useMediaQuery> | null = null;
+
+const isTabletLayout = (): boolean => {
+  if (!tabletMin1024) {
+    tabletMin1024 = useMediaQuery('(min-width: 1024px)');
+    if (getCurrentScope()) {
+      onScopeDispose(() => {
+        tabletMin1024 = null;
+      });
+    }
+  }
+  return tabletMin1024.value;
+};
 
 /** 与 AgentList 共用实际显示顺序，包括尚未保存的拖拽结果。 */
 export const firstAgentId = (): string | null => {
@@ -54,7 +67,7 @@ defineGuide({
         name: 'left-sidebar-visible',
         check: () => {
           const layoutStore = useLayoutStore();
-          return layoutStore.leftDrawerOpen || isTabletMin1024.value;
+          return layoutStore.leftDrawerOpen || isTabletLayout();
         },
       },
       {

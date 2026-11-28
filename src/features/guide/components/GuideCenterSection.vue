@@ -8,6 +8,7 @@
  */
 import { computed } from 'vue';
 import { CircleCheck, Circle, Play, RotateCcw } from '@lucide/vue';
+import '../guides';
 import { allGuides } from '../registry';
 import { useGuideStore } from '../stores/guideStore';
 import { useOverlayStore } from '../../../core/stores/overlay';

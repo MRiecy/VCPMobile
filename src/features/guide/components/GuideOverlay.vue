@@ -119,6 +119,8 @@ let lastSample: SpotRect | null = null;
 let targetObserver: ResizeObserver | null = null;
 let cardObserver: ResizeObserver | null = null;
 let lifecycleUnlisten: UnlistenFn | null = null;
+let idleInitHandle: number | null = null;
+let idleInitUsesRic = false;
 let roInitialCallback = false;
 /** 本场指引已执行 perform 的步骤 undo 栈（整场结束时逆序执行）。 */
 let undoStack: Array<() => void> = [];
@@ -547,8 +549,30 @@ watch(isActive, (active) => {
   runGuideOnExit();
 });
 
+const cancelIdleInit = () => {
+  if (idleInitHandle === null) return;
+  if (idleInitUsesRic && typeof window.cancelIdleCallback === 'function') {
+    window.cancelIdleCallback(idleInitHandle);
+  } else {
+    window.clearTimeout(idleInitHandle);
+  }
+  idleInitHandle = null;
+};
+
 onMounted(() => {
-  guideStore.init();
+  if (typeof window.requestIdleCallback === 'function') {
+    idleInitUsesRic = true;
+    idleInitHandle = window.requestIdleCallback(() => {
+      idleInitHandle = null;
+      guideStore.init();
+    }, { timeout: 300 });
+  } else {
+    idleInitUsesRic = false;
+    idleInitHandle = window.setTimeout(() => {
+      idleInitHandle = null;
+      guideStore.init();
+    }, 0);
+  }
   window.addEventListener('resize', restartMeasure);
   window.addEventListener('vcp-keyboard-inset', restartMeasure);
   window.addEventListener('vcp-window-geometry-applied', restartMeasure);
@@ -564,6 +588,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  cancelIdleInit();
   window.removeEventListener('resize', restartMeasure);
   window.removeEventListener('vcp-keyboard-inset', restartMeasure);
   window.removeEventListener('vcp-window-geometry-applied', restartMeasure);
