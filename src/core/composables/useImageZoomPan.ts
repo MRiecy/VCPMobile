@@ -1,6 +1,6 @@
 import { computed, onUnmounted, ref, type Ref } from "vue";
 
-export type ImageGestureMode = "none" | "pan" | "pinch";
+export type ImageGestureMode = "none" | "pan" | "pinch" | "pinch-end";
 
 export function useImageZoomPan(
   containerRef: Ref<HTMLElement | null>,
@@ -74,60 +74,44 @@ export function useImageZoomPan(
     return { width: renderWidth, height: renderHeight };
   }
 
-  function clampPan(animate = true): void {
-    if (!containerRef.value || !imageRef.value) return;
-
+  function getPanBounds(currentZoom: number) {
+    if (!containerRef.value || !imageRef.value) return null;
     const { width: iw, height: ih } = getNaturalImageRenderSize();
     const cw = containerRef.value.clientWidth;
     const ch = containerRef.value.clientHeight;
+    const scaledW = iw * currentZoom;
+    const scaledH = ih * currentZoom;
+    const maxX = scaledW > cw ? (scaledW - cw) / 2 : 0;
+    const maxY = scaledH > ch ? (scaledH - ch) / 2 : 0;
+    return { cw, ch, maxX, maxY };
+  }
 
-    const scaledW = iw * zoom.value;
-    const scaledH = ih * zoom.value;
+  function clampPanForZoom(px: number, py: number, currentZoom: number) {
+    const bounds = getPanBounds(currentZoom);
+    if (!bounds) return { x: px, y: py };
+    return {
+      x: Math.min(bounds.maxX, Math.max(-bounds.maxX, px)),
+      y: Math.min(bounds.maxY, Math.max(-bounds.maxY, py)),
+    };
+  }
 
-    let minPanX = 0;
-    let maxPanX = 0;
-    let minPanY = 0;
-    let maxPanY = 0;
-
-    if (scaledW > cw) {
-      maxPanX = (scaledW - cw) / 2;
-      minPanX = -maxPanX;
-    }
-    if (scaledH > ch) {
-      maxPanY = (scaledH - ch) / 2;
-      minPanY = -maxPanY;
-    }
-
-    const targetPanX = Math.min(maxPanX, Math.max(minPanX, panX.value));
-    const targetPanY = Math.min(maxPanY, Math.max(minPanY, panY.value));
-
-    if (targetPanX !== panX.value || targetPanY !== panY.value) {
+  function clampPan(animate = true): void {
+    const clamped = clampPanForZoom(panX.value, panY.value, zoom.value);
+    if (clamped.x !== panX.value || clamped.y !== panY.value) {
       if (animate) {
         scheduleAnimationEnd();
       }
-      panX.value = targetPanX;
-      panY.value = targetPanY;
+      panX.value = clamped.x;
+      panY.value = clamped.y;
     }
   }
 
   function limitPanDuringMove(px: number, py: number, currentZoom: number) {
-    if (!containerRef.value || !imageRef.value) return { x: px, y: py };
+    const bounds = getPanBounds(currentZoom);
+    if (!bounds) return { x: px, y: py };
 
-    const { width: iw, height: ih } = getNaturalImageRenderSize();
-    const cw = containerRef.value.clientWidth;
-    const ch = containerRef.value.clientHeight;
-
-    const scaledW = iw * currentZoom;
-    const scaledH = ih * currentZoom;
-
-    const maxX = scaledW > cw ? (scaledW - cw) / 2 : 0;
-    const maxY = scaledH > ch ? (scaledH - ch) / 2 : 0;
-
-    const extraX = cw * 0.3;
-    const extraY = ch * 0.3;
-
-    const limitX = maxX + extraX;
-    const limitY = maxY + extraY;
+    const limitX = bounds.maxX + bounds.cw * 0.3;
+    const limitY = bounds.maxY + bounds.ch * 0.3;
 
     return {
       x: Math.min(limitX, Math.max(-limitX, px)),
@@ -282,27 +266,26 @@ export function useImageZoomPan(
           const rawFactor = dist / touchStartDist;
           const factor = 1 + (rawFactor - 1) * sensitivity;
 
-          let newZoom = touchStartZoom * factor;
-          newZoom = Math.min(6, Math.max(0.8, newZoom));
+          const newZoom = Math.min(5, Math.max(0.8, touchStartZoom * factor));
+          const actualFactor = newZoom / touchStartZoom;
 
           const midX = (t1.clientX + t2.clientX) / 2;
           const midY = (t1.clientY + t2.clientY) / 2;
 
           zoom.value = newZoom;
 
-          const cw = containerRef.value.clientWidth;
-          const ch = containerRef.value.clientHeight;
-          const vcx = cw / 2;
-          const vcy = ch / 2;
+          const rect = containerRef.value.getBoundingClientRect();
+          const vcx = rect.left + rect.width / 2;
+          const vcy = rect.top + rect.height / 2;
 
           const targetX =
-            midX - vcx - factor * (touchStartMidX - vcx - touchStartPanX);
+            midX - vcx - actualFactor * (touchStartMidX - vcx - touchStartPanX);
           const targetY =
-            midY - vcy - factor * (touchStartMidY - vcy - touchStartPanY);
+            midY - vcy - actualFactor * (touchStartMidY - vcy - touchStartPanY);
 
-          const limited = limitPanDuringMove(targetX, targetY, newZoom);
-          panX.value = limited.x;
-          panY.value = limited.y;
+          const clamped = clampPanForZoom(targetX, targetY, newZoom);
+          panX.value = clamped.x;
+          panY.value = clamped.y;
         }
       }
     }
@@ -313,20 +296,19 @@ export function useImageZoomPan(
       gestureMode.value = "none";
       if (zoom.value < 1.0) {
         resetView();
-      } else if (zoom.value > 5.0) {
-        scheduleAnimationEnd();
-        zoom.value = 5.0;
-        clampPan(false);
       } else {
         clampPan(true);
       }
     } else if (event.touches.length === 1) {
-      gestureMode.value = "pan";
-      const t = event.touches[0];
-      singleTouchStartX = t.clientX;
-      singleTouchStartY = t.clientY;
-      touchStartPanX = panX.value;
-      touchStartPanY = panY.value;
+      if (gestureMode.value === "pinch" || gestureMode.value === "pinch-end") {
+        gestureMode.value = "pinch-end";
+      } else if (gestureMode.value === "pan") {
+        const t = event.touches[0];
+        singleTouchStartX = t.clientX;
+        singleTouchStartY = t.clientY;
+        touchStartPanX = panX.value;
+        touchStartPanY = panY.value;
+      }
     }
   }
 
