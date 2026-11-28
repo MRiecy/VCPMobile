@@ -30,6 +30,7 @@ fn outputs() -> Result<Vec<(&'static str, String)>, String> {
     emit!(
         serde_json::Value,
         ChatEndpointMode,
+        PdfProcessingMode,
         VoiceInputEncoding,
         VoiceTtsMode,
         VoiceVadSensitivity,

@@ -15,7 +15,7 @@ import { useLongTextPaste } from './composables/useLongTextPaste';
 import { useModalHistory } from '../../core/composables/useModalHistory';
 import { refreshIOSWindowGeometry } from '../../core/composables/useIOSWindowGeometry';
 import { attachMenuOpen, toggleAttachMenu } from './attachMenuController';
-import StagedAttachmentPreview from './StagedAttachmentPreview.vue';
+import AttachmentPreview from './attachment/AttachmentPreview.vue';
 import GroupStopAllButton from './components/GroupStopAllButton.vue';
 import GroupInviteBar from './components/GroupInviteBar.vue';
 import VcpAvatar from '../../components/ui/VcpAvatar.vue';
@@ -677,17 +677,13 @@ onUnmounted(() => {
     </div>
 
     <!-- 暂存附件预览区 -->
-    <div v-if="attachmentStore.stagedAttachments.length > 0" class="input-attachments flex items-center gap-2 px-2 overflow-x-auto pb-1 pt-2">
-      <TransitionGroup name="list">
-        <StagedAttachmentPreview 
-          v-for="(file, idx) in attachmentStore.stagedAttachments" 
-          :key="file.id || idx" 
-          :file="file" 
-          :index="idx"
-          @remove="removeStagedAttachment"
-        />
-      </TransitionGroup>
-    </div>
+    <AttachmentPreview
+      v-if="attachmentStore.stagedAttachments.length > 0"
+      class="input-attachments"
+      variant="staged"
+      :attachments="attachmentStore.stagedAttachments"
+      @remove="removeStagedAttachment"
+    />
 
     <!-- 群组邀请与 JEV 会话控制 -->
     <GroupInviteBar />

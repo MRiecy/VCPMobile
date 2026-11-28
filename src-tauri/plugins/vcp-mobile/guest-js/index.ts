@@ -33,7 +33,10 @@ export interface PickedFiles {
 
 export type PickFileMode = 'file' | 'camera' | 'gallery' | 'avatar' | 'config' | 'voiceSample';
 
-export function pickFile(mode?: PickFileMode, options?: { operationId?: string; maxBytes?: number }): Promise<PickedFile> {
+export function pickFile(
+  mode?: PickFileMode,
+  options?: { operationId?: string; maxBytes?: number; allowedExtensions?: string[] },
+): Promise<PickedFile> {
   return invoke<PickedFile>('plugin:vcp-mobile|pick_file', { mode, ...options });
 }
 

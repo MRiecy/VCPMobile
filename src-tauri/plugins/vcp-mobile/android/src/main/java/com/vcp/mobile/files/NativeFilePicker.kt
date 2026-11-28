@@ -134,9 +134,25 @@ internal class NativeFilePicker(
                         requestPermission("camera", invoke, "onCameraPermissionResult")
                     } else { launchCameraIntent(invoke) }
                 }
-                "gallery", "avatar" -> {
-                    // AndroidX uses the document picker when no Photo Picker is available.
+                "avatar" -> {
+                    // Avatar remains image-only and single selection.
                     val request = PickVisualMediaRequest(PickVisualMedia.ImageOnly)
+                    val intent = PickVisualMedia().createIntent(activity, request)
+                    try {
+                        launchActivity(invoke, intent, "onPickFileResult")
+                    } catch (error: RuntimeException) {
+                        if (intent.action == Intent.ACTION_OPEN_DOCUMENT ||
+                            (error !is ActivityNotFoundException && error !is SecurityException)) throw error
+                        val fallback = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            type = "image/*"
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                        }
+                        launchActivity(invoke, fallback, "onPickFileResult")
+                    }
+                }
+                "gallery" -> {
+                    // Gallery supports photos, GIFs, and videos; AndroidX uses document picker if no Photo Picker is available.
+                    val request = PickVisualMediaRequest(PickVisualMedia.ImageAndVideo)
                     val intent = if (args.selectionLimit > 1) {
                         PickMultipleVisualMedia(args.selectionLimit).createIntent(activity, request)
                     } else {
@@ -150,8 +166,9 @@ internal class NativeFilePicker(
                         if (intent.action == Intent.ACTION_OPEN_DOCUMENT ||
                             (error !is ActivityNotFoundException && error !is SecurityException)) throw error
                         val fallback = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                            type = "image/*"
+                            type = "*/*"
                             addCategory(Intent.CATEGORY_OPENABLE)
+                            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
                             putExtra(Intent.EXTRA_ALLOW_MULTIPLE, args.selectionLimit > 1)
                         }
                         launchActivity(invoke, fallback, "onPickFileResult")
@@ -221,6 +238,14 @@ internal class NativeFilePicker(
             val owned = mutableListOf<java.io.File>()
             var delivered = false
             var remainingBytes = operation.args.maxBytes
+            val allowedSet = if (ownedSource == null && (operation.args.mode == "file" || operation.args.mode == "gallery")) {
+                operation.args.allowedExtensions
+                    ?.mapNotNull { ext -> ext.trim().trimStart('.').lowercase().takeIf { it.isNotEmpty() } }
+                    ?.toSet()
+                    ?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
             try {
                 if (overflow > 0) errors.put(JSObject().apply {
                     put("name", "其余 $overflow 项"); put("message", "每次最多选择 ${operation.args.selectionLimit} 个附件")
@@ -236,6 +261,14 @@ internal class NativeFilePicker(
                             if (it.moveToFirst()) name = it.getString(0) ?: "file"
                         }
                         name = java.io.File(name).name.take(150).ifBlank { "file" }
+                        if (allowedSet != null) {
+                            val dot = name.lastIndexOf('.')
+                            val rawExt = if (dot > 0 && dot < name.length - 1) name.substring(dot + 1).lowercase() else ""
+                            if (rawExt.isEmpty() || rawExt !in allowedSet) {
+                                val reason = if (rawExt.isEmpty()) "系统不支持无后缀附件" else "系统不支持 .$rawExt 格式附件"
+                                throw IllegalArgumentException(reason)
+                            }
+                        }
                         val mime = suppliedMime ?: resolver.getType(uri) ?: "application/octet-stream"
                         val declaredSize = if (ownedSource != null) ownedSource.length() else {
                             var declared = 0L
@@ -373,6 +406,7 @@ class PickFileArgs {
     var stagingDir: String = ""
     var maxBytes: Long = 512L * 1024 * 1024
     var maxFiles: Int = 1
+    var allowedExtensions: Array<String>? = null
     val selectionLimit: Int get() = if (mode == "file" || mode == "gallery") maxFiles.coerceIn(1, 16) else 1
 }
 

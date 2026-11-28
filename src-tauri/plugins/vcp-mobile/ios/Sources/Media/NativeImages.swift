@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import CoreGraphics
 import ImageIO
@@ -12,10 +13,32 @@ struct NativeDerivedImage: Encodable {
     let width: Int
     let height: Int
 }
+struct RenderedPdfPageInfo: Encodable {
+    let pageIndex: Int
+    let path: String
+    let mime: String
+    let size: UInt64
+    let width: Int
+    let height: Int
+}
+struct RenderedPdfPages: Encodable {
+    let pages: [RenderedPdfPageInfo]
+}
 private struct DeriveImageArgs: Decodable {
     let sourcePath: String; let outputPath: String
     let maxDimension: Int; let maxPixels: UInt64; let maxBytes: UInt64
     let quality: Double; let preserveAlpha: Bool
+}
+private struct ExtractVideoThumbnailArgs: Decodable {
+    let sourcePath: String; let outputPath: String
+    let maxDimension: Int; let maxBytes: UInt64
+    let quality: Double
+}
+private struct RenderPdfPagesArgs: Decodable {
+    let sourcePath: String; let outputDir: String
+    let pageIndices: [Int]
+    let maxDimension: Int; let maxBytesPerPage: UInt64
+    let quality: Double
 }
 private struct SavePhotoArgs: Decodable { let imagePath: String; let fileName: String? }
 private struct SavePhotoSourceArgs: Decodable { let sourceUrl: String; let fileName: String? }
@@ -85,6 +108,157 @@ enum NativeImages {
         }
     }
 
+    static func extractVideoThumbnail(source: URL, output: URL, dimension: Int, bytes: UInt64, quality: Double) throws -> NativeDerivedImage {
+        decodeLock.lock()
+        defer { decodeLock.unlock() }
+        return try autoreleasepool {
+            guard dimension > 0, dimension <= 8192, bytes > 0 else {
+                throw NativeFileError.failure("video_thumb_budget: invalid dimensions or bytes")
+            }
+            let asset = AVURLAsset(url: source)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: dimension, height: dimension)
+            let image: CGImage
+            do {
+                image = try generator.copyCGImage(at: .zero, actualTime: nil)
+            } catch {
+                generator.requestedTimeToleranceBefore = .positiveInfinity
+                generator.requestedTimeToleranceAfter = .positiveInfinity
+                image = try generator.copyCGImage(at: .zero, actualTime: nil)
+            }
+            let targetURL = output.appendingPathExtension("jpg")
+            try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let tempURL = targetURL.deletingLastPathComponent().appendingPathComponent(".\(targetURL.lastPathComponent).\(UUID().uuidString).tmp")
+            var keep = false
+            defer {
+                try? FileManager.default.removeItem(at: tempURL)
+                if !keep { try? FileManager.default.removeItem(at: targetURL) }
+            }
+            let baseQuality = min(1, max(0.1, quality))
+            let qualities = [baseQuality, 0.7, 0.55, 0.4].filter { $0 <= baseQuality }
+            var finalSize = 0
+            var written = false
+            for q in qualities {
+                try? FileManager.default.removeItem(at: tempURL)
+                guard let destination = CGImageDestinationCreateWithURL(tempURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+                    throw NativeFileError.failure("video_thumb_encode: requested encoder unavailable")
+                }
+                CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: q] as CFDictionary)
+                guard CGImageDestinationFinalize(destination) else {
+                    throw NativeFileError.failure("video_thumb_encode: could not finalize output")
+                }
+                let size = try tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                if size > 0 && UInt64(size) <= bytes {
+                    finalSize = size
+                    written = true
+                    break
+                }
+            }
+            guard written else { throw NativeFileError.failure("video_thumb_too_large: encoded thumbnail exceeds byte budget") }
+            if FileManager.default.fileExists(atPath: targetURL.path) {
+                try FileManager.default.removeItem(at: targetURL)
+            }
+            try FileManager.default.moveItem(at: tempURL, to: targetURL)
+            keep = true
+            return NativeDerivedImage(path: targetURL.path, mime: "image/jpeg", size: UInt64(finalSize), width: image.width, height: image.height)
+        }
+    }
+
+    static func renderPdfPages(source: URL, outputDir: URL, pageIndices: [Int], dimension: Int, bytesPerPage: UInt64, quality: Double) throws -> RenderedPdfPages {
+        decodeLock.lock()
+        defer { decodeLock.unlock() }
+        return try autoreleasepool {
+            guard dimension > 0, dimension <= 4096, bytesPerPage > 0 else {
+                throw NativeFileError.failure("pdf_render_budget: invalid dimensions or bytes")
+            }
+            guard let document = CGPDFDocument(source as CFURL) else {
+                throw NativeFileError.failure("pdf_render_open: unable to open PDF document")
+            }
+            if document.isEncrypted && !document.isUnlocked {
+                throw NativeFileError.failure("pdf_render_encrypted: PDF requires unlock")
+            }
+            let totalPages = document.numberOfPages
+            try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+            let baseQuality = min(1, max(0.1, quality))
+            let qualities = [baseQuality, 0.65, 0.50, 0.38].filter { $0 <= baseQuality }
+            var rendered = [RenderedPdfPageInfo]()
+            var seen = Set<Int>()
+            for pageIndex in pageIndices {
+                guard pageIndex >= 0, pageIndex < totalPages, seen.insert(pageIndex).inserted else {
+                    continue
+                }
+                guard let page = document.page(at: pageIndex + 1) else { continue }
+                var box = page.getBoxRect(.cropBox)
+                if box.isEmpty { box = page.getBoxRect(.mediaBox) }
+                let rot = ((page.rotationAngle % 360) + 360) % 360
+                let rawW = max(1.0, Double(box.width))
+                let rawH = max(1.0, Double(box.height))
+                let srcW = (rot == 90 || rot == 270) ? rawH : rawW
+                let srcH = (rot == 90 || rot == 270) ? rawW : rawH
+                let scale = min(3.0, Double(dimension) / max(srcW, srcH))
+                let targetW = max(1, Int(floor(srcW * scale)))
+                let targetH = max(1, Int(floor(srcH * scale)))
+                guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                      let context = CGContext(
+                          data: nil,
+                          width: targetW,
+                          height: targetH,
+                          bitsPerComponent: 8,
+                          bytesPerRow: 0,
+                          space: colorSpace,
+                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                      ) else {
+                    throw NativeFileError.failure("pdf_render_context: unable to allocate bitmap")
+                }
+                context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+                context.fill(CGRect(x: 0, y: 0, width: targetW, height: targetH))
+                context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+                let transform = page.getDrawingTransform(.cropBox, rect: CGRect(x: 0, y: 0, width: srcW, height: srcH), rotate: 0, preserveAspectRatio: true)
+                context.concatenate(transform)
+                context.drawPDFPage(page)
+                guard let image = context.makeImage() else {
+                    throw NativeFileError.failure("pdf_render_bitmap: failed to rasterize page \(pageIndex)")
+                }
+                let targetURL = outputDir.appendingPathComponent("page_\(pageIndex + 1).jpg")
+                let tempURL = outputDir.appendingPathComponent(".\(targetURL.lastPathComponent).\(UUID().uuidString).tmp")
+                var keep = false
+                defer {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    if !keep { try? FileManager.default.removeItem(at: targetURL) }
+                }
+                var finalSize = 0
+                var written = false
+                for q in qualities {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    guard let destination = CGImageDestinationCreateWithURL(tempURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+                        throw NativeFileError.failure("pdf_render_encode: JPEG encoder unavailable")
+                    }
+                    CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: q] as CFDictionary)
+                    guard CGImageDestinationFinalize(destination) else {
+                        throw NativeFileError.failure("pdf_render_encode: could not finalize JPEG")
+                    }
+                    let size = try tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                    if size > 0 && UInt64(size) <= bytesPerPage {
+                        finalSize = size
+                        written = true
+                        break
+                    }
+                }
+                guard written else {
+                    throw NativeFileError.failure("pdf_render_too_large: rendered page exceeds byte budget")
+                }
+                if FileManager.default.fileExists(atPath: targetURL.path) {
+                    try FileManager.default.removeItem(at: targetURL)
+                }
+                try FileManager.default.moveItem(at: tempURL, to: targetURL)
+                keep = true
+                rendered.append(RenderedPdfPageInfo(pageIndex: pageIndex, path: targetURL.path, mime: "image/jpeg", size: UInt64(finalSize), width: targetW, height: targetH))
+            }
+            return RenderedPdfPages(pages: rendered)
+        }
+    }
+
     static func savePhoto(path: String, name: String?, invoke: Invoke) {
         let sourceURL = URL(fileURLWithPath: path)
         queue.async {
@@ -145,6 +319,24 @@ extension VcpMobilePlugin {
             let args = try invoke.parseArgs(DeriveImageArgs.self)
             NativeImages.queue.async {
                 do { invoke.resolve(try NativeImages.derive(source: URL(fileURLWithPath: args.sourcePath), output: URL(fileURLWithPath: args.outputPath), dimension: args.maxDimension, pixels: args.maxPixels, bytes: args.maxBytes, quality: args.quality, preserveAlpha: args.preserveAlpha)) }
+                catch { invoke.reject(error.localizedDescription) }
+            }
+        } catch { invoke.reject(error.localizedDescription) }
+    }
+    @objc public func extractVideoThumbnail(_ invoke: Invoke) {
+        do {
+            let args = try invoke.parseArgs(ExtractVideoThumbnailArgs.self)
+            NativeImages.queue.async {
+                do { invoke.resolve(try NativeImages.extractVideoThumbnail(source: URL(fileURLWithPath: args.sourcePath), output: URL(fileURLWithPath: args.outputPath), dimension: args.maxDimension, bytes: args.maxBytes, quality: args.quality)) }
+                catch { invoke.reject(error.localizedDescription) }
+            }
+        } catch { invoke.reject(error.localizedDescription) }
+    }
+    @objc public func renderPdfPages(_ invoke: Invoke) {
+        do {
+            let args = try invoke.parseArgs(RenderPdfPagesArgs.self)
+            NativeImages.queue.async {
+                do { invoke.resolve(try NativeImages.renderPdfPages(source: URL(fileURLWithPath: args.sourcePath), outputDir: URL(fileURLWithPath: args.outputDir), pageIndices: args.pageIndices, dimension: args.maxDimension, bytesPerPage: args.maxBytesPerPage, quality: args.quality)) }
                 catch { invoke.reject(error.localizedDescription) }
             }
         } catch { invoke.reject(error.localizedDescription) }

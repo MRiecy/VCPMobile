@@ -169,25 +169,21 @@ pub fn assemble_history_for_vcp(
                     .filter(|hash| crate::vcp_modules::infra::utils::is_valid_cas_hash(hash));
                 let is_local_ready =
                     matches!(att.status.as_deref(), Some("ready" | "done")) && valid_hash.is_some();
-                // 1. 处理提取的文本内容 (文档类)
-                if let Some(text) = &att.extracted_text {
-                    if !text.is_empty() {
-                        if is_desktop_only {
+
+                if is_desktop_only {
+                    if let Some(text) = &att.extracted_text {
+                        if !text.is_empty() {
                             combined_text.push_str(&format!(
                                 "\n\n[桌面附件文本: {}]\n{}\n[/桌面附件文本结束: {}]",
                                 attachment_name, text, attachment_name
                             ));
                         } else {
                             combined_text.push_str(&format!(
-                                "\n\n[附加文件] (文件名: {})\n{}\n[/附加文件结束: {}]",
-                                attachment_name, text, attachment_name
+                                "\n\n[桌面专用附件: {}，内容未同步至移动端]",
+                                attachment_name
                             ));
                         }
-                    }
-                }
-
-                if is_desktop_only {
-                    if att.extracted_text.as_deref().unwrap_or_default().is_empty() {
+                    } else {
                         combined_text.push_str(&format!(
                             "\n\n[桌面专用附件: {}，内容未同步至移动端]",
                             attachment_name
@@ -196,31 +192,48 @@ pub fn assemble_history_for_vcp(
                     continue;
                 }
 
-                // 2. 处理多模态文件 (图片/音频/视频)
+                // 2. 处理多模态与 PDF 资产 (图片/音频/视频/PDF 由请求预处理器统一进行图文交错组装)
                 let mime = &att.r#type;
                 let is_image = mime.starts_with("image/");
                 let is_audio = mime.starts_with("audio/");
                 let is_video = mime.starts_with("video/");
+                let is_pdf = crate::vcp_modules::file_manager::is_pdf_attachment(
+                    std::path::Path::new(&att.internal_path),
+                    mime,
+                ) || attachment_name.to_ascii_lowercase().ends_with(".pdf");
 
-                if (is_image || is_audio || is_video) && is_local_ready {
-                    if is_image {
-                        combined_text
-                            .push_str(&format!("\n\n[附加图片] (文件名: {})", attachment_name));
-                    } else {
-                        combined_text
-                            .push_str(&format!("\n\n[附加文件] (文件名: {})", attachment_name));
-                    }
-
-                    content_parts.push(json!({
+                if (is_image || is_audio || is_video || is_pdf) && is_local_ready {
+                    let effective_mime = if is_pdf { "application/pdf" } else { mime.as_str() };
+                    let mut local_part = json!({
                         "type": "local_file",
                         "hash": valid_hash,
                         "name": attachment_name,
-                        "mime": mime,
+                        "mime": effective_mime,
                         "size_bytes": att.size
-                    }));
-                } else if att.extracted_text.is_none()
-                    && matches!(att.status.as_deref(), Some("ready" | "done"))
-                {
+                    });
+                    if is_pdf {
+                        if let Some(text) = &att.extracted_text {
+                            if !text.is_empty() {
+                                local_part["fallback_text"] = json!(text);
+                            }
+                        }
+                    }
+                    content_parts.push(local_part);
+                    continue;
+                }
+
+                // 3. 普通文档类与未就绪回退文本 (TXT / Code / Office / 缺失 CAS 的 PDF)
+                if let Some(text) = &att.extracted_text {
+                    if !text.is_empty() {
+                        combined_text.push_str(&format!(
+                            "\n\n[附加文件] (文件名: {})\n{}\n[/附加文件结束: {}]",
+                            attachment_name, text, attachment_name
+                        ));
+                        continue;
+                    }
+                }
+
+                if matches!(att.status.as_deref(), Some("ready" | "done")) {
                     combined_text.push_str(&format!(
                         "\n\n[附加文件] (文件名: {}；本机 CAS 引用不可用)",
                         attachment_name
@@ -509,7 +522,43 @@ mod desktop_only_tests {
         assert!(!empty_json.contains("local_file"));
         assert!(ready_json.contains("local_file"));
         assert!(ready_json.contains(&"b".repeat(64)));
+        assert!(!ready_json.contains("[附加图片]"));
         assert!(!ready_json.contains("/private/attachments"));
         assert!(!ready_json.contains("file://"));
+    }
+
+    #[test]
+    fn ready_pdf_emits_local_file_with_fallback_without_leading_duplicate_text() {
+        let ready_pdf = message_with_attachment(Attachment {
+            r#type: "application/pdf".into(),
+            name: "/private/docs/paper.pdf".into(),
+            status: Some("ready".into()),
+            hash: Some("c".repeat(64)),
+            internal_path: "/private/attachments/secret.pdf".into(),
+            extracted_text: Some("--- [第 1/1 页] ---\n正文".into()),
+            ..Default::default()
+        });
+
+        let assembled = assemble_history_for_vcp(&[ready_pdf], false, false);
+        let content = assembled[0]["content"].as_array().expect("array content");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "hello");
+        assert_eq!(content[1]["type"], "local_file");
+        assert_eq!(content[1]["mime"], "application/pdf");
+        assert_eq!(content[1]["name"], "paper.pdf");
+        assert_eq!(content[1]["fallback_text"], "--- [第 1/1 页] ---\n正文");
+
+        let desktop_pdf = message_with_attachment(Attachment {
+            r#type: "application/pdf".into(),
+            name: "desktop.pdf".into(),
+            status: Some("desktop_only".into()),
+            hash: Some("d".repeat(64)),
+            extracted_text: Some("桌面 PDF 文本".into()),
+            ..Default::default()
+        });
+        let desktop_json = serde_json::to_string(&assemble_history_for_vcp(&[desktop_pdf], false, false))
+            .expect("serialize desktop pdf");
+        assert!(desktop_json.contains("桌面附件文本"));
+        assert!(!desktop_json.contains("local_file"));
     }
 }

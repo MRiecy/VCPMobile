@@ -232,13 +232,16 @@ pub struct ActiveGroupTurns(Arc<DashMap<TopicKey, CancellationToken>>);
 
 ### 3.2 多模态预处理（阶段 0）
 
-当 `content` 数组包含 `{"type": "local_file", "hash": "..."}` 时，Rust 解析本机 CAS 记录，按实际 MIME 选择处理器；主机路径不进入模型消息。
+当 `content` 数组包含 `{"type": "local_file", "hash": "..."}` 时，Rust 解析本机 CAS 记录，按实际 MIME 与用户偏好设置执行**全局图文交错（Interleaved Multimodal）预处理**；主机路径与内部元字段不进入模型消息。
 
-| MIME 类别 | 输出 | 处理方式 | 失败反馈 |
+| MIME 类别 | 输出 | 处理方式 | 预算与失败回退 |
 |---|---|---|---|
-| image | `image_url`，真实 JPEG/PNG Data URI | 既有双端原生用途派生，图片实现保持不变 | 图片处理错误返回现有失败链 |
-| video | 多个 `image_url`，JPEG Data URI | Android 系统缩放抽帧；iOS AVAssetImageGenerator，最多 300 帧 | 抽帧、读取或预算失败阻止本次请求，不用文件名代替内容 |
-| audio | `image_url`，`data:audio/mp4;base64,...` | Android Media3 / iOS 原生转换为 AAC-LC、16 kHz、单声道、32 kbps，封装 M4A | 无原件直读回退；明确指出失败附件 |
+| image | `[附加图片] {name}` + `image_url`（JPEG/PNG Data URI） | 双端原生用途派生并写入缓存 | 超过单次请求 **16 MiB** 图片编码预算或处理失败时，降级为纯文本占位说明，不中断整次请求 |
+| video | 逐帧 `[视频帧] {name}#frame-{i}/{N}` + `image_url`（JPEG Data URI） | Android 系统缩放抽帧 / iOS AVAssetImageGenerator（最多 300 帧） | 单帧开始超出 **16 MiB** 预算时截断后续帧并追加预算说明文本，其余已纳入帧保留 |
+| audio | `[音频附件] {name}` + `image_url`（`data:audio/mp4;base64,...`） | 双端原生转换为 AAC-LC、16 kHz、单声道、32 kbps 封装 M4A | 超过单次请求 **24 MiB** 音频编码预算时降级为文本占位说明 |
+| application/pdf | 逐页 `[PDF 文档]` / `[PDF页面图像] {name}#page-{p} (第 p/N 页)` + `image_url`（按模式交错） | 依据 `conversation.pdfProcessingMode`（`smart` [默认] / `text_only` / `all_images`）注入 Markdown 正文并按需调用 `pdf_renderer::prepare_pdf_for_multimodal` | 超过 16 MiB 图片预算、加密/无权提取或离线缺失 CAS 时，回退为 `fallback_text` 或页面降级说明文本 |
+
+- **严格交替规范化**：`coalesce_adjacent_text_parts` 会在预处理末尾合并相邻的 `{ "type": "text" }` 片段并剔除纯空白文本块，确保最终发送的数组严格保持 `text → image_url → text → image_url` 交替结构（单文本退化为字符串），兼容严格代理与中转服务。
 
 音频使用 VCP 桌面端及服务器多模态处理器已有的媒体 Data URI 契约；不是标准 OpenAI `input_audio`，不据此承诺所有直连模型均接收音频。编码、容器和 MIME 由原生结果与文件核对，不再把所有非 AAC 标成 MP3。
 

@@ -138,10 +138,16 @@ export function useLongTextPaste(input: Ref<string>, canConvert: () => boolean =
         operationId: stableId,
       });
 
-      if (!isCurrent()) return;
+      if (!isCurrent()) {
+        attachmentStore.discardUnreferencedHash?.(finalData.hash);
+        return;
+      }
       // 3. 更新为完成状态；用户已移除的占位不再报告成功。
       const index = attachmentStore.stagedAttachments.findIndex(a => a.id === stableId);
-      if (index === -1) return;
+      if (index === -1) {
+        attachmentStore.discardUnreferencedHash?.(finalData.hash);
+        return;
+      }
       attachmentStore.stagedAttachments[index] = {
         ...attachmentStore.stagedAttachments[index],
         type: finalData.type,

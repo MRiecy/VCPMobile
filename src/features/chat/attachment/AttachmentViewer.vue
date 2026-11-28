@@ -8,6 +8,7 @@ import { saveImageFromPath } from "tauri-plugin-vcp-mobile";
 import { useNotificationStore } from "../../../core/stores/notification";
 import { useOverlayStore } from "../../../core/stores/overlay";
 import { isAndroid, isIOS } from "../../../core/utils/platform";
+import { isInlineImage, isInlineText } from "./attachmentMeta";
 import type { Attachment } from "../../../core/types/chat";
 
 const props = defineProps<{
@@ -32,40 +33,9 @@ const previewText = ref("");
 const isTextTruncated = ref(false);
 const isLoading = ref(false);
 
-const IMAGE_WHITELIST = ["jpg", "jpeg", "png", "gif", "webp", "svg", "bmp", "heic", "heif", "avif"];
-const TEXT_WHITELIST = [
-  "txt", "md", "csv", "json", "js", "ts", "py", "rs", "java", "c", "cpp",
-  "h", "go", "rb", "php", "swift", "kt", "html", "css", "xml", "yaml",
-  "yml", "toml", "ini", "log", "sql", "vue", "jsx", "tsx"
-];
+const isImage = computed(() => (props.file ? isInlineImage(props.file) : false));
 
-const isImage = computed(() => {
-  if (!props.file) return false;
-  const ext = props.file.name.split(".").pop()?.toLowerCase() || "";
-  return IMAGE_WHITELIST.includes(ext) || (props.file.type || "").startsWith("image/");
-});
-
-const isText = computed(() => {
-  if (!props.file) return false;
-  const ext = props.file.name.split(".").pop()?.toLowerCase() || "";
-  
-  // 核心加固：若存在后缀且完全不属于文本白名单，绝不判定为文本（与 Preview 判定主权一致）
-  if (ext && !TEXT_WHITELIST.includes(ext)) {
-    return false;
-  }
-  
-  if (TEXT_WHITELIST.includes(ext)) {
-    return true;
-  }
-  
-  const type = (props.file.type || "").toLowerCase();
-  return (
-    type.startsWith("text/") ||
-    type === "application/json" ||
-    type === "application/javascript" ||
-    type === "application/x-javascript"
-  );
-});
+const isText = computed(() => (props.file ? isInlineText(props.file) : false));
 
 const renderSrc = ref("");
 const previewError = ref("");
@@ -313,8 +283,8 @@ const saveToAlbum = async () => {
 
 <style scoped>
 .vcp-attachment-viewer {
-  background: linear-gradient(145deg, #f9f9fb, #f2f2f7);
-  color: #333;
+  background: var(--primary-bg);
+  color: var(--primary-text);
 }
 
 .attachment-viewer__image {
@@ -323,35 +293,14 @@ const saveToAlbum = async () => {
   touch-action: none;
 }
 
-html.dark .vcp-attachment-viewer {
-  background: linear-gradient(145deg, #1c1c1e, #2c2c2e);
-  color: #f2f2f7;
-}
-
 .viewer-fade-enter-active,
 .viewer-fade-leave-active {
-  transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .viewer-fade-enter-from,
 .viewer-fade-leave-to {
   opacity: 0;
-  transform: scale(1.05);
-}
-
-.animate-zoom-in {
-  animation: zoomIn 0.4s cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-@keyframes zoomIn {
-  from {
-    opacity: 0;
-    transform: scale(0.9);
-  }
-
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
+  transform: scale(1.03);
 }
 </style>

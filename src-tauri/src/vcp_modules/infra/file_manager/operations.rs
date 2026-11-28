@@ -33,6 +33,38 @@ fn operations() -> &'static DashMap<String, Arc<Operation>> {
     OPERATIONS.get_or_init(DashMap::new)
 }
 
+fn active_hashes() -> &'static DashMap<String, usize> {
+    static ACTIVE_HASHES: OnceLock<DashMap<String, usize>> = OnceLock::new();
+    ACTIVE_HASHES.get_or_init(DashMap::new)
+}
+
+/// 保护正在执行 CAS 注册与派生处理的哈希不被并发 discard 误删。
+pub(super) struct ActiveHashGuard(String);
+
+impl Drop for ActiveHashGuard {
+    fn drop(&mut self) {
+        if let dashmap::mapref::entry::Entry::Occupied(mut entry) =
+            active_hashes().entry(self.0.clone())
+        {
+            if *entry.get() <= 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
+    }
+}
+
+pub(super) fn track_hash(hash: &str) -> ActiveHashGuard {
+    let normalized = hash.to_ascii_lowercase();
+    *active_hashes().entry(normalized.clone()).or_insert(0) += 1;
+    ActiveHashGuard(normalized)
+}
+
+pub(super) fn is_hash_active(hash: &str) -> bool {
+    active_hashes().contains_key(&hash.to_ascii_lowercase())
+}
+
 pub(super) fn begin(id: &str) -> Result<Arc<Operation>, String> {
     if id.is_empty()
         || id.len() > 128

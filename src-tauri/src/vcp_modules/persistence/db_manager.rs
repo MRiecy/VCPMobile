@@ -1353,6 +1353,7 @@ mod tests {
         expected.push(103);
         expected.push(104);
         expected.push(105);
+        expected.push(106);
         assert_eq!(versions, expected);
         let voice_column: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agents') WHERE name = 'voice_config')",
@@ -1363,6 +1364,16 @@ mod tests {
         assert!(
             voice_column,
             "fresh install must apply the Agent voice migration"
+        );
+        let extraction_version_column: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attachments') WHERE name = 'extraction_version')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("inspect attachments extraction_version column");
+        assert!(
+            extraction_version_column,
+            "fresh install must apply the attachment extraction_version migration"
         );
 
         // 迁移记录齐全仍可能来自误 seed；检查实际建表以确认迁移确已执行。

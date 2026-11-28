@@ -81,3 +81,68 @@ pub async fn process_video_for_multimodal<R: Runtime>(
     check_cancelled(cancellation)?;
     Ok(frames)
 }
+
+/// 为视频附件生成有界 JPEG 封面缩略图（独立于发往模型的逐帧抽样）。
+pub fn extract_video_thumbnail<R: Runtime>(
+    app: &AppHandle<R>,
+    source: &Path,
+    output_stem: &Path,
+    max_dimension: u32,
+    max_bytes: u64,
+    quality: f64,
+) -> Result<super::image_extractor::DerivedImage, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        static THUMB_QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = THUMB_QUEUE
+            .lock()
+            .map_err(|_| "视频缩略图队列不可用".to_string())?;
+        let result = tauri_plugin_vcp_mobile::system::extract_video_thumbnail(
+            app,
+            &source.to_string_lossy(),
+            &output_stem.to_string_lossy(),
+            max_dimension,
+            max_bytes,
+            quality,
+        )?;
+        let path = std::path::PathBuf::from(&result.path);
+        if path == source || path != output_stem.with_extension("jpg") {
+            return Err("原生视频缩略图返回了不属于本次输出的路径".into());
+        }
+        let validated = (|| {
+            let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+            let actual = infer::get_from_path(&path)
+                .map_err(|e| e.to_string())?
+                .ok_or("无法识别视频缩略图编码")?;
+            if !metadata.is_file()
+                || metadata.len() != result.size
+                || result.size == 0
+                || result.size > max_bytes
+                || result.width == 0
+                || result.height == 0
+                || result.width.max(result.height) > max_dimension
+                || actual.mime_type() != "image/jpeg"
+                || result.mime != "image/jpeg"
+            {
+                return Err("视频缩略图的编码、尺寸或字节预算不匹配".to_string());
+            }
+            Ok(())
+        })();
+        if let Err(error) = validated {
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+        Ok(super::image_extractor::DerivedImage {
+            path: result.path,
+            mime: result.mime,
+            size: result.size,
+            width: result.width,
+            height: result.height,
+        })
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, source, output_stem, max_dimension, max_bytes, quality);
+        Err("视频缩略图仅在移动端可用".into())
+    }
+}

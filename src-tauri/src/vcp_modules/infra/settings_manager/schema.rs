@@ -166,6 +166,9 @@ fn collect_fields(
         (ConfigDomain::Server, "endpointMode") => {
             field.options = serialized_options(&ChatEndpointMode::ALL)
         }
+        (ConfigDomain::Conversation, "pdfProcessingMode") => {
+            field.options = serialized_options(&PdfProcessingMode::ALL)
+        }
         (ConfigDomain::Sync, "logLevel") => {
             field.options = SYNC_LOG_LEVELS.iter().map(|v| (*v).into()).collect()
         }

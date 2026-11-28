@@ -763,27 +763,44 @@ pub fn get_refined_mime_type(
     current_mime
 }
 
-/// 原件不变；使用同一原生派生服务生成 512px 列表图，记录真实编码后缀。
+/// 原件不变；图片与视频统一生成 512px 有界缩略图，记录真实编码后缀。
 pub async fn generate_thumbnail<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
     original_path: &std::path::Path,
     hash: &str,
+    mime_type: &str,
 ) -> Option<String> {
+    let is_image = mime_type.starts_with("image/");
+    let is_video = mime_type.starts_with("video/");
+    if !is_image && !is_video {
+        return None;
+    }
     let directory = get_thumbnails_root_dir(app_handle).ok()?;
     tokio::fs::create_dir_all(&directory).await.ok()?;
     let output = directory.join(format!("{hash}_thumb"));
     let source = original_path.to_owned();
     let app = app_handle.clone();
     match tokio::task::spawn_blocking(move || {
-        super::media_processor::image_extractor::derive_image(
-            &app,
-            &source,
-            &output,
-            512,
-            512 * 512,
-            1024 * 1024,
-            0.82,
-        )
+        if is_image {
+            super::media_processor::image_extractor::derive_image(
+                &app,
+                &source,
+                &output,
+                512,
+                512 * 512,
+                1024 * 1024,
+                0.82,
+            )
+        } else {
+            super::media_processor::video_extractor::extract_video_thumbnail(
+                &app,
+                &source,
+                &output,
+                512,
+                1024 * 1024,
+                0.82,
+            )
+        }
     })
     .await
     {
@@ -1005,8 +1022,10 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
         .unwrap_or(None);
         let thumbnail_path = match cached_thumbnail {
             Some(path) => Some(path),
-            None if existing.mime_type.starts_with("image/") => {
-                generate_thumbnail(app_handle, &existing.path, &hash).await
+            None if existing.mime_type.starts_with("image/")
+                || existing.mime_type.starts_with("video/") =>
+            {
+                generate_thumbnail(app_handle, &existing.path, &hash, &existing.mime_type).await
             }
             _ => None,
         };
@@ -1027,6 +1046,17 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
             if let Err(error) = update {
                 log::warn!("附件缩略图登记失败: {error}");
             }
+        }
+        if is_pdf_attachment(&existing.path, &existing.mime_type) {
+            let _ = ensure_extracted_text_for_context(
+                Some(app_handle),
+                &db_state,
+                &hash,
+                &existing_path,
+                &existing.mime_type,
+                existing_metadata.0,
+            )
+            .await;
         }
         return Ok(AttachmentData {
             id: format!("attachment_{hash}"),
@@ -1061,47 +1091,66 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
 
     let internal_file_path = std::path::PathBuf::from(&internal_path);
 
-    // 2. 提取文本内容 (如果适用，使用 spawn_blocking 隔离 CPU 密集型操作以防阻塞 Tokio 异步线程)
+    // 2. 提取文本内容 (PDF v2 使用结构化分析 + 四象限缓存；其余文档隔离在 spawn_blocking 中提取)
+    let is_pdf = is_pdf_attachment(&internal_file_path, &mime_type);
     let path_c = internal_file_path.clone();
     let mime_c = mime_type.clone();
-    let extracted_text =
-        match tokio::task::spawn_blocking(move || try_extract_text(&path_c, &mime_c)).await {
+    let (extracted_text, extraction_version) = if is_pdf {
+        let app_c = app_handle.clone();
+        match tokio::task::spawn_blocking(move || match super::file_extractor::pdf::analyze_pdf(&path_c) {
+            Ok(analysis) => {
+                let text = super::file_extractor::pdf::format_extracted_text(&analysis);
+                super::media_processor::pdf_renderer::save_pdf_analysis_cache(
+                    &app_c, &path_c, analysis,
+                );
+                (
+                    Some(text),
+                    super::file_extractor::pdf::PDF_EXTRACTOR_VERSION,
+                )
+            }
+            Err(error) => {
+                log::warn!("附件已注册，但 PDF v2 解析失败: {}", error);
+                (None, 0)
+            }
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(error) => {
+                log::warn!("附件已注册，但 PDF 解析任务异常: {}", error);
+                (None, 0)
+            }
+        }
+    } else {
+        let text = match tokio::task::spawn_blocking(move || try_extract_text(&path_c, &mime_c)).await {
             Ok(text) => text,
             Err(error) => {
                 log::warn!("附件已注册，但文本提取任务异常: {}", error);
                 None
             }
         };
+        let version = if text.is_some() { 1 } else { 0 };
+        (text, version)
+    };
 
-    // 3. 生成缩略图 (如果适用，spawn_blocking 隔离 CPU 密集型操作)
-    let thumbnail_path = if mime_type.starts_with("image/") {
-        generate_thumbnail(app_handle, &internal_file_path, &hash).await
+    // 3. 生成缩略图 (图片与视频均在 spawn_blocking 中隔离处理)
+    let thumbnail_path = if mime_type.starts_with("image/") || mime_type.starts_with("video/") {
+        generate_thumbnail(app_handle, &internal_file_path, &hash, &mime_type).await
     } else {
         None
     };
 
     // 核心安全优化：在后端即时且闭环地将耗时提取出的重资产数据持久化写入数据库
     // 杜绝大文本数据在前端 WebView 绕一圈所导致的数据丢失或内存积压泄漏！
-    if extracted_text.is_some() || thumbnail_path.is_some() {
-        let derived_update = async {
-            let mut tx = db_state
-                .write_transaction("file.attachment.derived")
-                .await?;
-            sqlx::query(
-                "UPDATE attachments
-                 SET extracted_text = ?, thumbnail_path = ?, updated_at = ?
-                 WHERE hash = ?",
-            )
-            .bind(&extracted_text)
-            .bind(&thumbnail_path)
-            .bind(now as i64)
-            .bind(&hash)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| error.to_string())?;
-            tx.commit().await.map_err(|error| error.to_string())?;
-            Ok::<(), String>(())
-        }
+    if extracted_text.is_some() || thumbnail_path.is_some() || extraction_version > 0 {
+        let derived_update = persist_attachment_derived_metadata(
+            &db_state,
+            &hash,
+            extracted_text.as_deref(),
+            thumbnail_path.as_deref(),
+            extraction_version,
+            now as i64,
+        )
         .await;
         if let Err(error) = derived_update {
             log::warn!(
@@ -1342,6 +1391,7 @@ async fn register_staged_file(
     operation.check()?;
     let hash = crate::vcp_modules::infra::utils::finalize_sha256_hex(hasher);
     verify_expected_hash(expected_hash.as_deref(), &hash)?;
+    let _active_hash = operations::track_hash(&hash);
 
     // 4. 计算目标路径
     let internal_file_name = safe_storage_extension(&original_name)
@@ -1837,20 +1887,85 @@ pub fn evict_multimodal_cache_if_needed<R: tauri::Runtime>(
 }
 
 /// ⚡ 确保附件大文本已被安全提取。
-/// 若数据库中缺失大文本，且手机本地物理文件真实存在，则在后台立即触发提取，并异步持久化自愈回库。
-pub async fn ensure_extracted_text(
+pub fn is_pdf_attachment(path: &std::path::Path, mime_type: &str) -> bool {
+    mime_type.eq_ignore_ascii_case("application/pdf")
+        || path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+async fn persist_attachment_derived_metadata(
+    db_state: &DbState,
+    hash: &str,
+    extracted_text: Option<&str>,
+    thumbnail_path: Option<&str>,
+    extraction_version: i32,
+    updated_at: i64,
+) -> Result<(), String> {
+    let mut tx = db_state
+        .write_transaction("file.attachment.derived")
+        .await?;
+    let with_version = sqlx::query(
+        "UPDATE attachments
+         SET extracted_text = COALESCE(?, extracted_text),
+             thumbnail_path = COALESCE(?, thumbnail_path),
+             extraction_version = MAX(COALESCE(extraction_version, 0), ?),
+             updated_at = ?
+         WHERE hash = ?",
+    )
+    .bind(extracted_text)
+    .bind(thumbnail_path)
+    .bind(extraction_version)
+    .bind(updated_at)
+    .bind(hash)
+    .execute(&mut *tx)
+    .await;
+
+    if with_version.is_err() {
+        sqlx::query(
+            "UPDATE attachments
+             SET extracted_text = COALESCE(?, extracted_text),
+                 thumbnail_path = COALESCE(?, thumbnail_path),
+                 updated_at = ?
+             WHERE hash = ?",
+        )
+        .bind(extracted_text)
+        .bind(thumbnail_path)
+        .bind(updated_at)
+        .bind(hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+
+    tx.commit().await.map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// 按需懒加载/自愈：
+/// 若数据库中缺失大文本，或 PDF 提取版本低于当前 `PDF_EXTRACTOR_VERSION`，且本机 CAS 文件存在，
+/// 则在后台立即触发升级提取，并异步持久化回库（不改动 Sync DTO / 指纹）。
+pub async fn ensure_extracted_text_for_context<R: tauri::Runtime>(
+    app_handle: Option<&AppHandle<R>>,
     db_state: &DbState,
     hash: &str,
     internal_path: &str,
     mime_type: &str,
+    current_extracted_text: Option<String>,
 ) -> Option<String> {
     if internal_path.is_empty() {
-        return None;
+        return current_extracted_text;
     }
 
     let path = std::path::Path::new(internal_path);
+    let is_pdf = is_pdf_attachment(path, mime_type);
+    if !is_pdf && current_extracted_text.is_some() {
+        return current_extracted_text;
+    }
+
     if !path.exists() {
-        return None;
+        return current_extracted_text;
     }
 
     // 1. 后缀名白名单过滤
@@ -1860,58 +1975,119 @@ pub async fn ensure_extracted_text(
         .unwrap_or("")
         .to_lowercase();
 
-    let is_doc = super::file_extractor::is_extractable_extension(&ext);
+    if !super::file_extractor::is_extractable_extension(&ext) {
+        return current_extracted_text;
+    }
 
-    if !is_doc {
-        return None;
+    // 2. 若 PDF 已有文本，仅在 extraction_version < PDF_EXTRACTOR_VERSION 时重提升级
+    if is_pdf && current_extracted_text.is_some() {
+        let pool = &db_state.pool;
+        let existing_version =
+            sqlx::query_scalar::<_, i32>("SELECT extraction_version FROM attachments WHERE hash = ?")
+                .bind(hash)
+                .fetch_optional(pool)
+                .await;
+        match existing_version {
+            Ok(Some(ver))
+                if ver >= super::file_extractor::pdf::PDF_EXTRACTOR_VERSION =>
+            {
+                return current_extracted_text;
+            }
+            Err(_) => {
+                // 隔离单元测试可能未执行 0106 迁移，保持现有提取文本不破坏兼容。
+                return current_extracted_text;
+            }
+            Ok(Some(_)) | Ok(None) => {}
+        }
     }
 
     log::debug!(
-        "[FileManager] Self-Healing: Triggering real-time text extraction for hash={}",
-        hash
+        "[FileManager] Self-Healing: Triggering real-time text extraction for hash={} (pdf={})",
+        hash,
+        is_pdf
     );
 
-    // 2. 调起提取器进行自愈提取 (使用 spawn_blocking 隔离 CPU 密集型操作以防阻塞 Tokio 异步线程)
+    // 3. 调起提取器进行自愈或版本升级提取
     let path_c = path.to_path_buf();
     let mime_c = mime_type.to_string();
-    let text_opt = tokio::task::spawn_blocking(move || {
-        super::file_extractor::try_extract_text(&path_c, &mime_c)
-    })
-    .await
-    .ok()
-    .flatten();
+    let app_opt = app_handle.cloned();
+    let (text_opt, version) = if is_pdf {
+        tokio::task::spawn_blocking(move || {
+            match super::file_extractor::pdf::analyze_pdf(&path_c) {
+                Ok(analysis) => {
+                    let text = super::file_extractor::pdf::format_extracted_text(&analysis);
+                    if let Some(app) = app_opt.as_ref() {
+                        super::media_processor::pdf_renderer::save_pdf_analysis_cache(
+                            app, &path_c, analysis,
+                        );
+                    }
+                    (
+                        Some(text),
+                        super::file_extractor::pdf::PDF_EXTRACTOR_VERSION,
+                    )
+                }
+                Err(error) => {
+                    log::warn!("[FileManager] PDF self-healing failed for {:?}: {}", path_c, error);
+                    (None, 0)
+                }
+            }
+        })
+        .await
+        .unwrap_or((None, 0))
+    } else {
+        let text = tokio::task::spawn_blocking(move || {
+            super::file_extractor::try_extract_text(&path_c, &mime_c)
+        })
+        .await
+        .ok()
+        .flatten();
+        let ver = if text.is_some() { 1 } else { 0 };
+        (text, ver)
+    };
 
     if let Some(text) = text_opt {
         let db_c = db_state.clone();
         let hash_c = hash.to_string();
         let text_c = text.clone();
 
-        // 3. 异步持久化写入 SQLite，不阻塞当前的上下文加载请求
+        // 4. 异步持久化写入 SQLite，不阻塞当前的上下文加载请求
         tokio::spawn(async move {
-            let result = async {
-                let mut tx = db_c.write_transaction("file.attachment.extract").await?;
-                sqlx::query(
-                    "UPDATE attachments SET extracted_text = ?, updated_at = ? WHERE hash = ?",
-                )
-                .bind(&text_c)
-                .bind(chrono::Utc::now().timestamp_millis())
-                .bind(&hash_c)
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| error.to_string())?;
-                tx.commit().await.map_err(|error| error.to_string())?;
-                Ok::<(), String>(())
-            }
-            .await;
-            if let Err(error) = result {
+            if let Err(error) = persist_attachment_derived_metadata(
+                &db_c,
+                &hash_c,
+                Some(&text_c),
+                None,
+                version,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            {
                 log::warn!("Failed to persist extracted attachment text: {error}");
             }
         });
 
         Some(text)
     } else {
-        None
+        current_extracted_text
     }
+}
+
+/// 按需懒加载/自愈 (无 AppHandle 的兼容入口)
+pub async fn ensure_extracted_text(
+    db_state: &DbState,
+    hash: &str,
+    internal_path: &str,
+    mime_type: &str,
+) -> Option<String> {
+    ensure_extracted_text_for_context::<tauri::Wry>(
+        None,
+        db_state,
+        hash,
+        internal_path,
+        mime_type,
+        None,
+    )
+    .await
 }
 
 fn invalid_delete_target(message: impl Into<String>) -> std::io::Error {
@@ -2010,6 +2186,107 @@ pub(crate) async fn delete_attachment_physical(
     Ok(())
 }
 
+/// 返回系统支持的全部小写附件后缀，供前端与原生选择器复用同一白名单真源。
+#[tauri::command]
+pub fn get_supported_attachment_extensions() -> Vec<String> {
+    crate::vcp_modules::infra::file_extractor::supported_attachment_extensions()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) async fn discard_staged_attachment_at(
+    db_state: &DbState,
+    attachments_root: &Path,
+    thumbnails_root: &Path,
+    multimodal_root: &Path,
+    hash: &str,
+) -> Result<bool, String> {
+    let normalized = hash.trim().to_ascii_lowercase();
+    if !crate::vcp_modules::infra::utils::is_valid_cas_hash(&normalized) {
+        return Err("非法的附件 CAS 哈希格式".to_string());
+    }
+    if operations::is_hash_active(&normalized) {
+        return Ok(false);
+    }
+
+    let mut tx = db_state.write_transaction("file.attachment.discard").await?;
+    if operations::is_hash_active(&normalized) {
+        return Ok(false);
+    }
+    let has_message_ref: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM message_attachments WHERE hash = ?)")
+            .bind(&normalized)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| format!("检查附件消息引用失败: {error}"))?;
+    if has_message_ref {
+        return Ok(false);
+    }
+
+    let current_share: Option<String> =
+        sqlx::query_scalar("SELECT record FROM current_share WHERE singleton = 1")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| format!("检查分享草稿引用失败: {error}"))?;
+    if let Some(record) = current_share {
+        if crate::vcp_modules::infra::share_inbox::active_attachment_hashes(&record)?
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(&normalized))
+        {
+            return Ok(false);
+        }
+    }
+
+    let internal_path: Option<String> =
+        sqlx::query_scalar("SELECT internal_path FROM attachments WHERE hash = ?")
+            .bind(&normalized)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| format!("读取附件索引失败: {error}"))?;
+    let Some(internal_path) = internal_path else {
+        return Ok(false);
+    };
+
+    delete_attachment_physical(
+        attachments_root,
+        thumbnails_root,
+        multimodal_root,
+        &normalized,
+        &internal_path,
+    )
+    .await
+    .map_err(|error| format!("清理暂存附件文件失败: {error}"))?;
+
+    sqlx::query("DELETE FROM attachments WHERE hash = ?")
+        .bind(&normalized)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| format!("删除附件索引失败: {error}"))?;
+    tx.commit().await.map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+/// 实时清理在暂存区移除且未被任何消息或分享草稿引用的 CAS 附件。
+#[tauri::command]
+pub async fn discard_staged_attachment(
+    app_handle: AppHandle,
+    db_state: State<'_, DbState>,
+    hash: String,
+) -> Result<bool, String> {
+    let attachments_root = get_attachments_root_dir(&app_handle)?;
+    let thumbnails_root = get_thumbnails_root_dir(&app_handle)?;
+    let multimodal_root = get_multimodal_cache_dir(&app_handle)?;
+    discard_staged_attachment_at(
+        &db_state,
+        &attachments_root,
+        &thumbnails_root,
+        &multimodal_root,
+        &hash,
+    )
+    .await
+}
+
 /// 统一校验附件格式支持情况 (合并多模态媒体白名单与文本提取文档白名单)
 #[tauri::command]
 pub fn check_attachment_support(original_name: String) -> Result<bool, String> {
@@ -2034,8 +2311,9 @@ mod security_boundary_tests {
     #[cfg(unix)]
     use super::validated_direct_file;
     use super::{
-        canonical_staged_file, commit_registered_attachment, validate_attachment_cas_path,
-        validated_attachment_file,
+        canonical_staged_file, check_attachment_support, commit_registered_attachment,
+        discard_staged_attachment_at, get_supported_attachment_extensions, operations,
+        validate_attachment_cas_path, validated_attachment_file,
     };
     use super::{check_existing_cas_size, check_existing_cas_size_async};
     use crate::vcp_modules::db_manager::DbState;
@@ -2326,5 +2604,164 @@ mod security_boundary_tests {
                 ),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn discard_staged_attachment_reclaims_unreferenced_and_respects_references() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let attachments = temp.path().join("attachments");
+        let thumbnails = temp.path().join("thumbnails");
+        let multimodal = temp.path().join("multimodal");
+        fs::create_dir(&attachments).expect("attachments");
+        fs::create_dir(&thumbnails).expect("thumbnails");
+        fs::create_dir(&multimodal).expect("multimodal");
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("open db");
+        sqlx::raw_sql(
+            "CREATE TABLE attachments (
+                hash TEXT PRIMARY KEY, mime_type TEXT, size INTEGER, internal_path TEXT,
+                thumbnail_path TEXT, created_at INTEGER, updated_at INTEGER
+             );
+             CREATE TABLE message_attachments (
+                owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT,
+                hash TEXT, status TEXT, src TEXT
+             );
+             CREATE TABLE current_share (singleton INTEGER PRIMARY KEY, record TEXT);",
+        )
+        .execute(&pool)
+        .await
+        .expect("schema");
+        let db = DbState::new(pool.clone(), temp.path().join("test.db"));
+
+        let insert_cas = |hash: String| {
+            let cas_path = attachments.join(format!("{hash}.txt"));
+            let thumb_path = thumbnails.join(format!("{hash}_thumb.jpg"));
+            let cache_path = multimodal.join(format!("{hash}.json"));
+            fs::write(&cas_path, b"hello").expect("write cas");
+            fs::write(&thumb_path, b"thumb").expect("write thumb");
+            fs::write(&cache_path, b"{}").expect("write cache");
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO attachments (hash, mime_type, size, internal_path, thumbnail_path, created_at, updated_at)
+                     VALUES (?, 'text/plain', 5, ?, ?, 1, 1)",
+                )
+                .bind(&hash)
+                .bind(cas_path.to_string_lossy().into_owned())
+                .bind(thumb_path.to_string_lossy().into_owned())
+                .execute(&pool)
+                .await
+                .expect("insert attachment");
+                (cas_path, thumb_path, cache_path)
+            }
+        };
+
+        // 1. Unreferenced staged attachment is deleted along with thumbnail/cache and DB row.
+        let orphan = "a".repeat(64);
+        let (orphan_cas, orphan_thumb, orphan_cache) = insert_cas(orphan.clone()).await;
+        assert!(discard_staged_attachment_at(&db, &attachments, &thumbnails, &multimodal, &orphan)
+            .await
+            .expect("discard orphan"));
+        assert!(!orphan_cas.exists());
+        assert!(!orphan_thumb.exists());
+        assert!(!orphan_cache.exists());
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE hash = ?")
+                .bind(&orphan)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0);
+
+        // 2. Referenced by message_attachments -> kept.
+        let msg_hash = "b".repeat(64);
+        let (msg_cas, _, _) = insert_cas(msg_hash.clone()).await;
+        sqlx::query(
+            "INSERT INTO message_attachments VALUES ('agent', 'a1', 't1', 'm1', ?, 'ready', '')",
+        )
+        .bind(&msg_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(!discard_staged_attachment_at(&db, &attachments, &thumbnails, &multimodal, &msg_hash)
+            .await
+            .expect("keep message ref"));
+        assert!(msg_cas.exists());
+
+        // 3. Referenced by current_share -> kept.
+        let share_hash = "c".repeat(64);
+        let (share_cas, _, _) = insert_cas(share_hash.clone()).await;
+        let share_record = serde_json::json!({
+            "state": "prepared",
+            "generation": 1,
+            "deliveryId": "d1",
+            "text": "",
+            "items": [],
+            "attachments": [{
+                "name": "s.txt",
+                "type": "text/plain",
+                "size": 5,
+                "src": share_cas.to_string_lossy(),
+                "hash": share_hash,
+                "status": "done"
+            }]
+        })
+        .to_string();
+        sqlx::query("INSERT INTO current_share VALUES (1, ?)")
+            .bind(share_record)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!discard_staged_attachment_at(&db, &attachments, &thumbnails, &multimodal, &share_hash)
+            .await
+            .expect("keep share ref"));
+        assert!(share_cas.exists());
+
+        // 4. Protected by active_hash guard -> kept until guard drops.
+        let active_hash = "d".repeat(64);
+        let (active_cas, _, _) = insert_cas(active_hash.clone()).await;
+        {
+            let _guard = operations::track_hash(&active_hash);
+            assert!(!discard_staged_attachment_at(
+                &db,
+                &attachments,
+                &thumbnails,
+                &multimodal,
+                &active_hash,
+            )
+            .await
+            .expect("keep active hash"));
+            assert!(active_cas.exists());
+        }
+        assert!(discard_staged_attachment_at(
+            &db,
+            &attachments,
+            &thumbnails,
+            &multimodal,
+            &active_hash,
+        )
+        .await
+        .expect("discard after guard drops"));
+        assert!(!active_cas.exists());
+    }
+
+    #[test]
+    fn supported_attachment_extensions_matches_support_check() {
+        let all = get_supported_attachment_extensions();
+        assert!(all.contains(&"png".to_string()));
+        assert!(all.contains(&"mp4".to_string()));
+        assert!(all.contains(&"pdf".to_string()));
+        assert!(all.contains(&"rs".to_string()));
+        for ext in all {
+            assert!(
+                check_attachment_support(format!("sample.{ext}")).is_ok(),
+                "extension {ext} must pass check_attachment_support"
+            );
+        }
+        assert!(check_attachment_support("no_extension".into()).is_err());
     }
 }

@@ -5,6 +5,8 @@ export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in
 
 export type ChatEndpointMode = "standard" | "vcpTools" | "raw";
 
+export type PdfProcessingMode = "text_only" | "smart" | "all_images";
+
 export type VoiceInputEncoding = "wav" | "mp3_64";
 
 export type VoiceTtsMode = "builtin" | "clone";
@@ -23,7 +25,7 @@ export type SyncConfig = { serverUrl: string, httpUrl: string, token: string, lo
 
 export type DistributedConfig = { enabled: boolean, wsUrl: string, vcpKey: string, deviceName: string, };
 
-export type ConversationConfig = { topicSummaryModel: string, };
+export type ConversationConfig = { topicSummaryModel: string, pdfProcessingMode: PdfProcessingMode, };
 
 export type VoiceConnectionConfig = { apiBaseUrl: string, apiKey: string, };
 

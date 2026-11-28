@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AttachmentViewer from '@/features/chat/attachment/AttachmentViewer.vue';
-import ImageAttachment from '@/features/chat/attachment/types/ImageAttachment.vue';
+import AttachmentCard from '@/features/chat/attachment/AttachmentCard.vue';
 import type { Attachment } from '@/core/types/chat';
 import { invokeMock, mockInvoke } from '../../mocks/tauri';
 
@@ -29,9 +29,8 @@ const file: Attachment = {
 };
 const mountImage = (kind: 'viewer' | 'thumbnail') => kind === 'viewer'
   ? mount(AttachmentViewer, { props: { file, isOpen: true }, global: { stubs: { Transition: true } } })
-  : mount(ImageAttachment, {
-    props: { file, index: 0 },
-    global: { stubs: { AttachmentPreviewBase: { template: '<div><slot /></div>' } } },
+  : mount(AttachmentCard, {
+    props: { file },
   });
 
 describe.each(['viewer', 'thumbnail'] as const)('%s image ownership', kind => {
@@ -62,7 +61,7 @@ describe.each(['viewer', 'thumbnail'] as const)('%s image ownership', kind => {
 });
 
 describe('attachment image resolution and zoom controls', () => {
-  it('requests full-resolution display for AttachmentViewer and bounded 512px for ImageAttachment', async () => {
+  it('requests full-resolution display for AttachmentViewer and bounded 512px for AttachmentCard', async () => {
     mockInvoke('get_attachment_image', () => ({ path: file.src, owned: false }));
     const viewer = mountImage('viewer');
     await flushPromises();

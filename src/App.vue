@@ -671,10 +671,13 @@ body,
   display: flex;
   flex-direction: row;
   isolation: isolate;
+
 }
 
 .vcp-workspace-main {
+
   box-sizing: border-box;
+  isolation: isolate;
   padding-left: var(--vcp-workspace-safe-left);
   padding-right: var(--vcp-workspace-safe-right);
 }
@@ -702,6 +705,7 @@ body,
 
 @media (min-width: 1024px) {
   .vcp-workspace-main {
+
     padding-left: 0;
   }
 
@@ -716,6 +720,7 @@ body,
 
 @media (min-width: 1280px) {
   .vcp-workspace-main {
+
     padding-right: 0;
   }
 
@@ -731,6 +736,7 @@ body,
 
 /* 沉浸通话收起常驻侧栏后，由聊天区重新承接两侧安全区。 */
 .vcp-workspace-row.is-voice-call > .vcp-workspace-main {
+
   padding-left: var(--vcp-workspace-safe-left);
   padding-right: var(--vcp-workspace-safe-right);
 }

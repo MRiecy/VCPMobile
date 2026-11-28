@@ -214,6 +214,21 @@ export const SETTINGS_FIELDS: FieldDescriptor[] = [
   },
   {
     "domain": "conversation",
+    "path": "pdfProcessingMode",
+    "kind": "string",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "pdfProcessingMode",
+    "effect": "nextRequest",
+    "options": [
+      "text_only",
+      "smart",
+      "all_images"
+    ],
+    "required": false
+  },
+  {
+    "domain": "conversation",
     "path": "topicSummaryModel",
     "kind": "string",
     "backup": true,

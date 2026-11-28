@@ -2,12 +2,18 @@ package com.vcp.mobile.media
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
+import android.graphics.pdf.PdfRenderer
 import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import app.tauri.annotation.InvokeArg
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import java.io.File
 import kotlin.math.floor
@@ -24,6 +30,25 @@ class DeriveImageArgs {
     var maxBytes: Long = 8 * 1024 * 1024
     var quality: Double = 0.82
     var preserveAlpha: Boolean = true
+}
+
+@InvokeArg
+class ExtractVideoThumbnailArgs {
+    lateinit var sourcePath: String
+    lateinit var outputPath: String
+    var maxDimension: Int = 512
+    var maxBytes: Long = 1024 * 1024
+    var quality: Double = 0.82
+}
+
+@InvokeArg
+class RenderPdfPagesArgs {
+    lateinit var sourcePath: String
+    lateinit var outputDir: String
+    var pageIndices: IntArray = IntArray(0)
+    var maxDimension: Int = 1280
+    var maxBytesPerPage: Long = 1024 * 1024
+    var quality: Double = 0.80
 }
 
 /** Shared serial decode owner for avatar work and Rust-requested derivatives. */
@@ -113,5 +138,158 @@ internal object NativeFileImages {
             decoded.recycle()
             if (!completed) destination?.delete()
         }
+    }
+
+    @Synchronized
+    fun extractVideoThumbnail(args: ExtractVideoThumbnailArgs): JSObject {
+        require(args.maxDimension in 1..8192 && args.maxBytes > 0) { "video_thumb_budget: invalid dimensions or bytes" }
+        val retriever = MediaMetadataRetriever()
+        var frame: Bitmap? = null
+        var scaled: Bitmap? = null
+        var destination: File? = null
+        var tempFile: File? = null
+        var completed = false
+        try {
+            retriever.setDataSource(args.sourcePath)
+            frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, args.maxDimension, args.maxDimension)
+                    ?: retriever.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, args.maxDimension, args.maxDimension)
+            } else {
+                retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            }
+            val raw = frame ?: error("video_thumb_decode: no video frame available")
+            val longest = max(raw.width, raw.height)
+            val outputBitmap = if (longest > args.maxDimension) {
+                val scale = args.maxDimension.toDouble() / longest
+                val targetW = max(1, floor(raw.width * scale).toInt())
+                val targetH = max(1, floor(raw.height * scale).toInt())
+                Bitmap.createScaledBitmap(raw, targetW, targetH, true).also { scaled = it }
+            } else {
+                raw
+            }
+            val result = File("${args.outputPath}.jpg")
+            destination = result
+            val parent = result.parentFile
+            check(parent != null && (parent.isDirectory || parent.mkdirs())) { "video_thumb_write: output directory unavailable" }
+            val temp = File(parent, ".${result.name}.${java.util.UUID.randomUUID()}.tmp").also { tempFile = it }
+            val baseQuality = (args.quality.coerceIn(0.1, 1.0) * 100).toInt()
+            val qualities = listOf(baseQuality, 70, 55, 40).filter { it <= baseQuality }.distinct()
+            var written = false
+            for (q in qualities) {
+                temp.outputStream().use { stream ->
+                    check(outputBitmap.compress(Bitmap.CompressFormat.JPEG, q, stream)) { "video_thumb_encode: compression failed" }
+                }
+                if (temp.length() in 1..args.maxBytes) {
+                    written = true
+                    break
+                }
+            }
+            require(written) { "video_thumb_too_large: encoded thumbnail exceeds byte budget" }
+            if (!temp.renameTo(result)) {
+                temp.copyTo(result, overwrite = true)
+                temp.delete()
+            }
+            temp.delete()
+            require(result.length() in 1..args.maxBytes) { "video_thumb_too_large: encoded thumbnail exceeds byte budget" }
+            completed = true
+            return JSObject().apply {
+                put("path", result.absolutePath)
+                put("mime", "image/jpeg")
+                put("size", result.length())
+                put("width", outputBitmap.width)
+                put("height", outputBitmap.height)
+            }
+        } finally {
+            runCatching { retriever.release() }
+            scaled?.takeIf { it !== frame }?.recycle()
+            frame?.recycle()
+            tempFile?.delete()
+            if (!completed) destination?.delete()
+        }
+    }
+
+    @Synchronized
+    fun renderPdfPages(args: RenderPdfPagesArgs): JSObject {
+        require(args.maxDimension in 1..4096 && args.maxBytesPerPage > 0) {
+            "pdf_render_budget: invalid dimensions or bytes"
+        }
+        val sourceFile = File(args.sourcePath)
+        require(sourceFile.isFile) { "pdf_render_open: source file missing" }
+        val outDir = File(args.outputDir)
+        check(outDir.isDirectory || outDir.mkdirs()) { "pdf_render_write: output directory unavailable" }
+
+        val pfd = ParcelFileDescriptor.open(sourceFile, ParcelFileDescriptor.MODE_READ_ONLY)
+        val renderedPages = JSArray()
+        pfd.use { descriptor ->
+            PdfRenderer(descriptor).use { renderer ->
+                val pageCount = renderer.pageCount
+                val baseQuality = (args.quality.coerceIn(0.1, 1.0) * 100).toInt()
+                val qualities = listOf(baseQuality, 65, 50, 38).filter { it <= baseQuality }.distinct()
+                val seen = HashSet<Int>()
+
+                for (pageIndex in args.pageIndices) {
+                    if (pageIndex < 0 || pageIndex >= pageCount || !seen.add(pageIndex)) {
+                        continue
+                    }
+                    var bitmap: Bitmap? = null
+                    var tempFile: File? = null
+                    var targetFile: File? = null
+                    var completed = false
+                    try {
+                        renderer.openPage(pageIndex).use { page ->
+                            val srcW = max(1, page.width)
+                            val srcH = max(1, page.height)
+                            val scale = min(3.0, args.maxDimension.toDouble() / max(srcW, srcH))
+                            val targetW = max(1, floor(srcW * scale).toInt())
+                            val targetH = max(1, floor(srcH * scale).toInt())
+
+                            val renderedBitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                            bitmap = renderedBitmap
+                            Canvas(renderedBitmap).drawColor(Color.WHITE)
+                            page.render(renderedBitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+
+                            val result = File(outDir, "page_${pageIndex + 1}.jpg").also { targetFile = it }
+                            val temp = File(outDir, ".${result.name}.${java.util.UUID.randomUUID()}.tmp").also { tempFile = it }
+                            var written = false
+                            for (q in qualities) {
+                                temp.outputStream().use { stream ->
+                                    check(renderedBitmap.compress(Bitmap.CompressFormat.JPEG, q, stream)) {
+                                        "pdf_render_encode: compression failed"
+                                    }
+                                }
+                                if (temp.length() in 1..args.maxBytesPerPage) {
+                                    written = true
+                                    break
+                                }
+                            }
+                            require(written) { "pdf_render_too_large: page ${pageIndex + 1} exceeds byte budget" }
+                            if (!temp.renameTo(result)) {
+                                temp.copyTo(result, overwrite = true)
+                                temp.delete()
+                            }
+                            temp.delete()
+                            require(result.length() in 1..args.maxBytesPerPage) {
+                                "pdf_render_too_large: page ${pageIndex + 1} exceeds byte budget"
+                            }
+                            completed = true
+                            renderedPages.put(JSObject().apply {
+                                put("pageIndex", pageIndex)
+                                put("path", result.absolutePath)
+                                put("mime", "image/jpeg")
+                                put("size", result.length())
+                                put("width", targetW)
+                                put("height", targetH)
+                            })
+                        }
+                    } finally {
+                        bitmap?.recycle()
+                        tempFile?.delete()
+                        if (!completed) targetFile?.delete()
+                    }
+                }
+            }
+        }
+        return JSObject().apply { put("pages", renderedPages) }
     }
 }

@@ -89,18 +89,18 @@ async fn project_history_attachment(
         created_at: Some(row.get::<i64, _>("created_at") as u64),
     };
     crate::vcp_modules::file_manager::refresh_attachment_paths(app, &mut attachment).await;
-    if include_extracted_text
-        && attachment.extracted_text.is_none()
-        && attachment.status.as_deref() == Some("ready")
-    {
+    if include_extracted_text && attachment.status.as_deref() == Some("ready") {
         if let Some(hash) = attachment.hash.as_deref() {
-            attachment.extracted_text = crate::vcp_modules::file_manager::ensure_extracted_text(
-                db,
-                hash,
-                &attachment.internal_path,
-                &attachment.r#type,
-            )
-            .await;
+            attachment.extracted_text =
+                crate::vcp_modules::file_manager::ensure_extracted_text_for_context(
+                    Some(app),
+                    db,
+                    hash,
+                    &attachment.internal_path,
+                    &attachment.r#type,
+                    attachment.extracted_text.clone(),
+                )
+                .await;
         }
     }
     attachment

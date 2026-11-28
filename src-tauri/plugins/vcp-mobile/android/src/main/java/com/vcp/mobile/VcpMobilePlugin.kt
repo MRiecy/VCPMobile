@@ -673,6 +673,17 @@ class VcpMobilePlugin(private val activity: Activity) : Plugin(activity) {
     fun onPickFileResult(invoke: Invoke, result: ActivityResult) = filePicker.onPickFileResult(invoke, result)
 
     @Command
+    fun extractVideoThumbnail(invoke: Invoke) {
+        runtime.execute(runtime.domains.fileIoExecutor, invoke, "extractVideoThumbnail") {
+            try {
+                val args = invoke.parseArgs(com.vcp.mobile.media.ExtractVideoThumbnailArgs::class.java)
+                require(isSafeLocalPath(activity, args.sourcePath) && isSafeLocalPath(activity, args.outputPath)) { "video_thumb_path: outside application storage" }
+                invoke.resolve(NativeFileImages.extractVideoThumbnail(args))
+            } catch (error: Throwable) { invoke.reject("video_thumbnail: ${error.message}") }
+        }
+    }
+
+    @Command
     fun deriveImage(invoke: Invoke) {
         runtime.execute(runtime.domains.fileIoExecutor, invoke, "deriveImage") {
             try {
@@ -686,6 +697,17 @@ class VcpMobilePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun shareInboxOwner(invoke: Invoke) {
         invoke.resolve(JSObject().apply { put("deliveryId", shareIntentHandler.currentOwnerId()) })
+    }
+
+    @Command
+    fun renderPdfPages(invoke: Invoke) {
+        runtime.execute(runtime.domains.fileIoExecutor, invoke, "renderPdfPages") {
+            try {
+                val args = invoke.parseArgs(com.vcp.mobile.media.RenderPdfPagesArgs::class.java)
+                require(isSafeLocalPath(activity, args.sourcePath) && isSafeLocalPath(activity, args.outputDir)) { "pdf_render_path: outside application storage" }
+                invoke.resolve(NativeFileImages.renderPdfPages(args))
+            } catch (error: Throwable) { invoke.reject("pdf_render: ${error.message}") }
+        }
     }
 
     @Command

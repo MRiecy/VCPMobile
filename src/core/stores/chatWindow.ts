@@ -3,7 +3,6 @@ import { invoke } from '@tauri-apps/api/core';
 import type { ChatMessage } from '../types/chat';
 import { useChatSessionStore, type ConversationKey } from './chatSessionStore';
 import { useChatStreamStore } from './chatStreamStore';
-import { useAttachmentStore } from './attachmentStore';
 import { useNotificationStore } from './notification';
 import { useTopicStore } from './topicListManager';
 
@@ -38,7 +37,6 @@ export function useChatWindow() {
   const session = useChatSessionStore();
   const streams = useChatStreamStore();
   const topics = useTopicStore();
-  const attachments = useAttachmentStore();
   const notifications = useNotificationStore();
   const currentChatHistory = ref<ChatMessage[]>([]);
   const loadedConversationKey = ref<ConversationKey | null>(null);
@@ -182,7 +180,6 @@ export function useChatWindow() {
         for (const row of page.messages) {
           if (!byId.has(row.id)) addedCount++;
           byId.set(row.id, streams.acceptPersistedMessage(key, row));
-          attachments.resolveMessageAssets(row);
         }
         const rows = page.memberIds.map(id => {
           const row = byId.get(id);

@@ -17,6 +17,7 @@ private struct PickArgs: Decodable {
     let stagingDir: String
     let maxBytes: UInt64
     let maxFiles: Int
+    let allowedExtensions: [String]?
 
     var selectionLimit: Int { mode == "file" || mode == "gallery" ? max(1, min(maxFiles, 16)) : 1 }
 }
@@ -51,7 +52,8 @@ private final class FilePickerDelegate: NSObject, UIDocumentPickerDelegate, PHPi
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 let remaining = self.remainingBytes(batch)
                 let result = Result {
-                    try NativeFileIO.coordinated(url, writing: false, operation: self.operation) { readable in
+                    try self.validateExtension(name: url.lastPathComponent)
+                    return try NativeFileIO.coordinated(url, writing: false, operation: self.operation) { readable in
                         try self.acquire(readable, name: url.lastPathComponent, index: index, count: selected.count, limit: remaining)
                     }
                 }
@@ -83,12 +85,26 @@ private final class FilePickerDelegate: NSObject, UIDocumentPickerDelegate, PHPi
         case .failure(let error): batch.errors.append(NativePickedFileFailure(name: name, message: error.localizedDescription))
         }
     }
+    private func validateExtension(name: String) throws {
+        guard args.mode == "file" || args.mode == "gallery",
+              let allowed = args.allowedExtensions, !allowed.isEmpty else { return }
+        let allowedSet = Set(allowed.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        guard !allowedSet.isEmpty else { return }
+        let leaf = NativeFileIO.leaf(name)
+        let ext = URL(fileURLWithPath: leaf).pathExtension.lowercased()
+        if ext.isEmpty || !allowedSet.contains(ext) {
+            throw NativeFileError.failure(ext.isEmpty ? "系统不支持无后缀附件" : "系统不支持 .\(ext) 格式附件")
+        }
+    }
     private func loadPhoto(_ results: [PHPickerResult], index: Int, batch: NativePickedFiles) {
         // Only one provider is active; the next starts on main after this callback
         // has finished copying its borrowed URL and published ownership.
         guard !operation.cancelled, index < results.count else { complete(batch); return }
         let provider = results[index].itemProvider
-        let type = provider.registeredTypeIdentifiers.first { UTType($0)?.conforms(to: .image) == true } ?? UTType.image.identifier
+        let type = provider.registeredTypeIdentifiers.first {
+            guard let utType = UTType($0) else { return false }
+            return utType.conforms(to: .movie) || utType.conforms(to: .video) || utType.conforms(to: .image)
+        } ?? UTType.item.identifier
         operation.progress = provider.loadFileRepresentation(forTypeIdentifier: type) { url, error in
             // This copy MUST finish before the provider callback returns: the URL
             // is borrowed only for this callback's lifetime.
@@ -96,6 +112,7 @@ private final class FilePickerDelegate: NSObject, UIDocumentPickerDelegate, PHPi
             let name = url?.lastPathComponent ?? provider.suggestedName ?? "照片 \(index + 1)"
             let result: Result<NativePickedFile, Error> = Result {
                 guard let url = url else { throw error ?? NativeFileError.failure("file_provider: missing photo") }
+                try self.validateExtension(name: name)
                 return try self.acquire(url, name: name, index: index, count: results.count, limit: self.remainingBytes(batch))
             }
             self.append(result, name: name, to: &next)
@@ -199,11 +216,18 @@ extension VcpMobilePlugin {
                         return
                     }
                     let controller: UIViewController
-                    if args.mode == "gallery" || args.mode == "avatar" {
+                    if args.mode == "avatar" {
+                        var configuration = PHPickerConfiguration()
+                        configuration.selectionLimit = 1
+                        configuration.filter = .images
+                        configuration.preferredAssetRepresentationMode = .current
+                        let picker = PHPickerViewController(configuration: configuration)
+                        picker.delegate = delegate; controller = picker
+                    } else if args.mode == "gallery" {
                         var configuration = PHPickerConfiguration()
                         configuration.selectionLimit = args.selectionLimit
                         configuration.selection = .ordered
-                        configuration.filter = .images
+                        configuration.filter = .any(of: [.images, .videos])
                         configuration.preferredAssetRepresentationMode = .current
                         let picker = PHPickerViewController(configuration: configuration)
                         picker.delegate = delegate; controller = picker

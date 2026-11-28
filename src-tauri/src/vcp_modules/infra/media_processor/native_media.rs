@@ -118,8 +118,8 @@ pub(super) fn write_cache_blocking<R: Runtime, T: Serialize>(
         } else {
             crate::vcp_modules::infra::file_manager::evict_multimodal_cache_if_needed(
                 app,
-                300 * 1024 * 1024,
-                150 * 1024 * 1024,
+                600 * 1024 * 1024,
+                360 * 1024 * 1024,
             );
         }
     }

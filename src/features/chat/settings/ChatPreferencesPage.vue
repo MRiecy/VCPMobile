@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, shallowRef, watch } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
 import SettingsSection from '../../../components/settings/SettingsSection.vue';
 import SettingsRow from '../../../components/settings/SettingsRow.vue';
 import SettingsSwitch from '../../../components/settings/SettingsSwitch.vue';
 import { useNotificationStore } from '../../../core/stores/notification';
 import { useOverlayStore } from '../../../core/stores/overlay';
+import { useSettingsStore } from '../../../core/stores/settings';
+import type { PdfProcessingMode } from '../../../core/config/generated/config';
 import type { ContextMenuConfig, OverlayActionItem } from '../../../core/types/overlay';
 import {
   CHAT_PRESENTATION_OPTIONS,
@@ -20,14 +22,47 @@ const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true }
 const preferences = useChatPreferencesStore();
 const notifications = useNotificationStore();
 const overlay = useOverlayStore();
+const settingsStore = useSettingsStore();
 const menu = shallowRef<ContextMenuConfig | null>(null);
+const pdfSaving = ref(false);
 const errors = reactive({
   presentation: '',
   toolPresentation: '',
   toolExpansion: '',
+  pdfProcessing: '',
   smoothStreaming: '',
   haptics: '',
 });
+
+const PDF_PROCESSING_OPTIONS: ReadonlyArray<{
+  value: PdfProcessingMode;
+  title: string;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: 'smart',
+    title: '智能识别',
+    label: 'SMART',
+    description: '纯文本页提取 Markdown，扫描页与图表页自动渲染页面图像（推荐）。',
+  },
+  {
+    value: 'text_only',
+    title: '仅文本',
+    label: 'TEXT',
+    description: '仅提取 PDF 文本与表格，不渲染页面图像，最省流量与 Token。',
+  },
+  {
+    value: 'all_images',
+    title: '全图片',
+    label: 'IMAGE',
+    description: '将所有非空白页渲染为图像发送，保留完整版式与视觉细节。',
+  },
+];
+
+const currentPdfMode = computed<PdfProcessingMode>(
+  () => settingsStore.settings?.conversation.pdfProcessingMode ?? 'smart',
+);
 
 const currentToolPresentation = computed(
   () => TOOL_PRESENTATION_OPTIONS.find((option) => option.value === preferences.toolPresentation) ?? TOOL_PRESENTATION_OPTIONS[0],
@@ -60,8 +95,14 @@ const closeMenu = () => {
 };
 
 watch(() => props.active, (active) => {
-  if (!active) closeMenu();
-}, { flush: 'sync' });
+  if (!active) {
+    closeMenu();
+    return;
+  }
+  if (!settingsStore.snapshot && !settingsStore.loading) {
+    void settingsStore.fetchSettings().catch(() => {});
+  }
+}, { flush: 'sync', immediate: true });
 onBeforeUnmount(closeMenu);
 
 function reportResult(key: keyof typeof errors, title: string, result: { ok: boolean; error?: string }) {
@@ -114,6 +155,22 @@ function updateHaptics(enabled: boolean) {
   if (!props.active) return;
   reportResult('haptics', '消息震动设置失败', preferences.setMessageHapticsEnabled(enabled));
 }
+async function selectPdfProcessingMode(mode: PdfProcessingMode) {
+  if (!props.active || pdfSaving.value || currentPdfMode.value === mode) return;
+  pdfSaving.value = true;
+  try {
+    if (!settingsStore.snapshot) {
+      await settingsStore.fetchSettings();
+    }
+    await settingsStore.updateFields({ 'conversation.pdfProcessingMode': mode });
+    errors.pdfProcessing = '';
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    reportResult('pdfProcessing', 'PDF 解析模式切换失败', { ok: false, error: message });
+  } finally {
+    pdfSaving.value = false;
+  }
+}
 </script>
 
 <template>
@@ -158,6 +215,27 @@ function updateHaptics(enabled: boolean) {
       <template v-if="errors.toolPresentation || errors.toolExpansion" #footer>
         <p v-if="errors.toolPresentation" class="preference-error" role="alert">{{ errors.toolPresentation }}</p>
         <p v-if="errors.toolExpansion" class="preference-error" role="alert">{{ errors.toolExpansion }}</p>
+      </template>
+    </SettingsSection>
+
+    <SettingsSection title="PDF 文档解析" title-id="pdf-processing-title"
+      description="控制发送 PDF 附件时文本提取与页面视觉渲染策略。"
+      aria-labelledby="pdf-processing-title" data-testid="pdf-processing-settings">
+      <div role="radiogroup" aria-labelledby="pdf-processing-title">
+        <button v-for="option in PDF_PROCESSING_OPTIONS" :key="option.value" type="button"
+          class="presentation-option" :class="{ 'is-selected': currentPdfMode === option.value }"
+          role="radio" :aria-checked="currentPdfMode === option.value" :disabled="!active || pdfSaving"
+          :data-pdf-mode-value="option.value" @click="selectPdfProcessingMode(option.value)">
+          <span class="presentation-accent" aria-hidden="true"></span>
+          <span class="presentation-copy"><strong>{{ option.title }}</strong><small>{{ option.description }}</small></span>
+          <span class="shrink-0 font-mono text-xs opacity-60">{{ option.label }}</span>
+          <svg v-if="currentPdfMode === option.value" class="shrink-0 text-[var(--highlight-text)]" width="16" height="16"
+            viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
+        </button>
+      </div>
+      <template v-if="errors.pdfProcessing" #footer>
+        <p class="preference-error" role="alert">{{ errors.pdfProcessing }}</p>
       </template>
     </SettingsSection>
 

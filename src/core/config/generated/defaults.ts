@@ -33,7 +33,8 @@ export const SETTINGS_DEFAULTS: Settings = {
     "deviceName": "VCPMobile"
   },
   "conversation": {
-    "topicSummaryModel": "gemini-3.1-flash-lite"
+    "topicSummaryModel": "gemini-3.1-flash-lite",
+    "pdfProcessingMode": "smart"
   },
   "voice": {
     "connection": {

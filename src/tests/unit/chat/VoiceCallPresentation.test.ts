@@ -64,7 +64,7 @@ function mountComposer(component: Component = InputEnhancer) {
     global: {
       directives: { longpress: {}, guide: {} },
       stubs: { Transition: true, GroupStopAllButton: true, GroupInviteBar: true,
-        StagedAttachmentPreview: true, VcpAvatar: true, TarvenSelector: true,
+        AttachmentPreview: true, VcpAvatar: true, TarvenSelector: true,
         CoreStatusIndicator: true, MessageRenderer: MessageStub },
     },
   }, () => {

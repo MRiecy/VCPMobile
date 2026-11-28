@@ -1676,12 +1676,253 @@ fn remove_internal_local_attachment_metadata(message: &mut Value) {
 // from the existing image budget. This bounds the actual outbound payload.
 const MODEL_REQUEST_AUDIO_DATA_MAX_BYTES: usize = 24 * 1024 * 1024;
 
-fn account_audio_data(total: &mut usize, bytes: usize) -> Result<(), String> {
-    *total = total.checked_add(bytes).ok_or("模型音频请求大小溢出")?;
-    if *total > MODEL_REQUEST_AUDIO_DATA_MAX_BYTES {
-        return Err("本次请求音频超过 24 MiB 编码预算，请减少音频数量或缩短包含音频的历史".into());
+fn try_reserve_media_budget(used: &mut usize, needed: usize, limit: usize) -> bool {
+    match used.checked_add(needed) {
+        Some(next) if next <= limit => {
+            *used = next;
+            true
+        }
+        _ => false,
     }
-    Ok(())
+}
+
+/// Coalesces consecutive `{ "type": "text" }` entries so outbound arrays strictly alternate
+/// `[text -> image_url -> text -> image_url]` for maximum compatibility with strict API proxies.
+fn coalesce_adjacent_text_parts(parts: Vec<Value>) -> Vec<Value> {
+    let mut coalesced: Vec<Value> = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part.get("type").and_then(Value::as_str) == Some("text") {
+            let text = part.get("text").and_then(Value::as_str).unwrap_or_default();
+            if text.trim().is_empty() {
+                continue;
+            }
+            if let Some(last) = coalesced.last_mut() {
+                if last.get("type").and_then(Value::as_str) == Some("text") {
+                    let prev = last.get("text").and_then(Value::as_str).unwrap_or_default();
+                    let merged = if prev.is_empty() {
+                        text.to_string()
+                    } else {
+                        format!("{prev}\n\n{text}")
+                    };
+                    last["text"] = Value::String(merged);
+                    continue;
+                }
+            }
+            coalesced.push(json!({
+                "type": "text",
+                "text": text,
+            }));
+        } else {
+            coalesced.push(part);
+        }
+    }
+    coalesced
+}
+
+fn usable_pdf_page_markdown(
+    page: &crate::vcp_modules::infra::file_extractor::pdf::PdfPageAnalysis,
+) -> Option<&str> {
+    if page.garbled_ratio > 0.30 {
+        return None;
+    }
+    page.markdown.as_deref().filter(|md| !md.trim().is_empty())
+}
+
+fn push_pdf_rendered_page_or_fallback(
+    parts: &mut Vec<Value>,
+    label: &str,
+    page_num: usize,
+    total_pages: usize,
+    page_index: usize,
+    prepared: &crate::vcp_modules::media_processor::pdf_renderer::PreparedPdfDocument,
+    image_data_bytes: &mut usize,
+    image_budget_limit: usize,
+) {
+    let page_tag = format!("{label}#page-{page_num}");
+    if let Some(data_url) = prepared.rendered_pages.get(&page_index) {
+        if try_reserve_media_budget(image_data_bytes, data_url.len(), image_budget_limit) {
+            parts.push(json!({
+                "type": "text",
+                "text": format!("[PDF页面图像] {page_tag} (第 {page_num}/{total_pages} 页)")
+            }));
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": data_url }
+            }));
+        } else {
+            parts.push(json!({
+                "type": "text",
+                "text": format!(
+                    "[PDF页面图像] {page_tag} (第 {page_num}/{total_pages} 页；受单次请求 16 MiB 图像编码预算限制，已跳过图像输入)"
+                )
+            }));
+        }
+    } else {
+        let reason = prepared
+            .render_warning
+            .as_deref()
+            .filter(|msg| !msg.trim().is_empty())
+            .map(|msg| format!("：{msg}"))
+            .unwrap_or_default();
+        parts.push(json!({
+            "type": "text",
+            "text": format!(
+                "[PDF页面图像] {page_tag} (第 {page_num}/{total_pages} 页；页面图像渲染不可用{reason})"
+            )
+        }));
+    }
+}
+
+fn build_pdf_interleaved_parts(
+    label: &str,
+    prepared: &crate::vcp_modules::media_processor::pdf_renderer::PreparedPdfDocument,
+    mode: crate::vcp_modules::settings_manager::PdfProcessingMode,
+    image_data_bytes: &mut usize,
+    image_budget_limit: usize,
+) -> Vec<Value> {
+    use crate::vcp_modules::infra::file_extractor::pdf::classifier::PdfPageRoute;
+    use crate::vcp_modules::settings_manager::PdfProcessingMode;
+
+    if prepared.analysis.is_encrypted && !prepared.analysis.is_authenticated {
+        return vec![json!({
+            "type": "text",
+            "text": format!("[PDF 文档: {label}] 受密码保护或禁止提取内容，无法解析。")
+        })];
+    }
+
+    let total_pages = prepared.analysis.page_count;
+    let has_non_empty = total_pages > 0
+        && prepared
+            .analysis
+            .pages
+            .iter()
+            .any(|p| p.route != PdfPageRoute::Empty);
+    if !has_non_empty {
+        return vec![json!({
+            "type": "text",
+            "text": format!("[PDF 文档: {label} · 共 {total_pages} 页] 未检测到有效页面内容。")
+        })];
+    }
+
+    let mut parts = vec![json!({
+        "type": "text",
+        "text": format!("[PDF 文档: {label} · 共 {total_pages} 页]")
+    })];
+
+    for page in &prepared.analysis.pages {
+        if page.route == PdfPageRoute::Empty {
+            continue;
+        }
+        let page_num = page.page_number;
+        let page_tag = format!("{label}#page-{page_num}");
+        match mode {
+            PdfProcessingMode::TextOnly => {
+                let body = usable_pdf_page_markdown(page).unwrap_or(
+                    "[该页未检测到可用原生文本层，可在对话偏好中切换为智能识别或全图片模式查看画面]",
+                );
+                parts.push(json!({
+                    "type": "text",
+                    "text": format!("--- [{label} · 第 {page_num}/{total_pages} 页] ---\n{body}")
+                }));
+            }
+            PdfProcessingMode::Smart => match page.route {
+                PdfPageRoute::Empty => {}
+                PdfPageRoute::TextOnly => {
+                    let body = page
+                        .markdown
+                        .as_deref()
+                        .filter(|md| !md.trim().is_empty())
+                        .unwrap_or("[该页未提取到可用正文]");
+                    parts.push(json!({
+                        "type": "text",
+                        "text": format!("--- [{label} · 第 {page_num}/{total_pages} 页] ---\n{body}")
+                    }));
+                }
+                PdfPageRoute::Hybrid => {
+                    let body = usable_pdf_page_markdown(page).unwrap_or("[该页正文未提取]");
+                    parts.push(json!({
+                        "type": "text",
+                        "text": format!(
+                            "--- [{label} · 第 {page_num}/{total_pages} 页 | 图文混排，见附图 {page_tag}] ---\n{body}"
+                        )
+                    }));
+                    push_pdf_rendered_page_or_fallback(
+                        &mut parts,
+                        label,
+                        page_num,
+                        total_pages,
+                        page.page_index,
+                        prepared,
+                        image_data_bytes,
+                        image_budget_limit,
+                    );
+                }
+                PdfPageRoute::VisualOnly => {
+                    let mut text = format!(
+                        "--- [{label} · 第 {page_num}/{total_pages} 页 | 扫描/视觉页，见附图 {page_tag}] ---"
+                    );
+                    if let Some(md) = usable_pdf_page_markdown(page) {
+                        text.push('\n');
+                        text.push_str(md);
+                    }
+                    parts.push(json!({ "type": "text", "text": text }));
+                    push_pdf_rendered_page_or_fallback(
+                        &mut parts,
+                        label,
+                        page_num,
+                        total_pages,
+                        page.page_index,
+                        prepared,
+                        image_data_bytes,
+                        image_budget_limit,
+                    );
+                }
+            },
+            PdfProcessingMode::AllImages => {
+                if let Some(data_url) = prepared.rendered_pages.get(&page.page_index) {
+                    if try_reserve_media_budget(
+                        image_data_bytes,
+                        data_url.len(),
+                        image_budget_limit,
+                    ) {
+                        parts.push(json!({
+                            "type": "text",
+                            "text": format!("[PDF页面图像] {page_tag} (第 {page_num}/{total_pages} 页)")
+                        }));
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": data_url }
+                        }));
+                    } else {
+                        let body = usable_pdf_page_markdown(page)
+                            .unwrap_or("[该页无可用文本回退内容]");
+                        parts.push(json!({
+                            "type": "text",
+                            "text": format!(
+                                "--- [{label} · 第 {page_num}/{total_pages} 页 | 受 16 MiB 图像预算限制，已降级为文本] ---\n{body}"
+                            )
+                        }));
+                    }
+                } else {
+                    let reason = prepared
+                        .render_warning
+                        .as_deref()
+                        .filter(|msg| !msg.trim().is_empty())
+                        .unwrap_or("渲染不可用");
+                    let body = usable_pdf_page_markdown(page)
+                        .unwrap_or("[该页无可用文本回退内容]");
+                    parts.push(json!({
+                        "type": "text",
+                        "text": format!(
+                            "--- [{label} · 第 {page_num}/{total_pages} 页 | 页面图像{reason}，已降级为文本] ---\n{body}"
+                        )
+                    }));
+                }
+            }
+        }
+    }
+
+    coalesce_adjacent_text_parts(parts)
 }
 
 /// Resolve CAS attachments and normalize their model payload before transport.
@@ -1690,6 +1931,22 @@ async fn preprocess_multimodal_messages<R: Runtime>(
     raw_messages: Vec<Value>,
     cancellation: &CancellationToken,
 ) -> Result<Vec<Value>, String> {
+    use crate::vcp_modules::media_processor::image_extractor::MODEL_REQUEST_IMAGE_DATA_MAX_BYTES;
+    use crate::vcp_modules::media_processor::{prepare_pdf_for_multimodal, PdfRenderSelection};
+    use crate::vcp_modules::settings_manager::PdfProcessingMode;
+
+    let pdf_mode = match (
+        app.try_state::<crate::vcp_modules::settings_manager::SettingsState>(),
+        app.try_state::<crate::vcp_modules::db_manager::DbState>(),
+    ) {
+        (Some(settings_state), Some(db_state)) => settings_state
+            .read_config(db_state.inner())
+            .await
+            .map(|cfg| cfg.conversation.pdf_processing_mode)
+            .unwrap_or_default(),
+        _ => PdfProcessingMode::default(),
+    };
+
     let mut messages: Vec<Value> = Vec::new();
     let mut image_data_bytes = 0usize;
     let mut audio_data_bytes = 0usize;
@@ -1723,6 +1980,10 @@ async fn preprocess_multimodal_messages<R: Runtime>(
                             .get("mime")
                             .and_then(Value::as_str)
                             .unwrap_or("application/octet-stream");
+                        let fallback_text = obj
+                            .get("fallback_text")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.trim().is_empty());
                         let resolved = {
                             let pool = &app.state::<crate::vcp_modules::db_manager::DbState>().pool;
                             crate::vcp_modules::file_manager::resolve_attachment_cas_file(
@@ -1734,7 +1995,18 @@ async fn preprocess_multimodal_messages<R: Runtime>(
                             .as_ref()
                             .map(|record| record.mime_type.as_str())
                             .unwrap_or(declared_mime);
-                        let media_kind = if effective_mime.starts_with("image/") {
+                        let is_pdf = effective_mime.eq_ignore_ascii_case("application/pdf")
+                            || declared_mime.eq_ignore_ascii_case("application/pdf")
+                            || resolved.as_ref().is_ok_and(|record| {
+                                record
+                                    .path
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                            });
+                        let media_kind = if is_pdf {
+                            "pdf"
+                        } else if effective_mime.starts_with("image/") {
                             "image"
                         } else if effective_mime.starts_with("audio/") {
                             "audio"
@@ -1756,20 +2028,31 @@ async fn preprocess_multimodal_messages<R: Runtime>(
                                 .await
                                 {
                                     Ok(Ok(data_url)) => {
-                                        image_data_bytes = image_data_bytes
-                                            .checked_add(data_url.len())
-                                            .ok_or("模型图片请求大小溢出")?;
-                                        if image_data_bytes > crate::vcp_modules::media_processor::image_extractor::MODEL_REQUEST_IMAGE_DATA_MAX_BYTES {
-                                            return Err("本次请求图片超过 16 MiB 编码预算，请减少图片数量或缩短包含图片的历史".into());
+                                        if try_reserve_media_budget(
+                                            &mut image_data_bytes,
+                                            data_url.len(),
+                                            MODEL_REQUEST_IMAGE_DATA_MAX_BYTES,
+                                        ) {
+                                            new_parts.push(json!({
+                                                "type": "text",
+                                                "text": format!("[附加图片] {label}")
+                                            }));
+                                            new_parts.push(json!({
+                                                "type": "image_url",
+                                                "image_url": { "url": data_url }
+                                            }));
+                                        } else {
+                                            new_parts.push(json!({
+                                                "type": "text",
+                                                "text": format!(
+                                                    "[附加图片] {label}（受单次请求 16 MiB 图像编码预算限制，已跳过图像输入）"
+                                                )
+                                            }));
                                         }
-                                        new_parts.push(json!({
-                                            "type": "image_url",
-                                            "image_url": { "url": data_url }
-                                        }));
                                         converted = true;
                                     }
                                     Ok(Err(e)) => {
-                                        return Err(format!("图片 {label} 处理失败：{e}"))
+                                        log::warn!("[VCPClient] Image conversion failed for {label}: {e}");
                                     }
                                     Err(e) => {
                                         log::warn!(
@@ -1784,17 +2067,32 @@ async fn preprocess_multimodal_messages<R: Runtime>(
                                 )
                                 .await
                                 .map_err(|error| format!("视频附件 {label} 处理失败：{error}"))?;
-                                for frame_url in frames {
-                                    image_data_bytes = image_data_bytes
-                                        .checked_add(frame_url.len())
-                                        .ok_or("模型图片请求大小溢出")?;
-                                    if image_data_bytes > crate::vcp_modules::media_processor::image_extractor::MODEL_REQUEST_IMAGE_DATA_MAX_BYTES {
-                                        return Err("本次请求图片超过 16 MiB 编码预算，请减少图片或视频数量".into());
+                                let total_frames = frames.len();
+                                for (idx, frame_url) in frames.into_iter().enumerate() {
+                                    let frame_num = idx + 1;
+                                    if try_reserve_media_budget(
+                                        &mut image_data_bytes,
+                                        frame_url.len(),
+                                        MODEL_REQUEST_IMAGE_DATA_MAX_BYTES,
+                                    ) {
+                                        new_parts.push(json!({
+                                            "type": "text",
+                                            "text": format!("[视频帧] {label}#frame-{frame_num}/{total_frames}")
+                                        }));
+                                        new_parts.push(json!({
+                                            "type": "image_url",
+                                            "image_url": { "url": frame_url }
+                                        }));
+                                    } else {
+                                        let remaining = total_frames.saturating_sub(idx);
+                                        new_parts.push(json!({
+                                            "type": "text",
+                                            "text": format!(
+                                                "[视频帧] {label}#frame-{frame_num}/{total_frames} 起受单次请求 16 MiB 图像编码预算限制，剩余 {remaining} 帧已跳过"
+                                            )
+                                        }));
+                                        break;
                                     }
-                                    new_parts.push(json!({
-                                        "type": "image_url",
-                                        "image_url": { "url": frame_url }
-                                    }));
                                 }
                                 converted = true;
                             } else if media_kind == "audio" {
@@ -1803,14 +2101,59 @@ async fn preprocess_multimodal_messages<R: Runtime>(
                                 )
                                 .await
                                 .map_err(|error| format!("音频附件 {label} 处理失败：{error}"))?;
-                                account_audio_data(&mut audio_data_bytes, audio_url.len())?;
-                                // VCP's multimodal proxy reads MIME-bearing data
-                                // URLs in image_url, including audio/mp4 payloads.
-                                new_parts.push(json!({
-                                    "type": "image_url",
-                                    "image_url": { "url": audio_url }
-                                }));
+                                if try_reserve_media_budget(
+                                    &mut audio_data_bytes,
+                                    audio_url.len(),
+                                    MODEL_REQUEST_AUDIO_DATA_MAX_BYTES,
+                                ) {
+                                    // VCP's multimodal proxy reads MIME-bearing data
+                                    // URLs in image_url, including audio/mp4 payloads.
+                                    new_parts.push(json!({
+                                        "type": "text",
+                                        "text": format!("[音频附件] {label}")
+                                    }));
+                                    new_parts.push(json!({
+                                        "type": "image_url",
+                                        "image_url": { "url": audio_url }
+                                    }));
+                                } else {
+                                    new_parts.push(json!({
+                                        "type": "text",
+                                        "text": format!(
+                                            "[音频附件] {label}（受单次请求 24 MiB 音频编码预算限制，已跳过音频输入）"
+                                        )
+                                    }));
+                                }
                                 converted = true;
+                            } else if media_kind == "pdf" {
+                                let render_selection = match pdf_mode {
+                                    PdfProcessingMode::TextOnly => PdfRenderSelection::TextOnly,
+                                    PdfProcessingMode::Smart => PdfRenderSelection::Smart,
+                                    PdfProcessingMode::AllImages => PdfRenderSelection::AllPages,
+                                };
+                                match prepare_pdf_for_multimodal(
+                                    app,
+                                    &path_buf,
+                                    render_selection,
+                                    cancellation,
+                                )
+                                .await
+                                {
+                                    Ok(prepared_pdf) => {
+                                        let pdf_parts = build_pdf_interleaved_parts(
+                                            &label,
+                                            &prepared_pdf,
+                                            pdf_mode,
+                                            &mut image_data_bytes,
+                                            MODEL_REQUEST_IMAGE_DATA_MAX_BYTES,
+                                        );
+                                        new_parts.extend(pdf_parts);
+                                        converted = true;
+                                    }
+                                    Err(error) => {
+                                        log::warn!("[VCPClient] PDF preprocessing failed for {label}: {error}");
+                                    }
+                                }
                             }
                         } else {
                             if matches!(media_kind, "audio" | "video") {
@@ -1824,18 +2167,30 @@ async fn preprocess_multimodal_messages<R: Runtime>(
                             );
                         }
 
-                        // 文件不存在或读取失败时仅保留逻辑名，绝不回送 host path。
+                        // 文件不存在或读取失败时仅保留逻辑名与离线文本回退，绝不回送 host path。
                         if !converted {
-                            let mut warning = format!("[附件文件: {label}]");
-                            if media_kind == "image" {
-                                warning.push_str("\n<system_meta>[系统提示]：该图片的视觉信息提取失败，已转为纯文本占位符。</system_meta>");
+                            if let Some(text) = fallback_text {
+                                new_parts.push(json!({
+                                    "type": "text",
+                                    "text": format!(
+                                        "[附加文件] (文件名: {label})\n{text}\n[/附加文件结束: {label}]"
+                                    )
+                                }));
+                            } else {
+                                let mut warning = format!("[附件文件: {label}]");
+                                if media_kind == "image" {
+                                    warning.push_str("\n<system_meta>[系统提示]：该图片的视觉信息提取失败，已转为纯文本占位符。</system_meta>");
+                                } else if media_kind == "pdf" {
+                                    warning.push_str("\n<system_meta>[系统提示]：该 PDF 的内容解析不可用，已转为纯文本占位符。</system_meta>");
+                                }
+                                new_parts.push(json!({
+                                    "type": "text",
+                                    "text": warning
+                                }));
                             }
-                            new_parts.push(json!({
-                                "type": "text",
-                                "text": warning
-                            }));
                         }
                     } else {
+                        let mut skip_original_media = false;
                         if obj.get("type").and_then(Value::as_str) == Some("image_url") {
                             if let Some(url) = obj
                                 .get("image_url")
@@ -1844,24 +2199,48 @@ async fn preprocess_multimodal_messages<R: Runtime>(
                                 .filter(|url| url.starts_with("data:"))
                             {
                                 if url.starts_with("data:audio/") {
-                                    account_audio_data(&mut audio_data_bytes, url.len())?;
-                                } else {
-                                    image_data_bytes = image_data_bytes
-                                        .checked_add(url.len())
-                                        .ok_or("模型图片请求大小溢出")?;
-                                    if image_data_bytes > crate::vcp_modules::media_processor::image_extractor::MODEL_REQUEST_IMAGE_DATA_MAX_BYTES {
-                                        return Err("本次请求图片超过 16 MiB 编码预算，请减少图片数量".into());
+                                    if !try_reserve_media_budget(
+                                        &mut audio_data_bytes,
+                                        url.len(),
+                                        MODEL_REQUEST_AUDIO_DATA_MAX_BYTES,
+                                    ) {
+                                        new_parts.push(json!({
+                                            "type": "text",
+                                            "text": "[音频片段]（受单次请求 24 MiB 音频编码预算限制，已跳过）"
+                                        }));
+                                        skip_original_media = true;
                                     }
+                                } else if !try_reserve_media_budget(
+                                    &mut image_data_bytes,
+                                    url.len(),
+                                    MODEL_REQUEST_IMAGE_DATA_MAX_BYTES,
+                                ) {
+                                    new_parts.push(json!({
+                                        "type": "text",
+                                        "text": "[图像片段]（受单次请求 16 MiB 图像编码预算限制，已跳过）"
+                                    }));
+                                    skip_original_media = true;
                                 }
                             }
                         }
-                        new_parts.push(part);
+                        if !skip_original_media {
+                            new_parts.push(part);
+                        }
                     }
                 } else {
                     new_parts.push(part);
                 }
             }
-            msg["content"] = Value::Array(new_parts);
+            let coalesced = coalesce_adjacent_text_parts(new_parts);
+            if coalesced.is_empty() {
+                msg["content"] = Value::String(String::new());
+            } else if coalesced.len() == 1
+                && coalesced[0].get("type").and_then(Value::as_str) == Some("text")
+            {
+                msg["content"] = coalesced[0]["text"].clone();
+            } else {
+                msg["content"] = Value::Array(coalesced);
+            }
         } else if let Value::Object(mut object) = content {
             if let Some(text) = object.remove("text") {
                 msg["content"] = text;
@@ -5948,5 +6327,146 @@ mod active_request_tests {
                 .attempt_id,
             new_attempt_id
         );
+    }
+
+    #[test]
+    fn coalesce_adjacent_text_parts_maintains_strict_alternation() {
+        let merged = coalesce_adjacent_text_parts(vec![
+            json!({ "type": "text", "text": "第一段" }),
+            json!({ "type": "text", "text": "   " }),
+            json!({ "type": "text", "text": "第二段" }),
+            json!({ "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,AAA" } }),
+            json!({ "type": "text", "text": "第三段" }),
+        ]);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0]["type"], "text");
+        assert_eq!(merged[0]["text"], "第一段\n\n第二段");
+        assert_eq!(merged[1]["type"], "image_url");
+        assert_eq!(merged[2]["text"], "第三段");
+    }
+
+    #[test]
+    fn build_pdf_interleaved_parts_covers_modes_and_budget_fallback() {
+        use crate::vcp_modules::infra::file_extractor::pdf::classifier::PdfPageRoute;
+        use crate::vcp_modules::infra::file_extractor::pdf::{PdfDocumentAnalysis, PdfPageAnalysis};
+        use crate::vcp_modules::media_processor::pdf_renderer::PreparedPdfDocument;
+        use crate::vcp_modules::settings_manager::PdfProcessingMode;
+        use std::collections::BTreeMap;
+
+        let analysis = PdfDocumentAnalysis {
+            extractor_version: 2,
+            page_count: 3,
+            is_encrypted: false,
+            is_authenticated: true,
+            uses_structure_tree: true,
+            pages: vec![
+                PdfPageAnalysis {
+                    page_index: 0,
+                    page_number: 1,
+                    route: PdfPageRoute::TextOnly,
+                    raw_kind: "text_layer".into(),
+                    reason: "Ok".into(),
+                    confidence: 0.99,
+                    text_glyph_count: 400,
+                    image_area_ratio: 0.0,
+                    garbled_ratio: 0.0,
+                    markdown: Some("第一章正文".into()),
+                },
+                PdfPageAnalysis {
+                    page_index: 1,
+                    page_number: 2,
+                    route: PdfPageRoute::Hybrid,
+                    raw_kind: "image_text".into(),
+                    reason: "Ok".into(),
+                    confidence: 0.9,
+                    text_glyph_count: 150,
+                    image_area_ratio: 0.4,
+                    garbled_ratio: 0.0,
+                    markdown: Some("图表说明".into()),
+                },
+                PdfPageAnalysis {
+                    page_index: 2,
+                    page_number: 3,
+                    route: PdfPageRoute::Empty,
+                    raw_kind: "empty".into(),
+                    reason: "Empty".into(),
+                    confidence: 1.0,
+                    text_glyph_count: 0,
+                    image_area_ratio: 0.0,
+                    garbled_ratio: 0.0,
+                    markdown: None,
+                },
+            ],
+        };
+
+        let mut rendered = BTreeMap::new();
+        rendered.insert(0usize, "data:image/jpeg;base64,PAGE1".to_string());
+        rendered.insert(1usize, "data:image/jpeg;base64,PAGE2".to_string());
+        let prepared = PreparedPdfDocument {
+            analysis: analysis.clone(),
+            rendered_pages: rendered,
+            render_warning: None,
+        };
+
+        // 1. Smart mode: text-only page 1 stays text; hybrid page 2 interleaves anchor -> image_url.
+        let mut budget = 0;
+        let smart = build_pdf_interleaved_parts(
+            "paper.pdf",
+            &prepared,
+            PdfProcessingMode::Smart,
+            &mut budget,
+            1024,
+        );
+        assert_eq!(smart.len(), 2);
+        assert_eq!(smart[0]["type"], "text");
+        let anchor_text = smart[0]["text"].as_str().unwrap();
+        assert!(anchor_text.contains("paper.pdf#page-2"));
+        assert!(anchor_text.contains("[PDF页面图像] paper.pdf#page-2 (第 2/3 页)"));
+        assert_eq!(smart[1]["image_url"]["url"], "data:image/jpeg;base64,PAGE2");
+
+        // 2. TextOnly mode: emits text parts coalesced into one part, zero images.
+        let mut text_budget = 0;
+        let text_only = build_pdf_interleaved_parts(
+            "paper.pdf",
+            &prepared,
+            PdfProcessingMode::TextOnly,
+            &mut text_budget,
+            1024,
+        );
+        assert_eq!(text_only.len(), 1);
+        assert_eq!(text_budget, 0);
+
+        // 3. AllImages mode with tight budget degrades second page to text cleanly.
+        let mut small_budget = 0;
+        let all_img = build_pdf_interleaved_parts(
+            "paper.pdf",
+            &prepared,
+            PdfProcessingMode::AllImages,
+            &mut small_budget,
+            35,
+        );
+        assert_eq!(all_img[0]["type"], "text");
+        assert_eq!(all_img[1]["image_url"]["url"], "data:image/jpeg;base64,PAGE1");
+        assert_eq!(all_img[2]["type"], "text");
+        assert!(all_img[2]["text"].as_str().unwrap().contains("预算限制"));
+
+        // 4. Encrypted PDF notice.
+        let mut enc_analysis = analysis;
+        enc_analysis.is_encrypted = true;
+        enc_analysis.is_authenticated = false;
+        let enc_prepared = PreparedPdfDocument {
+            analysis: enc_analysis,
+            rendered_pages: BTreeMap::new(),
+            render_warning: None,
+        };
+        let mut b = 0;
+        let enc_parts = build_pdf_interleaved_parts(
+            "secret.pdf",
+            &enc_prepared,
+            PdfProcessingMode::Smart,
+            &mut b,
+            1024,
+        );
+        assert!(enc_parts[0]["text"].as_str().unwrap().contains("受密码保护"));
     }
 }

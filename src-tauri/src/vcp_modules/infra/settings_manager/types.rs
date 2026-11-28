@@ -171,8 +171,23 @@ config_struct!(DistributedConfig {
     vcp_key: String = String::new(),
     device_name: String = "VCPMobile".into(),
 });
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "config-export", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum PdfProcessingMode {
+    TextOnly,
+    #[default]
+    Smart,
+    AllImages,
+}
+
+impl PdfProcessingMode {
+    pub const ALL: [Self; 3] = [Self::TextOnly, Self::Smart, Self::AllImages];
+}
+
 config_struct!(ConversationConfig {
-    topic_summary_model: String = "gemini-3.1-flash-lite".into()
+    topic_summary_model: String = "gemini-3.1-flash-lite".into(),
+    pdf_processing_mode: PdfProcessingMode = PdfProcessingMode::default(),
 });
 config_struct!(VoiceConnectionConfig {
     api_base_url: String = String::new(),

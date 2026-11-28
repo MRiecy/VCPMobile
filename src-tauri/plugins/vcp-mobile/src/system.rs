@@ -529,6 +529,7 @@ pub async fn pick_file<R: Runtime>(
     max_bytes: Option<u64>,
     multiple: Option<bool>,
     reservation_token: Option<String>,
+    allowed_extensions: Option<Vec<String>>,
 ) -> Result<PickFileResult, String> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -559,6 +560,27 @@ pub async fn pick_file<R: Runtime>(
         if max_bytes == 0 || max_bytes > 512 * 1024 * 1024 {
             return Err("invalid_file_budget".into());
         }
+        let normalized_extensions = if matches!(mode.as_str(), "file" | "gallery") {
+            allowed_extensions.map(|exts| -> Result<Vec<String>, String> {
+                if exts.len() > 256 {
+                    return Err("invalid_allowed_extensions".into());
+                }
+                let mut out = Vec::with_capacity(exts.len());
+                for ext in exts {
+                    let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+                    if clean.is_empty()
+                        || clean.len() > 16
+                        || !clean.bytes().all(|b| b.is_ascii_alphanumeric())
+                    {
+                        return Err("invalid_allowed_extensions".into());
+                    }
+                    out.push(clean);
+                }
+                Ok(out)
+            }).transpose()?
+        } else {
+            None
+        };
         let staging = app
             .path()
             .app_cache_dir()
@@ -567,15 +589,16 @@ pub async fn pick_file<R: Runtime>(
         let state = app.state::<VcpMobileState<R>>();
         let plugin_handle = state.mobile_plugin_handle()?;
         tauri::async_runtime::spawn_blocking(move || {
+            let mut payload = serde_json::json!({
+                "mode": mode, "operationId": operation_id,
+                "stagingDir": staging, "maxBytes": max_bytes, "maxFiles": max_files,
+                "reservationToken": reservation_token,
+            });
+            if let Some(exts) = normalized_extensions {
+                payload["allowedExtensions"] = serde_json::json!(exts);
+            }
             plugin_handle
-                .run_mobile_plugin::<PickFileResult>(
-                    "pickFile",
-                    serde_json::json!({
-                        "mode": mode, "operationId": operation_id,
-                        "stagingDir": staging, "maxBytes": max_bytes, "maxFiles": max_files,
-                        "reservationToken": reservation_token,
-                    }),
-                )
+                .run_mobile_plugin::<PickFileResult>("pickFile", payload)
                 .map_err(|e| format!("native_picker: {e}"))
         })
         .await
@@ -590,6 +613,7 @@ pub async fn pick_file<R: Runtime>(
             max_bytes,
             multiple,
             reservation_token,
+            allowed_extensions,
         );
         Err("文件选择仅在移动端可用".to_string())
     }
@@ -726,6 +750,98 @@ pub fn derive_image<R: Runtime>(
             preserve_alpha,
         );
         Err("图像派生仅在移动端可用".into())
+    }
+}
+
+/// Called from the file domain's serial blocking thumbnail worker for video attachments.
+pub fn extract_video_thumbnail<R: Runtime>(
+    app: &AppHandle<R>,
+    source_path: &str,
+    output_path: &str,
+    max_dimension: u32,
+    max_bytes: u64,
+    quality: f64,
+) -> Result<DerivedImageInfo, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        app.state::<VcpMobileState<R>>().mobile_plugin_handle()?.run_mobile_plugin("extractVideoThumbnail", serde_json::json!({
+            "sourcePath": source_path,
+            "outputPath": output_path,
+            "maxDimension": max_dimension,
+            "maxBytes": max_bytes,
+            "quality": quality,
+        })).map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (
+            app,
+            source_path,
+            output_path,
+            max_dimension,
+            max_bytes,
+            quality,
+        );
+        Err("视频缩略图仅在移动端可用".into())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderedPdfPageInfo {
+    pub page_index: usize,
+    pub path: String,
+    pub mime: String,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderedPdfPages {
+    pub pages: Vec<RenderedPdfPageInfo>,
+}
+
+/// Internal native PDF page renderer for multimodal assembly (not exposed as a frontend Tauri command).
+pub fn render_pdf_pages<R: Runtime>(
+    app: &AppHandle<R>,
+    source_path: &str,
+    output_dir: &str,
+    page_indices: &[usize],
+    max_dimension: u32,
+    max_bytes_per_page: u64,
+    quality: f64,
+) -> Result<RenderedPdfPages, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        app.state::<VcpMobileState<R>>()
+            .mobile_plugin_handle()?
+            .run_mobile_plugin(
+                "renderPdfPages",
+                serde_json::json!({
+                    "sourcePath": source_path,
+                    "outputDir": output_dir,
+                    "pageIndices": page_indices,
+                    "maxDimension": max_dimension,
+                    "maxBytesPerPage": max_bytes_per_page,
+                    "quality": quality,
+                }),
+            )
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (
+            app,
+            source_path,
+            output_dir,
+            page_indices,
+            max_dimension,
+            max_bytes_per_page,
+            quality,
+        );
+        Err("PDF 页面渲染仅在移动端可用".into())
     }
 }
 

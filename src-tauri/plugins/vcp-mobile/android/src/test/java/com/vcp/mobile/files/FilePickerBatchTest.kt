@@ -95,12 +95,13 @@ class FilePickerBatchTest {
         unmockkAll()
     }
 
-    private fun start(mode: String = "file", maxFiles: Int = 16, maxBytes: Long = 100): Invoke {
+    private fun start(mode: String = "file", maxFiles: Int = 16, maxBytes: Long = 100, allowedExtensions: Array<String>? = null): Invoke {
         val invoke = mockk<Invoke>(relaxed = true)
         every { invoke.parseArgs(PickFileArgs::class.java) } returns PickFileArgs().apply {
             this.mode = mode
             this.maxFiles = maxFiles
             this.maxBytes = maxBytes
+            this.allowedExtensions = allowedExtensions
             operationId = "batch_test"
             stagingDir = uploads.absolutePath
         }
@@ -134,10 +135,10 @@ class FilePickerBatchTest {
     }
 
     @Test @Config(sdk = [34])
-    fun galleryUsesFrameworkPhotoPickerWithMultipleSelectionAndImportsBothImages() {
+    fun galleryUsesFrameworkPhotoPickerWithImageAndVideoMultipleSelection() {
         val invoke = start(mode = "gallery")
         assertEquals(PICK_IMAGES, launched.action)
-        assertEquals("image/*", launched.type)
+        assertNull(launched.type)
         assertEquals(16, launched.getIntExtra(PICK_IMAGES_MAX, 0))
         assertFalse(launched.hasCategory(Intent.CATEGORY_OPENABLE))
         val response = slot<JSObject>()
@@ -170,22 +171,24 @@ class FilePickerBatchTest {
         val gallery = start(mode = "gallery")
         assertEquals(PickVisualMedia.ACTION_SYSTEM_FALLBACK_PICK_IMAGES, launched.action)
         assertEquals("com.example.systemphotopicker", launched.component?.packageName)
-        assertEquals("image/*", launched.type)
+        assertNull(launched.type)
         assertEquals(16, launched.getIntExtra(PickVisualMedia.EXTRA_SYSTEM_FALLBACK_PICK_IMAGES_MAX, 0))
         picker.onPickFileResult(gallery, ActivityResult(Activity.RESULT_CANCELED, null))
 
         start(mode = "avatar")
         assertEquals(PickVisualMedia.ACTION_SYSTEM_FALLBACK_PICK_IMAGES, launched.action)
+        assertEquals("image/*", launched.type)
         assertFalse(launched.hasExtra(PickVisualMedia.EXTRA_SYSTEM_FALLBACK_PICK_IMAGES_MAX))
     }
 
-    @Test fun missingPhotoPickerUsesImageDocumentsWithGalleryMultipleAndAvatarSingleSelection() {
+    @Test fun missingPhotoPickerUsesMediaDocumentsWithGalleryMultipleAndAvatarSingleSelection() {
         shadowOf(activity.packageManager).removeResolveInfosForIntent(
             Intent(PickVisualMedia.ACTION_SYSTEM_FALLBACK_PICK_IMAGES), "com.example.systemphotopicker",
         )
         val gallery = start(mode = "gallery")
         assertEquals(Intent.ACTION_OPEN_DOCUMENT, launched.action)
-        assertEquals("image/*", launched.type)
+        assertEquals("*/*", launched.type)
+        assertArrayEquals(arrayOf("image/*", "video/*"), launched.getStringArrayExtra(Intent.EXTRA_MIME_TYPES))
         assertTrue(launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
         val response = slot<JSObject>()
         every { gallery.resolve(capture(response)) } just Runs
@@ -217,7 +220,12 @@ class FilePickerBatchTest {
                 launchAttempts.clear()
                 val invoke = start(mode = mode)
                 assertEquals(listOf(PICK_IMAGES, Intent.ACTION_OPEN_DOCUMENT), launchAttempts.map { it.action })
-                assertEquals("image/*", launched.type)
+                if (mode == "gallery") {
+                    assertEquals("*/*", launched.type)
+                    assertArrayEquals(arrayOf("image/*", "video/*"), launched.getStringArrayExtra(Intent.EXTRA_MIME_TYPES))
+                } else {
+                    assertEquals("image/*", launched.type)
+                }
                 assertTrue(launched.hasCategory(Intent.CATEGORY_OPENABLE))
                 assertEquals(mode == "gallery", launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
                 verify(exactly = 0) { invoke.reject(any<String>()) }
@@ -437,6 +445,62 @@ class FilePickerBatchTest {
         assertFalse(cameraFile.captured.exists())
         verify(exactly = 1) { invoke.reject("cancelled: plugin destroyed") }
         verify(exactly = 0) { invoke.resolve(any<JSObject>()) }
+    }
+
+    @Test fun preCopyExtensionFilterRejectsUnsupportedAndExtensionlessBeforeOpeningStream() {
+        val opened = mutableListOf<String>()
+        val provider = object : android.content.ContentProvider() {
+            override fun onCreate() = true
+            override fun query(
+                uri: Uri, projection: Array<out String>?, selection: String?,
+                selectionArgs: Array<out String>?, sortOrder: String?
+            ): android.database.Cursor {
+                if (projection?.firstOrNull() == android.provider.OpenableColumns.SIZE) {
+                    return android.database.MatrixCursor(arrayOf(android.provider.OpenableColumns.SIZE)).apply {
+                        addRow(arrayOf(3L))
+                    }
+                }
+                return android.database.MatrixCursor(arrayOf(android.provider.OpenableColumns.DISPLAY_NAME)).apply {
+                    addRow(arrayOf(uri.lastPathSegment))
+                }
+            }
+            override fun getType(uri: Uri): String? = null
+            override fun insert(uri: Uri, values: android.content.ContentValues?): Uri? = null
+            override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
+            override fun update(uri: Uri, values: android.content.ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
+        }
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal("picker-name-test", provider)
+        val namedSource = { name: String, bytes: ByteArray ->
+            Uri.parse("content://picker-name-test/$name").also {
+                shadowOf(activity.contentResolver).registerInputStream(it, ByteArrayInputStream(bytes))
+            }
+        }
+        picker = NativeFilePicker(
+            activity,
+            runtime,
+            launchActivity = { _, intent, _ -> launched = intent },
+            requestPermission = { _, _, _ -> error("Unexpected permission request") },
+            emitEvent = { _, _ -> },
+            openSource = { uri, _ ->
+                opened.add(uri.lastPathSegment ?: "")
+                activity.contentResolver.openInputStream(uri)
+            },
+        )
+        val ok = namedSource("clip.mp4", byteArrayOf(1, 2, 3))
+        val bad = namedSource("archive.zip", byteArrayOf(4, 5, 6))
+        val noExt = namedSource("README", byteArrayOf(7, 8, 9))
+        val invoke = start(mode = "file", maxFiles = 16, allowedExtensions = arrayOf("mp4", "png"))
+        val response = slot<JSObject>()
+        every { invoke.resolve(capture(response)) } just Runs
+        deliver(invoke, ok, bad, noExt)
+        drain()
+
+        assertEquals(listOf("clip.mp4"), opened)
+        assertEquals(1, response.captured.getJSONArray("files").length())
+        val errors = response.captured.getJSONArray("errors")
+        assertEquals(2, errors.length())
+        assertTrue(errors.getJSONObject(0).getString("message").contains(".zip"))
+        assertTrue(errors.getJSONObject(1).getString("message").contains("无后缀"))
     }
 
 }

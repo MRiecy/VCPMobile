@@ -44,7 +44,7 @@ beforeEach(() => {
       stubs: {
         GroupStopAllButton: true,
         GroupInviteBar: true,
-        StagedAttachmentPreview: true,
+        AttachmentPreview: true,
         VcpAvatar: true,
         ModelSelector: ModelSelectorStub,
       },

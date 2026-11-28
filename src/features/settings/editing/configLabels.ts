@@ -17,6 +17,7 @@ const FIELD_LABELS: Record<SettingsFieldPath, string> = {
   'distributed.enabled': '分布式连接开关', 'distributed.wsUrl': '分布式服务器地址',
   'distributed.vcpKey': '分布式鉴权 Key', 'distributed.deviceName': '设备名称',
   'conversation.topicSummaryModel': '话题总结模型',
+  'conversation.pdfProcessingMode': 'PDF 解析模式',
   'voice.connection.apiBaseUrl': '语音 API 地址', 'voice.connection.apiKey': '语音 API Key',
   'voice.asr.stream': '流式识别结果', 'voice.asr.inputEncoding': '语音输入编码', 'voice.asr.language': '识别语言',
   'voice.tts.stream': '流式朗读', 'voice.tts.voice': '朗读音色', 'voice.tts.mode': '音色模式',

@@ -54,7 +54,7 @@ beforeEach(() => {
       stubs: {
         GroupStopAllButton: true,
         GroupInviteBar: { template: '<div class="group-invite-bar-stub"></div>' },
-        StagedAttachmentPreview: true,
+        AttachmentPreview: true,
         VcpAvatar: true,
         ModelSelector: true,
       },

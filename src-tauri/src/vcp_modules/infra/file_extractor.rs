@@ -1,71 +1,29 @@
 use std::collections::HashSet;
 use std::fs;
 
+const TEXT_AND_CODE_EXTENSION_LIST: &[&str] = &[
+    "txt", "md", "csv", "json", "js", "mjs", "bat", "sh", "ts", "tsx", "jsx", "vue", "rs", "py",
+    "java", "c", "cpp", "h", "hpp", "cs", "go", "rb", "php", "swift", "kt", "kts", "css", "html",
+    "xml", "yaml", "yml", "toml", "ini", "sql", "log", "jsonc", "dart", "lua", "r", "pl", "ex",
+    "exs", "zig", "hs", "scala", "groovy", "d", "nim", "cr",
+];
+
+const STRUCTURED_DOC_EXTENSION_LIST: &[&str] = &["docx", "pdf", "xlsx", "pptx"];
+
+const MULTIMODAL_EXTENSION_LIST: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "avif", "mp3", "wav", "ogg",
+    "flac", "aac", "m4a", "opus", "amr", "wma", "aiff", "mp4", "webm", "3gp", "3g2", "mov", "mkv",
+    "avi", "flv", "wmv", "ts",
+];
+
 lazy_static::lazy_static! {
     /// 统一维护的、可提取的纯文本/代码后缀列表
-    pub static ref TEXT_AND_CODE_EXTENSIONS: HashSet<&'static str> = {
-        let mut s = HashSet::new();
-        s.insert("txt");
-        s.insert("md");
-        s.insert("csv");
-        s.insert("json");
-        s.insert("js");
-        s.insert("mjs");
-        s.insert("bat");
-        s.insert("sh");
-        s.insert("ts");
-        s.insert("tsx");
-        s.insert("jsx");
-        s.insert("vue");
-        s.insert("rs");
-        s.insert("py");
-        s.insert("java");
-        s.insert("c");
-        s.insert("cpp");
-        s.insert("h");
-        s.insert("hpp");
-        s.insert("cs");
-        s.insert("go");
-        s.insert("rb");
-        s.insert("php");
-        s.insert("swift");
-        s.insert("kt");
-        s.insert("kts");
-        s.insert("css");
-        s.insert("html");
-        s.insert("xml");
-        s.insert("yaml");
-        s.insert("yml");
-        s.insert("toml");
-        s.insert("ini");
-        s.insert("sql");
-        s.insert("log");
-        s.insert("jsonc");
-        s.insert("dart");
-        s.insert("lua");
-        s.insert("r");
-        s.insert("pl");
-        s.insert("ex");
-        s.insert("exs");
-        s.insert("zig");
-        s.insert("hs");
-        s.insert("scala");
-        s.insert("groovy");
-        s.insert("d");
-        s.insert("nim");
-        s.insert("cr");
-        s
-    };
+    pub static ref TEXT_AND_CODE_EXTENSIONS: HashSet<&'static str> =
+        TEXT_AND_CODE_EXTENSION_LIST.iter().copied().collect();
 
     /// 统一维护的、可提取的结构化文档后缀列表
-    pub static ref STRUCTURED_DOC_EXTENSIONS: HashSet<&'static str> = {
-        let mut s = HashSet::new();
-        s.insert("docx");
-        s.insert("pdf");
-        s.insert("xlsx");
-        s.insert("pptx");
-        s
-    };
+    pub static ref STRUCTURED_DOC_EXTENSIONS: HashSet<&'static str> =
+        STRUCTURED_DOC_EXTENSION_LIST.iter().copied().collect();
 }
 
 /// 判定后缀是否属于可提取的纯文本/代码类文件
@@ -89,40 +47,29 @@ pub fn is_supported_attachment_extension(ext: &str) -> bool {
     let ext_str = ext_lower.as_str();
 
     // 1. 多模态媒体支持判定 (与 vcp_client 一致，支持主流媒体及硬件预转码后格式)
-    let is_multimodal = matches!(
-        ext_str,
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "webp"
-            | "gif"
-            | "bmp"
-            | "heic"
-            | "heif"
-            | "avif"
-            | "mp3"
-            | "wav"
-            | "ogg"
-            | "flac"
-            | "aac"
-            | "m4a"
-            | "opus"
-            | "amr"
-            | "wma"
-            | "aiff"
-            | "mp4"
-            | "webm"
-            | "3gp"
-            | "3g2"
-            | "mov"
-            | "mkv"
-            | "avi"
-            | "flv"
-            | "wmv"
-            | "ts"
-    );
+    let is_multimodal = MULTIMODAL_EXTENSION_LIST.contains(&ext_str);
 
     is_multimodal || is_extractable_extension(ext_str)
+}
+
+/// 返回系统支持的全部小写附件扩展名（供原生选择器前置过滤复用唯一真源）
+pub fn supported_attachment_extensions() -> Vec<&'static str> {
+    let mut seen = HashSet::new();
+    let mut all = Vec::with_capacity(
+        MULTIMODAL_EXTENSION_LIST.len()
+            + STRUCTURED_DOC_EXTENSION_LIST.len()
+            + TEXT_AND_CODE_EXTENSION_LIST.len(),
+    );
+    for &ext in MULTIMODAL_EXTENSION_LIST
+        .iter()
+        .chain(STRUCTURED_DOC_EXTENSION_LIST.iter())
+        .chain(TEXT_AND_CODE_EXTENSION_LIST.iter())
+    {
+        if seen.insert(ext) {
+            all.push(ext);
+        }
+    }
+    all
 }
 
 /// =================================================================
@@ -152,95 +99,9 @@ fn read_text_with_mmap(path: &std::path::Path) -> Option<String> {
 
 #[path = "file_extractor/office.rs"]
 mod office;
+#[path = "file_extractor/pdf.rs"]
+pub mod pdf;
 
-fn extract_pdf_text(path: &std::path::Path) -> Option<String> {
-    use pdf_oxide::pipeline::converters::{MarkdownOutputConverter, OutputConverter};
-    use pdf_oxide::pipeline::{
-        ReadingOrderContext, ReadingOrderStrategyType, TextPipeline, TextPipelineConfig,
-    };
-    use pdf_oxide::PdfDocument;
-
-    let doc = match PdfDocument::open(path) {
-        Ok(d) => d,
-        Err(e) => {
-            log::warn!(
-                "[FileExtractor] Failed to open PDF (pdf_oxide): {:?}, error: {:?}",
-                path,
-                e
-            );
-            return None;
-        }
-    };
-
-    let mut full_markdown = String::new();
-    let pages_count = match doc.page_count() {
-        Ok(count) => count,
-        Err(e) => {
-            log::warn!(
-                "[FileExtractor] Failed to get page count (pdf_oxide): {:?}, error: {:?}",
-                path,
-                e
-            );
-            return None;
-        }
-    };
-
-    // 配置高性能 Pipeline：启用 XY-Cut (投影剖分算法) 识别多栏布局，并开启标题检测
-    let mut config = TextPipelineConfig::default();
-    config.reading_order.strategy = ReadingOrderStrategyType::XYCut;
-    config.output.detect_headings = true;
-
-    let pipeline = TextPipeline::with_config(config.clone());
-    let converter = MarkdownOutputConverter::new();
-
-    for i in 0..pages_count {
-        // 1. 提取带坐标的原始文本跨度 (Spans)
-        match doc.extract_spans(i) {
-            Ok(spans) => {
-                // 2. 通过 Pipeline 进行阅读顺序分析 (XY-Cut)
-                let context = ReadingOrderContext::new().with_page(i as u32);
-                match pipeline.process(spans, context) {
-                    Ok(ordered_spans) => {
-                        // 3. 转换为结构化的 Markdown
-                        match converter.convert(&ordered_spans, &config) {
-                            Ok(page_md) => {
-                                full_markdown.push_str(&page_md);
-                                full_markdown.push_str("\n\n");
-                            }
-                            Err(e) => {
-                                log::warn!(
-                                    "[FileExtractor] Markdown conversion failed for page {}: {:?}",
-                                    i,
-                                    e
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "[FileExtractor] Reading order analysis failed for page {}: {:?}",
-                            i,
-                            e
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                log::warn!(
-                    "[FileExtractor] Span extraction failed for page {}: {:?}",
-                    i,
-                    e
-                );
-            }
-        }
-    }
-
-    if full_markdown.trim().is_empty() {
-        Some("[此文件可能为扫描件或图片型 PDF，暂不支持文字提取]".to_string())
-    } else {
-        Some(full_markdown)
-    }
-}
 /// 物理文件多模态异步/同步提取文本主入口
 pub fn try_extract_text(path: &std::path::Path, mime_type: &str) -> Option<String> {
     log::info!(
@@ -290,7 +151,7 @@ pub fn try_extract_text(path: &std::path::Path, mime_type: &str) -> Option<Strin
     // 2. 结构化文档 (PDF, Docx, Xlsx, Pptx)
     let doc_text = match ext.as_str() {
         "docx" | "pptx" | "xlsx" => return office::extract(path, &ext),
-        "pdf" => extract_pdf_text(path),
+        "pdf" => pdf::extract(path),
         _ => {
             log::warn!(
                 "[FileExtractor] No specialized extractor for extension: {}",

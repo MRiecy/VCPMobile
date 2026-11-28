@@ -100,7 +100,7 @@ describe('Bubble Narration UI Enhancements', () => {
             TransitionGroup: true,
             GroupStopAllButton: true,
             GroupInviteBar: true,
-            StagedAttachmentPreview: true,
+            AttachmentPreview: true,
             VcpAvatar: true,
             TarvenSelector: true,
           },

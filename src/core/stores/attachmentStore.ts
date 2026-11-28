@@ -1,6 +1,6 @@
 import { defineStore } from "pinia";
 import { ref, nextTick, onScopeDispose, watch } from "vue";
-import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useNotificationStore } from "./notification";
 import { useChatSessionStore } from "./chatSessionStore";
@@ -15,7 +15,6 @@ import type {
   Attachment,
   AttachmentData,
   AttachmentRegisterProgressDto,
-  ChatMessage,
 } from "../types/chat";
 
 
@@ -45,38 +44,32 @@ export const useAttachmentStore = defineStore("attachment", () => {
     }
   });
 
-  /**
-   * 处理消息中的本地资源路径 (仅附件)，使用 Tauri 原生 asset:// 协议绕过 WebView 限制
-   */
-  const resolveMessageAssets = (msg: ChatMessage) => {
-    // 处理附件 (仅处理图片类型)
-    if (msg.attachments && msg.attachments.length > 0) {
-      msg.attachments.forEach((att: Attachment) => {
-        // 消息内显示只使用有界派生；原件保持业务资源身份。
-        const sourcePath = att.thumbnailPath;
-        if (
-          att.type.startsWith("image/") &&
-          sourcePath &&
-          !sourcePath.startsWith("http") &&
-          !sourcePath.startsWith("data:")
-        ) {
-          try {
-            att.resolvedSrc = convertFileSrc(sourcePath);
-          } catch (err) {
-            console.warn(
-              `[AttachmentStore] Failed to convert attachment image path ${att.name}:`,
-              err,
-            );
-          }
-        }
-      });
-    }
-  };
-
   // The card identity is also the native/Rust operation identity. Removing a card
   // invalidates its consumer immediately; the resource owners finish cancellation.
   const activeOperations = new Set<string>();
   let picking = false;
+  let cachedSupportedExtensions: string[] | null = null;
+
+  const getAllowedExtensions = async (): Promise<string[] | undefined> => {
+    if (cachedSupportedExtensions) return cachedSupportedExtensions;
+    try {
+      const result = await invoke<unknown>("get_supported_attachment_extensions");
+      if (Array.isArray(result) && result.every((item): item is string => typeof item === "string")) {
+        cachedSupportedExtensions = result;
+        return result;
+      }
+    } catch (error) {
+      console.warn("[AttachmentStore] Failed to load supported attachment extensions:", error);
+    }
+    return undefined;
+  };
+
+  const discardUnreferencedHash = (hash?: string) => {
+    if (!hash) return;
+    const stillStaged = stagedAttachments.value.some((item) => item.hash === hash);
+    if (stillStaged) return;
+    void invoke("discard_staged_attachment", { hash }).catch(console.warn);
+  };
 
   const cancelOperation = (operationId: string) => {
     if (!activeOperations.delete(operationId)) return;
@@ -101,7 +94,13 @@ export const useAttachmentStore = defineStore("attachment", () => {
   watch(() => sessionStore.currentConversationKey?.epoch, () => {
     const invalidated = new Set(activeOperations);
     for (const operationId of invalidated) cancelOperation(operationId);
-    stagedAttachments.value = stagedAttachments.value.filter(a => !a.id || !invalidated.has(a.id));
+    const removedHashes = new Set<string>();
+    stagedAttachments.value = stagedAttachments.value.filter(a => {
+      const keep = !a.id || !invalidated.has(a.id);
+      if (!keep && a.hash) removedHashes.add(a.hash);
+      return keep;
+    });
+    for (const hash of removedHashes) discardUnreferencedHash(hash);
   }, { flush: "sync" });
 
   /** External files always enter through the native picker and an owned path. */
@@ -178,9 +177,10 @@ export const useAttachmentStore = defineStore("attachment", () => {
       updateCard("正在选择文件", "application/octet-stream", 0, 0);
       const pending = card();
       if (pending) pending.progress = undefined;
+      const allowedExtensions = mode === "camera" ? undefined : await getAllowedExtensions();
       const result = mode === "camera"
         ? { files: [await pickFile(mode, { operationId })], errors: [] }
-        : await pickFiles(mode, { operationId });
+        : await pickFiles(mode, { operationId, ...(allowedExtensions ? { allowedExtensions } : {}) });
       const pickedFiles = result.files;
       for (const file of pickedFiles) pendingFiles.add(file);
       window.removeEventListener("vcp-mobile-file-start", handleStart);
@@ -214,7 +214,10 @@ export const useAttachmentStore = defineStore("attachment", () => {
             thumbnailPath: file.thumbnailPath || null,
             stableId: id, operationId: id, expectedHash: file.hash || null,
           });
-          if (!activeOperations.has(id)) continue;
+          if (!activeOperations.has(id)) {
+            discardUnreferencedHash(finalData.hash);
+            continue;
+          }
           const index = stagedAttachments.value.findIndex(a => a.id === id);
           if (index !== -1) {
             stagedAttachments.value[index] = {
@@ -225,6 +228,8 @@ export const useAttachmentStore = defineStore("attachment", () => {
               status: "done", progress: undefined, transferredBytes: undefined,
             };
             importedCount++;
+          } else {
+            discardUnreferencedHash(finalData.hash);
           }
         } catch (error) {
           if (activeOperations.has(id) && !String(error).toLowerCase().includes("cancel")) {
@@ -273,9 +278,10 @@ export const useAttachmentStore = defineStore("attachment", () => {
    */
   const removeStaged = (index: number) => {
     if (index >= 0 && index < stagedAttachments.value.length) {
-      const operationId = stagedAttachments.value[index].id;
-      if (operationId) cancelOperation(operationId);
+      const removed = stagedAttachments.value[index];
+      if (removed.id) cancelOperation(removed.id);
       stagedAttachments.value.splice(index, 1);
+      if (removed.hash) discardUnreferencedHash(removed.hash);
     }
   };
 
@@ -283,8 +289,13 @@ export const useAttachmentStore = defineStore("attachment", () => {
    * 清空暂存附件
    */
   const clearStaged = () => {
+    const hashes = new Set<string>();
+    for (const item of stagedAttachments.value) {
+      if (item.hash) hashes.add(item.hash);
+    }
     for (const operationId of activeOperations) cancelOperation(operationId);
     stagedAttachments.value = [];
+    for (const hash of hashes) discardUnreferencedHash(hash);
   };
 
   onScopeDispose(() => {
@@ -295,9 +306,9 @@ export const useAttachmentStore = defineStore("attachment", () => {
   return {
     stagedAttachments,
     handleAttachment,
-    resolveMessageAssets,
     removeStaged,
     clearStaged,
+    discardUnreferencedHash,
     beginImport,
     finishImport,
   };

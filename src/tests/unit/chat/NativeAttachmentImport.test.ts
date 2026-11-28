@@ -207,4 +207,59 @@ describe('native attachment ownership', () => {
     store.$dispose();
   });
 
+  it('passes allowedExtensions from backend whitelist to native picker and discards removed CAS files safely', async () => {
+    mockInvoke('get_supported_attachment_extensions', () => ['jpg', 'mp4', 'pdf']);
+    mockInvoke('plugin:vcp-mobile|pick_file', () => ({
+      files: [
+        { ...picked, name: 'a.jpg', path: '/cache/a.jpg', hash: 'h1' },
+        { ...picked, name: 'b.jpg', path: '/cache/b.jpg', hash: 'h1' },
+        { ...picked, name: 'c.mp4', path: '/cache/c.mp4', hash: 'h2' },
+      ],
+      errors: [],
+    }));
+    mockInvoke('register_local_file', (args) => {
+      const name = String(args?.originalName);
+      const hash = name === 'c.mp4' ? 'h2' : 'h1';
+      return { name, internalPath: `/cas/${hash}`, type: name.endsWith('.mp4') ? 'video/mp4' : 'image/jpeg', size: 10, hash };
+    });
+
+    const store = useAttachmentStore();
+    await store.handleAttachment('gallery');
+
+    const pickArgs = invokeMock.mock.calls.find(([cmd]) => cmd === 'plugin:vcp-mobile|pick_file')?.[1];
+    expect(pickArgs).toMatchObject({ mode: 'gallery', allowedExtensions: ['jpg', 'mp4', 'pdf'] });
+    expect(store.stagedAttachments).toHaveLength(3);
+
+    // Removing one of two duplicate-hash staged items must NOT discard the CAS file yet.
+    store.removeStaged(0);
+    expect(invokeMock).not.toHaveBeenCalledWith('discard_staged_attachment', { hash: 'h1' });
+
+    // Removing the last item with hash h1 discards it.
+    store.removeStaged(0);
+    expect(invokeMock).toHaveBeenCalledWith('discard_staged_attachment', { hash: 'h1' });
+
+    // clearStaged discards remaining unreferenced hashes.
+    store.clearStaged();
+    expect(invokeMock).toHaveBeenCalledWith('discard_staged_attachment', { hash: 'h2' });
+    store.$dispose();
+  });
+
+  it('discards late register_local_file result when card was already removed', async () => {
+    const registration = deferred<{ name: string; internalPath: string; type: string; size: number; hash: string }>();
+    mockInvoke('plugin:vcp-mobile|pick_file', () => ({ files: [file('late.jpg')], errors: [] }));
+    mockInvoke('register_local_file', () => registration.promise);
+
+    const store = useAttachmentStore();
+    const importing = store.handleAttachment('gallery');
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'register_local_file')).toBe(true));
+
+    store.removeStaged(0);
+    registration.resolve({ name: 'late.jpg', internalPath: '/cas/late', type: 'image/jpeg', size: 10, hash: 'late_hash' });
+    await importing;
+
+    expect(store.stagedAttachments).toEqual([]);
+    expect(invokeMock).toHaveBeenCalledWith('discard_staged_attachment', { hash: 'late_hash' });
+    store.$dispose();
+  });
+
 });

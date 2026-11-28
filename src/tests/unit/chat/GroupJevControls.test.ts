@@ -29,7 +29,7 @@ async function mountGroup(component: Component = GroupInviteBar) {
   wrapper = mountWithPinia(component, {
     global: {
       directives: { longpress: {}, guide: {} },
-      stubs: { VcpAvatar: true, StagedAttachmentPreview: true, GroupStopAllButton: true },
+      stubs: { VcpAvatar: true, AttachmentPreview: true, GroupStopAllButton: true },
     },
   }, () => {
     const assistant = useAssistantStore();

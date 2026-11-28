@@ -186,7 +186,69 @@ describe('ThemePicker draft, preview and presentation controls', () => {
     await wrapper.get('[data-testid="tool-presentation-row"]').trigger('click');
     expect(useOverlayStore().contextMenuConfig).toBeNull();
     expect(useChatPreferencesStore().presentationMode).toBe('bubble');
+    await wrapper.get('[data-pdf-mode-value="text_only"]').trigger('click');
+    expect(useOverlayStore().contextMenuConfig).toBeNull();
+    expect(useChatPreferencesStore().presentationMode).toBe('bubble');
     expect(useChatPreferencesStore().messageHapticsEnabled).toBe(true);
+  });
+
+  it('persists PDF processing mode selection via settingsStore when active', async () => {
+    const { useSettingsStore } = await import('@/core/stores/settings');
+    const settingsStore = useSettingsStore();
+    settingsStore.snapshot = {
+      data: {
+        identity: { userName: 'u' },
+        server: { url: '', apiKey: '', endpointMode: 'standard', adminUsername: '', adminPassword: '', fileKey: '' },
+        log: { url: '', key: '' },
+        sync: { httpUrl: '', serverUrl: '', token: '', logLevel: 'INFO', prerenderEnabled: false },
+        distributed: { enabled: false, wsUrl: '', vcpKey: '', deviceName: 'VCPMobile' },
+        conversation: { topicSummaryModel: 'gemini-3.1-flash-lite', pdfProcessingMode: 'smart' },
+        voice: {
+          connection: { apiBaseUrl: '', apiKey: '' },
+          asr: { stream: true, inputEncoding: 'wav', language: 'auto' },
+          tts: { stream: true, voice: '冰糖', mode: 'builtin', cloneSampleId: '' },
+          guidance: { rules: '' },
+          vad: { sensitivity: 'balanced', endSilenceMs: 800, playbackOnsetMs: 300 },
+        },
+        navigation: { agentOrder: [], groupOrder: [] },
+        jev: {
+          enabled: false,
+          provider: 'typesafe',
+          typesafe: { apiUrl: '', apiKey: '', model: '' },
+          openrouter: { apiUrl: '', apiKey: '', model: '' },
+          timeoutMs: 30000,
+          maxRetries: 2,
+          retryBaseDelayMs: 500,
+          proxyUrl: '',
+          httpReferer: '',
+          appTitle: '',
+        },
+      },
+      domains: {
+        identity: { revision: '1', schemaVersion: 1 },
+        server: { revision: '1', schemaVersion: 1 },
+        log: { revision: '1', schemaVersion: 1 },
+        sync: { revision: '1', schemaVersion: 1 },
+        distributed: { revision: '1', schemaVersion: 1 },
+        conversation: { revision: '1', schemaVersion: 1 },
+        voice: { revision: '1', schemaVersion: 1 },
+        navigation: { revision: '1', schemaVersion: 1 },
+        jev: { revision: '1', schemaVersion: 1 },
+      },
+    } as unknown as NonNullable<typeof settingsStore.snapshot>;
+
+    const updateSpy = vi.spyOn(settingsStore, 'updateFields').mockResolvedValue({ status: 'saved', snapshot: settingsStore.snapshot });
+
+    wrapper = mount(ChatPreferencesPage, { global: { plugins: [pinia] } });
+    expect(wrapper.get('[data-pdf-mode-value="smart"]').attributes('aria-checked')).toBe('true');
+
+    await wrapper.get('[data-pdf-mode-value="text_only"]').trigger('click');
+    await flushPromises();
+    expect(updateSpy).toHaveBeenCalledWith({ 'conversation.pdfProcessingMode': 'text_only' });
+
+    await wrapper.get('[data-pdf-mode-value="all_images"]').trigger('click');
+    await flushPromises();
+    expect(updateSpy).toHaveBeenCalledWith({ 'conversation.pdfProcessingMode': 'all_images' });
   });
 
 });

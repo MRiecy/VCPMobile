@@ -79,7 +79,7 @@ macro_rules! app_command_handler {
             fix_emoticon_url, get_emoticon_library, regenerate_emoticon_library,
         };
         use crate::vcp_modules::file_manager::{
-            begin_file_operation, cancel_attachment_import, check_attachment_support,
+            begin_file_operation, cancel_attachment_import, check_attachment_support, discard_staged_attachment, get_supported_attachment_extensions,
             export_attachment_file, finish_file_operation, get_attachment_image,
             get_attachment_real_path, open_file, prepare_rendered_image, read_attachment_text_preview,
             register_local_file, release_attachment_image, release_rendered_image,
@@ -356,7 +356,7 @@ macro_rules! app_command_handler {
                 // ── 附件与文件（file_manager）──
                 begin_file_operation,
                 cancel_attachment_import,
-                check_attachment_support,
+                check_attachment_support, discard_staged_attachment, get_supported_attachment_extensions,
                 export_attachment_file,
                 finish_file_operation,
                 get_attachment_image,
