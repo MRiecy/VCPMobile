@@ -1722,7 +1722,7 @@ fn coalesce_adjacent_text_parts(parts: Vec<Value>) -> Vec<Value> {
 fn usable_pdf_page_markdown(
     page: &crate::vcp_modules::infra::file_extractor::pdf::PdfPageAnalysis,
 ) -> Option<&str> {
-    if page.garbled_ratio > 0.30 {
+    if crate::vcp_modules::infra::file_extractor::pdf::has_degraded_text_layer(page) {
         return None;
     }
     page.markdown.as_deref().filter(|md| !md.trim().is_empty())
@@ -1757,10 +1757,19 @@ fn push_pdf_rendered_page_or_fallback(
                 )
             }));
         }
+    } else if prepared.budget_skipped_pages.contains(&page_index) {
+        parts.push(json!({
+            "type": "text",
+            "text": format!(
+                "[PDF页面图像] {page_tag} (第 {page_num}/{total_pages} 页；受单次请求 16 MiB 图像编码预算限制，已跳过图像输入)"
+            )
+        }));
     } else {
         let reason = prepared
-            .render_warning
-            .as_deref()
+            .failed_pages
+            .get(&page_index)
+            .map(String::as_str)
+            .or(prepared.render_warning.as_deref())
             .filter(|msg| !msg.trim().is_empty())
             .map(|msg| format!("：{msg}"))
             .unwrap_or_default();
@@ -1903,10 +1912,21 @@ fn build_pdf_interleaved_parts(
                             )
                         }));
                     }
+                } else if prepared.budget_skipped_pages.contains(&page.page_index) {
+                    let body = usable_pdf_page_markdown(page)
+                        .unwrap_or("[该页无可用文本回退内容]");
+                    parts.push(json!({
+                        "type": "text",
+                        "text": format!(
+                            "--- [{label} · 第 {page_num}/{total_pages} 页 | 受 16 MiB 图像预算限制，已降级为文本] ---\n{body}"
+                        )
+                    }));
                 } else {
                     let reason = prepared
-                        .render_warning
-                        .as_deref()
+                        .failed_pages
+                        .get(&page.page_index)
+                        .map(String::as_str)
+                        .or(prepared.render_warning.as_deref())
                         .filter(|msg| !msg.trim().is_empty())
                         .unwrap_or("渲染不可用");
                     let body = usable_pdf_page_markdown(page)
@@ -2131,10 +2151,13 @@ async fn preprocess_multimodal_messages<R: Runtime>(
                                     PdfProcessingMode::Smart => PdfRenderSelection::Smart,
                                     PdfProcessingMode::AllImages => PdfRenderSelection::AllPages,
                                 };
+                                let remaining_image_budget = MODEL_REQUEST_IMAGE_DATA_MAX_BYTES
+                                    .saturating_sub(image_data_bytes);
                                 match prepare_pdf_for_multimodal(
                                     app,
                                     &path_buf,
                                     render_selection,
+                                    remaining_image_budget,
                                     cancellation,
                                 )
                                 .await
@@ -6351,7 +6374,7 @@ mod active_request_tests {
         use crate::vcp_modules::infra::file_extractor::pdf::{PdfDocumentAnalysis, PdfPageAnalysis};
         use crate::vcp_modules::media_processor::pdf_renderer::PreparedPdfDocument;
         use crate::vcp_modules::settings_manager::PdfProcessingMode;
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, BTreeSet};
 
         let analysis = PdfDocumentAnalysis {
             extractor_version: 2,
@@ -6370,6 +6393,7 @@ mod active_request_tests {
                     text_glyph_count: 400,
                     image_area_ratio: 0.0,
                     garbled_ratio: 0.0,
+                    consecutive_repeat_ratio: 0.0,
                     markdown: Some("第一章正文".into()),
                 },
                 PdfPageAnalysis {
@@ -6382,6 +6406,7 @@ mod active_request_tests {
                     text_glyph_count: 150,
                     image_area_ratio: 0.4,
                     garbled_ratio: 0.0,
+                    consecutive_repeat_ratio: 0.0,
                     markdown: Some("图表说明".into()),
                 },
                 PdfPageAnalysis {
@@ -6394,6 +6419,7 @@ mod active_request_tests {
                     text_glyph_count: 0,
                     image_area_ratio: 0.0,
                     garbled_ratio: 0.0,
+                    consecutive_repeat_ratio: 0.0,
                     markdown: None,
                 },
             ],
@@ -6405,6 +6431,8 @@ mod active_request_tests {
         let prepared = PreparedPdfDocument {
             analysis: analysis.clone(),
             rendered_pages: rendered,
+            failed_pages: BTreeMap::new(),
+            budget_skipped_pages: BTreeSet::new(),
             render_warning: None,
         };
 
@@ -6450,13 +6478,76 @@ mod active_request_tests {
         assert_eq!(all_img[2]["type"], "text");
         assert!(all_img[2]["text"].as_str().unwrap().contains("预算限制"));
 
-        // 4. Encrypted PDF notice.
+        // 4. Per-page failure isolation, budget_skipped_pages, and degraded text suppression.
+        let degraded_analysis = PdfDocumentAnalysis {
+            extractor_version: 2,
+            page_count: 2,
+            is_encrypted: false,
+            is_authenticated: true,
+            uses_structure_tree: false,
+            pages: vec![
+                PdfPageAnalysis {
+                    page_index: 0,
+                    page_number: 1,
+                    route: PdfPageRoute::VisualOnly,
+                    raw_kind: "text_layer".into(),
+                    reason: "Garbled".into(),
+                    confidence: 0.7,
+                    text_glyph_count: 80,
+                    image_area_ratio: 0.0,
+                    garbled_ratio: 0.25,
+                    consecutive_repeat_ratio: 0.0,
+                    markdown: Some("garbled leak".into()),
+                },
+                PdfPageAnalysis {
+                    page_index: 1,
+                    page_number: 2,
+                    route: PdfPageRoute::VisualOnly,
+                    raw_kind: "text_layer".into(),
+                    reason: "Repeated".into(),
+                    confidence: 0.7,
+                    text_glyph_count: 80,
+                    image_area_ratio: 0.0,
+                    garbled_ratio: 0.0,
+                    consecutive_repeat_ratio: 0.40,
+                    markdown: Some("repeat leak".into()),
+                },
+            ],
+        };
+        let mut failed_pages = BTreeMap::new();
+        failed_pages.insert(0usize, "单页图像在 960px 降采样后仍超过字节预算".to_string());
+        let mut budget_skipped_pages = BTreeSet::new();
+        budget_skipped_pages.insert(1usize);
+        let partial_prepared = PreparedPdfDocument {
+            analysis: degraded_analysis,
+            rendered_pages: BTreeMap::new(),
+            failed_pages,
+            budget_skipped_pages,
+            render_warning: None,
+        };
+        let mut pb = 0;
+        let partial_parts = build_pdf_interleaved_parts(
+            "scan.pdf",
+            &partial_prepared,
+            PdfProcessingMode::Smart,
+            &mut pb,
+            1024,
+        );
+        let combined = partial_parts[0]["text"].as_str().unwrap();
+        assert!(!combined.contains("garbled leak"));
+        assert!(!combined.contains("repeat leak"));
+        assert!(combined.contains("960px 降采样后仍超过字节预算"));
+        assert!(combined.contains("16 MiB 图像编码预算限制"));
+
+        // 5. Encrypted PDF notice.
         let mut enc_analysis = analysis;
         enc_analysis.is_encrypted = true;
         enc_analysis.is_authenticated = false;
         let enc_prepared = PreparedPdfDocument {
             analysis: enc_analysis,
             rendered_pages: BTreeMap::new(),
+            failed_pages: BTreeMap::new(),
+            budget_skipped_pages: BTreeSet::new(),
             render_warning: None,
         };
         let mut b = 0;

@@ -17,6 +17,9 @@ pub const PDF_EXTRACTOR_VERSION: i32 = 2;
 /// Align PDF extracted-text budget with Office extraction (`MAX_TEXT_CHARS`).
 pub const PDF_EXTRACTION_MAX_CHARS: usize = 10_000_000;
 
+/// Guard against OOM when parsing oversized PDF documents on mobile devices.
+pub const PDF_MAX_FILE_SIZE_BYTES: u64 = 50 * 1024 * 1024;
+
 /// Serializes heavy PDF parsing so large documents do not spike mobile heap usage concurrently.
 static PDF_EXTRACTION_WORKER: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -34,8 +37,15 @@ pub struct PdfPageAnalysis {
     pub text_glyph_count: usize,
     pub image_area_ratio: f32,
     pub garbled_ratio: f32,
+    #[serde(default)]
+    pub consecutive_repeat_ratio: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markdown: Option<String>,
+}
+
+/// Matches `classifier::route_page_input` thresholds for garbled/repeated text layers.
+pub fn has_degraded_text_layer(page: &PdfPageAnalysis) -> bool {
+    page.garbled_ratio > 0.20 || page.consecutive_repeat_ratio > 0.35
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +78,15 @@ impl PdfDocumentAnalysis {
 }
 
 pub fn analyze_pdf(path: &Path) -> Result<PdfDocumentAnalysis, String> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > PDF_MAX_FILE_SIZE_BYTES {
+            return Err(format!(
+                "PDF 文件过大（{:.2} MB），超过 50 MB 解析上限",
+                (meta.len() as f64) / 1024.0 / 1024.0
+            ));
+        }
+    }
+
     let _worker_guard = PDF_EXTRACTION_WORKER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -129,6 +148,7 @@ pub fn analyze_pdf(path: &Path) -> Result<PdfDocumentAnalysis, String> {
                     text_glyph_count: 0,
                     image_area_ratio: 0.0,
                     garbled_ratio: 0.0,
+                    consecutive_repeat_ratio: 0.0,
                     markdown: None,
                 });
                 continue;
@@ -165,6 +185,7 @@ pub fn analyze_pdf(path: &Path) -> Result<PdfDocumentAnalysis, String> {
             text_glyph_count: classification.signals.text_glyph_count,
             image_area_ratio: classification.signals.image_area_ratio,
             garbled_ratio: classification.signals.garbled_ratio,
+            consecutive_repeat_ratio: classification.signals.consecutive_repeat_ratio,
             markdown,
         });
     }
@@ -216,7 +237,7 @@ pub fn format_extracted_text(analysis: &PdfDocumentAnalysis) -> String {
         }
         out.push_str(&header);
         if let Some(md) = &page.markdown {
-            if page.route == PdfPageRoute::VisualOnly && page.garbled_ratio > 0.30 {
+            if page.route == PdfPageRoute::VisualOnly && has_degraded_text_layer(page) {
                 out.push_str("[该页文本层疑似乱码/扫描件，建议结合页面图像阅读]");
             } else {
                 out.push_str(md);
@@ -290,6 +311,7 @@ mod tests {
                     text_glyph_count: 500,
                     image_area_ratio: 0.0,
                     garbled_ratio: 0.0,
+                    consecutive_repeat_ratio: 0.0,
                     markdown: Some("# 摘要\n这是正文。".into()),
                 },
                 PdfPageAnalysis {
@@ -302,6 +324,7 @@ mod tests {
                     text_glyph_count: 0,
                     image_area_ratio: 0.0,
                     garbled_ratio: 0.0,
+                    consecutive_repeat_ratio: 0.0,
                     markdown: None,
                 },
                 PdfPageAnalysis {
@@ -314,6 +337,7 @@ mod tests {
                     text_glyph_count: 0,
                     image_area_ratio: 0.95,
                     garbled_ratio: 0.0,
+                    consecutive_repeat_ratio: 0.0,
                     markdown: None,
                 },
             ],
@@ -322,5 +346,50 @@ mod tests {
         assert!(rendered.contains("--- [第 1/3 页] ---\n# 摘要\n这是正文。"));
         assert!(!rendered.contains("第 2/3 页"));
         assert!(rendered.contains("--- [第 3/3 页 · 图像/扫描页] ---"));
+    }
+
+    #[test]
+    fn suppresses_degraded_garbled_and_repeated_text_layers() {
+        let garbled_page = PdfPageAnalysis {
+            page_index: 0,
+            page_number: 1,
+            route: PdfPageRoute::VisualOnly,
+            raw_kind: "text_layer".into(),
+            reason: "Garbled".into(),
+            confidence: 0.8,
+            text_glyph_count: 100,
+            image_area_ratio: 0.0,
+            garbled_ratio: 0.25,
+            consecutive_repeat_ratio: 0.0,
+            markdown: Some("broken garbled chars".into()),
+        };
+        let repeated_page = PdfPageAnalysis {
+            page_index: 1,
+            page_number: 2,
+            route: PdfPageRoute::VisualOnly,
+            raw_kind: "text_layer".into(),
+            reason: "Repeated".into(),
+            confidence: 0.8,
+            text_glyph_count: 100,
+            image_area_ratio: 0.0,
+            garbled_ratio: 0.0,
+            consecutive_repeat_ratio: 0.40,
+            markdown: Some("aaaaaaa".into()),
+        };
+        assert!(has_degraded_text_layer(&garbled_page));
+        assert!(has_degraded_text_layer(&repeated_page));
+
+        let analysis = PdfDocumentAnalysis {
+            extractor_version: PDF_EXTRACTOR_VERSION,
+            page_count: 2,
+            is_encrypted: false,
+            is_authenticated: true,
+            uses_structure_tree: false,
+            pages: vec![garbled_page, repeated_page],
+        };
+        let rendered = format_extracted_text(&analysis);
+        assert!(!rendered.contains("broken garbled chars"));
+        assert!(!rendered.contains("aaaaaaa"));
+        assert!(rendered.contains("疑似乱码/扫描件"));
     }
 }

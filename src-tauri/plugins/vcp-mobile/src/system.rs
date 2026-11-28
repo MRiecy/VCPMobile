@@ -801,6 +801,43 @@ pub struct RenderedPdfPageInfo {
 #[serde(rename_all = "camelCase")]
 pub struct RenderedPdfPages {
     pub pages: Vec<RenderedPdfPageInfo>,
+    #[serde(default)]
+    pub failed_pages: BTreeMap<usize, String>,
+}
+
+#[cfg(test)]
+mod pdf_render_dto_tests {
+    use super::RenderedPdfPages;
+    use serde_json::json;
+
+    #[test]
+    fn deserializes_rendered_pdf_pages_with_string_keyed_failed_pages() {
+        let parsed: RenderedPdfPages = serde_json::from_value(json!({
+            "pages": [{
+                "pageIndex": 0,
+                "path": "/tmp/page_1.jpg",
+                "mime": "image/jpeg",
+                "size": 1234,
+                "width": 800,
+                "height": 1000
+            }],
+            "failedPages": {
+                "2": "单页图像在 960px 降采样后仍超过字节预算"
+            }
+        }))
+        .expect("deserialize RenderedPdfPages");
+        assert_eq!(parsed.pages.len(), 1);
+        assert_eq!(
+            parsed.failed_pages.get(&2).map(String::as_str),
+            Some("单页图像在 960px 降采样后仍超过字节预算")
+        );
+
+        let legacy: RenderedPdfPages = serde_json::from_value(json!({
+            "pages": []
+        }))
+        .expect("deserialize legacy RenderedPdfPages without failedPages");
+        assert!(legacy.failed_pages.is_empty());
+    }
 }
 
 /// Internal native PDF page renderer for multimodal assembly (not exposed as a frontend Tauri command).

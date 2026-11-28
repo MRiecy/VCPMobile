@@ -221,18 +221,22 @@ internal object NativeFileImages {
 
         val pfd = ParcelFileDescriptor.open(sourceFile, ParcelFileDescriptor.MODE_READ_ONLY)
         val renderedPages = JSArray()
+        val failedPages = JSObject()
         pfd.use { descriptor ->
             PdfRenderer(descriptor).use { renderer ->
                 val pageCount = renderer.pageCount
                 val baseQuality = (args.quality.coerceIn(0.1, 1.0) * 100).toInt()
-                val qualities = listOf(baseQuality, 65, 50, 38).filter { it <= baseQuality }.distinct()
+                val qualities = listOf(baseQuality, 68).filter { it <= baseQuality }.distinct()
+                val dimensions = buildList {
+                    add(args.maxDimension)
+                    if (args.maxDimension > 960) add(960)
+                }
                 val seen = HashSet<Int>()
 
                 for (pageIndex in args.pageIndices) {
                     if (pageIndex < 0 || pageIndex >= pageCount || !seen.add(pageIndex)) {
                         continue
                     }
-                    var bitmap: Bitmap? = null
                     var tempFile: File? = null
                     var targetFile: File? = null
                     var completed = false
@@ -240,30 +244,45 @@ internal object NativeFileImages {
                         renderer.openPage(pageIndex).use { page ->
                             val srcW = max(1, page.width)
                             val srcH = max(1, page.height)
-                            val scale = min(3.0, args.maxDimension.toDouble() / max(srcW, srcH))
-                            val targetW = max(1, floor(srcW * scale).toInt())
-                            val targetH = max(1, floor(srcH * scale).toInt())
-
-                            val renderedBitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                            bitmap = renderedBitmap
-                            Canvas(renderedBitmap).drawColor(Color.WHITE)
-                            page.render(renderedBitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-
                             val result = File(outDir, "page_${pageIndex + 1}.jpg").also { targetFile = it }
                             val temp = File(outDir, ".${result.name}.${java.util.UUID.randomUUID()}.tmp").also { tempFile = it }
                             var written = false
-                            for (q in qualities) {
-                                temp.outputStream().use { stream ->
-                                    check(renderedBitmap.compress(Bitmap.CompressFormat.JPEG, q, stream)) {
-                                        "pdf_render_encode: compression failed"
+                            var finalW = 0
+                            var finalH = 0
+
+                            for (dim in dimensions) {
+                                val scale = min(3.0, dim.toDouble() / max(srcW, srcH))
+                                val targetW = max(1, floor(srcW * scale).toInt())
+                                val targetH = max(1, floor(srcH * scale).toInt())
+                                var renderedBitmap: Bitmap? = null
+                                try {
+                                    renderedBitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                                    Canvas(renderedBitmap).drawColor(Color.WHITE)
+                                    page.render(renderedBitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+
+                                    for (q in qualities) {
+                                        temp.outputStream().use { stream ->
+                                            check(renderedBitmap.compress(Bitmap.CompressFormat.JPEG, q, stream)) {
+                                                "pdf_render_encode: compression failed"
+                                            }
+                                        }
+                                        if (temp.length() in 1..args.maxBytesPerPage) {
+                                            written = true
+                                            finalW = targetW
+                                            finalH = targetH
+                                            break
+                                        }
                                     }
+                                } finally {
+                                    renderedBitmap?.recycle()
                                 }
-                                if (temp.length() in 1..args.maxBytesPerPage) {
-                                    written = true
-                                    break
-                                }
+                                if (written) break
                             }
-                            require(written) { "pdf_render_too_large: page ${pageIndex + 1} exceeds byte budget" }
+
+                            if (!written) {
+                                failedPages.put(pageIndex.toString(), "单页图像在 960px 降采样后仍超过字节预算")
+                                return@use
+                            }
                             if (!temp.renameTo(result)) {
                                 temp.copyTo(result, overwrite = true)
                                 temp.delete()
@@ -278,18 +297,22 @@ internal object NativeFileImages {
                                 put("path", result.absolutePath)
                                 put("mime", "image/jpeg")
                                 put("size", result.length())
-                                put("width", targetW)
-                                put("height", targetH)
+                                put("width", finalW)
+                                put("height", finalH)
                             })
                         }
+                    } catch (error: Throwable) {
+                        failedPages.put(pageIndex.toString(), error.message ?: "pdf_render_page_failed")
                     } finally {
-                        bitmap?.recycle()
                         tempFile?.delete()
                         if (!completed) targetFile?.delete()
                     }
                 }
             }
         }
-        return JSObject().apply { put("pages", renderedPages) }
+        return JSObject().apply {
+            put("pages", renderedPages)
+            put("failedPages", failedPages)
+        }
     }
 }

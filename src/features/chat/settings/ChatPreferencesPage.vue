@@ -156,7 +156,7 @@ function updateHaptics(enabled: boolean) {
   reportResult('haptics', '消息震动设置失败', preferences.setMessageHapticsEnabled(enabled));
 }
 async function selectPdfProcessingMode(mode: PdfProcessingMode) {
-  if (!props.active || pdfSaving.value || currentPdfMode.value === mode) return;
+  if (!props.active || pdfSaving.value || (settingsStore.snapshot !== null && currentPdfMode.value === mode)) return;
   pdfSaving.value = true;
   try {
     if (!settingsStore.snapshot) {

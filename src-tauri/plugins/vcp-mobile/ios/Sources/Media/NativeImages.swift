@@ -23,6 +23,7 @@ struct RenderedPdfPageInfo: Encodable {
 }
 struct RenderedPdfPages: Encodable {
     let pages: [RenderedPdfPageInfo]
+    let failedPages: [String: String]
 }
 private struct DeriveImageArgs: Decodable {
     let sourcePath: String; let outputPath: String
@@ -181,81 +182,104 @@ enum NativeImages {
             let totalPages = document.numberOfPages
             try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
             let baseQuality = min(1, max(0.1, quality))
-            let qualities = [baseQuality, 0.65, 0.50, 0.38].filter { $0 <= baseQuality }
+            var qualities = [baseQuality]
+            if baseQuality > 0.68 { qualities.append(0.68) }
+            let dimensions = dimension > 960 ? [dimension, 960] : [dimension]
             var rendered = [RenderedPdfPageInfo]()
+            var failedPages = [String: String]()
             var seen = Set<Int>()
             for pageIndex in pageIndices {
                 guard pageIndex >= 0, pageIndex < totalPages, seen.insert(pageIndex).inserted else {
                     continue
                 }
-                guard let page = document.page(at: pageIndex + 1) else { continue }
-                var box = page.getBoxRect(.cropBox)
-                if box.isEmpty { box = page.getBoxRect(.mediaBox) }
-                let rot = ((page.rotationAngle % 360) + 360) % 360
-                let rawW = max(1.0, Double(box.width))
-                let rawH = max(1.0, Double(box.height))
-                let srcW = (rot == 90 || rot == 270) ? rawH : rawW
-                let srcH = (rot == 90 || rot == 270) ? rawW : rawH
-                let scale = min(3.0, Double(dimension) / max(srcW, srcH))
-                let targetW = max(1, Int(floor(srcW * scale)))
-                let targetH = max(1, Int(floor(srcH * scale)))
-                guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-                      let context = CGContext(
-                          data: nil,
-                          width: targetW,
-                          height: targetH,
-                          bitsPerComponent: 8,
-                          bytesPerRow: 0,
-                          space: colorSpace,
-                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-                      ) else {
-                    throw NativeFileError.failure("pdf_render_context: unable to allocate bitmap")
-                }
-                context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-                context.fill(CGRect(x: 0, y: 0, width: targetW, height: targetH))
-                context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
-                let transform = page.getDrawingTransform(.cropBox, rect: CGRect(x: 0, y: 0, width: srcW, height: srcH), rotate: 0, preserveAspectRatio: true)
-                context.concatenate(transform)
-                context.drawPDFPage(page)
-                guard let image = context.makeImage() else {
-                    throw NativeFileError.failure("pdf_render_bitmap: failed to rasterize page \(pageIndex)")
-                }
-                let targetURL = outputDir.appendingPathComponent("page_\(pageIndex + 1).jpg")
-                let tempURL = outputDir.appendingPathComponent(".\(targetURL.lastPathComponent).\(UUID().uuidString).tmp")
-                var keep = false
-                defer {
-                    try? FileManager.default.removeItem(at: tempURL)
-                    if !keep { try? FileManager.default.removeItem(at: targetURL) }
-                }
-                var finalSize = 0
-                var written = false
-                for q in qualities {
-                    try? FileManager.default.removeItem(at: tempURL)
-                    guard let destination = CGImageDestinationCreateWithURL(tempURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
-                        throw NativeFileError.failure("pdf_render_encode: JPEG encoder unavailable")
+                autoreleasepool {
+                    let targetURL = outputDir.appendingPathComponent("page_\(pageIndex + 1).jpg")
+                    let tempURL = outputDir.appendingPathComponent(".\(targetURL.lastPathComponent).\(UUID().uuidString).tmp")
+                    var keep = false
+                    defer {
+                        try? FileManager.default.removeItem(at: tempURL)
+                        if !keep { try? FileManager.default.removeItem(at: targetURL) }
                     }
-                    CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: q] as CFDictionary)
-                    guard CGImageDestinationFinalize(destination) else {
-                        throw NativeFileError.failure("pdf_render_encode: could not finalize JPEG")
+                    do {
+                        guard let page = document.page(at: pageIndex + 1) else {
+                            failedPages[String(pageIndex)] = "无法打开 PDF 页面"
+                            return
+                        }
+                        let boxType: CGPDFBox = page.getBoxRect(.cropBox).isEmpty ? .mediaBox : .cropBox
+                        let box = page.getBoxRect(boxType)
+                        let rot = ((page.rotationAngle % 360) + 360) % 360
+                        let rawW = max(1.0, Double(box.width))
+                        let rawH = max(1.0, Double(box.height))
+                        let srcW = (rot == 90 || rot == 270) ? rawH : rawW
+                        let srcH = (rot == 90 || rot == 270) ? rawW : rawH
+
+                        var finalSize = 0
+                        var finalW = 0
+                        var finalH = 0
+                        var written = false
+
+                        for dim in dimensions {
+                            let scale = min(3.0, Double(dim) / max(srcW, srcH))
+                            let targetW = max(1, Int(floor(srcW * scale)))
+                            let targetH = max(1, Int(floor(srcH * scale)))
+                            guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                                  let context = CGContext(
+                                      data: nil,
+                                      width: targetW,
+                                      height: targetH,
+                                      bitsPerComponent: 8,
+                                      bytesPerRow: 0,
+                                      space: colorSpace,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                                  ) else {
+                                throw NativeFileError.failure("pdf_render_context: unable to allocate bitmap")
+                            }
+                            context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+                            context.fill(CGRect(x: 0, y: 0, width: targetW, height: targetH))
+                            context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+                            let transform = page.getDrawingTransform(boxType, rect: CGRect(x: 0, y: 0, width: srcW, height: srcH), rotate: 0, preserveAspectRatio: true)
+                            context.concatenate(transform)
+                            context.drawPDFPage(page)
+                            guard let image = context.makeImage() else {
+                                throw NativeFileError.failure("pdf_render_bitmap: failed to rasterize page \(pageIndex)")
+                            }
+                            for q in qualities {
+                                try? FileManager.default.removeItem(at: tempURL)
+                                guard let destination = CGImageDestinationCreateWithURL(tempURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+                                    throw NativeFileError.failure("pdf_render_encode: JPEG encoder unavailable")
+                                }
+                                CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: q] as CFDictionary)
+                                guard CGImageDestinationFinalize(destination) else {
+                                    throw NativeFileError.failure("pdf_render_encode: could not finalize JPEG")
+                                }
+                                let size = try tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                                if size > 0 && UInt64(size) <= bytesPerPage {
+                                    finalSize = size
+                                    finalW = targetW
+                                    finalH = targetH
+                                    written = true
+                                    break
+                                }
+                            }
+                            if written { break }
+                        }
+
+                        guard written else {
+                            failedPages[String(pageIndex)] = "单页图像在 960px 降采样后仍超过字节预算"
+                            return
+                        }
+                        if FileManager.default.fileExists(atPath: targetURL.path) {
+                            try FileManager.default.removeItem(at: targetURL)
+                        }
+                        try FileManager.default.moveItem(at: tempURL, to: targetURL)
+                        keep = true
+                        rendered.append(RenderedPdfPageInfo(pageIndex: pageIndex, path: targetURL.path, mime: "image/jpeg", size: UInt64(finalSize), width: finalW, height: finalH))
+                    } catch {
+                        failedPages[String(pageIndex)] = error.localizedDescription
                     }
-                    let size = try tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-                    if size > 0 && UInt64(size) <= bytesPerPage {
-                        finalSize = size
-                        written = true
-                        break
-                    }
                 }
-                guard written else {
-                    throw NativeFileError.failure("pdf_render_too_large: rendered page exceeds byte budget")
-                }
-                if FileManager.default.fileExists(atPath: targetURL.path) {
-                    try FileManager.default.removeItem(at: targetURL)
-                }
-                try FileManager.default.moveItem(at: tempURL, to: targetURL)
-                keep = true
-                rendered.append(RenderedPdfPageInfo(pageIndex: pageIndex, path: targetURL.path, mime: "image/jpeg", size: UInt64(finalSize), width: targetW, height: targetH))
             }
-            return RenderedPdfPages(pages: rendered)
+            return RenderedPdfPages(pages: rendered, failedPages: failedPages)
         }
     }
 

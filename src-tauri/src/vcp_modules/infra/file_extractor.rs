@@ -152,6 +152,7 @@ pub fn try_extract_text(path: &std::path::Path, mime_type: &str) -> Option<Strin
     let doc_text = match ext.as_str() {
         "docx" | "pptx" | "xlsx" => return office::extract(path, &ext),
         "pdf" => pdf::extract(path),
+        _ if mime_type.eq_ignore_ascii_case("application/pdf") => pdf::extract(path),
         _ => {
             log::warn!(
                 "[FileExtractor] No specialized extractor for extension: {}",

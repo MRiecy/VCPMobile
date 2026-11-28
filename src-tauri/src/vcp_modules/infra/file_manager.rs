@@ -1763,6 +1763,7 @@ pub fn clear_upload_cache(app_handle: &AppHandle) {
         for name in [
             "image-work",
             "media-work",
+            "pdf-work",
             "temporary-exports",
             "rendered-input",
         ] {
@@ -1975,7 +1976,7 @@ pub async fn ensure_extracted_text_for_context<R: tauri::Runtime>(
         .unwrap_or("")
         .to_lowercase();
 
-    if !super::file_extractor::is_extractable_extension(&ext) {
+    if !is_pdf && !super::file_extractor::is_extractable_extension(&ext) {
         return current_extracted_text;
     }
 
