@@ -3,7 +3,7 @@ import type { ChatMessage } from '../../core/types/chat';
 import type { useChatSessionStore } from '../../core/stores/chatSessionStore';
 import { mockInvoke } from '../mocks/tauri';
 
-type WindowFlags = { hasMoreOlder?: boolean; hasMoreNewer?: boolean; pinned?: boolean; anchorRemoved?: boolean; replacementAnchorId?: string | null };
+type WindowFlags = { hasMoreOlder?: boolean; hasMoreNewer?: boolean; pinned?: boolean; anchorRemoved?: boolean; replacementAnchorId?: string | null; anchorId?: string | null };
 
 export function installWindow(
   session: ReturnType<typeof useChatSessionStore>, item: ConversationOwnerItem,

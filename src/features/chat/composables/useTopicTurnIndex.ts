@@ -1,8 +1,7 @@
-import { computed, onScopeDispose, ref, watch, type Ref } from "vue";
+import { computed, nextTick, onScopeDispose, ref, watch, type Ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { useChatSessionStore, type ConversationKey } from "../../../core/stores/chatSessionStore";
 import { useChatHistoryStore } from "../../../core/stores/chatHistoryStore";
-import { useTopicStore } from "../../../core/stores/topicListManager";
 import { useNotificationStore } from "../../../core/stores/notification";
 import { scrollToMessageById } from "../../../core/utils/scrollToMessage";
 
@@ -41,7 +40,6 @@ export function useTopicTurnIndex(options: {
 }) {
   const sessionStore = useChatSessionStore();
   const historyStore = useChatHistoryStore();
-  const topicStore = useTopicStore();
   const notificationStore = useNotificationStore();
 
   const turns = ref<TopicTurnIndexItem[]>([]);
@@ -117,7 +115,7 @@ export function useTopicTurnIndex(options: {
       if (!key || conversationChanged) {
         resetIndex();
       }
-      if (key && ready) {
+      if (key && ready && (conversationChanged || !previous?.[1])) {
         void fetchTurnIndex(key);
       }
     },
@@ -128,7 +126,6 @@ export function useTopicTurnIndex(options: {
     [
       () => sessionStore.currentTopic?.msgCount,
       () => sessionStore.currentTopic?.updatedAt,
-      () => historyStore.currentChatHistory.length,
     ],
     () => {
       const key = sessionStore.currentConversationKey;
@@ -137,42 +134,53 @@ export function useTopicTurnIndex(options: {
     },
   );
 
+  const resolveIndexByMsgId = (list: TopicTurnIndexItem[], msgId: string): number => {
+    const directIdx = list.findIndex((item) => item.msgId === msgId);
+    if (directIdx !== -1) return directIdx;
+
+    const visibleMsg = historyStore.currentChatHistory.find((m) => m.id === msgId);
+    if (!visibleMsg) return -1;
+
+    // Binary search for the last turn with timestamp <= visibleMsg.timestamp
+    let low = 0;
+    let high = list.length - 1;
+    let best = -1;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      const item = list[mid];
+      if (
+        item.timestamp < visibleMsg.timestamp
+        || (item.timestamp === visibleMsg.timestamp && item.msgId <= visibleMsg.id)
+      ) {
+        best = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return best;
+  };
+
   const activeTurnIndex = computed(() => {
     const list = turns.value;
     if (list.length === 0) return -1;
 
     const visibleId = options.activeViewportMessageId.value;
     if (visibleId) {
-      const directIdx = list.findIndex((item) => item.msgId === visibleId);
-      if (directIdx !== -1) return directIdx;
+      const visibleIdx = resolveIndexByMsgId(list, visibleId);
+      if (visibleIdx !== -1) return visibleIdx;
+    }
 
-      const visibleMsg = historyStore.currentChatHistory.find((m) => m.id === visibleId);
-      if (visibleMsg) {
-        // Binary search for the last turn with timestamp <= visibleMsg.timestamp
-        let low = 0;
-        let high = list.length - 1;
-        let best = -1;
-        while (low <= high) {
-          const mid = (low + high) >> 1;
-          const item = list[mid];
-          if (
-            item.timestamp < visibleMsg.timestamp
-            || (item.timestamp === visibleMsg.timestamp && item.msgId <= visibleMsg.id)
-          ) {
-            best = mid;
-            low = mid + 1;
-          } else {
-            high = mid - 1;
-          }
-        }
-        if (best !== -1) return best;
-        return 0;
-      }
+    const anchorId = sessionStore.acceptedWindow?.anchorId;
+    if (anchorId) {
+      const anchorIdx = resolveIndexByMsgId(list, anchorId);
+      if (anchorIdx !== -1) return anchorIdx;
     }
 
     if (historyStore.followingLatest && !historyStore.hasEvictedNewer) {
       return list.length - 1;
     }
+
     return 0;
   });
 
@@ -181,35 +189,23 @@ export function useTopicTurnIndex(options: {
     if (!key) return;
 
     if (historyStore.currentChatHistory.some((msg) => msg.id === turn.msgId)) {
-      if (scrollToMessageById(turn.msgId, { behavior: "smooth", flash: true })) {
+      if (scrollToMessageById(turn.msgId, { behavior: "instant", block: "start", flash: true })) {
         return;
       }
     }
 
-    const intent = sessionStore.beginNavigation();
     try {
-      const result = await sessionStore.selectTopicById(
-        key.ownerId,
-        key.ownerType,
-        key.topicId,
-        intent,
-        turn.msgId,
-      );
-      if (sessionStore.isNavigationCurrent(intent)) {
-        sessionStore.notifyNavigationResult(result);
-        if (result === "accepted") {
-          topicStore.markTopicAsRead(key.ownerId, key.ownerType, key.topicId);
-        }
-      }
+      const result = await historyStore.jumpToMessage(turn.msgId);
+      if (result.aborted || result.error) return;
+      await nextTick();
+      scrollToMessageById(turn.msgId, { behavior: "instant", block: "start", flash: true });
     } catch (error) {
-      if (sessionStore.isNavigationCurrent(intent)) {
-        notificationStore.addNotification({
-          type: "error",
-          title: "无法跳转到该轮次",
-          message: error instanceof Error ? error.message : String(error),
-          toastOnly: true,
-        });
-      }
+      notificationStore.addNotification({
+        type: "error",
+        title: "无法跳转到该轮次",
+        message: error instanceof Error ? error.message : String(error),
+        toastOnly: true,
+      });
     }
   };
 

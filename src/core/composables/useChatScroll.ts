@@ -91,16 +91,21 @@ export function useChatScroll(options: UseChatScrollOptions) {
   const isNearBottom = (list: HTMLElement) =>
     list.scrollHeight - list.scrollTop - list.clientHeight < BOTTOM_PROXIMITY_PX;
 
-  const scrollToBottom = (smooth = false) => {
+  const scrollToBottom = (smooth = false, scrollOptions?: { follow?: boolean }) => {
     const list = messageListRef.value;
     if (!list) return;
     isUserDetaching = false;
     readingAnchor = null;
+    if (scrollOptions?.follow && !options.anchored?.value && !options.hasMoreNewer?.value) {
+      scrollScene.value = "following";
+      showScrollToBottom.value = false;
+    }
     list.scrollTo({
       top: list.scrollHeight,
       behavior: smooth ? "smooth" : "auto",
     });
     if (!smooth) lastObservedScrollTop = list.scrollTop;
+    updateActiveViewportMessageId(list);
   };
 
   const waitForLayoutFrame = () => new Promise<void>((resolve) => {
@@ -146,7 +151,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
       activeViewportMessageId.value = lastEl?.getAttribute("data-message-id") ?? null;
       return;
     }
-    const focalY = listRect.top + Math.min(listRect.height * 0.25, 160);
+    const focalY = listRect.top + 24;
     const visible = findMessageAtViewportY(list, focalY) ?? findMessageAtViewportY(list, listRect.top);
     activeViewportMessageId.value = visible?.getAttribute("data-message-id") ?? null;
   };
@@ -165,7 +170,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
     let last = messages.length;
     while (first < last) {
       const middle = Math.floor((first + last) / 2);
-      if (messages[middle].getBoundingClientRect().bottom <= listRect.top) first = middle + 1;
+      if (messages[middle].getBoundingClientRect().bottom <= listRect.top + 2) first = middle + 1;
       else last = middle;
     }
     const candidate = messages[first];
@@ -581,13 +586,42 @@ export function useChatScroll(options: UseChatScrollOptions) {
 
   // Explicit message navigation takes ownership of the viewport, even on
   // first paint or while an older top-pagination request is settling.
-  const onMessageAnchor = () => {
+  const onMessageAnchor = (event: Event) => {
+    const anchorEl = event.target instanceof Element
+      ? event.target.closest<HTMLElement>("[data-message-id]")
+      : null;
+    const anchorMsgId = anchorEl?.getAttribute("data-message-id") ?? null;
+    const alignBlock = (event as CustomEvent<{ block?: ScrollLogicalPosition }>).detail?.block ?? "center";
     reset();
+    if (anchorMsgId) {
+      activeViewportMessageId.value = anchorMsgId;
+    }
     isInitialRendering.value = false;
     scrollScene.value = "free";
+    const list = messageListRef.value;
+    if (list && anchorEl && anchorMsgId && alignBlock === "start") {
+      readingAnchor = {
+        stickToBottom: false,
+        messageId: anchorMsgId,
+        viewportOffset: 0,
+        fallbackScrollTop: list.scrollTop,
+      };
+    }
     const generation = layoutChangeGeneration;
     void waitForLayoutFrame().then(() => {
-      if (generation === layoutChangeGeneration && scrollScene.value === 'free') readingAnchor = captureViewportAnchor();
+      if (generation !== layoutChangeGeneration || scrollScene.value !== 'free') return;
+      const currentList = messageListRef.value;
+      if (alignBlock === "start" && anchorMsgId && anchorEl?.isConnected && currentList) {
+        const settledOffset = anchorEl.getBoundingClientRect().top - currentList.getBoundingClientRect().top;
+        readingAnchor = {
+          stickToBottom: false,
+          messageId: anchorMsgId,
+          viewportOffset: Math.abs(settledOffset) < 4 ? 0 : Math.max(0, settledOffset),
+          fallbackScrollTop: currentList.scrollTop,
+        };
+      } else {
+        readingAnchor = captureViewportAnchor();
+      }
     });
   };
 

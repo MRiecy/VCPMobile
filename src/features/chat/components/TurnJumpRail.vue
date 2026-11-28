@@ -1,15 +1,19 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from "vue";
-import { List } from "@lucide/vue";
 import { triggerNativeHaptic } from "../../../core/utils/nativeHaptics";
+import { useThemeStore } from "../../../core/stores/theme";
 import { useChatPreferencesStore } from "../preferences/store";
 import { formatTurnTime, type TopicTurnIndexItem } from "../composables/useTopicTurnIndex";
 import TurnDirectorySheet from "./TurnDirectorySheet.vue";
 
-const MAX_VISUAL_SLOTS = 32;
+const BAR_PITCH_PX = 9;
+const TRACK_PADDING_Y_PX = 12;
+const MIN_VISUAL_SLOTS = 10;
+const MAX_VISUAL_SLOTS = 36;
+const DEFAULT_VISUAL_SLOTS = 36;
 const IDLE_FADE_MS = 2500;
 const CANCEL_DRIFT_LEFT_PX = 72;
-const WAVE_RADIUS = 3.6;
+const WAVE_RADIUS = 2.8;
 
 const props = defineProps<{
   turns: TopicTurnIndexItem[];
@@ -25,8 +29,11 @@ const emit = defineEmits<{
   (event: "jump", turn: TopicTurnIndexItem): void;
 }>();
 
+const themeStore = useThemeStore();
 const chatPreferences = useChatPreferencesStore();
+const bandRef = ref<HTMLElement | null>(null);
 const trackRef = ref<HTMLElement | null>(null);
+const bandHeightPx = ref(0);
 
 const isAwake = ref(false);
 const isScrubbing = ref(false);
@@ -34,13 +41,39 @@ const isCancelled = ref(false);
 const isDirectoryOpen = ref(false);
 const scrubSlot = ref(0);
 const previewTurnIdx = ref(0);
-const cardTopPx = ref(0);
+const cardTopPx = ref(48);
 
 let fadeTimer: number | null = null;
+let bandObserver: ResizeObserver | null = null;
 let trackRectCache: DOMRect | null = null;
+let bandRectCache: DOMRect | null = null;
 let activeTouchId: number | null = null;
 let mouseDragging = false;
 let lastTouchEndTime = 0;
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
+const disconnectBandObserver = () => {
+  bandObserver?.disconnect();
+  bandObserver = null;
+};
+
+watch(bandRef, (el) => {
+  disconnectBandObserver();
+  if (!el) {
+    bandHeightPx.value = 0;
+    return;
+  }
+  const measure = () => {
+    const height = el.getBoundingClientRect().height;
+    if (height > 0) bandHeightPx.value = height;
+  };
+  measure();
+  if (typeof ResizeObserver !== "undefined") {
+    bandObserver = new ResizeObserver(measure);
+    bandObserver.observe(el);
+  }
+});
 
 const clearFadeTimer = () => {
   if (fadeTimer !== null) {
@@ -97,18 +130,32 @@ const isVisible = computed(
   () => !props.disabled && props.turns.length >= 2 && (isAwake.value || isScrubbing.value),
 );
 
-const slotCount = computed(() => Math.min(props.turns.length, MAX_VISUAL_SLOTS));
+const maxSlotsForBand = computed(() =>
+  bandHeightPx.value > 0
+    ? clamp(Math.floor((bandHeightPx.value - 64) / BAR_PITCH_PX), MIN_VISUAL_SLOTS, MAX_VISUAL_SLOTS)
+    : DEFAULT_VISUAL_SLOTS,
+);
+
+const slotCount = computed(() => Math.min(props.turns.length, maxSlotsForBand.value));
 
 const activeSlot = computed(() => {
   if (props.turns.length <= 1 || props.activeTurnIndex < 0 || slotCount.value <= 1) return 0;
-  const ratio = Math.min(1, Math.max(0, props.activeTurnIndex / (props.turns.length - 1)));
+  const ratio = clamp(props.activeTurnIndex / (props.turns.length - 1), 0, 1);
   return Math.round(ratio * (slotCount.value - 1));
 });
 
 const previewTurn = computed(() => {
   if (props.turns.length === 0) return null;
-  const idx = Math.min(props.turns.length - 1, Math.max(0, previewTurnIdx.value));
+  const idx = clamp(previewTurnIdx.value, 0, props.turns.length - 1);
   return props.turns[idx] ?? null;
+});
+
+const displayTurnIndex = computed(() => {
+  if (isScrubbing.value && previewTurn.value) return previewTurn.value.turnIndex;
+  if (props.activeTurnIndex >= 0 && props.turns[props.activeTurnIndex]) {
+    return props.turns[props.activeTurnIndex].turnIndex;
+  }
+  return props.turns[0]?.turnIndex ?? 1;
 });
 
 const triggerSelectionHaptic = () => {
@@ -116,16 +163,15 @@ const triggerSelectionHaptic = () => {
   void triggerNativeHaptic({ type: "selection" });
 };
 
-const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
-
 const updateFromClientPoint = (clientX: number, clientY: number, isInitial: boolean) => {
   const track = trackRef.value;
   if (!track || props.turns.length < 2) return;
   const rect = trackRectCache ?? track.getBoundingClientRect();
   trackRectCache = rect;
-  const height = Math.max(1, rect.height);
-  const localY = clamp(clientY - rect.top, 0, height);
-  const ratio = localY / height;
+
+  const effectiveSpan = Math.max(1, rect.height - TRACK_PADDING_Y_PX * 2);
+  const localY = clamp(clientY - rect.top - TRACK_PADDING_Y_PX, 0, effectiveSpan);
+  const ratio = localY / effectiveSpan;
 
   scrubSlot.value = ratio * Math.max(1, slotCount.value - 1);
   const nextTurnIdx = Math.round(ratio * (props.turns.length - 1));
@@ -134,8 +180,13 @@ const updateFromClientPoint = (clientX: number, clientY: number, isInitial: bool
     triggerSelectionHaptic();
   }
 
-  // Keep preview card safely inside the rail band.
-  cardTopPx.value = clamp(localY, 44, Math.max(44, height - 44));
+  const bandRect = bandRectCache ?? bandRef.value?.getBoundingClientRect() ?? null;
+  if (bandRect) bandRectCache = bandRect;
+  if (bandRect && bandRect.height > 0) {
+    cardTopPx.value = clamp(clientY - bandRect.top, 48, Math.max(48, bandRect.height - 48));
+  } else {
+    cardTopPx.value = clamp(clientY - rect.top, 48, Math.max(48, rect.height - 48));
+  }
   isCancelled.value = clientX < rect.left - CANCEL_DRIFT_LEFT_PX;
 };
 
@@ -144,6 +195,7 @@ const finishScrub = (commit: boolean) => {
   isScrubbing.value = false;
   isCancelled.value = false;
   trackRectCache = null;
+  bandRectCache = null;
   activeTouchId = null;
   mouseDragging = false;
   scheduleFade();
@@ -161,6 +213,7 @@ const handleTouchStart = (e: TouchEvent) => {
   isAwake.value = true;
   isScrubbing.value = true;
   trackRectCache = trackRef.value?.getBoundingClientRect() ?? null;
+  bandRectCache = bandRef.value?.getBoundingClientRect() ?? null;
   updateFromClientPoint(touch.clientX, touch.clientY, true);
 };
 
@@ -207,6 +260,7 @@ const handleMouseDown = (e: MouseEvent) => {
   isAwake.value = true;
   isScrubbing.value = true;
   trackRectCache = trackRef.value?.getBoundingClientRect() ?? null;
+  bandRectCache = bandRef.value?.getBoundingClientRect() ?? null;
   updateFromClientPoint(e.clientX, e.clientY, true);
   window.addEventListener("mousemove", handleWindowMouseMove);
   window.addEventListener("mouseup", handleWindowMouseUp);
@@ -218,26 +272,21 @@ const getWaveSlotStyle = (slotIndex: number) => {
     const wave = distance < WAVE_RADIUS
       ? Math.cos((distance / WAVE_RADIUS) * (Math.PI / 2)) ** 2
       : 0;
-    const scaleX = 0.28 + wave * 0.72;
+    const scaleX = 0.32 + wave * 0.68;
     const isPeak = Math.round(scrubSlot.value) === slotIndex;
+    const scaleY = isPeak ? 1.25 : 1;
+    const opacity = isPeak ? 0.98 : Number((0.38 + wave * 0.5).toFixed(2));
     return {
-      transform: `scaleX(${scaleX.toFixed(3)})`,
-      opacity: isPeak ? "1" : (0.34 + wave * 0.56).toFixed(2),
+      transform: `scaleX(${scaleX.toFixed(3)}) scaleY(${scaleY})`,
+      opacity: String(opacity),
     };
   }
 
-  const distance = Math.abs(slotIndex - activeSlot.value);
-  const scaleX = distance === 0 ? 0.64 : distance === 1 ? 0.42 : 0.28;
-  const opacity = distance === 0 ? "0.95" : distance === 1 ? "0.55" : "0.35";
+  const isActive = slotIndex === activeSlot.value;
   return {
-    transform: `scaleX(${scaleX})`,
-    opacity,
+    transform: `scaleX(${isActive ? 0.54 : 0.36})`,
+    opacity: isActive ? "0.96" : "0.42",
   };
-};
-
-const isPeakSlot = (slotIndex: number) => {
-  if (isScrubbing.value) return Math.round(scrubSlot.value) === slotIndex;
-  return activeSlot.value === slotIndex;
 };
 
 const openDirectory = (e: MouseEvent) => {
@@ -247,6 +296,7 @@ const openDirectory = (e: MouseEvent) => {
 
 onUnmounted(() => {
   clearFadeTimer();
+  disconnectBandObserver();
   window.removeEventListener("mousemove", handleWindowMouseMove);
   window.removeEventListener("mouseup", handleWindowMouseUp);
 });
@@ -255,38 +305,50 @@ onUnmounted(() => {
 <template>
   <div
     v-if="!disabled && turns.length >= 2"
-    class="turn-jump-rail no-swipe absolute right-1.5 z-local flex flex-col items-end select-none transition-opacity duration-250"
+    ref="bandRef"
+    :data-theme="themeStore.isDarkResolved ? 'dark' : 'light'"
+    class="turn-jump-rail no-swipe absolute z-local flex flex-col justify-center items-end select-none transition-opacity duration-250"
     :class="isVisible ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'"
     :style="{
       top: '10%',
       bottom: `${footerHeight + 68}px`,
-      right: 'calc(var(--vcp-safe-right, 0px) + 6px)',
+      right: 'calc(var(--vcp-safe-right, 0px) + 14px)',
     }"
     data-longpress-native
     aria-label="快捷跳转轨道"
   >
-    <!-- 顶部目录触发按钮（唤醒且非拖动时显示） -->
+    <!-- 方案 C+：无框同源微线条目录符 + 单数字 Monospace 序号（轻点展开对话目录） -->
     <button
       type="button"
-      class="w-6 h-6 mb-1.5 shrink-0 flex items-center justify-center rounded-lg border border-black/10 dark:border-white/10 bg-[var(--vcp-panel-bg-97,var(--secondary-bg))] text-primary-text shadow-sm active:opacity-60 transition-opacity"
-      :class="isVisible && !isScrubbing ? 'opacity-85 pointer-events-auto' : 'opacity-0 pointer-events-none'"
+      class="turn-dir-trigger mb-2 shrink-0 min-w-[32px] py-1 flex flex-col items-end gap-1.5 bg-transparent border-0 active:opacity-50 transition-opacity"
+      :class="isVisible && !isScrubbing ? 'pointer-events-auto' : 'pointer-events-none'"
       aria-label="打开对话目录"
       @click="openDirectory"
       @touchstart.stop
     >
-      <List :size="13" />
+      <span class="flex flex-col items-end gap-[2.5px]" aria-hidden="true">
+        <span class="turn-dir-line block h-[1.5px] w-[12px] rounded-full" />
+        <span class="turn-dir-line block h-[1.5px] w-[15px] rounded-full" />
+        <span class="turn-dir-line block h-[1.5px] w-[9px] rounded-full" />
+      </span>
+      <span
+        class="turn-dir-index font-mono text-[10px] leading-none tabular-nums"
+        :class="isScrubbing ? 'opacity-95 font-semibold' : 'opacity-70'"
+      >
+        {{ displayTurnIndex }}
+      </span>
     </button>
 
-    <!-- 短波浪式刻度横条触控轨 -->
+    <!-- 固定间距、自适应垂直居中平铺的波浪刻度横条触控轨 -->
     <div
       ref="trackRef"
-      class="turn-wave-track relative flex-1 min-h-[120px] w-8 flex flex-col justify-between items-end py-1 cursor-ns-resize"
+      class="turn-wave-track relative flex flex-col items-end gap-[7px] py-3 w-8 cursor-ns-resize"
       :style="{ touchAction: isVisible ? 'none' : 'auto' }"
       role="slider"
       aria-label="拖动选择对话轮次"
       :aria-valuemin="1"
       :aria-valuemax="turns.length"
-      :aria-valuenow="(previewTurn?.turnIndex ?? (activeTurnIndex >= 0 ? turns[activeTurnIndex]?.turnIndex : 1)) || 1"
+      :aria-valuenow="displayTurnIndex"
       @touchstart="handleTouchStart"
       @touchmove="handleTouchMove"
       @touchend="handleTouchEnd"
@@ -296,40 +358,39 @@ onUnmounted(() => {
       <span
         v-for="slot in slotCount"
         :key="slot"
-        class="turn-wave-bar block h-[2px] w-[22px] rounded-full origin-right"
-        :class="isPeakSlot(slot - 1) ? 'bg-primary' : 'bg-primary-text'"
+        class="turn-wave-bar block h-[2px] w-[28px] rounded-full origin-right"
         :style="getWaveSlotStyle(slot - 1)"
       />
-
-      <!-- 擦滑预览浮卡（实色高对比，严格禁用毛玻璃） -->
-      <Transition name="turn-card-fade">
-        <div
-          v-if="isScrubbing && previewTurn"
-          class="turn-preview-card pointer-events-none absolute right-10 w-[min(256px,calc(100vw-68px))] rounded-xl border border-black/10 dark:border-white/10 bg-[var(--vcp-panel-bg-97,var(--secondary-bg))] px-3 py-2.5 shadow-xl"
-          :style="{ top: `${cardTopPx}px`, transform: 'translateY(-50%)' }"
-          role="status"
-          aria-live="polite"
-        >
-          <p class="text-[13px] font-semibold leading-snug text-primary-text line-clamp-2 break-words">
-            {{ previewTurn.userPreview || "(空消息)" }}
-          </p>
-          <p
-            v-if="previewTurn.replyPreview"
-            class="text-[12px] leading-snug text-primary-text opacity-65 line-clamp-2 break-words mt-1"
-          >
-            {{ previewTurn.replyPreview }}
-          </p>
-          <div class="flex items-center justify-between mt-2 pt-1.5 border-t border-black/5 dark:border-white/5 font-mono text-[10px]">
-            <span :class="isCancelled ? 'text-red-500 font-semibold' : 'text-primary-text opacity-60'">
-              {{ isCancelled ? "松手取消" : `${previewTurn.turnIndex} of ${totalTurns}` }}
-            </span>
-            <span class="text-primary-text opacity-50">
-              {{ formatTurnTime(previewTurn.timestamp) }}
-            </span>
-          </div>
-        </div>
-      </Transition>
     </div>
+
+    <!-- 擦滑预览浮卡（实色高对比，严格禁用毛玻璃） -->
+    <Transition name="turn-card-fade">
+      <div
+        v-if="isScrubbing && previewTurn"
+        class="turn-preview-card pointer-events-none absolute right-[44px] w-[min(256px,calc(100vw-76px))] rounded-xl border border-black/10 dark:border-white/10 bg-[var(--vcp-panel-bg-97,var(--secondary-bg))] px-3 py-2.5 shadow-xl"
+        :style="{ top: `${cardTopPx}px`, transform: 'translateY(-50%)' }"
+        role="status"
+        aria-live="polite"
+      >
+        <p class="text-[13px] font-semibold leading-snug text-[var(--primary-text)] line-clamp-2 break-words">
+          {{ previewTurn.userPreview || "(空消息)" }}
+        </p>
+        <p
+          v-if="previewTurn.replyPreview"
+          class="text-[12px] leading-snug text-[var(--primary-text)] opacity-65 line-clamp-2 break-words mt-1"
+        >
+          {{ previewTurn.replyPreview }}
+        </p>
+        <div class="flex items-center justify-between mt-2 pt-1.5 border-t border-black/5 dark:border-white/5 font-mono text-[10px]">
+          <span :class="isCancelled ? 'text-red-500 font-semibold' : 'text-[var(--primary-text)] opacity-60'">
+            {{ isCancelled ? "松手取消" : `${previewTurn.turnIndex} of ${totalTurns}` }}
+          </span>
+          <span class="text-[var(--primary-text)] opacity-50">
+            {{ formatTurnTime(previewTurn.timestamp) }}
+          </span>
+        </div>
+      </div>
+    </Transition>
 
     <TurnDirectorySheet
       v-model="isDirectoryOpen"
@@ -343,8 +404,30 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.turn-wave-bar,
+.turn-dir-line {
+  background-color: #1e293b;
+}
+
 .turn-wave-bar {
   transition: transform 80ms ease-out, opacity 80ms ease-out;
+}
+
+.turn-dir-line {
+  opacity: 0.72;
+}
+
+.turn-dir-index {
+  color: #1e293b;
+}
+
+.turn-jump-rail[data-theme="dark"] .turn-wave-bar,
+.turn-jump-rail[data-theme="dark"] .turn-dir-line {
+  background-color: #f1f5f9;
+}
+
+.turn-jump-rail[data-theme="dark"] .turn-dir-index {
+  color: #f1f5f9;
 }
 
 .turn-card-fade-enter-active,
@@ -359,6 +442,7 @@ onUnmounted(() => {
 
 @media (prefers-reduced-motion: reduce) {
   .turn-jump-rail,
+  .turn-dir-trigger,
   .turn-wave-bar,
   .turn-card-fade-enter-active,
   .turn-card-fade-leave-active {

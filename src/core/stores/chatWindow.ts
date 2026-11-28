@@ -21,6 +21,7 @@ interface WindowPage {
   hasMoreOlder: boolean;
   hasMoreNewer: boolean;
   pinned: boolean;
+  anchorId?: string | null;
   anchorRemoved: boolean;
   replacementAnchorId: string | null;
   topicActivity: { msgCount: number; updatedAt: number; unread: boolean; unreadCount: number };
@@ -49,14 +50,15 @@ export function useChatWindow() {
   const pinned = ref(false);
   const isLoadingHistory = ref(false);
   const followingLatest = ref(false);
-  const releasedAnchorRevision = ref<number | null>(null);
-  const anchored = computed(() => Boolean(session.acceptedWindow?.anchorId)
-    && releasedAnchorRevision.value !== session.acceptedWindow?.windowRevision);
+  const activeAnchorId = ref<string | null>(null);
+  const anchored = computed(() => ready.value
+    ? Boolean(activeAnchorId.value)
+    : Boolean(session.acceptedWindow?.anchorId));
   const ready = computed(() => session.isConversationCurrent(loadedConversationKey.value)
     && loadedWindowRevision.value === (session.acceptedWindow?.windowRevision ?? null));
   const canCommitConversation = (key: ConversationKey) => ready.value && session.isConversationCurrent(key);
 
-  type Operation = 'open' | 'older' | 'newer' | 'reconcile';
+  type Operation = 'open' | 'older' | 'newer' | 'around' | 'latest' | 'reconcile';
   interface Read {
     key: ConversationKey;
     revision: number;
@@ -78,7 +80,7 @@ export function useChatWindow() {
     replacementAnchorId.value = null;
     pinned.value = false;
     isLoadingHistory.value = false;
-    releasedAnchorRevision.value = null;
+    activeAnchorId.value = null;
   };
   onScopeDispose(() => { disposed = true; reading = null; });
 
@@ -110,17 +112,18 @@ export function useChatWindow() {
     currentChatHistory.value = rows.slice(-MAX_HISTORY_MESSAGES);
   };
 
-  const read = (operation: Operation, force = false, pinOlder = true): Promise<HistoryPageResult> => {
+  const read = (operation: Operation, force = false, pinOlder = true, aroundAnchorId?: string): Promise<HistoryPageResult> => {
     const key = session.currentConversationKey;
     const view = session.acceptedWindow;
     if (disposed || !key || !view) return Promise.resolve({ addedCount: 0, aborted: true });
     if (operation === 'open' && ready.value) return Promise.resolve({ addedCount: 0 });
-    if (reading?.revision === view.windowRevision && session.isConversationCurrent(reading.key)) {
+    if (operation !== 'around' && operation !== 'latest'
+      && reading?.revision === view.windowRevision && session.isConversationCurrent(reading.key)) {
       const pending = reading;
       if (operation === 'open' || (operation === pending.operation && (!force || pending.force))) return pending.result;
       return pending.result.then(previous => previous.aborted || !session.isConversationCurrent(key)
         || session.acceptedWindow?.windowRevision !== view.windowRevision
-        ? { addedCount: 0, aborted: true } : read(operation, force, pinOlder));
+        ? { addedCount: 0, aborted: true } : read(operation, force, pinOlder, aroundAnchorId));
     }
     if (loadedConversationKey.value && !session.isConversationCurrent(loadedConversationKey.value)) {
       resetHistoryForConversation();
@@ -142,11 +145,14 @@ export function useChatWindow() {
         const newest = existing[existing.length - 1];
         if (mode === 'older' && !oldest) return { addedCount: 0, aborted: true };
         if (mode === 'newer' && !newest) return { addedCount: 0, aborted: true };
+        if (mode === 'around' && !aroundAnchorId) return { addedCount: 0, aborted: true };
         const changes = task.changed;
         const observedIds = existing.map(row => row.id);
-        const known = force || !changes ? [] : existing.filter(row => !changes.has(row.id)).map(row => ({
-          id: row.id, contentHash: row.content_hash, finishReason: row.finishReason, updatedAt: row.updatedAt,
-        }));
+        const known = force || !changes || mode === 'around' || mode === 'latest'
+          ? []
+          : existing.filter(row => !changes.has(row.id)).map(row => ({
+            id: row.id, contentHash: row.content_hash, finishReason: row.finishReason, updatedAt: row.updatedAt,
+          }));
         task.changed = new Set();
         const page = mode === 'reconcile'
           ? await invoke<WindowPage>('reconcile_chat_window', {
@@ -154,7 +160,12 @@ export function useChatWindow() {
             known, force,
           })
           : await invoke<WindowPage>('read_chat_window', {
-            ...identity, observedIds, known, older: mode === 'older', newer: mode === 'newer', pinOlder,
+            ...identity, observedIds, known,
+            older: mode === 'older',
+            newer: mode === 'newer',
+            around: mode === 'around' ? aroundAnchorId : null,
+            latest: mode === 'latest',
+            pinOlder,
             limit: mode === 'older' || mode === 'newer' ? 10 : 5,
             before: mode === 'older' ? { timestamp: oldest.timestamp, id: oldest.id } : null,
             after: mode === 'newer' ? { timestamp: newest.timestamp, id: newest.id } : null,
@@ -187,9 +198,15 @@ export function useChatWindow() {
         anchorRemoved.value = page.anchorRemoved;
         replacementAnchorId.value = page.replacementAnchorId;
         pinned.value = page.pinned;
-        if (mode === 'newer' && !page.hasMoreNewer && !page.pinned) {
-          releasedAnchorRevision.value = view.windowRevision;
-        }
+        activeAnchorId.value = page.anchorId !== undefined
+          ? page.anchorId
+          : mode === 'around'
+            ? (aroundAnchorId ?? null)
+            : mode === 'latest'
+              ? null
+              : mode === 'newer' && !page.hasMoreNewer && !page.pinned
+                ? null
+                : (session.acceptedWindow?.anchorId ?? null);
         loadedConversationKey.value = key;
         loadedWindowRevision.value = view.windowRevision;
         topics.projectWindowActivity(key.ownerId, key.ownerType, key.topicId, page.topicActivity);
@@ -198,6 +215,10 @@ export function useChatWindow() {
       return { addedCount: 0, aborted: true };
     })().catch(error => {
       if (!current() || String(error) === 'stale_window') return { addedCount: 0, aborted: true };
+      if (String(error) === 'message_missing') {
+        notifications.addNotification({ type: 'info', title: '目标已不存在', message: '目标消息已被删除。', toastOnly: true });
+        return { addedCount: 0, error };
+      }
       if (operation !== 'reconcile') notifications.addNotification({
         id: 'chat-window-recovery', type: 'error', title: '历史加载失败', message: String(error), toastOnly: true,
       });
@@ -218,25 +239,19 @@ export function useChatWindow() {
     ? read('older', false, pinOlder) : Promise.resolve<HistoryPageResult>({ addedCount: 0, aborted: true });
   const loadNewerHistory = () => ready.value && hasEvictedNewer.value
     ? read('newer', false, false) : Promise.resolve<HistoryPageResult>({ addedCount: 0, aborted: true });
+  const jumpToMessage = (anchorId: string): Promise<HistoryPageResult> => ready.value
+    ? read('around', false, false, anchorId)
+    : Promise.resolve<HistoryPageResult>({ addedCount: 0, aborted: true });
   const returnToLatest = async (): Promise<HistoryPageResult> => {
     const key = session.currentConversationKey;
     if (!key || !ready.value) return { addedCount: 0, aborted: true };
     if (anchored.value || pinned.value || hasEvictedNewer.value) {
-      try {
-        const result = await session.selectTopicById(key.ownerId, key.ownerType, key.topicId);
-        if (result !== 'accepted') {
-          session.notifyNavigationResult(result);
-          return { addedCount: 0, aborted: true };
-        }
-      } catch (error) {
-        notifications.addNotification({ type: 'error', title: '无法返回最新消息', message: String(error), toastOnly: true });
-        return { addedCount: 0, error };
-      }
+      return read('latest', false, false);
     }
     return ensureWindow();
   };
   return { currentChatHistory, loadedConversationKey, loadedWindowRevision, isLoadingHistory, hasMoreHistory,
     hasEvictedNewer, followingLatest, pinned, anchored, anchorRemoved, replacementAnchorId, ready, canCommitConversation,
-    noteMessageChange, projectLiveMessage, ensureWindow, loadMoreHistory, loadNewerHistory, returnToLatest,
+    noteMessageChange, projectLiveMessage, ensureWindow, loadMoreHistory, loadNewerHistory, jumpToMessage, returnToLatest,
     reconcileWindow, resetHistoryForConversation };
 }

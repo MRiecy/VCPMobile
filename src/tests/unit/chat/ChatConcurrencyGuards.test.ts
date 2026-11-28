@@ -728,11 +728,7 @@ describe("chat conversation concurrency guards", () => {
     expect(history.currentChatHistory.some(item => item.id === "message-0499")).toBe(false);
     expect(history.hasEvictedNewer).toBe(true);
 
-    mockWindowRead(recent.slice(-5));
-    vi.spyOn(session, "selectTopicById").mockImplementation(async () => {
-      installWindow(session, { id: "agent-a", type: "agent" }, "topic-a");
-      return "accepted";
-    });
+    mockWindowRead(recent.slice(-5), { anchorId: null });
     await history.returnToLatest();
 
     const latestCalls = invokeMock.mock.calls.filter(
@@ -740,7 +736,7 @@ describe("chat conversation concurrency guards", () => {
     );
     const latestCall = latestCalls[latestCalls.length - 1]?.[1];
     expect(latestCall).toMatchObject({
-      older: false, windowRevision: 2,
+      older: false, latest: true, windowRevision: 1,
     });
     expect(history.hasEvictedNewer).toBe(false);
     expect(

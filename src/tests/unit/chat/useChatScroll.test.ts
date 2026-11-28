@@ -711,9 +711,11 @@ describe("useChatScroll layout-change anchoring", () => {
     const list = document.createElement("div");
     const firstMsg = document.createElement("article");
     firstMsg.dataset.messageId = "m-anchor";
+    firstMsg.scrollIntoView = vi.fn();
     const secondMsg = document.createElement("article");
     secondMsg.dataset.messageId = "m-tail";
     list.append(firstMsg, secondMsg);
+    document.body.appendChild(list);
 
     let scrollHeightValue = 1200;
     Object.defineProperties(list, {
@@ -795,6 +797,156 @@ describe("useChatScroll layout-change anchoring", () => {
     expect(onLoadNewer).toHaveBeenCalledTimes(1);
     await flushFrames();
     expect(list.scrollTop).toBe(460);
+
+    // Explicit anchor navigation should immediately preserve anchored message id
+    expect(scrollToMessageById("m-anchor", { flash: false, behavior: "instant" })).toBe(true);
+    expect(scroll.activeViewportMessageId.value).toBe("m-anchor");
     scroll.dispose();
+    list.remove();
+  });
+
+  it("switches to following and skips top load-more when scrollToBottom({ follow: true }) is invoked from scrollTop 0", async () => {
+    const observer = installControllableResizeObserver();
+    const list = document.createElement("div");
+    const tailMsg = document.createElement("article");
+    tailMsg.dataset.messageId = "m-latest";
+    list.appendChild(tailMsg);
+
+    let scrollHeightValue = 800;
+    Object.defineProperties(list, {
+      scrollHeight: { configurable: true, get: () => scrollHeightValue },
+      clientHeight: { configurable: true, value: 400 },
+      scrollTop: { configurable: true, writable: true, value: 0 },
+    });
+    list.scrollTo = vi.fn((options?: ScrollToOptions | number, y?: number) => {
+      list.scrollTop = scrollTopArgument(options, y);
+    });
+
+    const onLoadMore = vi.fn(async () => ({ addedCount: 0 }));
+    const messageListRef = ref<HTMLElement | null>(null);
+    const isLoadingHistory = ref(true);
+    const scroll = useChatScroll({
+      messageListRef,
+      messageCount: computed(() => 1),
+      hasMoreHistory: ref(true),
+      hasMoreNewer: ref(false),
+      isLoadingHistory,
+      anchored: ref(false),
+      onLoadMore,
+    });
+
+    try {
+      messageListRef.value = list;
+      await nextTick();
+      isLoadingHistory.value = false;
+      await settleInitialRendering();
+
+      list.scrollTop = 0;
+      scroll.scrollToBottom(false, { follow: true });
+      // Even if a scroll event fires while scrollTop is still 0, following must not trigger top load-more
+      list.scrollTop = 0;
+      list.dispatchEvent(new Event("scroll"));
+      await flushFrames();
+      expect(onLoadMore).not.toHaveBeenCalled();
+      expect(scroll.followingLatest.value).toBe(true);
+
+      // Async content growth after returning to latest chases the new bottom
+      scrollHeightValue = 1350;
+      observer.trigger();
+      await nextTick();
+      expect(list.scrollTop).toBe(1350);
+    } finally {
+      scroll.dispose();
+      observer.restore();
+    }
+  });
+
+  it("locks readingAnchor at top edge (block: 'start') across async height growth above target", async () => {
+    const observer = installControllableResizeObserver();
+    const list = document.createElement("div");
+    const aboveMsg = document.createElement("article");
+    aboveMsg.dataset.messageId = "m-above";
+    const targetMsg = document.createElement("article");
+    targetMsg.dataset.messageId = "m-target";
+    targetMsg.scrollIntoView = vi.fn(() => {
+      list.scrollTop = 300;
+    });
+    list.append(aboveMsg, targetMsg);
+    document.body.appendChild(list);
+
+    let scrollHeightValue = 1200;
+    let aboveHeight = 300;
+    Object.defineProperties(list, {
+      scrollHeight: { configurable: true, get: () => scrollHeightValue },
+      clientHeight: { configurable: true, value: 400 },
+      scrollTop: { configurable: true, writable: true, value: 0 },
+    });
+    list.getBoundingClientRect = () => ({
+      top: 100,
+      bottom: 500,
+      left: 0,
+      right: 360,
+      width: 360,
+      height: 400,
+      x: 0,
+      y: 100,
+      toJSON: () => ({}),
+    });
+    aboveMsg.getBoundingClientRect = () => ({
+      top: 100 - list.scrollTop,
+      bottom: 100 - list.scrollTop + aboveHeight,
+      left: 0,
+      right: 360,
+      width: 360,
+      height: aboveHeight,
+      x: 0,
+      y: 100 - list.scrollTop,
+      toJSON: () => ({}),
+    });
+    targetMsg.getBoundingClientRect = () => ({
+      top: 100 - list.scrollTop + aboveHeight,
+      bottom: 100 - list.scrollTop + aboveHeight + 180,
+      left: 0,
+      right: 360,
+      width: 360,
+      height: 180,
+      x: 0,
+      y: 100 - list.scrollTop + aboveHeight,
+      toJSON: () => ({}),
+    });
+    list.scrollTo = vi.fn();
+
+    const messageListRef = ref<HTMLElement | null>(null);
+    const scroll = useChatScroll({
+      messageListRef,
+      messageCount: computed(() => 2),
+      hasMoreHistory: ref(false),
+      isLoadingHistory: ref(false),
+      anchored: ref(true),
+      onLoadMore: vi.fn(async () => ({ addedCount: 0 })),
+    });
+
+    try {
+      messageListRef.value = list;
+      await nextTick();
+
+      expect(scrollToMessageById("m-target", { behavior: "instant", block: "start", flash: false })).toBe(true);
+      await flushFrames();
+      expect(scroll.activeViewportMessageId.value).toBe("m-target");
+
+      // Simulate emoticon/image above target growing by 140px
+      aboveHeight = 440;
+      scrollHeightValue = 1340;
+      observer.trigger();
+      await flushFrames();
+
+      expect(list.scrollTop).toBe(440);
+      expect(targetMsg.getBoundingClientRect().top).toBe(100);
+      expect(scroll.activeViewportMessageId.value).toBe("m-target");
+    } finally {
+      scroll.dispose();
+      observer.restore();
+      list.remove();
+    }
   });
 });

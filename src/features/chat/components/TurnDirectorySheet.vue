@@ -84,17 +84,17 @@ const handleSelect = (turn: TopicTurnIndexItem) => {
 
         <div class="flex items-center justify-between px-2 pb-2.5 border-b border-black/8 dark:border-white/8 shrink-0">
           <div class="flex items-center gap-2 min-w-0">
-            <span class="text-sm font-bold text-primary-text">对话目录</span>
-            <span class="font-mono text-[11px] px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/10 text-primary-text opacity-75">
+            <span class="text-sm font-bold text-[var(--primary-text)]">对话目录</span>
+            <span class="font-mono text-[11px] px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/10 text-[var(--primary-text)] opacity-75">
               {{ totalTurns }} 轮
             </span>
-            <span v-if="truncated" class="font-mono text-[10px] opacity-50 text-primary-text truncate">
+            <span v-if="truncated" class="font-mono text-[10px] opacity-50 text-[var(--primary-text)] truncate">
               仅显示最近 {{ turns.length }} 轮
             </span>
           </div>
           <button
             type="button"
-            class="w-8 h-8 flex items-center justify-center rounded-lg text-primary-text opacity-70 active:opacity-40"
+            class="w-8 h-8 flex items-center justify-center rounded-lg text-[var(--primary-text)] opacity-70 active:opacity-40"
             aria-label="关闭目录"
             @click="close"
           >
@@ -114,26 +114,26 @@ const handleSelect = (turn: TopicTurnIndexItem) => {
           >
             <span
               v-if="index === activeTurnIndex"
-              class="absolute left-0 top-1.5 bottom-1.5 w-[2px] bg-primary rounded-r"
+              class="absolute left-0 top-1.5 bottom-1.5 w-[2px] bg-[var(--primary-text)] rounded-r"
             />
             <span
-              class="font-mono text-[11px] shrink-0 pt-0.5 min-w-[2.25rem]"
-              :class="index === activeTurnIndex ? 'text-primary font-semibold' : 'text-primary-text opacity-50'"
+              class="font-mono text-[11px] shrink-0 pt-0.5 min-w-[2.25rem] text-[var(--primary-text)]"
+              :class="index === activeTurnIndex ? 'font-semibold opacity-95' : 'opacity-50'"
             >
               #{{ turn.turnIndex }}
             </span>
             <div class="flex-1 min-w-0">
               <div class="flex items-baseline justify-between gap-2">
-                <p class="text-[13px] font-semibold text-primary-text truncate">
+                <p class="text-[13px] font-semibold text-[var(--primary-text)] truncate">
                   {{ turn.userPreview || "(空消息)" }}
                 </p>
-                <span class="font-mono text-[10px] text-primary-text opacity-45 shrink-0">
+                <span class="font-mono text-[10px] text-[var(--primary-text)] opacity-45 shrink-0">
                   {{ formatTurnTime(turn.timestamp) }}
                 </span>
               </div>
               <p
                 v-if="turn.replyPreview"
-                class="text-[11px] text-primary-text opacity-60 truncate mt-0.5"
+                class="text-[11px] text-[var(--primary-text)] opacity-60 truncate mt-0.5"
               >
                 {{ turn.replyPreview }}
               </p>

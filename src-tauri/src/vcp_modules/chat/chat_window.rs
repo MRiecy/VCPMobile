@@ -36,7 +36,7 @@ pub(super) struct RetainedWindow {
     id: WindowId,
     members: Vec<Member>,
     pinned: bool,
-    unanchored: bool,
+    anchor: Option<String>,
 }
 
 /// Only the accepted window's bounded membership survives a WebView reset. No
@@ -111,6 +111,7 @@ pub struct ChatWindowProjection {
     #[serde(rename = "hasMoreNewer")]
     has_newer: bool,
     pinned: bool,
+    anchor_id: Option<String>,
     anchor_removed: bool,
     replacement_anchor_id: Option<String>,
     topic_activity: WindowActivity,
@@ -195,7 +196,7 @@ async fn select_members(
 struct WindowData {
     members: Vec<Member>,
     pinned: bool,
-    unanchored: bool,
+    anchor: Option<String>,
     has_older: bool,
     has_newer: bool,
     anchor_removed: bool,
@@ -214,6 +215,8 @@ enum WindowRead<'a> {
     Open,
     Older { pin: bool, before: &'a WindowCursor },
     Newer { after: &'a WindowCursor },
+    Around { anchor_id: &'a str },
+    Latest,
     Reconcile { follow_latest: bool },
 }
 
@@ -238,15 +241,27 @@ async fn select_window(
         unread: row.get("unread"),
         unread_count: row.get("unread_count"),
     };
-    let active_anchor_id = anchor_id.filter(|_| !previous.is_some_and(|p| p.unanchored));
-    let anchor: Option<(i64, Option<i64>)> = if let Some(id) = active_anchor_id {
+    let mut effective_anchor: Option<String> = match read {
+        WindowRead::Around { anchor_id } => Some(anchor_id.to_owned()),
+        WindowRead::Latest => None,
+        _ => match previous {
+            Some(prev) => prev.anchor.clone(),
+            None => anchor_id.map(str::to_owned),
+        },
+    };
+    let anchor: Option<(i64, Option<i64>)> = if let Some(id) = effective_anchor.as_deref() {
         sqlx::query_as("SELECT timestamp, deleted_at FROM messages WHERE owner_type=? AND owner_id=? AND topic_id=? AND msg_id=?")
             .bind(&key.owner_type).bind(&key.owner_id).bind(&key.topic_id).bind(id)
             .fetch_optional(&mut *conn).await.map_err(|e| e.to_string())?
     } else {
         None
     };
-    let anchor_removed = active_anchor_id.is_some() && !matches!(anchor, Some((_, None)));
+    let is_around = matches!(read, WindowRead::Around { .. });
+    let is_latest = matches!(read, WindowRead::Latest);
+    if is_around && !matches!(anchor, Some((_, None))) {
+        return Err("message_missing".into());
+    }
+    let anchor_removed = effective_anchor.is_some() && !matches!(anchor, Some((_, None)));
     let older = matches!(read, WindowRead::Older { .. });
     let is_newer = matches!(read, WindowRead::Newer { .. });
     let follow_latest = matches!(
@@ -255,10 +270,35 @@ async fn select_window(
             follow_latest: true
         }
     );
-    let mut pinned = active_anchor_id.is_some()
-        || previous.is_some_and(|p| p.pinned)
-        || matches!(read, WindowRead::Older { pin: true, .. });
-    let mut members = if let Some(prev) = previous {
+    let mut pinned = if is_latest {
+        false
+    } else if is_around {
+        true
+    } else {
+        effective_anchor.is_some()
+            || previous.is_some_and(|p| p.pinned)
+            || matches!(read, WindowRead::Older { pin: true, .. })
+    };
+    let mut members = if is_latest {
+        select_members(conn, key, Selection::Latest, limit)
+            .await
+            .map_err(|e| e.to_string())?
+    } else if is_around {
+        if let (Some(id), Some((ts, _))) = (effective_anchor.as_deref(), anchor) {
+            let mut left =
+                select_members(conn, key, Selection::AtOrBefore(ts, id), BEFORE_ANCHOR + 1)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            left.extend(
+                select_members(conn, key, Selection::After(ts, id), AFTER_ANCHOR)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+            left
+        } else {
+            Vec::new()
+        }
+    } else if let Some(prev) = previous {
         let existing = select_members(
             conn,
             key,
@@ -287,7 +327,7 @@ async fn select_window(
             }
             candidates
         }
-    } else if let Some(id) = active_anchor_id {
+    } else if let Some(id) = effective_anchor.as_deref() {
         if let Some((ts, _)) = anchor {
             let mut left =
                 select_members(conn, key, Selection::AtOrBefore(ts, id), BEFORE_ANCHOR + 1)
@@ -338,15 +378,15 @@ async fn select_window(
             members.drain(..excess);
         }
     }
-    let anchor_cursor = active_anchor_id.zip(anchor).map(|(id, (ts, _))| (ts, id));
+    let anchor_cursor = effective_anchor.as_deref().zip(anchor).map(|(id, (ts, _))| (ts, id));
     let before = members
         .first()
-        .or_else(|| previous?.members.first())
+        .or_else(|| (!is_latest).then(|| previous?.members.first()).flatten())
         .map(|m| (m.timestamp, m.id.as_str()))
         .or(anchor_cursor);
     let after = members
         .last()
-        .or_else(|| previous?.members.last())
+        .or_else(|| (!is_latest).then(|| previous?.members.last()).flatten())
         .map(|m| (m.timestamp, m.id.as_str()))
         .or(anchor_cursor);
     let has_older = if let Some((ts, id)) = before {
@@ -369,13 +409,12 @@ async fn select_window(
                 .map_err(|e| e.to_string())?
                 .is_empty()
     };
-    let mut unanchored = previous.is_some_and(|p| p.unanchored);
     if is_newer && !has_newer {
         pinned = false;
-        unanchored = true;
+        effective_anchor = None;
     }
     let replacement_anchor_id = if anchor_removed {
-        active_anchor_id.and_then(|id| {
+        effective_anchor.as_deref().and_then(|id| {
             let ts = anchor.map(|(ts, _)| ts).or_else(|| {
                 previous?
                     .members
@@ -395,7 +434,7 @@ async fn select_window(
     Ok(WindowData {
         members,
         pinned,
-        unanchored,
+        anchor: effective_anchor,
         has_older,
         has_newer,
         anchor_removed,
@@ -469,29 +508,33 @@ async fn window_projection(
     let previous = retained.as_deref();
     // A current tail can gain live rows between SQLite reads. Keep those
     // observed members when the reader pins that tail by paging upward.
-    let observed = if let Some(prev) = previous.filter(|w| !w.pinned && !observed_ids.is_empty()) {
-        let retained_ids: HashSet<_> = prev.members.iter().map(|m| m.id.as_str()).collect();
-        let new_ids = observed_ids
-            .iter()
-            .map(String::as_str)
-            .filter(|id| !retained_ids.contains(id))
-            .collect();
-        let extras = select_members(&mut tx, &id.key, Selection::Ids(new_ids), CAPACITY)
-            .await
-            .map_err(|e| e.to_string())?;
-        if extras.is_empty() {
-            None
+    let observed = if !matches!(read, WindowRead::Around { .. } | WindowRead::Latest) {
+        if let Some(prev) = previous.filter(|w| !w.pinned && !observed_ids.is_empty()) {
+            let retained_ids: HashSet<_> = prev.members.iter().map(|m| m.id.as_str()).collect();
+            let new_ids = observed_ids
+                .iter()
+                .map(String::as_str)
+                .filter(|id| !retained_ids.contains(id))
+                .collect();
+            let extras = select_members(&mut tx, &id.key, Selection::Ids(new_ids), CAPACITY)
+                .await
+                .map_err(|e| e.to_string())?;
+            if extras.is_empty() {
+                None
+            } else {
+                let mut members = prev.members.clone();
+                members.extend(extras);
+                members.sort_by(|a, b| (a.timestamp, &a.id).cmp(&(b.timestamp, &b.id)));
+                members.drain(..members.len().saturating_sub(CAPACITY));
+                Some(RetainedWindow {
+                    id: id.clone(),
+                    members,
+                    pinned: false,
+                    anchor: prev.anchor.clone(),
+                })
+            }
         } else {
-            let mut members = prev.members.clone();
-            members.extend(extras);
-            members.sort_by(|a, b| (a.timestamp, &a.id).cmp(&(b.timestamp, &b.id)));
-            members.drain(..members.len().saturating_sub(CAPACITY));
-            Some(RetainedWindow {
-                id: id.clone(),
-                members,
-                pinned: false,
-                unanchored: prev.unanchored,
-            })
+            None
         }
     } else {
         None
@@ -532,7 +575,7 @@ async fn window_projection(
             id,
             members,
             pinned: window.pinned,
-            unanchored: window.unanchored,
+            anchor: window.anchor.clone(),
         },
     )?;
     Ok(ChatWindowProjection {
@@ -541,6 +584,7 @@ async fn window_projection(
         has_older: window.has_older,
         has_newer: window.has_newer,
         pinned: window.pinned,
+        anchor_id: window.anchor,
         anchor_removed: window.anchor_removed,
         replacement_anchor_id: window.replacement_anchor_id,
         topic_activity: window.activity,
@@ -566,8 +610,14 @@ pub async fn read_chat_window<R: tauri::Runtime>(
     before: Option<WindowCursor>,
     newer: Option<bool>,
     after: Option<WindowCursor>,
+    around: Option<String>,
+    latest: Option<bool>,
 ) -> Result<ChatWindowProjection, String> {
-    if older == Some(true) && newer == Some(true) {
+    let directions = usize::from(older == Some(true))
+        + usize::from(newer == Some(true))
+        + usize::from(around.is_some())
+        + usize::from(latest == Some(true));
+    if directions > 1 {
         return Err("invalid chat window direction".into());
     }
     window_projection(
@@ -587,6 +637,10 @@ pub async fn read_chat_window<R: tauri::Runtime>(
             WindowRead::Newer {
                 after: after.as_ref().ok_or("missing chat window cursor")?,
             }
+        } else if let Some(anchor_id) = around.as_deref() {
+            WindowRead::Around { anchor_id }
+        } else if latest == Some(true) {
+            WindowRead::Latest
         } else {
             WindowRead::Open
         },
@@ -707,7 +761,7 @@ mod tests {
             id: id.clone(),
             members: vec![],
             pinned: true,
-            unanchored: false,
+            anchor: None,
         };
         let (before_adoption, _, _) = calls.start_window_read(doc, &id).unwrap();
         let (next, _) = calls.attach_chat_document().unwrap();
@@ -774,7 +828,7 @@ mod tests {
             },
             members: w.members,
             pinned: w.pinned,
-            unanchored: w.unanchored,
+            anchor: w.anchor,
         }
     }
 
@@ -973,6 +1027,8 @@ mod tests {
                 }),
                 None,
                 None,
+                None,
+                None,
             )
         };
         let base = fetch(doc, false, vec![]).await.unwrap();
@@ -987,7 +1043,7 @@ mod tests {
             id,
             members: prior.unwrap().members.clone(),
             pinned: false,
-            unanchored: false,
+            anchor: None,
         };
         insert_rows(&db, 11, 11).await;
         let mut observed = base.member_ids;
@@ -1161,7 +1217,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(mid.pinned && mid.has_newer && !mid.unanchored);
+        assert!(mid.pinned && mid.has_newer && mid.anchor.as_deref() == Some("0015"));
         assert_eq!(mid.members.last().unwrap().id, "0025");
 
         prev = retain(&key, mid);
@@ -1180,7 +1236,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!tail.pinned && !tail.has_newer && tail.unanchored);
+        assert!(!tail.pinned && !tail.has_newer && tail.anchor.is_none());
         assert_eq!(tail.members.last().unwrap().id, "0030");
 
         prev = retain(&key, tail);
@@ -1199,7 +1255,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!resumed.pinned && !resumed.has_newer && resumed.unanchored);
+        assert!(!resumed.pinned && !resumed.has_newer && resumed.anchor.is_none());
         assert_eq!(resumed.members.last().unwrap().id, "0031");
     }
 
@@ -1255,6 +1311,77 @@ mod tests {
         assert_eq!(shifted.members.len(), CAPACITY);
         assert_eq!(shifted.members.first().unwrap().id, "0006");
         assert_eq!(shifted.members.last().unwrap().id, "0505");
-        assert!(shifted.has_older && !shifted.has_newer && !shifted.pinned && shifted.unanchored);
+        assert!(shifted.has_older && !shifted.has_newer && !shifted.pinned && shifted.anchor.is_none());
+    }
+
+    #[tokio::test]
+    async fn around_paging_switches_anchor_atomically_and_latest_returns_to_live_tail() {
+        let (db, key) = fixture().await;
+        insert_rows(&db, 1, 30).await;
+        sqlx::query("UPDATE messages SET deleted_at = 50 WHERE msg_id = '0010'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let mut conn = db.pool.acquire().await.unwrap();
+        let open = select_window(&mut conn, &key, None, None, WindowRead::Open, 5)
+            .await
+            .unwrap();
+        assert!(!open.pinned && open.anchor.is_none());
+        assert_eq!(open.members.last().unwrap().id, "0030");
+
+        let prev = retain(&key, open);
+        let missing = select_window(
+            &mut conn,
+            &key,
+            Some(&prev),
+            None,
+            WindowRead::Around { anchor_id: "0010" },
+            5,
+        )
+        .await;
+        assert!(matches!(missing, Err(ref e) if e == "message_missing"));
+
+        let around = select_window(
+            &mut conn,
+            &key,
+            Some(&prev),
+            None,
+            WindowRead::Around { anchor_id: "0015" },
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(around.pinned && around.anchor.as_deref() == Some("0015"));
+        assert!(around.has_older && around.has_newer);
+        assert_eq!(around.members.first().unwrap().id, "0002");
+        assert_eq!(around.members.last().unwrap().id, "0023");
+
+        let prev = retain(&key, around);
+        let latest = select_window(&mut conn, &key, Some(&prev), None, WindowRead::Latest, 5)
+            .await
+            .unwrap();
+        assert!(!latest.pinned && latest.anchor.is_none());
+        assert!(latest.has_older && !latest.has_newer);
+        assert_eq!(latest.members.first().unwrap().id, "0026");
+        assert_eq!(latest.members.last().unwrap().id, "0030");
+
+        let prev = retain(&key, latest);
+        drop(conn);
+        insert_rows(&db, 31, 31).await;
+        let mut conn = db.pool.acquire().await.unwrap();
+        let reconciled = select_window(
+            &mut conn,
+            &key,
+            Some(&prev),
+            None,
+            WindowRead::Reconcile {
+                follow_latest: true,
+            },
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(!reconciled.pinned && !reconciled.has_newer);
+        assert_eq!(reconciled.members.last().unwrap().id, "0031");
     }
 }

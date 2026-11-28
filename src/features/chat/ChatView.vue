@@ -124,12 +124,14 @@ const startVoiceCall = () => {
 };
 
 const scrollToLatest = async (smooth = true) => {
+  let swappedWindow = false;
   if ((historyStore.anchored || historyStore.pinned || historyStore.hasEvictedNewer) && !historyStore.editingMessage) {
     const result = await historyStore.returnToLatest();
     if (result.error || result.aborted || historyStore.hasEvictedNewer) return;
+    swappedWindow = true;
     await nextTick();
   }
-  scrollToBottom(smooth);
+  scrollToBottom(swappedWindow ? false : smooth, { follow: true });
 };
 
 // The same accepted window drives mount, navigation and WebView recovery.

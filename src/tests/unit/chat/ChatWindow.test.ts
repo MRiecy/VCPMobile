@@ -21,15 +21,60 @@ describe('accepted chat window', () => {
     history.projectLiveMessage(session.currentConversationKey!, row('b', 2));
     expect(history.currentChatHistory.map(m => m.id)).toEqual(['a']);
     expect(history.hasEvictedNewer).toBe(true);
-    const navigate = vi.spyOn(session, 'selectTopicById').mockImplementation(async () => {
-      installWindow(session, owner, 't');
-      return 'accepted';
-    });
-    mockWindowRead([row('a', 1), row('b', 2)]);
+    const navigate = vi.spyOn(session, 'selectTopicById');
+    mockWindowRead([row('a', 1), row('b', 2)], { anchorId: null });
     await history.returnToLatest();
-    expect(navigate).toHaveBeenCalledOnce();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenLastCalledWith('read_chat_window', expect.objectContaining({
+      latest: true,
+      older: false,
+      newer: false,
+    }));
+    expect(history.ready).toBe(true);
     expect(history.anchored).toBe(false);
     expect(history.currentChatHistory.map(m => m.id)).toEqual(['a', 'b']);
+  });
+
+  it('switches anchor atomically via jumpToMessage without dropping ready state and supersedes older jumps', async () => {
+    const session = useChatSessionStore();
+    const history = useChatHistoryStore();
+    installWindow(session, owner, 't');
+    mockWindowRead([row('m9', 9), row('m10', 10)], { hasMoreOlder: true });
+    await history.ensureWindow();
+    expect(history.ready).toBe(true);
+    expect(history.anchored).toBe(false);
+
+    let resolveA!: (page: ReturnType<typeof windowPage>) => void;
+    let resolveB!: (page: ReturnType<typeof windowPage>) => void;
+    mockInvoke('read_chat_window', (args) => new Promise((resolve) => {
+      if (args?.around === 'm2') resolveA = resolve;
+      else resolveB = resolve;
+    }));
+
+    const jumpA = history.jumpToMessage('m2');
+    expect(history.ready).toBe(true);
+    const jumpB = history.jumpToMessage('m5');
+    expect(history.ready).toBe(true);
+
+    resolveB(windowPage([row('m4', 4), row('m5', 5), row('m6', 6)], {
+      hasMoreOlder: true,
+      hasMoreNewer: true,
+      pinned: true,
+      anchorId: 'm5',
+    }));
+    resolveA(windowPage([row('m1', 1), row('m2', 2)], {
+      hasMoreOlder: false,
+      hasMoreNewer: true,
+      pinned: true,
+      anchorId: 'm2',
+    }));
+
+    expect(await jumpB).toMatchObject({ addedCount: 3 });
+    expect(await jumpA).toMatchObject({ aborted: true });
+    expect(history.ready).toBe(true);
+    expect(history.anchored).toBe(true);
+    expect(history.pinned).toBe(true);
+    expect(history.currentChatHistory.map(m => m.id)).toEqual(['m4', 'm5', 'm6']);
   });
 
   it('coalesces mounting with navigation and ignores a previous anchor page in the same topic', async () => {
