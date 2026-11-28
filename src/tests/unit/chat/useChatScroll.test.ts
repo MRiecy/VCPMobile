@@ -706,4 +706,95 @@ describe("useChatScroll layout-change anchoring", () => {
 
     expect(animationFrame).not.toHaveBeenCalled();
   });
+
+  it("triggers onLoadNewer near the bottom when hasMoreNewer is true and preserves anchor across eviction", async () => {
+    const list = document.createElement("div");
+    const firstMsg = document.createElement("article");
+    firstMsg.dataset.messageId = "m-anchor";
+    const secondMsg = document.createElement("article");
+    secondMsg.dataset.messageId = "m-tail";
+    list.append(firstMsg, secondMsg);
+
+    let scrollHeightValue = 1200;
+    Object.defineProperties(list, {
+      scrollHeight: { configurable: true, get: () => scrollHeightValue },
+      clientHeight: { configurable: true, value: 400 },
+      scrollTop: { configurable: true, writable: true, value: 720 },
+    });
+    list.getBoundingClientRect = () => ({
+      top: 0,
+      bottom: 400,
+      left: 0,
+      right: 360,
+      width: 360,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const anchorTop = 40;
+    let anchorOffsetTop = 760;
+    firstMsg.getBoundingClientRect = () => ({
+      top: anchorTop,
+      bottom: anchorTop + 120,
+      left: 0,
+      right: 360,
+      width: 360,
+      height: 120,
+      x: 0,
+      y: anchorTop,
+      toJSON: () => ({}),
+    });
+    Object.defineProperty(firstMsg, "offsetTop", {
+      configurable: true,
+      get: () => anchorOffsetTop,
+    });
+    secondMsg.getBoundingClientRect = () => ({
+      top: anchorTop + 130,
+      bottom: anchorTop + 260,
+      left: 0,
+      right: 360,
+      width: 360,
+      height: 130,
+      x: 0,
+      y: anchorTop + 130,
+      toJSON: () => ({}),
+    });
+    list.scrollTo = vi.fn();
+
+    const messageListRef = ref<HTMLElement | null>(null);
+    const hasMoreNewer = ref(true);
+    const isLoadingHistory = ref(true);
+    const onLoadNewer = vi.fn(async () => {
+      // Simulate top eviction shifting anchor offsetTop upward while appending newer messages
+      anchorOffsetTop = 500;
+      scrollHeightValue = 1400;
+      hasMoreNewer.value = false;
+      return { addedCount: 2 };
+    });
+
+    const scroll = useChatScroll({
+      messageListRef,
+      messageCount: computed(() => 2),
+      hasMoreHistory: ref(false),
+      hasMoreNewer,
+      isLoadingHistory,
+      anchored: ref(true),
+      onLoadMore: vi.fn(async () => ({ addedCount: 0 })),
+      onLoadNewer,
+    });
+
+    messageListRef.value = list;
+    await nextTick();
+    isLoadingHistory.value = false;
+    await settleInitialRendering();
+
+    list.dispatchEvent(new Event("scroll"));
+    await flushFrames();
+
+    expect(onLoadNewer).toHaveBeenCalledTimes(1);
+    await flushFrames();
+    expect(list.scrollTop).toBe(460);
+    scroll.dispose();
+  });
 });

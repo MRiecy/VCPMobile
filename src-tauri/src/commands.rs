@@ -39,6 +39,9 @@ macro_rules! app_command_handler {
         use crate::vcp_modules::chat::chat_window::{
             read_chat_window, reconcile_chat_window, resolve_chat_placeholders,
         };
+        use crate::vcp_modules::chat::turn_index::{
+            get_topic_turn_index
+        };
         use crate::vcp_modules::chat_manager::{
             append_single_message, delete_messages, edit_resend_message, load_chat_history, load_chat_history_around,
             load_chat_history_streamed, patch_single_message, truncate_history_after_message,
@@ -192,6 +195,7 @@ macro_rules! app_command_handler {
                 delete_messages,
                 edit_resend_message,
                 fetch_raw_message_content,
+                get_topic_turn_index,
                 handle_agent_chat_message,
                 connect_chat_view,
                 register_chat_navigation_intent,

@@ -8,6 +8,8 @@ interface UseChatScrollOptions {
   messageCount: ComputedRef<number>;
   /** 是否还有更多历史消息可加载 */
   hasMoreHistory: Ref<boolean>;
+  /** 是否还有更新的消息可向下加载 */
+  hasMoreNewer?: Ref<boolean>;
   /** 是否正在加载历史 */
   isLoadingHistory: Ref<boolean>;
   anchored?: Readonly<Ref<boolean>>;
@@ -17,11 +19,20 @@ interface UseChatScrollOptions {
     error?: unknown;
     aborted?: boolean;
   }>;
+  /** 向下加载更新消息的回调 */
+  onLoadNewer?: () => Promise<{
+    addedCount: number;
+    error?: unknown;
+    aborted?: boolean;
+  }>;
+  /** 滚动活跃信号（用于唤醒快捷跳转轨等轻量 UI） */
+  onScrollActivity?: () => void;
 }
 
-type ScrollScene = "initial" | "following" | "free" | "loading-top";
+type ScrollScene = "initial" | "following" | "free" | "loading-top" | "loading-bottom";
 
 const BOTTOM_PROXIMITY_PX = 150;
+const NEWER_LOAD_PROXIMITY_PX = 180;
 const TOUCH_DETACH_DISTANCE_PX = 8;
 
 interface ViewportAnchor {
@@ -51,6 +62,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
 
   const showScrollToBottom = ref(false);
   const scrollScene = ref<ScrollScene>("initial");
+  const activeViewportMessageId = ref<string | null>(null);
   const followingLatest = computed(() => !options.anchored?.value
     && (scrollScene.value === 'following' || scrollScene.value === 'initial'));
   let readingAnchor: ViewportAnchor | null = null;
@@ -105,6 +117,38 @@ export function useChatScroll(options: UseChatScrollOptions) {
       resolve();
     }
     layoutFrameResolvers.clear();
+  };
+
+  const findMessageAtViewportY = (list: HTMLElement, targetY: number): HTMLElement | null => {
+    const messages = list.querySelectorAll<HTMLElement>("[data-message-id]");
+    let first = 0;
+    let last = messages.length;
+    while (first < last) {
+      const middle = Math.floor((first + last) / 2);
+      if (messages[middle].getBoundingClientRect().bottom <= targetY) first = middle + 1;
+      else last = middle;
+    }
+    const candidate = messages[first];
+    const listRect = list.getBoundingClientRect();
+    if (candidate && candidate.getBoundingClientRect().top < listRect.bottom) return candidate;
+    return messages.length > 0 ? messages[messages.length - 1] : null;
+  };
+
+  const updateActiveViewportMessageId = (list: HTMLElement) => {
+    const listRect = list.getBoundingClientRect();
+    const nearBottom = isNearBottom(list);
+    if (
+      (scrollScene.value === "following" || nearBottom)
+      && !options.hasMoreNewer?.value
+    ) {
+      const messages = list.querySelectorAll<HTMLElement>("[data-message-id]");
+      const lastEl = messages.length > 0 ? messages[messages.length - 1] : null;
+      activeViewportMessageId.value = lastEl?.getAttribute("data-message-id") ?? null;
+      return;
+    }
+    const focalY = listRect.top + Math.min(listRect.height * 0.25, 160);
+    const visible = findMessageAtViewportY(list, focalY) ?? findMessageAtViewportY(list, listRect.top);
+    activeViewportMessageId.value = visible?.getAttribute("data-message-id") ?? null;
   };
 
   const captureViewportAnchor = (): ViewportAnchor | null => {
@@ -234,6 +278,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
     if (
       loadInFlight ||
       scrollScene.value === "loading-top" ||
+      scrollScene.value === "loading-bottom" ||
       !hasMoreHistory.value ||
       isLoadingHistory.value
     ) {
@@ -258,6 +303,54 @@ export function useChatScroll(options: UseChatScrollOptions) {
           loadAnchor = null;
           if (!options.anchored?.value) scrollToBottom(false);
           scrollScene.value = options.anchored?.value ? "free" : "following";
+        }
+        loadInFlight = false;
+      }
+    }
+  };
+
+  const requestLoadNewer = async () => {
+    if (
+      loadInFlight ||
+      scrollScene.value === "loading-top" ||
+      scrollScene.value === "loading-bottom" ||
+      !options.hasMoreNewer?.value ||
+      isLoadingHistory.value ||
+      !options.onLoadNewer
+    ) {
+      return;
+    }
+
+    loadAnchor = null;
+    prepareLoadAnchor();
+    const hadAnchor = Boolean(loadAnchor);
+    const generation = ++loadRequestGeneration;
+    loadInFlight = true;
+    scrollScene.value = "loading-bottom";
+    try {
+      await options.onLoadNewer();
+    } finally {
+      await nextTick();
+      if (generation === loadRequestGeneration) {
+        if (hadAnchor) {
+          restoreScrollByAnchor();
+        } else {
+          loadAnchor = null;
+        }
+        const list = messageListRef.value;
+        const reachedLiveTail = Boolean(
+          list
+          && !options.hasMoreNewer?.value
+          && !options.anchored?.value
+          && isNearBottom(list),
+        );
+        scrollScene.value = reachedLiveTail ? "following" : "free";
+        if (reachedLiveTail) {
+          readingAnchor = null;
+          showScrollToBottom.value = false;
+        } else if (list) {
+          showScrollToBottom.value = !isNearBottom(list);
+          updateActiveViewportMessageId(list);
         }
         loadInFlight = false;
       }
@@ -373,7 +466,8 @@ export function useChatScroll(options: UseChatScrollOptions) {
       // 🌟 流式跟随状态下，或正在加载历史消息时，必须同步处理滚动，以防止 DOM 重排和滚动条设置跨帧引发的上下跳变。
       if (
         scrollScene.value === "following" ||
-        scrollScene.value === "loading-top"
+        scrollScene.value === "loading-top" ||
+        scrollScene.value === "loading-bottom"
       ) {
         if (scrollRafId) {
           cancelAnimationFrame(scrollRafId);
@@ -410,6 +504,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
   // --- scroll 事件 ---
   const onScroll = () => {
     if (isLayoutChanging) return;
+    options.onScrollActivity?.();
     pendingScrollSample = true;
     if (scrollThrottleId) return; // 已调度，节流中
     scrollThrottleId = requestAnimationFrame(() => {
@@ -422,6 +517,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
       lastObservedScrollTop = currentScrollTop;
 
       if (scrollScene.value === 'free') readingAnchor = captureViewportAnchor();
+      updateActiveViewportMessageId(list);
 
       // 如果首屏渲染尚未彻底完成稳定（高度还在持续图片加载增长），屏蔽自由滚动，防止状态机提前叛逃
       if (isInitialRendering.value && !options.anchored?.value) {
@@ -433,6 +529,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
 
       const nearTop = currentScrollTop < 100;
       const nearBottom = isNearBottom(list);
+      const nearBottomForNewer = list.scrollHeight - currentScrollTop - list.clientHeight < NEWER_LOAD_PROXIMITY_PX;
 
       // following 表示用户仍希望跟随。程序置底后的延迟 scroll 事件，
       // 或下一批内容到达造成的几何偏离，都不得将它误判为 free。
@@ -459,6 +556,13 @@ export function useChatScroll(options: UseChatScrollOptions) {
         !isLoadingHistory.value
       ) {
         void requestLoadMore();
+      } else if (
+        nearBottomForNewer &&
+        scrollScene.value === "free" &&
+        options.hasMoreNewer?.value &&
+        !isLoadingHistory.value
+      ) {
+        void requestLoadNewer();
       }
     });
   };
@@ -520,6 +624,17 @@ export function useChatScroll(options: UseChatScrollOptions) {
         void requestLoadMore();
       }
     }
+
+    // 如果已经在最底部，且用户手指继续向上拉（deltaY < -10px）
+    if (
+      list.scrollHeight - list.scrollTop - list.clientHeight <= 2
+      && e.touches.length > 0
+      && deltaY < -10
+      && options.hasMoreNewer?.value
+      && !isLoadingHistory.value
+    ) {
+      void requestLoadNewer();
+    }
   };
 
   const onTouchEnd = () => {
@@ -560,6 +675,16 @@ export function useChatScroll(options: UseChatScrollOptions) {
       if (hasMoreHistory.value && !isLoadingHistory.value) {
         void requestLoadMore();
       }
+    }
+
+    // 如果已经在最底部，且鼠标滚轮继续向下滚
+    if (
+      list.scrollHeight - list.scrollTop - list.clientHeight <= 2
+      && e.deltaY > 0
+      && options.hasMoreNewer?.value
+      && !isLoadingHistory.value
+    ) {
+      void requestLoadNewer();
     }
   };
 
@@ -606,6 +731,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
   watch(messageCount, (newCount) => {
     if (newCount === 0) {
       readingAnchor = null;
+      activeViewportMessageId.value = null;
       scrollScene.value = "initial";
       showScrollToBottom.value = false;
       loadAnchor = null;
@@ -622,6 +748,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
   // --- 兼容旧 API（调用方 ChatView.vue 无需改动）---
   const reset = () => {
     readingAnchor = null;
+    activeViewportMessageId.value = null;
     loadRequestGeneration += 1;
     layoutChangeGeneration += 1;
     loadInFlight = false;
@@ -700,6 +827,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
   return {
     followingLatest,
     showScrollToBottom,
+    activeViewportMessageId,
     scrollToBottom,
     startAutoScroll,
     stopAutoScroll,

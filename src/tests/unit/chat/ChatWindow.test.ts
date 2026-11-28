@@ -66,4 +66,34 @@ describe('accepted chat window', () => {
     expect(history.currentChatHistory.map(m => m.id)).toEqual(['old', 'tail']);
     expect(history.hasEvictedNewer).toBe(true);
   });
+
+  it('loads newer messages downward from an anchored window and resumes live following at the tail', async () => {
+    const session = useChatSessionStore();
+    const history = useChatHistoryStore();
+    installWindow(session, owner, 't', 'm1');
+    mockWindowRead([row('m1', 1), row('m2', 2)], { hasMoreOlder: false, hasMoreNewer: true, pinned: true });
+    await history.ensureWindow();
+    expect(history.anchored).toBe(true);
+    expect(history.hasEvictedNewer).toBe(true);
+
+    mockWindowRead([row('m1', 1), row('m2', 2), row('m3', 3)], {
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      pinned: false,
+    });
+    const result = await history.loadNewerHistory();
+    expect(result.addedCount).toBe(1);
+    expect(invokeMock).toHaveBeenCalledWith('read_chat_window', expect.objectContaining({
+      newer: true,
+      after: { id: 'm2', timestamp: 2 },
+    }));
+    expect(history.anchored).toBe(false);
+    expect(history.pinned).toBe(false);
+    expect(history.hasEvictedNewer).toBe(false);
+
+    history.followingLatest = true;
+    history.projectLiveMessage(session.currentConversationKey!, row('m4', 4));
+    expect(history.currentChatHistory.map(m => m.id)).toEqual(['m1', 'm2', 'm3', 'm4']);
+    expect(history.hasEvictedNewer).toBe(false);
+  });
 });

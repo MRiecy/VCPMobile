@@ -22,6 +22,8 @@ import { useKeyboardInsets } from "../../core/composables/useKeyboardInsets";
 import { useChatScroll } from "../../core/composables/useChatScroll";
 import { scrollToMessageById } from "../../core/utils/scrollToMessage";
 import { openPresentationMenu } from "./presentationMenu";
+import TurnJumpRail from "./components/TurnJumpRail.vue";
+import { useTopicTurnIndex } from "./composables/useTopicTurnIndex";
 
 const emit = defineEmits<{
   (event: "content-settled", key: ConversationKey | null): void;
@@ -58,11 +60,13 @@ let footerObserver: ResizeObserver | null = null;
 // 流式状态
 const isStreamingActive = computed(() => streamStore.activeStreamingIds.size > 0);
 const isConversationReady = computed(() => historyStore.ready);
+const scrollActivityToken = ref(0);
 
 // 滚动管理 composable（封装 IO 双哨兵 + RAF 轮询 + 消息新增自动滚动）
 const {
   showScrollToBottom,
   followingLatest,
+  activeViewportMessageId,
   scrollToBottom,
   startAutoScroll,
   stopAutoScroll,
@@ -74,11 +78,24 @@ const {
   messageListRef,
   messageCount: computed(() => historyStore.currentChatHistory.length),
   hasMoreHistory: computed(() => historyStore.hasMoreHistory),
+  hasMoreNewer: computed(() => historyStore.hasEvictedNewer),
   isLoadingHistory: computed(() => historyStore.isLoadingHistory),
   anchored: computed(() => historyStore.anchored || historyStore.pinned),
   onLoadMore: pin => historyStore.loadMoreHistory(pin),
+  onLoadNewer: () => historyStore.loadNewerHistory(),
+  onScrollActivity: () => {
+    scrollActivityToken.value += 1;
+  },
 });
 watch(followingLatest, following => { historyStore.followingLatest = following; }, { immediate: true });
+
+const {
+  turns: topicTurns,
+  totalTurns: topicTotalTurns,
+  truncated: topicTurnsTruncated,
+  activeTurnIndex,
+  jumpToTurn,
+} = useTopicTurnIndex({ activeViewportMessageId });
 
 const isPresentationMenuOpen = computed(
   () => overlayStore.contextMenuConfig?.title === "消息呈现",
@@ -380,6 +397,18 @@ onUnmounted(() => {
         <ArrowDown :size="20" />
       </button>
     </Transition>
+
+    <!-- 右侧悬浮轮次跳转轨 -->
+    <TurnJumpRail
+      :turns="topicTurns"
+      :total-turns="topicTotalTurns"
+      :truncated="topicTurnsTruncated"
+      :active-turn-index="activeTurnIndex"
+      :scroll-activity-token="scrollActivityToken"
+      :footer-height="footerHeight"
+      :disabled="voiceCall.active || keyboardHeight > 0"
+      @jump="jumpToTurn"
+    />
 
     <!-- 3. 输入增强区 (固定底部) -->
     <footer ref="footerRef" class="vcp-input-footer relative px-4 py-1.5 shrink-0"
