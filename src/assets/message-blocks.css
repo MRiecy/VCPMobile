@@ -1435,9 +1435,9 @@ html:not(.dark) .vcp-tool-call-summary-chip.status-unknown {
   opacity: 0.9;
 }
 
-/* 展开详情体：轻量边框、≤8px 圆角、无 backdrop-filter */
+/* 展开详情体：轻量边框、≤8px 圆角、无 backdrop-filter，保留 2px 水平安全边防贴边裁切 */
 .vcp-tool-presented-body {
-  margin: 2px 0 8px 22px;
+  margin: 4px 2px 8px;
   padding: 8px 10px;
   max-height: 260px;
   overflow: auto;

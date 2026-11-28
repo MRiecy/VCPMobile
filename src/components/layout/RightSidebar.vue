@@ -24,6 +24,7 @@ import NotificationStatusBar from '../../features/notification/NotificationStatu
 import NotificationList from '../../features/notification/NotificationList.vue';
 import { useOverlayStore } from '../../core/stores/overlay';
 import { isAndroid } from '../../core/utils/platform';
+import { useDeveloperSettingsStore } from '../../features/settings/developer/store';
 
 const props = defineProps<{ isOpen: boolean }>();
 
@@ -34,6 +35,7 @@ const emit = defineEmits<{
 const store = useNotificationStore();
 const { processPayload } = useNotificationProcessor();
 const overlayStore = useOverlayStore();
+const developerSettings = useDeveloperSettingsStore();
 
 const openDistributedView = () => {
   overlayStore.openDistributed();
@@ -239,7 +241,9 @@ watch(
         </span>
       </div>
       <div class="flex items-center -mr-2">
-        <button @click="triggerDebugNotifications"
+        <button
+          v-if="developerSettings.enabled"
+          @click="triggerDebugNotifications"
           class="w-10 h-10 flex items-center justify-center opacity-40 hover:opacity-100 hover:text-amber-500 transition-all text-primary-text active:scale-90"
           title="Push debug notifications">
           <Bug :size="16" />

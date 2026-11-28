@@ -796,19 +796,20 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
             let block = match block_type {
                 BlockType::ToolBatch => unreachable!(),
                 BlockType::Tool => {
-                    if let Some(note) = parse_daily_note_tool_request(inner_content) {
+                    let trimmed_content = inner_content.trim_matches(&['\r', '\n'][..]);
+                    if let Some(note) = parse_daily_note_tool_request(trimmed_content) {
                         content_block_from_daily_note(note)
-                    } else if let Some(tool_name) = parse_jev_tool_request(inner_content) {
+                    } else if let Some(tool_name) = parse_jev_tool_request(trimmed_content) {
                         ContentBlock::JevToolUse {
                             tool_name,
-                            content: inner_content.to_string(),
+                            content: trimmed_content.to_string(),
                             is_complete,
                             hash: None,
                         }
                     } else {
                         ContentBlock::tool_use(
-                            extract_tool_name(inner_content),
-                            inner_content.to_string(),
+                            extract_tool_name(trimmed_content),
+                            trimmed_content.to_string(),
                             is_complete,
                         )
                     }
@@ -1699,7 +1700,7 @@ mod tests {
                 panic!("expected JEV for {value}");
             };
             assert_eq!(tool_name, name, "{value}");
-            assert_eq!(content, &format!("\n{inner}\n"));
+            assert_eq!(content, &inner);
             assert!(is_complete);
         }
     }
@@ -2146,5 +2147,23 @@ mod tests {
         let blocks = parse_content(raw);
         assert!(blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { tool_name, .. } if tool_name == "Shell")));
         assert!(!blocks.iter().any(|b| matches!(b, ContentBlock::ToolUse { .. })));
+    }
+
+    #[test]
+    fn tool_request_strips_surrounding_newlines_while_preserving_inner_formatting() {
+        let raw = "<<<[TOOL_REQUEST]>>>\r\ntool_name:「始」ReadFile「末」,\r\npath:「始」src/main.ts「末」\r\n<<<[END_TOOL_REQUEST]>>>";
+        let blocks = parse_content(raw);
+        let tool_block = blocks
+            .iter()
+            .find_map(|b| match b {
+                ContentBlock::ToolUse { tool_name, content, .. } => Some((tool_name.as_str(), content.as_str())),
+                _ => None,
+            })
+            .expect("expected ToolUse block");
+        assert_eq!(tool_block.0, "ReadFile");
+        assert_eq!(
+            tool_block.1,
+            "tool_name:「始」ReadFile「末」,\npath:「始」src/main.ts「末」"
+        );
     }
 }
