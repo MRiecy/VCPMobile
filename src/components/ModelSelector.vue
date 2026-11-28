@@ -146,10 +146,11 @@ const onTouchEnd = () => {
 
 // --- Actions ---
 const close = () => {
-  // 确保退出时重置位移
+  // 确保退出时重置位移与手势内联过渡，交还给 <Transition name="slide-up">
   currentTranslateY.value = 0;
   if (sheetRef.value) {
     sheetRef.value.style.transform = '';
+    sheetRef.value.style.transition = '';
   }
   const maskEl = document.querySelector('.bg-black\\/50') as HTMLElement;
   if (maskEl) {
@@ -267,8 +268,7 @@ onUnmounted(() => {
       <div v-if="modelValue"
         ref="sheetRef"
         class="vcp-viewport-bottom fixed bottom-0 left-0 right-0 z-sheet bg-white/95 dark:bg-zinc-900/95 rounded-t-3xl shadow-2xl flex flex-col border-t border-black/5 dark:border-white/10 max-h-[85vh] overflow-hidden select-none no-rubber-band"
-        style="padding-right: var(--vcp-safe-right, 0px); padding-bottom: calc(var(--vcp-safe-bottom, 48px) + 12px); padding-left: var(--vcp-safe-left, 0px);"
-        :class="{ 'transition-transform duration-300': !isDragging }">
+        style="padding-right: var(--vcp-safe-right, 0px); padding-bottom: calc(var(--vcp-safe-bottom, 48px) + 12px); padding-left: var(--vcp-safe-left, 0px);">
 
         <!-- 顶部拉手条及头部 (支持手势下拉) -->
         <div class="w-full shrink-0"
@@ -371,7 +371,7 @@ onUnmounted(() => {
             <div v-for="item in filteredModels" :key="item.id" @click="selectModel(item.id)"
               class="relative group px-4 py-3.5 flex items-center gap-3 rounded-2xl active:bg-black/5 dark:active:bg-white/5 transition-colors cursor-pointer"
               :class="{ 'bg-blue-50 dark:bg-blue-500/10': currentModel === item.id }"
-              style="height: 62px; box-sizing: border-box; content-visibility: auto; contain-intrinsic-size: 62px;"
+              style="height: 62px; box-sizing: border-box;"
             >
               <div class="absolute left-0 top-1/4 bottom-1/4 w-1 bg-blue-500 rounded-r-md transition-all scale-y-0"
                 :class="{ 'scale-y-100': currentModel === item.id }"></div>
