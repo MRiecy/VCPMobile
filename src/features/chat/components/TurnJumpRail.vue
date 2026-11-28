@@ -4,6 +4,15 @@ import { triggerNativeHaptic } from "../../../core/utils/nativeHaptics";
 import { useThemeStore } from "../../../core/stores/theme";
 import { useChatPreferencesStore } from "../preferences/store";
 import { formatTurnTime, type TopicTurnIndexItem } from "../composables/useTopicTurnIndex";
+import {
+  turnJumpRailDemoLifted,
+  turnJumpRailDemoMode,
+  turnJumpRailDemoProgress,
+  turnJumpRailDirectoryOpen,
+  turnJumpRailDisabled,
+  turnJumpRailForceAwake,
+  turnJumpRailTurnCount,
+} from "../turnJumpRailController";
 import TurnDirectorySheet from "./TurnDirectorySheet.vue";
 
 const BAR_PITCH_PX = 9;
@@ -38,12 +47,15 @@ const bandHeightPx = ref(0);
 const isAwake = ref(false);
 const isScrubbing = ref(false);
 const isCancelled = ref(false);
-const isDirectoryOpen = ref(false);
+const isDirectoryOpen = turnJumpRailDirectoryOpen;
 const scrubSlot = ref(0);
 const previewTurnIdx = ref(0);
 const cardTopPx = ref(48);
 
 let fadeTimer: number | null = null;
+let demoRafId: number | null = null;
+let demoHoldTimer: number | null = null;
+let demoToken = 0;
 let bandObserver: ResizeObserver | null = null;
 let trackRectCache: DOMRect | null = null;
 let bandRectCache: DOMRect | null = null;
@@ -75,6 +87,18 @@ watch(bandRef, (el) => {
   }
 });
 
+const stopDemoAnimation = () => {
+  demoToken += 1;
+  if (demoRafId !== null) {
+    window.cancelAnimationFrame(demoRafId);
+    demoRafId = null;
+  }
+  if (demoHoldTimer !== null) {
+    window.clearTimeout(demoHoldTimer);
+    demoHoldTimer = null;
+  }
+};
+
 const clearFadeTimer = () => {
   if (fadeTimer !== null) {
     window.clearTimeout(fadeTimer);
@@ -84,10 +108,10 @@ const clearFadeTimer = () => {
 
 const scheduleFade = () => {
   clearFadeTimer();
-  if (isScrubbing.value || isDirectoryOpen.value) return;
+  if (isScrubbing.value || isDirectoryOpen.value || turnJumpRailForceAwake.value) return;
   fadeTimer = window.setTimeout(() => {
     fadeTimer = null;
-    if (!isScrubbing.value && !isDirectoryOpen.value) {
+    if (!isScrubbing.value && !isDirectoryOpen.value && !turnJumpRailForceAwake.value) {
       isAwake.value = false;
     }
   }, IDLE_FADE_MS);
@@ -105,16 +129,35 @@ watch(
 watch(
   () => [props.disabled, props.turns.length] as const,
   ([disabled, len]) => {
+    turnJumpRailDisabled.value = !!disabled;
+    turnJumpRailTurnCount.value = len;
     if (disabled || len < 2) {
       clearFadeTimer();
+      stopDemoAnimation();
       isAwake.value = false;
       isScrubbing.value = false;
       isCancelled.value = false;
       isDirectoryOpen.value = false;
+      turnJumpRailDemoProgress.value = null;
+      turnJumpRailDemoLifted.value = false;
       activeTouchId = null;
       mouseDragging = false;
     }
   },
+  { immediate: true },
+);
+
+watch(
+  turnJumpRailForceAwake,
+  (awake) => {
+    if (awake) {
+      clearFadeTimer();
+      isAwake.value = true;
+    } else if (isAwake.value) {
+      scheduleFade();
+    }
+  },
+  { immediate: true },
 );
 
 watch(isDirectoryOpen, (open) => {
@@ -127,7 +170,10 @@ watch(isDirectoryOpen, (open) => {
 });
 
 const isVisible = computed(
-  () => !props.disabled && props.turns.length >= 2 && (isAwake.value || isScrubbing.value),
+  () =>
+    !props.disabled &&
+    props.turns.length >= 2 &&
+    (isAwake.value || isScrubbing.value || turnJumpRailForceAwake.value),
 );
 
 const maxSlotsForBand = computed(() =>
@@ -294,9 +340,125 @@ const openDirectory = (e: MouseEvent) => {
   isDirectoryOpen.value = true;
 };
 
+const prefersReducedMotion = () =>
+  typeof window !== "undefined" &&
+  typeof window.matchMedia === "function" &&
+  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const measureEffectiveSpan = () => {
+  const height = trackRef.value?.getBoundingClientRect().height ?? 0;
+  const fallbackHeight = Math.max(80, slotCount.value * BAR_PITCH_PX + TRACK_PADDING_Y_PX * 2);
+  const effective = (height > 0 ? height : fallbackHeight) - TRACK_PADDING_Y_PX * 2;
+  return Math.max(40, effective);
+};
+
+const applyDemoRatio = (rawRatio: number) => {
+  if (props.disabled || props.turns.length < 2) return;
+  const ratio = clamp(rawRatio, 0, 1);
+  turnJumpRailDemoProgress.value = ratio;
+  isAwake.value = true;
+  isScrubbing.value = true;
+  isCancelled.value = false;
+  scrubSlot.value = ratio * Math.max(1, slotCount.value - 1);
+  previewTurnIdx.value = Math.round(ratio * (props.turns.length - 1));
+
+  const trackRect = trackRef.value?.getBoundingClientRect();
+  const bandRect = bandRef.value?.getBoundingClientRect();
+  if (trackRect && trackRect.height > 0) {
+    const effectiveSpan = Math.max(1, trackRect.height - TRACK_PADDING_Y_PX * 2);
+    const clientY = trackRect.top + TRACK_PADDING_Y_PX + ratio * effectiveSpan;
+    if (bandRect && bandRect.height > 0) {
+      cardTopPx.value = clamp(clientY - bandRect.top, 48, Math.max(48, bandRect.height - 48));
+    } else {
+      cardTopPx.value = clamp(clientY - trackRect.top, 48, Math.max(48, trackRect.height - 48));
+    }
+  }
+};
+
+watch(
+  turnJumpRailDemoMode,
+  (mode) => {
+    stopDemoAnimation();
+    if (mode === "none" || props.disabled || props.turns.length < 2) {
+      isScrubbing.value = false;
+      turnJumpRailDemoProgress.value = null;
+      turnJumpRailDemoLifted.value = false;
+      return;
+    }
+
+    const token = demoToken;
+    const span = measureEffectiveSpan();
+    turnJumpRailDemoLifted.value = false;
+
+    if (mode === "scrub-loop") {
+      if (prefersReducedMotion()) {
+        applyDemoRatio(0.5);
+        return;
+      }
+      const halfMs = clamp((span / 95) * 1000, 900, 1600);
+      const startTime = performance.now();
+      applyDemoRatio(0.85);
+      const tick = (now: number) => {
+        if (token !== demoToken) return;
+        const elapsed = now - startTime;
+        const ratio = 0.5 + 0.35 * Math.cos((elapsed / halfMs) * Math.PI);
+        applyDemoRatio(ratio);
+        demoRafId = window.requestAnimationFrame(tick);
+      };
+      demoRafId = window.requestAnimationFrame(tick);
+      return;
+    }
+
+    const startRatio = clamp(turnJumpRailDemoProgress.value ?? 0.65, 0.1, 1);
+    const completeJumpToTop = () => {
+      if (token !== demoToken || props.disabled || props.turns.length < 2) return;
+      turnJumpRailDemoLifted.value = true;
+      isScrubbing.value = false;
+      const firstTurn = props.turns[0];
+      if (firstTurn) {
+        emit("jump", firstTurn);
+      }
+    };
+
+    if (prefersReducedMotion()) {
+      applyDemoRatio(0);
+      demoHoldTimer = window.setTimeout(() => {
+        demoHoldTimer = null;
+        completeJumpToTop();
+      }, 120);
+      return;
+    }
+
+    const duration = clamp(((startRatio * span) / 130) * 1000, 450, 950);
+    const startTime = performance.now();
+    applyDemoRatio(startRatio);
+    const tick = (now: number) => {
+      if (token !== demoToken) return;
+      const t = clamp((now - startTime) / duration, 0, 1);
+      const eased = 1 - (1 - t) ** 3;
+      applyDemoRatio(startRatio * (1 - eased));
+      if (t < 1) {
+        demoRafId = window.requestAnimationFrame(tick);
+        return;
+      }
+      demoRafId = null;
+      demoHoldTimer = window.setTimeout(() => {
+        demoHoldTimer = null;
+        completeJumpToTop();
+      }, 220);
+    };
+    demoRafId = window.requestAnimationFrame(tick);
+  },
+  { immediate: true },
+);
+
 onUnmounted(() => {
   clearFadeTimer();
+  stopDemoAnimation();
   disconnectBandObserver();
+  turnJumpRailTurnCount.value = 0;
+  turnJumpRailDisabled.value = true;
+  isDirectoryOpen.value = false;
   window.removeEventListener("mousemove", handleWindowMouseMove);
   window.removeEventListener("mouseup", handleWindowMouseUp);
 });
@@ -319,6 +481,7 @@ onUnmounted(() => {
   >
     <!-- 方案 C+：无框同源微线条目录符 + 单数字 Monospace 序号（轻点展开对话目录） -->
     <button
+      v-guide="'turn-jump-rail-dir-button'"
       type="button"
       class="turn-dir-trigger mb-2 shrink-0 min-w-[32px] py-1 flex flex-col items-end gap-1.5 bg-transparent border-0 active:opacity-50 transition-opacity"
       :class="isVisible && !isScrubbing ? 'pointer-events-auto' : 'pointer-events-none'"
@@ -342,6 +505,7 @@ onUnmounted(() => {
     <!-- 固定间距、自适应垂直居中平铺的波浪刻度横条触控轨 -->
     <div
       ref="trackRef"
+      v-guide="'turn-jump-rail-track'"
       class="turn-wave-track relative flex flex-col items-end gap-[7px] py-3 w-8 cursor-ns-resize"
       :style="{ touchAction: isVisible ? 'none' : 'auto' }"
       role="slider"

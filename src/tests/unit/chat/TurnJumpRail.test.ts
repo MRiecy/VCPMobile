@@ -7,6 +7,14 @@ import { useChatHistoryStore } from "@/core/stores/chatHistoryStore";
 import { useThemeStore } from "@/core/stores/theme";
 import { useTopicTurnIndex, formatTurnTime, type TopicTurnIndexItem } from "@/features/chat/composables/useTopicTurnIndex";
 import TurnJumpRail from "@/features/chat/components/TurnJumpRail.vue";
+import {
+  resetTurnJumpRailGuideState,
+  setTurnJumpRailDemoMode,
+  setTurnJumpRailForceAwake,
+  turnJumpRailDemoLifted,
+} from "@/features/chat/turnJumpRailController";
+import { vGuide } from "@/features/guide/directives/vGuide";
+import { triggerNativeHaptic } from "@/core/utils/nativeHaptics";
 import { installWindow, mockWindowRead } from "@/tests/helpers/chatWindow";
 import { invokeMock, mockInvoke } from "@/tests/mocks/tauri";
 import { scrollToMessageById } from "@/core/utils/scrollToMessage";
@@ -40,6 +48,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  resetTurnJumpRailGuideState();
   disposePinia(getActivePinia()!);
 });
 
@@ -201,6 +210,11 @@ describe("TurnJumpRail", () => {
         footerHeight: 64,
         disabled: false,
       },
+      global: {
+        directives: {
+          guide: vGuide,
+        },
+      },
     });
 
     const rail = wrapper.find(".turn-jump-rail");
@@ -278,6 +292,9 @@ describe("TurnJumpRail", () => {
         disabled: false,
       },
       global: {
+        directives: {
+          guide: vGuide,
+        },
         stubs: {
           Teleport: true,
         },
@@ -303,6 +320,52 @@ describe("TurnJumpRail", () => {
     await nextTick();
 
     expect(wrapper.emitted("jump")?.[0]?.[0]).toMatchObject({ msgId: "u_3", turnIndex: 3 });
+    wrapper.unmount();
+  });
+
+  it("stays awake when forceAwake is enabled and emits jump to turn 1 on scrub-to-top without haptics", async () => {
+    vi.useFakeTimers();
+    const turns = makeTurns(8);
+    const wrapper = mount(TurnJumpRail, {
+      props: {
+        turns,
+        totalTurns: 8,
+        truncated: false,
+        activeTurnIndex: 5,
+        scrollActivityToken: 0,
+        footerHeight: 64,
+        disabled: false,
+      },
+      global: {
+        directives: {
+          guide: vGuide,
+        },
+      },
+    });
+
+    setTurnJumpRailForceAwake(true);
+    await nextTick();
+    expect(wrapper.find(".turn-jump-rail").classes()).toContain("opacity-100");
+
+    vi.advanceTimersByTime(4000);
+    await nextTick();
+    expect(wrapper.find(".turn-jump-rail").classes()).toContain("opacity-100");
+
+    setTurnJumpRailDemoMode("scrub-to-top");
+    await nextTick();
+    vi.advanceTimersByTime(1500);
+    await nextTick();
+
+    expect(turnJumpRailDemoLifted.value).toBe(true);
+    expect(wrapper.emitted("jump")?.[0]?.[0]).toMatchObject({ msgId: "u_1", turnIndex: 1 });
+    expect(triggerNativeHaptic).not.toHaveBeenCalled();
+
+    setTurnJumpRailForceAwake(false);
+    await nextTick();
+    vi.advanceTimersByTime(2600);
+    await nextTick();
+    expect(wrapper.find(".turn-jump-rail").classes()).toContain("opacity-0");
+
     wrapper.unmount();
   });
 });

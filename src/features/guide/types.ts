@@ -11,18 +11,33 @@
 /** 卡片相对目标的优先方位，Overlay 在空间不足时自动翻转。 */
 export type GuidePlacement = 'top' | 'bottom' | 'left' | 'right';
 
-/** 演示动画原语：长按 / 单击 / 右滑 / 纵向拖拽。 */
-export type GuideDemo = 'press-hold' | 'tap' | 'swipe-right' | 'drag-vertical';
+/** 演示动画原语：长按 / 单击 / 右滑 / 纵向拖拽 / 轨道擦滑 / 轨道上滑至顶松手。 */
+export type GuideDemo =
+  | 'press-hold'
+  | 'tap'
+  | 'swipe-right'
+  | 'drag-vertical'
+  | 'rail-scrub'
+  | 'rail-scrub-top';
+
+export interface GuideTextHighlight {
+  text: string;
+  tone?: 'danger' | 'accent';
+}
 
 export interface GuideStep {
   /** 目标元素注册表 id；函数可动态求值；null 为无需靶点的居中说明。 */
   target: string | (() => string) | null;
   title: string;
   content: string;
+  /** 可选正文片段高亮（如危险/关键操作标红）。 */
+  highlights?: GuideTextHighlight[];
   /** 卡片首选方位，默认 'bottom'。 */
   placement?: GuidePlacement;
   /** 演示动画；缺省 = 纯说明步骤。 */
   demo?: GuideDemo;
+  /** 进入本步骤时立即执行的钩子（如唤醒目标控件）；可返回清理函数。 */
+  onEnter?: () => (() => void) | void;
   /**
    * 步骤的真实业务动作（纯数据驱动：打开菜单/面板等安全操作，无数据副作用）。
    * 教学节奏由用户掌控：仅在用户点击「下一步」离开本步时执行——
@@ -59,7 +74,9 @@ export interface GuideDefinition {
   introducedIn?: string;
   /** 触发规格；无 trigger = 仅回放/版本门控。 */
   trigger?: GuideTrigger;
-  /** 回放前的准备钩子（如打开左边栏），纯数据驱动。 */
-  prepare?: () => void;
+  /** 回放前的准备钩子（如打开左边栏），纯数据驱动；返回 false 可中止回放。 */
+  prepare?: () => boolean | void;
+  /** 整场指引退出（完成或销毁）时的收尾回调。 */
+  onExit?: () => void;
   steps: GuideStep[];
 }

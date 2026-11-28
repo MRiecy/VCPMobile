@@ -21,7 +21,7 @@ import { useGuideStore } from '../stores/guideStore';
 import { resolveTarget } from '../registry';
 import '../guides';
 import GuideDemoAnimation from './GuideDemoAnimation.vue';
-import type { GuidePlacement, GuideStep } from '../types';
+import type { GuidePlacement, GuideStep, GuideTextHighlight } from '../types';
 
 const WAIT_POLL_MS = 100;
 const STABILITY_GAP_MS = 120;
@@ -50,6 +50,42 @@ const stepKey = computed(
 const isLastStep = computed(() => {
   const guide = guideStore.activeGuide;
   return !!guide && guideStore.activeStepIndex >= guide.steps.length - 1;
+});
+
+interface ContentSegment {
+  text: string;
+  tone?: GuideTextHighlight['tone'];
+}
+
+const contentSegments = computed<ContentSegment[]>(() => {
+  const s = step.value;
+  if (!s) return [];
+  const highlights = (s.highlights ?? []).filter((h) => h.text.length > 0);
+  if (highlights.length === 0) return [{ text: s.content }];
+
+  const segments: ContentSegment[] = [];
+  let remaining = s.content;
+  while (remaining.length > 0) {
+    let bestIdx = -1;
+    let bestRule: GuideTextHighlight | null = null;
+    for (const rule of highlights) {
+      const idx = remaining.indexOf(rule.text);
+      if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+        bestIdx = idx;
+        bestRule = rule;
+      }
+    }
+    if (bestIdx === -1 || !bestRule) {
+      segments.push({ text: remaining });
+      break;
+    }
+    if (bestIdx > 0) {
+      segments.push({ text: remaining.slice(0, bestIdx) });
+    }
+    segments.push({ text: bestRule.text, tone: bestRule.tone ?? 'danger' });
+    remaining = remaining.slice(bestIdx + bestRule.text.length);
+  }
+  return segments;
 });
 
 const cardEl = ref<HTMLElement | null>(null);
@@ -86,6 +122,30 @@ let lifecycleUnlisten: UnlistenFn | null = null;
 let roInitialCallback = false;
 /** 本场指引已执行 perform 的步骤 undo 栈（整场结束时逆序执行）。 */
 let undoStack: Array<() => void> = [];
+let stepCleanup: (() => void) | null = null;
+let activeGuideOnExit: (() => void) | null = null;
+
+const runStepCleanup = () => {
+  const fn = stepCleanup;
+  stepCleanup = null;
+  if (!fn) return;
+  try {
+    fn();
+  } catch (e) {
+    console.warn('[Guide] step onEnter cleanup failed:', e);
+  }
+};
+
+const runGuideOnExit = () => {
+  const fn = activeGuideOnExit;
+  activeGuideOnExit = null;
+  if (!fn) return;
+  try {
+    fn();
+  } catch (e) {
+    console.warn('[Guide] onExit() failed:', e);
+  }
+};
 
 /**
  * 用户点击「下一步」的推进入口：教学节奏由用户掌控——
@@ -373,6 +433,7 @@ const beginStep = () => {
   stepToken += 1;
   const token = stepToken;
   clearTimers();
+  runStepCleanup();
   targetEl = null;
   lastSample = null;
   if (cardStyle.value.maxHeight) {
@@ -383,10 +444,23 @@ const beginStep = () => {
   targetObserver?.disconnect();
   targetObserver = null;
 
+  activeGuideOnExit = guideStore.activeGuide?.onExit ?? null;
+
   const s = step.value;
   if (!s) {
     skipStep(token);
     return;
+  }
+
+  if (s.onEnter) {
+    try {
+      const cleanup = s.onEnter();
+      if (typeof cleanup === 'function') {
+        stepCleanup = cleanup;
+      }
+    } catch (e) {
+      console.warn('[Guide] onEnter() failed:', e);
+    }
   }
 
   if (s.target === null) {
@@ -461,6 +535,7 @@ watch(isActive, (active) => {
   if (active) return;
   stepToken += 1;
   clearTimers();
+  runStepCleanup();
   targetEl = null;
   lastSample = null;
   spotRect.value = null;
@@ -469,6 +544,7 @@ watch(isActive, (active) => {
   targetObserver = null;
   // 真实业务收尾：关闭本场打开过的菜单/面板/滑开状态。
   runUndoStack();
+  runGuideOnExit();
 });
 
 onMounted(() => {
@@ -493,6 +569,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('vcp-window-geometry-applied', restartMeasure);
   lifecycleUnlisten?.();
   clearTimers();
+  runStepCleanup();
+  runUndoStack();
+  runGuideOnExit();
   targetObserver?.disconnect();
   cardObserver?.disconnect();
 });
@@ -557,7 +636,7 @@ onBeforeUnmount(() => {
           <span v-if="!isNotice || (guideStore.activeGuide?.steps.length ?? 0) > 1" class="guide-card-step">[{{ guideStore.activeStepIndex + 1 }}/{{ guideStore.activeGuide?.steps.length }}]</span>
           <span class="guide-card-title">{{ step.title }}</span>
         </div>
-        <p class="guide-card-content">{{ step.content }}</p>
+        <p class="guide-card-content"><template v-for="(seg, idx) in contentSegments" :key="idx"><span v-if="seg.tone" :class="`guide-highlight--${seg.tone}`">{{ seg.text }}</span><template v-else>{{ seg.text }}</template></template></p>
         <div class="guide-card-actions">
           <button v-if="!isLastStep" class="guide-btn" @click="advance()">下一步</button>
           <button v-else class="guide-btn guide-btn--primary" @click="guideStore.finish()">我知道了</button>
@@ -732,6 +811,16 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   overscroll-behavior: contain;
   touch-action: pan-y;
+}
+
+.guide-highlight--danger {
+  color: #ef4444;
+  font-weight: 600;
+}
+
+.guide-highlight--accent {
+  color: var(--highlight-text, #3b82f6);
+  font-weight: 600;
 }
 
 .guide-card-actions {

@@ -144,7 +144,8 @@ export const useGuideStore = defineStore('guide', () => {
     const overlayStore = useOverlayStore();
     if (!def.prepare && overlayStore.isSettingsOpen) overlayStore.closeSettings();
     try {
-      def.prepare?.();
+      const prepResult = def.prepare?.();
+      if (prepResult === false) return;
     } catch (e) {
       console.error(`[Guide] prepare() failed for ${id}:`, e);
     }

@@ -70,6 +70,7 @@ const handleSelect = (turn: TopicTurnIndexItem) => {
       <div
         v-if="modelValue"
         ref="surfaceRef"
+        v-guide="'turn-directory-sheet'"
         role="dialog"
         aria-modal="true"
         aria-label="对话轮次目录"

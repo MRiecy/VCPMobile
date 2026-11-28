@@ -11,11 +11,25 @@
  * - 纯 CSS keyframes + transform/opacity only；循环 2 次后定格；
  * - 全程 pointer-events: none；受 prefers-reduced-motion 降级。
  */
+import { computed } from 'vue';
 import type { GuideDemo } from '../types';
+import {
+  turnJumpRailDemoLifted,
+  turnJumpRailDemoProgress,
+} from '../../chat/turnJumpRailController';
 
-defineProps<{
+const props = defineProps<{
   demo: GuideDemo;
 }>();
+
+const railHandStyle = computed<Record<string, string>>(() => {
+  const fallback = props.demo === 'rail-scrub-top' ? 0 : 0.5;
+  const raw = turnJumpRailDemoProgress.value ?? fallback;
+  const ratio = Math.min(1, Math.max(0, raw));
+  return {
+    top: `calc(16px + (100% - 32px) * ${ratio.toFixed(4)})`,
+  };
+});
 </script>
 
 <template>
@@ -50,6 +64,28 @@ defineProps<{
       <div class="demo-icon demo-icon--drag">
         <div class="i-ph-hand-fist demo-icon-glyph" />
       </div>
+    </template>
+
+    <!-- 悬浮轨道擦滑：手势跟随真实轨道进度自适应上下滑动 -->
+    <template v-else-if="demo === 'rail-scrub'">
+      <div class="demo-icon demo-icon--rail" :style="railHandStyle">
+        <div class="i-ph-hand-tap demo-icon-glyph" />
+      </div>
+    </template>
+
+    <!-- 悬浮轨道上滑至顶并松手 -->
+    <template v-else-if="demo === 'rail-scrub-top'">
+      <div
+        class="demo-icon demo-icon--rail"
+        :class="{ 'demo-icon--rail-lifted': turnJumpRailDemoLifted }"
+        :style="railHandStyle"
+      >
+        <div class="i-ph-hand-tap demo-icon-glyph" />
+      </div>
+      <div
+        v-if="turnJumpRailDemoLifted"
+        class="demo-rail-release-ring"
+      />
     </template>
   </div>
 </template>
@@ -175,14 +211,53 @@ defineProps<{
   65%, 100% { opacity: 1; transform: translate(-50%, -50%) translateY(0); }
 }
 
+.demo-icon--rail {
+  left: 50%;
+  opacity: 1;
+  transform: translate(-50%, -50%);
+  transition: opacity 200ms ease-out, transform 200ms ease-out;
+}
+
+.demo-icon--rail-lifted {
+  opacity: 0;
+  transform: translate(-50%, -50%) translateY(-10px) scale(1.12);
+}
+
+.demo-rail-release-ring {
+  position: absolute;
+  left: 50%;
+  top: 16px;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 2px solid var(--highlight-text, #3b82f6);
+  transform: translate(-50%, -50%);
+  animation: guide-demo-rail-release 520ms ease-out forwards;
+}
+
+@keyframes guide-demo-rail-release {
+  0% {
+    opacity: 0.95;
+    transform: translate(-50%, -50%) scale(0.65);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.55);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .demo-ring-progress,
   .demo-icon--press,
   .demo-icon--tap,
   .demo-icon--swipe,
-  .demo-icon--drag {
+  .demo-icon--drag,
+  .demo-rail-release-ring {
     animation: none;
     opacity: 1;
+  }
+  .demo-icon--rail {
+    transition: none;
   }
 }
 </style>
