@@ -118,7 +118,7 @@ pub fn analyze_pdf(path: &Path) -> Result<PdfDocumentAnalysis, String> {
     };
 
     let options = ConversionOptions {
-        detect_headings: true,
+        detect_headings: uses_structure_tree,
         extract_tables: true,
         include_images: false,
         strip_running_headers_footers: true,

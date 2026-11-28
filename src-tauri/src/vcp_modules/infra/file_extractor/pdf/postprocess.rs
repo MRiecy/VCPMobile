@@ -29,10 +29,10 @@ pub fn clean_page_markdown(raw: &str) -> String {
                 *prev = format!("{}{}", without_hyphen, next_trimmed);
                 continue;
             }
-            if should_join_cjk_lines(prev, &line) {
+            if let Some(sep) = cjk_line_join_separator(prev, &line) {
                 let prev_trimmed = prev.trim_end();
                 let next_trimmed = line.trim_start();
-                *prev = format!("{}{}", prev_trimmed, next_trimmed);
+                *prev = format!("{prev_trimmed}{sep}{next_trimmed}");
                 continue;
             }
         }
@@ -44,11 +44,28 @@ pub fn clean_page_markdown(raw: &str) -> String {
 }
 
 fn clean_line_noise(line: &str) -> String {
-    line.chars()
-        .filter(|ch| *ch == '\t' || (*ch >= ' ' && *ch != '\u{007f}' && *ch != '\u{fffd}'))
-        .collect::<String>()
-        .trim_end()
-        .to_string()
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
+        match ch {
+            '\u{fb00}' => out.push_str("ff"),
+            '\u{fb01}' => out.push_str("fi"),
+            '\u{fb02}' => out.push_str("fl"),
+            '\u{fb03}' => out.push_str("ffi"),
+            '\u{fb04}' => out.push_str("ffl"),
+            '\u{fb05}' | '\u{fb06}' => out.push_str("st"),
+            '\t' => out.push(ch),
+            _ if ch >= ' ' && ch != '\u{007f}' && ch != '\u{fffd}' => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn is_standalone_bold_line(trimmed: &str) -> bool {
+    trimmed.starts_with("**")
+        && trimmed.ends_with("**")
+        && trimmed.len() > 4
+        && !trimmed[2..trimmed.len() - 2].contains("**")
 }
 
 fn is_structural_markdown_line(trimmed: &str) -> bool {
@@ -62,6 +79,7 @@ fn is_structural_markdown_line(trimmed: &str) -> bool {
         || trimmed.starts_with("+ ")
         || trimmed.starts_with("---")
         || trimmed.starts_with("***")
+        || is_standalone_bold_line(trimmed)
     {
         return true;
     }
@@ -109,6 +127,10 @@ fn is_cjk(ch: char) -> bool {
     )
 }
 
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(is_cjk)
+}
+
 fn is_sentence_or_clause_end(ch: char) -> bool {
     matches!(
         ch,
@@ -116,11 +138,15 @@ fn is_sentence_or_clause_end(ch: char) -> bool {
     )
 }
 
-fn is_cjk_join_prev(ch: char) -> bool {
-    !is_sentence_or_clause_end(ch) && is_cjk(ch)
+fn is_open_bracket_or_quote(ch: char) -> bool {
+    matches!(ch, '(' | '[' | '“' | '‘' | '（' | '【' | '《')
 }
 
-fn should_join_cjk_lines(prev: &str, next: &str) -> bool {
+fn is_close_bracket_or_quote(ch: char) -> bool {
+    matches!(ch, ')' | ']' | '”' | '’' | '）' | '】' | '》')
+}
+
+fn cjk_line_join_separator(prev: &str, next: &str) -> Option<&'static str> {
     let prev_t = prev.trim_end();
     let next_t = next.trim_start();
     if prev_t.is_empty()
@@ -128,15 +154,39 @@ fn should_join_cjk_lines(prev: &str, next: &str) -> bool {
         || is_structural_markdown_line(prev_t)
         || is_structural_markdown_line(next_t)
     {
-        return false;
+        return None;
     }
-    let Some(last) = prev_t.chars().next_back() else {
-        return false;
-    };
-    let Some(first) = next_t.chars().next() else {
-        return false;
-    };
-    is_cjk_join_prev(last) && is_cjk(first)
+    let effective_prev = prev_t
+        .strip_suffix("**")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(prev_t);
+    let effective_next = next_t
+        .strip_prefix("**")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(next_t);
+    let last = effective_prev.chars().next_back()?;
+    let first = effective_next.chars().next()?;
+    if is_sentence_or_clause_end(last) {
+        return None;
+    }
+
+    if is_cjk(last) && is_cjk(first) {
+        return Some("");
+    }
+    if (is_cjk(last) && is_open_bracket_or_quote(first) && contains_cjk(next_t))
+        || (is_close_bracket_or_quote(last) && is_cjk(first) && contains_cjk(prev_t))
+        || (is_open_bracket_or_quote(last) && is_cjk(first))
+        || (is_cjk(last) && is_close_bracket_or_quote(first))
+    {
+        return Some("");
+    }
+    if (is_cjk(last) && first.is_ascii_alphanumeric() && contains_cjk(next_t))
+        || (last.is_ascii_alphanumeric() && contains_cjk(prev_t) && is_cjk(first))
+    {
+        return Some(" ");
+    }
+
+    None
 }
 
 fn collapse_excess_blank_lines(lines: &[String]) -> String {
@@ -180,5 +230,22 @@ mod tests {
         let cleaned = clean_page_markdown(raw);
         assert!(cleaned.contains("```rust\nlet x = 1;\n// keep-\n// line\n```"));
         assert!(cleaned.contains("HelloWorld"));
+    }
+
+    #[test]
+    fn normalizes_latin_ligatures() {
+        let raw = "Con\u{fb01}gurations and af\u{fb01}ne \u{fb02}ow in o\u{fb03}ce ba\u{fb04}e \u{fb00} \u{fb05} \u{fb06}";
+        let cleaned = clean_page_markdown(raw);
+        assert_eq!(cleaned, "Configurations and affine flow in office baffle ff st st");
+    }
+
+    #[test]
+    fn joins_mixed_cjk_ascii_lines_and_preserves_pure_english_and_bold_headers() {
+        let raw = "**前言**\n使用同一款\nAI 工具完成。\n关于 VCP\n架构说明\n\nPlain English line one\nPlain English line two\n\n**加粗一**普通文字**加粗二**\n续行中文";
+        let cleaned = clean_page_markdown(raw);
+        assert!(cleaned.contains("**前言**\n使用同一款 AI 工具完成。"));
+        assert!(cleaned.contains("关于 VCP 架构说明"));
+        assert!(cleaned.contains("Plain English line one\nPlain English line two"));
+        assert!(cleaned.contains("**加粗一**普通文字**加粗二**续行中文"));
     }
 }
