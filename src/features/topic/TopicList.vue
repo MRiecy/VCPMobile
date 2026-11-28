@@ -8,8 +8,9 @@ import { useLayoutStore } from "../../core/stores/layout";
 import { useOverlayStore } from "../../core/stores/overlay";
 import { useNotificationStore } from "../../core/stores/notification";
 import { allowChatMutation, chatMutationBlockReason } from "../chat/chatMutationPolicy";
+import TopicExportSheet from "./TopicExportSheet.vue";
 import type { OverlayActionItem } from "../../core/types/overlay";
-import { Edit3, Lock, LockOpen, CheckCircle, Trash2, Copy, Pin, PinOff } from "@lucide/vue";
+import { Edit3, Lock, LockOpen, CheckCircle, Trash2, Copy, Pin, PinOff, Download } from "@lucide/vue";
 
 const emit = defineEmits<{
   (e: "select-topic"): void;
@@ -21,6 +22,9 @@ const layoutStore = useLayoutStore();
 const overlayStore = useOverlayStore();
 const notificationStore = useNotificationStore();
 const router = useRouter();
+
+const exportSheetOpen = ref(false);
+const exportTargetTopic = ref<Topic | null>(null);
 
 type TopicListRow =
   | { kind: "section"; id: string; label: string; pinned: boolean }
@@ -130,6 +134,16 @@ const showTopicContextMenu = (topicId: string) => {
             toastOnly: true,
           });
         }
+      },
+    },
+    {
+      label: "导出话题",
+      icon: Download,
+      handler: () => {
+        exportTargetTopic.value = topic;
+        void nextTick(() => {
+          exportSheetOpen.value = true;
+        });
       },
     },
   ];
@@ -353,4 +367,6 @@ onUnmounted(() => {
       </div>
     </div>
   </div>
+
+  <TopicExportSheet v-model="exportSheetOpen" :topic="exportTargetTopic" />
 </template>

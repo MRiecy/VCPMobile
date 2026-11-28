@@ -135,8 +135,9 @@ macro_rules! app_command_handler {
             task_get_config, task_get_status, task_set_enabled, task_set_global_enabled,
             task_trigger, task_update,
         };
+        use crate::vcp_modules::topic_export::export_topic;
         use crate::vcp_modules::topic_service::{
-            create_topic, delete_topic, get_topics, get_topics_streamed, get_unread_counts,
+            create_topic, create_topic_branch, delete_topic, get_topics, get_topics_streamed, get_unread_counts,
             increment_topic_unread_count, regenerate_topic_response, set_topic_unread,
             summarize_topic, toggle_topic_lock, update_topic_title,
         };
@@ -242,8 +243,10 @@ macro_rules! app_command_handler {
                 test_vcp_connection,
                 // ── 话题（topic_service）──
                 create_topic,
+                create_topic_branch,
                 delete_topic,
                 get_topics,
+                export_topic,
                 get_topics_streamed,
                 get_unread_counts,
                 increment_topic_unread_count,

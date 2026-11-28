@@ -41,6 +41,7 @@ pub use chat::emoticon_manager;
 pub use chat::message_service;
 pub use chat::pre_renderer;
 pub use chat::stream_block_parser;
+pub use chat::topic_export;
 pub use chat::topic_service;
 pub use chat::topic_summary_service;
 pub use chat::topic_types;

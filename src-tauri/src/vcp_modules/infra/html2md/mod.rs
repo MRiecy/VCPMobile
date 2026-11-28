@@ -1,9 +1,10 @@
 //! vcp_modules/infra/html2md/mod.rs
 //! 可复用 HTML -> Markdown 转换引擎，基于 htmd（turndown 的 Rust 移植）+ VCP 自定义 handler
 //!
-//! 架构：htmd 内建 handler 负责通用标签语义（标题/列表/表格/围栏代码块等），
-//! VCP 业务规则（图片/音视频保留、VCP 原始块零损提取、元思考链泡泡）以自定义
-//! handler 形式注册在其后、优先命中；未命中的元素经 `fallback` 交还内建 handler。
+//! 本模块同时服务两类消费方，规则集独立隔离：
+//! - `vcp_handlers.rs`（经 [`convert`] 暴露）：面向 LLM 上下文净化（保留 `<img>`/`<video>` 标签与 VCP 原始属性）；
+//! - `export_cleaner.rs`（经 [`clean_html_fragment`] / [`clean_markdown_html`] 暴露）：面向人类阅读导出
+//!   （词法级保护代码块与公式、惰性 DOM 剪枝噪音标签并提取 `<svg><text>`，再还原为结构化 Markdown）。
 //!
 //! Options 对齐桌面端 turndown 配置：Atx 标题、`---` 分割线、`-` 列表标记、
 //! 围栏代码块（其余保持 htmd 默认，Pure 模式下未知标签剥标签留内容，
@@ -12,7 +13,10 @@
 //! 引擎为进程级静态实例（keep_thoughts 两态各一），handler 集合构建期冻结，
 //! 转换调用本身不可变共享，可安全并发。
 
+pub mod export_cleaner;
 mod vcp_handlers;
+
+pub use export_cleaner::{clean_html_fragment, clean_markdown_html};
 
 use htmd::options::{BulletListMarker, HrStyle, Options};
 use htmd::HtmlToMarkdown;

@@ -5,6 +5,10 @@ use std::hash::{Hash, Hasher};
 
 use crate::vcp_modules::pre_renderer::MarkdownNode;
 
+/// 消息解析产出的结构化语义块。
+///
+/// 联动约定：`topic_export`（`clean_md.rs` / `html.rs`）对本枚举执行无 `_ =>` 的穷尽匹配，
+/// 新增或修改任一变体时，编译器会直接定位导出链路联动更新。
 #[derive(Debug, Clone, Serialize, Deserialize, Hash)]
 #[serde(tag = "type")]
 pub enum ContentBlock {
@@ -574,14 +578,52 @@ pub(crate) fn find_matching_fence_end(
     (None, None, false)
 }
 
+/// 带原文切片的内容块，供话题导出（清洗后 Markdown）在零重复正则的前提下
+/// 精确保留或按需过滤 VCP 协议块与普通 Markdown 区间。
+#[derive(Debug, Clone)]
+pub struct ContentSegment {
+    pub block: ContentBlock,
+    /// 该块在去缩进文本中的精确原始切片（保留原始 VCP 起止标记）。
+    /// 对同一 `ToolBatch` 展开的多条子块，首块持有完整批次原文，后续同批子块为空串以避免重复输出。
+    pub raw: String,
+    /// 是否来自平衡 HTML 容器（`<div>` / `<section>` 等），供导出清洗器整块走 DOM 清洗。
+    pub is_html_container: bool,
+}
+
+fn push_segment(
+    segments: &mut Vec<ContentSegment>,
+    block: ContentBlock,
+    raw: impl FnOnce() -> String,
+    is_html_container: bool,
+    capture_raw: bool,
+) {
+    segments.push(ContentSegment {
+        block,
+        raw: if capture_raw { raw() } else { String::new() },
+        is_html_container,
+    });
+}
+
 /// 核心解析函数：将原始 Markdown 文本解析为 AST 块数组
 pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
+    parse_content_internal(raw_text, false)
+        .into_iter()
+        .map(|segment| segment.block)
+        .collect()
+}
+
+/// 带原文切片的解析入口：复用 `parse_content` 同一状态机与正则，供 `topic_export` 消费。
+pub fn parse_content_segments(raw_text: &str) -> Vec<ContentSegment> {
+    parse_content_internal(raw_text, true)
+}
+
+fn parse_content_internal(raw_text: &str, capture_raw: bool) -> Vec<ContentSegment> {
     // 首行资格来自原文，不能由去缩进或后续 remaining 切片重新授予。
     let starts_with_guidance = VOICE_GUIDANCE_START.is_match(raw_text);
     let deindented_text = de_indent_misinterpreted_code_blocks(raw_text);
     let text = deindented_text.as_str();
 
-    let mut blocks = Vec::new();
+    let mut segments = Vec::new();
     let mut current_pos = 0;
 
     // 预编译主匹配正则（包含所有特种块起始标记，利用捕获组编号识别类型）
@@ -621,14 +663,22 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
             if start_idx > 0 {
                 let md_text = &remaining[..start_idx];
                 if md_text.contains("[[点击按钮:") {
-                    blocks.extend(parse_inline_blocks(md_text));
+                    for (block, slice) in parse_inline_blocks_with_slices(md_text) {
+                        push_segment(&mut segments, block, || slice.to_string(), false, capture_raw);
+                    }
                 } else {
-                    blocks.push(ContentBlock::markdown(
-                        None,
-                        Some(crate::vcp_modules::pre_renderer::parse_markdown_to_ast(
-                            md_text,
-                        )),
-                    ));
+                    push_segment(
+                        &mut segments,
+                        ContentBlock::markdown(
+                            None,
+                            Some(crate::vcp_modules::pre_renderer::parse_markdown_to_ast(
+                                md_text,
+                            )),
+                        ),
+                        || md_text.to_string(),
+                        false,
+                        capture_raw,
+                    );
                 }
             }
 
@@ -685,7 +735,13 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
                         node.compute_hashes_recursively();
                         ContentBlock::markdown(None, Some(vec![node]))
                     };
-                    blocks.push(block);
+                    push_segment(
+                        &mut segments,
+                        block,
+                        || remaining[start_idx..start_idx + block_len].to_string(),
+                        false,
+                        capture_raw,
+                    );
                     current_pos += start_idx + block_len;
                     continue;
                 }
@@ -766,12 +822,18 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
                 )
             {
                 let marker_text = &remaining[start_idx..end_idx];
-                blocks.push(ContentBlock::markdown(
-                    None,
-                    Some(crate::vcp_modules::pre_renderer::parse_markdown_to_ast(
-                        marker_text,
-                    )),
-                ));
+                push_segment(
+                    &mut segments,
+                    ContentBlock::markdown(
+                        None,
+                        Some(crate::vcp_modules::pre_renderer::parse_markdown_to_ast(
+                            marker_text,
+                        )),
+                    ),
+                    || marker_text.to_string(),
+                    false,
+                    capture_raw,
+                );
                 current_pos += end_idx;
                 continue;
             }
@@ -783,7 +845,25 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
             };
 
             if matches!(block_type, BlockType::ToolBatch) {
-                blocks.extend(parse_tool_batch_content_blocks(inner_content, is_complete));
+                let batch_end = end_marker_end
+                    .map(|end_end| content_start + end_end)
+                    .unwrap_or(remaining.len());
+                let batch_blocks = parse_tool_batch_content_blocks(inner_content, is_complete);
+                for (index, block) in batch_blocks.into_iter().enumerate() {
+                    push_segment(
+                        &mut segments,
+                        block,
+                        || {
+                            if index == 0 {
+                                remaining[start_idx..batch_end].to_string()
+                            } else {
+                                String::new()
+                            }
+                        },
+                        false,
+                        capture_raw,
+                    );
+                }
                 if let Some(end_end) = end_marker_end {
                     current_pos += content_start + end_end;
                 } else {
@@ -791,6 +871,10 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
                 }
                 continue;
             }
+
+            let block_end = end_marker_end
+                .map(|end_end| content_start + end_end)
+                .unwrap_or(remaining.len());
 
             // 3. 解析具体的块内容
             let block = match block_type {
@@ -924,7 +1008,13 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
                 }
             };
 
-            blocks.push(block);
+            push_segment(
+                &mut segments,
+                block,
+                || remaining[start_idx..block_end].to_string(),
+                matches!(block_type, BlockType::HtmlContainer),
+                capture_raw,
+            );
 
             // 4. 更新游标
             if let Some(end_end) = end_marker_end {
@@ -935,29 +1025,37 @@ pub fn parse_content(raw_text: &str) -> Vec<ContentBlock> {
         } else {
             // 没有找到任何特种块，剩余部分全部作为 Markdown 处理
             if remaining.contains("[[点击按钮:") {
-                blocks.extend(parse_inline_blocks(remaining));
+                for (block, slice) in parse_inline_blocks_with_slices(remaining) {
+                    push_segment(&mut segments, block, || slice.to_string(), false, capture_raw);
+                }
             } else {
-                blocks.push(ContentBlock::markdown(
-                    None,
-                    Some(crate::vcp_modules::pre_renderer::parse_markdown_to_ast(
-                        remaining,
-                    )),
-                ));
+                push_segment(
+                    &mut segments,
+                    ContentBlock::markdown(
+                        None,
+                        Some(crate::vcp_modules::pre_renderer::parse_markdown_to_ast(
+                            remaining,
+                        )),
+                    ),
+                    || remaining.to_string(),
+                    false,
+                    capture_raw,
+                );
             }
             break;
         }
     }
 
     // 计算全量块的稳定哈希指纹
-    for block in &mut blocks {
-        block.compute_hashes_recursively();
+    for segment in &mut segments {
+        segment.block.compute_hashes_recursively();
     }
 
-    blocks
+    segments
 }
 
-/// 解析内联块（如按钮点击）
-fn parse_inline_blocks(text: &str) -> Vec<ContentBlock> {
+/// 解析内联块（如按钮点击）并附带在输入文本中的原始切片
+fn parse_inline_blocks_with_slices(text: &str) -> Vec<(ContentBlock, &str)> {
     let mut blocks = Vec::new();
     let mut last_end = 0;
 
@@ -967,25 +1065,34 @@ fn parse_inline_blocks(text: &str) -> Vec<ContentBlock> {
             continue;
         };
         if m.start() > last_end {
-            blocks.push(ContentBlock::markdown(
-                None,
-                Some(crate::vcp_modules::pre_renderer::parse_markdown_to_ast(
-                    &text[last_end..m.start()],
-                )),
+            let slice = &text[last_end..m.start()];
+            blocks.push((
+                ContentBlock::markdown(
+                    None,
+                    Some(crate::vcp_modules::pre_renderer::parse_markdown_to_ast(
+                        slice,
+                    )),
+                ),
+                slice,
             ));
         }
-        blocks.push(ContentBlock::button_click(
-            button_content.as_str().trim().to_string(),
+        blocks.push((
+            ContentBlock::button_click(button_content.as_str().trim().to_string()),
+            m.as_str(),
         ));
         last_end = m.end();
     }
 
     if last_end < text.len() {
-        blocks.push(ContentBlock::markdown(
-            None,
-            Some(crate::vcp_modules::pre_renderer::parse_markdown_to_ast(
-                &text[last_end..],
-            )),
+        let slice = &text[last_end..];
+        blocks.push((
+            ContentBlock::markdown(
+                None,
+                Some(crate::vcp_modules::pre_renderer::parse_markdown_to_ast(
+                    slice,
+                )),
+            ),
+            slice,
         ));
     }
 
@@ -2165,5 +2272,51 @@ mod tests {
             tool_block.1,
             "tool_name:「始」ReadFile「末」,\npath:「始」src/main.ts「末」"
         );
+    }
+
+    #[test]
+    fn parse_content_segments_preserves_raw_slices_and_matches_parse_content() {
+        let raw = "前置说明 [[点击按钮:继续]] 尾注\n\
+            <div class=\"card\"><b>卡片</b></div>\n\
+            [--- VCP元思考链: \"思路\" ---]\n内部思考\n[--- 元思考链结束 ---]\n\
+            <<<[VCP_TOOL_BATCH_START:b1]>>>\n\
+            [[VCP调用结果信息汇总:\n- 工具名称: A\n- 执行状态: 成功\nVCP调用结果结束]]\n\
+            [本轮工具调用摘要:]\nA 调用成功\n[本轮工具调用摘要结束]\n\
+            <<<[VCP_TOOL_BATCH_END:b1]>>>\n\
+            正文结尾";
+
+        let blocks = parse_content(raw);
+        let segments = parse_content_segments(raw);
+        assert_eq!(blocks.len(), segments.len());
+        for (b, s) in blocks.iter().zip(segments.iter()) {
+            assert_eq!(b.compute_hash(), s.block.compute_hash());
+        }
+
+        let html_seg = segments
+            .iter()
+            .find(|s| s.is_html_container)
+            .expect("html container segment");
+        assert_eq!(html_seg.raw, "<div class=\"card\"><b>卡片</b></div>");
+
+        let thought_seg = segments
+            .iter()
+            .find(|s| matches!(s.block, ContentBlock::Thought { .. }))
+            .expect("thought segment");
+        assert!(thought_seg.raw.starts_with("[--- VCP元思考链: \"思路\" ---]"));
+        assert!(thought_seg.raw.ends_with("[--- 元思考链结束 ---]"));
+
+        let batch_results: Vec<_> = segments
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.block,
+                    ContentBlock::ToolResult { .. } | ContentBlock::ToolCallSummary { .. }
+                )
+            })
+            .collect();
+        assert_eq!(batch_results.len(), 2);
+        assert!(batch_results[0].raw.contains("<<<[VCP_TOOL_BATCH_START:b1]>>>"));
+        assert!(batch_results[0].raw.contains("<<<[VCP_TOOL_BATCH_END:b1]>>>"));
+        assert!(batch_results[1].raw.is_empty());
     }
 }
