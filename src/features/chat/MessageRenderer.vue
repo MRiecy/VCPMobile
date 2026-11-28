@@ -25,7 +25,7 @@ import {
   supportsStreamRevealMotion,
 } from "../../core/utils/streamTextFade";
 import { useMessageStyleInjector } from "../../core/composables/useMessageStyleInjector";
-import { Copy, Edit2, RotateCcw, Trash2, StopCircle, Square, Volume2 } from "@lucide/vue";
+import { Copy, Edit2, GitBranch, RotateCcw, Trash2, StopCircle, Square, Volume2 } from "@lucide/vue";
 import { useBubbleNarration } from './voice/useBubbleNarration';
 import { useVoiceCallStore } from './voice/voiceCallStore';
 import { useMessageTailRenderer } from './composables/useMessageTailRenderer';
@@ -970,6 +970,22 @@ const showMessageContextMenu = async () => {
       }
     },
   });
+
+  // 2.1 创建分支：以此消息及之前的历史建立新话题
+  if (!isStreaming.value) {
+    actions.push({
+      label: "创建分支",
+      icon: GitBranch,
+      handler: async () => {
+        if (!historyStore.isMessageActionCurrent(messageKey)) return;
+        const confirmed = await overlayStore.showConfirm({
+          title: "创建分支",
+          message: "将以此消息及之前的全部消息创建新话题，并切换到该话题。",
+        });
+        if (confirmed) await historyStore.createBranch(messageKey);
+      },
+    });
+  }
 
   // 3. 其他非流式操作
   if (!isStreaming.value) {

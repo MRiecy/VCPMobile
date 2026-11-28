@@ -242,6 +242,277 @@ pub async fn create_topic(
     Ok(topic)
 }
 
+fn is_branch_suffix_body(body: &str) -> bool {
+    let Some((count_part, time_part)) = body.split_once("分支 ") else {
+        return false;
+    };
+    if count_part.is_empty() || !count_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let bytes = time_part.as_bytes();
+    bytes.len() == 11
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2] == b'-'
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit()
+        && bytes[5] == b' '
+        && bytes[6].is_ascii_digit()
+        && bytes[7].is_ascii_digit()
+        && bytes[8] == b':'
+        && bytes[9].is_ascii_digit()
+        && bytes[10].is_ascii_digit()
+}
+
+fn branch_base_title(title: &str) -> &str {
+    let Some(without_close) = title.strip_suffix('）') else {
+        return title;
+    };
+    let Some(open_idx) = without_close.rfind('（') else {
+        return title;
+    };
+    let body = &without_close[open_idx + '（'.len_utf8()..];
+    if !is_branch_suffix_body(body) {
+        return title;
+    }
+    let base = without_close[..open_idx].trim_end();
+    if base.is_empty() {
+        title
+    } else {
+        base
+    }
+}
+
+fn branch_topic_title(base: &str, n: usize, time_label: &str) -> String {
+    format!("{base}（{n}分支 {time_label}）")
+}
+
+#[tauri::command]
+pub async fn create_topic_branch(
+    db_state: State<'_, DbState>,
+    owner_id: String,
+    owner_type: String,
+    topic_id: String,
+    msg_id: String,
+) -> Result<Topic, String> {
+    create_topic_branch_in_db(&db_state, owner_id, owner_type, topic_id, msg_id).await
+}
+
+async fn create_topic_branch_in_db(
+    db_state: &DbState,
+    owner_id: String,
+    owner_type: String,
+    topic_id: String,
+    msg_id: String,
+) -> Result<Topic, String> {
+    let source_key = TopicKey::new(&owner_type, &owner_id, &topic_id);
+    if !source_key.is_valid() || msg_id.is_empty() {
+        return Err("创建分支需要有效的会话、话题与消息标识".to_string());
+    }
+
+    let mut tx = db_state.write_transaction("identity.topic.branch").await?;
+
+    let source_title: String = sqlx::query_scalar(
+        "SELECT title FROM topics
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+    )
+    .bind(&source_key.owner_type)
+    .bind(&source_key.owner_id)
+    .bind(&source_key.topic_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "源话题不存在或已删除".to_string())?;
+
+    let target_timestamp: i64 = sqlx::query_scalar(
+        "SELECT timestamp FROM messages
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
+           AND deleted_at IS NULL",
+    )
+    .bind(&source_key.owner_type)
+    .bind(&source_key.owner_id)
+    .bind(&source_key.topic_id)
+    .bind(&msg_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "选定消息不存在或已删除".to_string())?;
+
+    let branch_msg_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL
+           AND (timestamp < ? OR (timestamp = ? AND msg_id <= ?))",
+    )
+    .bind(&source_key.owner_type)
+    .bind(&source_key.owner_id)
+    .bind(&source_key.topic_id)
+    .bind(target_timestamp)
+    .bind(target_timestamp)
+    .bind(&msg_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if branch_msg_count <= 0 {
+        return Err("没有可用于创建分支的消息".to_string());
+    }
+    let n = usize::try_from(branch_msg_count).map_err(|_| "分支消息数量超出范围".to_string())?;
+
+    let has_active_generation: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM active_generations ag
+            JOIN messages m
+              ON m.owner_type = ag.owner_type
+             AND m.owner_id = ag.owner_id
+             AND m.topic_id = ag.topic_id
+             AND m.msg_id = ag.msg_id
+            WHERE ag.owner_type = ? AND ag.owner_id = ? AND ag.topic_id = ?
+              AND m.deleted_at IS NULL
+              AND (m.timestamp < ? OR (m.timestamp = ? AND m.msg_id <= ?))
+        )",
+    )
+    .bind(&source_key.owner_type)
+    .bind(&source_key.owner_id)
+    .bind(&source_key.topic_id)
+    .bind(target_timestamp)
+    .bind(target_timestamp)
+    .bind(&msg_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if has_active_generation {
+        return Err("分支范围内仍有消息正在生成，请稍后再试".to_string());
+    }
+
+    let now = crate::vcp_modules::infra::utils::now_millis();
+    let new_topic_id = if owner_type == "group" {
+        format!("group_topic_{now}")
+    } else {
+        format!("topic_{now}")
+    };
+    let time_label = chrono::Local::now().format("%m-%d %H:%M").to_string();
+    let new_title = branch_topic_title(branch_base_title(&source_title), n, &time_label);
+
+    sqlx::query(
+        "INSERT INTO topics (topic_id, owner_id, owner_type, title, created_at, updated_at, msg_count, locked, unread, unread_count)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 1, 0, 0)",
+    )
+    .bind(&new_topic_id)
+    .bind(&owner_id)
+    .bind(&owner_type)
+    .bind(&new_title)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("[CreateTopicBranch] DB initialization failed: {e}"))?;
+
+    let copied_messages = sqlx::query(
+        "INSERT INTO messages (
+            owner_type, owner_id, topic_id, msg_id, role, name, agent_id, content, timestamp,
+            is_group_message, group_id, finish_reason, content_hash, created_at, updated_at, deleted_at
+         )
+         SELECT
+            owner_type, owner_id, ?, msg_id, role, name, agent_id, content, timestamp,
+            is_group_message, group_id, finish_reason, content_hash, created_at, updated_at, NULL
+         FROM messages
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL
+           AND (timestamp < ? OR (timestamp = ? AND msg_id <= ?))",
+    )
+    .bind(&new_topic_id)
+    .bind(&source_key.owner_type)
+    .bind(&source_key.owner_id)
+    .bind(&source_key.topic_id)
+    .bind(target_timestamp)
+    .bind(target_timestamp)
+    .bind(&msg_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if copied_messages.rows_affected() != branch_msg_count as u64 {
+        return Err("复制分支消息时数量不一致".to_string());
+    }
+
+    sqlx::query(
+        "INSERT INTO render_cache (
+            owner_type, owner_id, topic_id, msg_id, render_content, updated_at, content_hash, renderer_schema_version
+         )
+         SELECT
+            rc.owner_type, rc.owner_id, ?, rc.msg_id, rc.render_content, rc.updated_at, rc.content_hash, rc.renderer_schema_version
+         FROM render_cache rc
+         JOIN messages m
+           ON m.owner_type = rc.owner_type
+          AND m.owner_id = rc.owner_id
+          AND m.topic_id = ?
+          AND m.msg_id = rc.msg_id
+          AND m.deleted_at IS NULL
+         WHERE rc.owner_type = ? AND rc.owner_id = ? AND rc.topic_id = ?",
+    )
+    .bind(&new_topic_id)
+    .bind(&new_topic_id)
+    .bind(&source_key.owner_type)
+    .bind(&source_key.owner_id)
+    .bind(&source_key.topic_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    sqlx::query(
+        "INSERT INTO message_attachments (
+            owner_type, owner_id, topic_id, msg_id, hash, attachment_order, display_name, src, status, created_at
+         )
+         SELECT
+            ma.owner_type, ma.owner_id, ?, ma.msg_id, ma.hash, ma.attachment_order, ma.display_name, ma.src, ma.status, ma.created_at
+         FROM message_attachments ma
+         JOIN messages m
+           ON m.owner_type = ma.owner_type
+          AND m.owner_id = ma.owner_id
+          AND m.topic_id = ?
+          AND m.msg_id = ma.msg_id
+          AND m.deleted_at IS NULL
+         WHERE ma.owner_type = ? AND ma.owner_id = ? AND ma.topic_id = ?",
+    )
+    .bind(&new_topic_id)
+    .bind(&new_topic_id)
+    .bind(&source_key.owner_type)
+    .bind(&source_key.owner_id)
+    .bind(&source_key.topic_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    sqlx::query(
+        "INSERT INTO messages_fts (msg_id, topic_id, content, owner_type, owner_id)
+         SELECT msg_id, topic_id, content, owner_type, owner_id
+         FROM messages
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+    )
+    .bind(&source_key.owner_type)
+    .bind(&source_key.owner_id)
+    .bind(&new_topic_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let new_key = TopicKey::new(&owner_type, &owner_id, &new_topic_id);
+    let activity = HashAggregator::bubble_from_topic(&mut tx, &new_key).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+
+    Ok(Topic {
+        id: new_topic_id,
+        name: new_title,
+        created_at: now,
+        locked: true,
+        unread: false,
+        unread_count: 0,
+        msg_count: activity.msg_count,
+        owner_id,
+        owner_type,
+    })
+}
+
 #[tauri::command]
 pub async fn delete_topic(
     app_handle: AppHandle,
@@ -1270,5 +1541,118 @@ mod tests {
         .await
         .expect("count live topics");
         assert_eq!(live_topics, 0);
+    }
+
+    #[test]
+    fn branch_title_strips_only_valid_branch_suffix_and_preserves_bare_suffix() {
+        assert_eq!(branch_base_title("聊天"), "聊天");
+        assert_eq!(
+            branch_base_title("聊天（12分支 11-28 18:52）"),
+            "聊天"
+        );
+        assert_eq!(
+            branch_base_title("X（备注）"),
+            "X（备注）"
+        );
+        assert_eq!(
+            branch_base_title("（2分支 11-28 18:52）"),
+            "（2分支 11-28 18:52）"
+        );
+        assert_eq!(
+            branch_topic_title(branch_base_title("聊天（12分支 11-28 18:52）"), 4, "11-28 19:00"),
+            "聊天（4分支 11-28 19:00）"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_topic_branch_copies_prefix_messages_render_cache_and_fts() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("open test database");
+        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+            .execute(&pool)
+            .await
+            .expect("create current baseline schema");
+        sqlx::query(
+            "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
+             VALUES ('agent', 'agent', 'Agent', 'model', 1);
+             INSERT INTO topics (
+                topic_id, owner_type, owner_id, title, created_at, updated_at
+             ) VALUES ('src_topic', 'agent', 'agent', '原话题', 1, 1);
+             INSERT INTO messages (
+                owner_type, owner_id, topic_id, msg_id, role, content, timestamp,
+                content_hash, created_at, updated_at
+             ) VALUES
+                ('agent', 'agent', 'src_topic', 'm1', 'user', '第一条消息', 100, 'h1', 100, 100),
+                ('agent', 'agent', 'src_topic', 'm2', 'assistant', '第二条消息', 200, 'h2', 200, 200),
+                ('agent', 'agent', 'src_topic', 'm3', 'user', '第三条消息', 300, 'h3', 300, 300);
+             INSERT INTO render_cache (
+                owner_type, owner_id, topic_id, msg_id, render_content, updated_at, content_hash, renderer_schema_version
+             ) VALUES
+                ('agent', 'agent', 'src_topic', 'm1', X'01', 100, 'h1', 1),
+                ('agent', 'agent', 'src_topic', 'm2', X'02', 200, 'h2', 1),
+                ('agent', 'agent', 'src_topic', 'm3', X'03', 300, 'h3', 1);",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed branch source topic");
+        let db_state = DbState::new(pool.clone(), std::path::PathBuf::new());
+
+        let branch = create_topic_branch_in_db(
+            &db_state,
+            "agent".to_string(),
+            "agent".to_string(),
+            "src_topic".to_string(),
+            "m2".to_string(),
+        )
+        .await
+        .expect("create topic branch");
+
+        assert_eq!(branch.msg_count, 2);
+        assert!(branch.name.starts_with("原话题（2分支 "));
+        assert!(branch.name.ends_with('）'));
+
+        let copied_msg_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT msg_id FROM messages
+             WHERE owner_type = 'agent' AND owner_id = 'agent' AND topic_id = ? AND deleted_at IS NULL
+             ORDER BY timestamp, msg_id",
+        )
+        .bind(&branch.id)
+        .fetch_all(&pool)
+        .await
+        .expect("read copied messages");
+        assert_eq!(copied_msg_ids, vec!["m1".to_string(), "m2".to_string()]);
+
+        let render_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM render_cache
+             WHERE owner_type = 'agent' AND owner_id = 'agent' AND topic_id = ?",
+        )
+        .bind(&branch.id)
+        .fetch_one(&pool)
+        .await
+        .expect("count copied render cache");
+        assert_eq!(render_count, 2);
+
+        let fts_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages_fts
+             WHERE owner_type = 'agent' AND owner_id = 'agent' AND topic_id = ?",
+        )
+        .bind(&branch.id)
+        .fetch_one(&pool)
+        .await
+        .expect("count copied fts rows");
+        assert_eq!(fts_count, 2);
+
+        let stored_msg_count: i32 = sqlx::query_scalar(
+            "SELECT msg_count FROM topics
+             WHERE owner_type = 'agent' AND owner_id = 'agent' AND topic_id = ?",
+        )
+        .bind(&branch.id)
+        .fetch_one(&pool)
+        .await
+        .expect("read stored topic msg_count");
+        assert_eq!(stored_msg_count, 2);
     }
 }

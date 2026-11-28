@@ -767,6 +767,52 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
     editingMessage.value = null;
   };
 
+  const createBranch = async (messageKey: MessageActionKey) => {
+    if (!isMessageActionCurrent(messageKey)) return;
+    const { ownerId, ownerType, topicId } = messageKey.conversation;
+    const intent = sessionStore.beginNavigation();
+    let topic;
+    try {
+      topic = await topicStore.createBranchTopic(
+        ownerId,
+        ownerType,
+        topicId,
+        messageKey.messageId,
+      );
+    } catch {
+      return;
+    }
+    if (!sessionStore.isNavigationCurrent(intent)) return;
+    try {
+      const result = await sessionStore.selectTopicById(
+        ownerId,
+        ownerType,
+        topic.id,
+        intent,
+      );
+      if (!sessionStore.isNavigationCurrent(intent)) return;
+      if (result === "accepted") {
+        notificationStore.addNotification({
+          type: "success",
+          title: "已创建分支",
+          message: `已切换到「${topic.name}」`,
+          toastOnly: true,
+        });
+      } else {
+        sessionStore.notifyNavigationResult(result);
+      }
+    } catch (error) {
+      if (sessionStore.isNavigationCurrent(intent)) {
+        notificationStore.addNotification({
+          type: "error",
+          title: "分支已创建，打开失败",
+          message: errorMessage(error),
+          toastOnly: true,
+        });
+      }
+    }
+  };
+
   const reRenderMessage = async (messageKey: MessageActionKey) => {
     const key = messageKey.conversation;
     const messageId = messageKey.messageId;
@@ -818,6 +864,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
     summarizeTopic,
     captureMessageActionKey,
     isMessageActionCurrent,
+    createBranch,
     updateMessageContent,
     beginEditResend,
     cancelEditResend,

@@ -449,6 +449,59 @@ export const useTopicStore = defineStore("topic", () => {
   };
 
   /**
+   * 从指定消息创建分支话题
+   */
+  const createBranchTopic = async (
+    ownerId: string,
+    ownerType: ConversationOwnerType,
+    topicId: string,
+    messageId: string,
+  ) => {
+    try {
+      console.log(
+        `[TopicStore] Creating branch topic from ${ownerType} ${ownerId} topic ${topicId} msg ${messageId}`,
+      );
+      const branchTopic = await invoke<TopicDto>("create_topic_branch", {
+        ownerId,
+        ownerType,
+        topicId,
+        msgId: messageId,
+      });
+
+      const topicWithState: Topic = {
+        ...branchTopic,
+        ownerId,
+        ownerType,
+        updatedAt: normalizeTopicTimestamp(branchTopic.updatedAt, branchTopic.createdAt),
+        unreadCount: 0,
+        msgCount: branchTopic.msgCount,
+        unread: false,
+        locked: true,
+      };
+
+      if (isCurrentOwner(ownerId, ownerType)) {
+        topics.value = orderTopics([
+          topicWithState,
+          ...topics.value.filter((topic) => topic.id !== topicWithState.id),
+        ]);
+      }
+      return topicWithState;
+    } catch (e: any) {
+      console.error("[TopicStore] Failed to create branch topic:", e);
+
+      notificationStore.addNotification({
+        type: "error",
+        title: "创建分支失败",
+        message:
+          typeof e === "string" ? e : e.message || "系统或网络异常，请稍后重试",
+        duration: 5000,
+      });
+
+      throw e;
+    }
+  };
+
+  /**
    * 删除话题
    */
   const deleteTopic = async (
@@ -764,6 +817,7 @@ export const useTopicStore = defineStore("topic", () => {
     projectWindowActivity,
     loadTopicList,
     createTopic,
+    createBranchTopic,
     deleteTopic,
     updateTopicTitle,
     currentAgentId,
