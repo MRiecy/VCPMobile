@@ -128,10 +128,14 @@ fn read_webp_dimensions(path: &Path) -> Option<(u32, u32)> {
             }
             let mut payload = [0u8; 10];
             file.read_exact(&mut payload).ok()?;
-            let width =
-                1 + (u32::from(payload[4]) | (u32::from(payload[5]) << 8) | (u32::from(payload[6]) << 16));
-            let height =
-                1 + (u32::from(payload[7]) | (u32::from(payload[8]) << 8) | (u32::from(payload[9]) << 16));
+            let width = 1
+                + (u32::from(payload[4])
+                    | (u32::from(payload[5]) << 8)
+                    | (u32::from(payload[6]) << 16));
+            let height = 1
+                + (u32::from(payload[7])
+                    | (u32::from(payload[8]) << 8)
+                    | (u32::from(payload[9]) << 16));
             Some((width, height))
         }
         _ => None,
@@ -297,27 +301,45 @@ mod tests {
 
         with_temp_file("png", &png_bytes(1920, 1080), |p| {
             let h = probe_direct_display(p, max_bytes, max_dim, max_pixels).expect("png");
-            assert_eq!((h.mime.as_str(), h.width, h.height), ("image/png", 1920, 1080));
+            assert_eq!(
+                (h.mime.as_str(), h.width, h.height),
+                ("image/png", 1920, 1080)
+            );
         });
         with_temp_file("gif", &gif_bytes(320, 240), |p| {
             let h = probe_direct_display(p, max_bytes, max_dim, max_pixels).expect("gif");
-            assert_eq!((h.mime.as_str(), h.width, h.height), ("image/gif", 320, 240));
+            assert_eq!(
+                (h.mime.as_str(), h.width, h.height),
+                ("image/gif", 320, 240)
+            );
         });
         with_temp_file("webp", &webp_vp8_bytes(800, 600), |p| {
             let h = probe_direct_display(p, max_bytes, max_dim, max_pixels).expect("vp8");
-            assert_eq!((h.mime.as_str(), h.width, h.height), ("image/webp", 800, 600));
+            assert_eq!(
+                (h.mime.as_str(), h.width, h.height),
+                ("image/webp", 800, 600)
+            );
         });
         with_temp_file("webp", &webp_vp8l_bytes(1024, 768), |p| {
             let h = probe_direct_display(p, max_bytes, max_dim, max_pixels).expect("vp8l");
-            assert_eq!((h.mime.as_str(), h.width, h.height), ("image/webp", 1024, 768));
+            assert_eq!(
+                (h.mime.as_str(), h.width, h.height),
+                ("image/webp", 1024, 768)
+            );
         });
         with_temp_file("webp", &webp_vp8x_bytes(4096, 2160), |p| {
             let h = probe_direct_display(p, max_bytes, max_dim, max_pixels).expect("vp8x");
-            assert_eq!((h.mime.as_str(), h.width, h.height), ("image/webp", 4096, 2160));
+            assert_eq!(
+                (h.mime.as_str(), h.width, h.height),
+                ("image/webp", 4096, 2160)
+            );
         });
         with_temp_file("jpg", &jpeg_bytes(4000, 3000, true), |p| {
             let h = probe_direct_display(p, max_bytes, max_dim, max_pixels).expect("jpeg");
-            assert_eq!((h.mime.as_str(), h.width, h.height), ("image/jpeg", 4000, 3000));
+            assert_eq!(
+                (h.mime.as_str(), h.width, h.height),
+                ("image/jpeg", 4000, 3000)
+            );
         });
 
         let avif_path = PathBuf::from("tests/fixtures/images/display.avif");

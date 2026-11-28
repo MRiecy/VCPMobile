@@ -1,10 +1,7 @@
 /// Normalizes extracted PDF Markdown for LLM consumption without distorting structured blocks.
 pub fn clean_page_markdown(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<String> = normalized
-        .split('\n')
-        .map(clean_line_noise)
-        .collect();
+    let lines: Vec<String> = normalized.split('\n').map(clean_line_noise).collect();
 
     let mut merged = Vec::<String>::with_capacity(lines.len());
     let mut in_code_fence = false;
@@ -236,7 +233,10 @@ mod tests {
     fn normalizes_latin_ligatures() {
         let raw = "Con\u{fb01}gurations and af\u{fb01}ne \u{fb02}ow in o\u{fb03}ce ba\u{fb04}e \u{fb00} \u{fb05} \u{fb06}";
         let cleaned = clean_page_markdown(raw);
-        assert_eq!(cleaned, "Configurations and affine flow in office baffle ff st st");
+        assert_eq!(
+            cleaned,
+            "Configurations and affine flow in office baffle ff st st"
+        );
     }
 
     #[test]

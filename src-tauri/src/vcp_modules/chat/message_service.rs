@@ -2848,7 +2848,7 @@ mod stream_lifecycle_tests {
         .unwrap();
         assert_eq!(decoded[0]["type"], "jev-tool-use");
         assert_eq!(decoded[0]["tool_name"], "B站获取");
-        assert_eq!(decoded[0]["content"], "\nJEV:「始」使用 'B站获取'「末」\n");
+        assert_eq!(decoded[0]["content"], "JEV:「始」使用 'B站获取'「末」");
     }
 
     #[tokio::test]

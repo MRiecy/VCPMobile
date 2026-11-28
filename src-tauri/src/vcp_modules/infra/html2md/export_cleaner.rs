@@ -12,12 +12,12 @@
 //!    及隐藏节点；提取 `<svg>` 内的 `<text>`/`<tspan>` 标注文本；再交由导出专用
 //!    `htmd` 引擎保留标题、列表、Markdown 表格、加粗、链接与围栏代码块。
 
+use htmd::options::{BulletListMarker, HrStyle, Options};
+use htmd::HtmlToMarkdown;
 use html5ever::driver::{parse_fragment, ParseOpts};
 use html5ever::serialize::{serialize, SerializeOpts, TraversalScope};
 use html5ever::tendril::TendrilSink;
 use html5ever::{local_name, ns, QualName};
-use htmd::options::{BulletListMarker, HrStyle, Options};
-use htmd::HtmlToMarkdown;
 use lazy_static::lazy_static;
 use markup5ever_rcdom::{Handle, Node, NodeData, RcDom, SerializableHandle};
 use pulldown_cmark::{Event, Options as MdOptions, Parser};
@@ -66,8 +66,7 @@ fn should_drop_element(name: &str, attrs: &[html5ever::Attribute]) -> bool {
         if attr_name.eq_ignore_ascii_case("hidden") {
             return true;
         }
-        if attr_name.eq_ignore_ascii_case("style")
-            && DISPLAY_NONE_RE.is_match(attr.value.as_ref())
+        if attr_name.eq_ignore_ascii_case("style") && DISPLAY_NONE_RE.is_match(attr.value.as_ref())
         {
             return true;
         }
@@ -493,25 +492,46 @@ mod tests {
         let inline = "`<div>行内代码</div>`";
         let image = "<img src=\"https://example.invalid/private/image.png\" width=\"105\">";
         let media = format!("前{image}后，示例：`{image}`。");
-        let source = [example.clone(), panel.to_string(), inline.to_string(), media].join("\n\n");
+        let source = [
+            example.clone(),
+            panel.to_string(),
+            inline.to_string(),
+            media,
+        ]
+        .join("\n\n");
 
         let cleaned = clean_markdown_html(&source);
-        assert!(cleaned.contains(&example), "fenced html damaged:\n{cleaned}");
+        assert!(
+            cleaned.contains(&example),
+            "fenced html damaged:\n{cleaned}"
+        );
         assert!(cleaned.contains(inline), "inline code damaged:\n{cleaned}");
         assert!(
             cleaned.contains(&format!("`{image}`")),
             "inline media code example damaged:\n{cleaned}"
         );
-        assert!(cleaned.contains("面板标题"), "panel title missing:\n{cleaned}");
-        assert!(cleaned.contains("交集收缩核"), "svg text missing:\n{cleaned}");
-        assert!(cleaned.contains("保留 $n$ 张图。"), "math text missing:\n{cleaned}");
+        assert!(
+            cleaned.contains("面板标题"),
+            "panel title missing:\n{cleaned}"
+        );
+        assert!(
+            cleaned.contains("交集收缩核"),
+            "svg text missing:\n{cleaned}"
+        );
+        assert!(
+            cleaned.contains("保留 $n$ 张图。"),
+            "math text missing:\n{cleaned}"
+        );
         // 样式仅允许保留在围栏代码块示例内，面板正文内必须已剥离
         assert_eq!(
             cleaned.matches(".panel{color:red}").count(),
             1,
             "panel style leaked outside fence:\n{cleaned}"
         );
-        assert!(cleaned.contains("前后，示例："), "inline media not stripped:\n{cleaned}");
+        assert!(
+            cleaned.contains("前后，示例："),
+            "inline media not stripped:\n{cleaned}"
+        );
     }
 
     #[test]
@@ -537,7 +557,10 @@ mod tests {
         assert!(md.contains("## 性能对比"), "heading missing: {md}");
         assert!(md.contains("首帧 **12ms**"), "list/bold missing: {md}");
         assert!(md.contains("`48MB`"), "inline code missing: {md}");
-        assert!(md.contains("指标") && md.contains("数值"), "table header missing: {md}");
+        assert!(
+            md.contains("指标") && md.contains("数值"),
+            "table header missing: {md}"
+        );
         assert!(md.contains("| FPS | 60 |"), "table row missing: {md}");
         assert!(!md.contains("should vanish"), "script leaked: {md}");
         assert!(!md.contains("report-card"), "css leaked: {md}");

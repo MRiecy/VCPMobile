@@ -161,14 +161,19 @@ pub fn analyze_pdf(path: &Path) -> Result<PdfDocumentAnalysis, String> {
         } else {
             let raw = match doc.to_markdown(page_index, &options) {
                 Ok(md) if !md.trim().is_empty() => Some(md),
-                Ok(_) => doc.extract_text(page_index).ok().filter(|t| !t.trim().is_empty()),
+                Ok(_) => doc
+                    .extract_text(page_index)
+                    .ok()
+                    .filter(|t| !t.trim().is_empty()),
                 Err(error) => {
                     log::debug!(
                         "[PdfExtractor] to_markdown({}) fallback to extract_text: {}",
                         page_index,
                         error
                     );
-                    doc.extract_text(page_index).ok().filter(|t| !t.trim().is_empty())
+                    doc.extract_text(page_index)
+                        .ok()
+                        .filter(|t| !t.trim().is_empty())
                 }
             };
             raw.map(|text| clean_page_markdown(&text))
@@ -217,7 +222,10 @@ pub fn format_extracted_text(analysis: &PdfDocumentAnalysis) -> String {
         let header = match page.route {
             PdfPageRoute::Empty => continue,
             PdfPageRoute::TextOnly => {
-                format!("--- [第 {}/{} 页] ---\n", page.page_number, analysis.page_count)
+                format!(
+                    "--- [第 {}/{} 页] ---\n",
+                    page.page_number, analysis.page_count
+                )
             }
             PdfPageRoute::Hybrid => format!(
                 "--- [第 {}/{} 页 · {}] ---\n",
@@ -248,7 +256,10 @@ pub fn format_extracted_text(analysis: &PdfDocumentAnalysis) -> String {
     }
 
     if out.is_empty() {
-        return format!("[PDF 共 {} 页，未检测到可提取文本或有效页面内容]", analysis.page_count);
+        return format!(
+            "[PDF 共 {} 页，未检测到可提取文本或有效页面内容]",
+            analysis.page_count
+        );
     }
 
     truncate_at_char_boundary(out, PDF_EXTRACTION_MAX_CHARS)
@@ -258,7 +269,11 @@ pub fn extract(path: &Path) -> Option<String> {
     match analyze_pdf(path) {
         Ok(analysis) => Some(format_extracted_text(&analysis)),
         Err(error) => {
-            log::warn!("[FileExtractor] PDF v2 extraction failed for {:?}: {}", path, error);
+            log::warn!(
+                "[FileExtractor] PDF v2 extraction failed for {:?}: {}",
+                path,
+                error
+            );
             None
         }
     }

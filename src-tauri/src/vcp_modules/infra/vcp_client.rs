@@ -1732,12 +1732,12 @@ fn push_pdf_rendered_page_or_fallback(
     parts: &mut Vec<Value>,
     label: &str,
     page_num: usize,
-    total_pages: usize,
     page_index: usize,
     prepared: &crate::vcp_modules::media_processor::pdf_renderer::PreparedPdfDocument,
     image_data_bytes: &mut usize,
     image_budget_limit: usize,
 ) {
+    let total_pages = prepared.analysis.page_count;
     let page_tag = format!("{label}#page-{page_num}");
     if let Some(data_url) = prepared.rendered_pages.get(&page_index) {
         if try_reserve_media_budget(image_data_bytes, data_url.len(), image_budget_limit) {
@@ -1859,7 +1859,6 @@ fn build_pdf_interleaved_parts(
                         &mut parts,
                         label,
                         page_num,
-                        total_pages,
                         page.page_index,
                         prepared,
                         image_data_bytes,
@@ -1879,7 +1878,6 @@ fn build_pdf_interleaved_parts(
                         &mut parts,
                         label,
                         page_num,
-                        total_pages,
                         page.page_index,
                         prepared,
                         image_data_bytes,
@@ -1903,8 +1901,8 @@ fn build_pdf_interleaved_parts(
                             "image_url": { "url": data_url }
                         }));
                     } else {
-                        let body = usable_pdf_page_markdown(page)
-                            .unwrap_or("[该页无可用文本回退内容]");
+                        let body =
+                            usable_pdf_page_markdown(page).unwrap_or("[该页无可用文本回退内容]");
                         parts.push(json!({
                             "type": "text",
                             "text": format!(
@@ -1913,8 +1911,7 @@ fn build_pdf_interleaved_parts(
                         }));
                     }
                 } else if prepared.budget_skipped_pages.contains(&page.page_index) {
-                    let body = usable_pdf_page_markdown(page)
-                        .unwrap_or("[该页无可用文本回退内容]");
+                    let body = usable_pdf_page_markdown(page).unwrap_or("[该页无可用文本回退内容]");
                     parts.push(json!({
                         "type": "text",
                         "text": format!(
@@ -1929,8 +1926,7 @@ fn build_pdf_interleaved_parts(
                         .or(prepared.render_warning.as_deref())
                         .filter(|msg| !msg.trim().is_empty())
                         .unwrap_or("渲染不可用");
-                    let body = usable_pdf_page_markdown(page)
-                        .unwrap_or("[该页无可用文本回退内容]");
+                    let body = usable_pdf_page_markdown(page).unwrap_or("[该页无可用文本回退内容]");
                     parts.push(json!({
                         "type": "text",
                         "text": format!(
@@ -2072,7 +2068,9 @@ async fn preprocess_multimodal_messages<R: Runtime>(
                                         converted = true;
                                     }
                                     Ok(Err(e)) => {
-                                        log::warn!("[VCPClient] Image conversion failed for {label}: {e}");
+                                        log::warn!(
+                                            "[VCPClient] Image conversion failed for {label}: {e}"
+                                        );
                                     }
                                     Err(e) => {
                                         log::warn!(
@@ -6371,7 +6369,9 @@ mod active_request_tests {
     #[test]
     fn build_pdf_interleaved_parts_covers_modes_and_budget_fallback() {
         use crate::vcp_modules::infra::file_extractor::pdf::classifier::PdfPageRoute;
-        use crate::vcp_modules::infra::file_extractor::pdf::{PdfDocumentAnalysis, PdfPageAnalysis};
+        use crate::vcp_modules::infra::file_extractor::pdf::{
+            PdfDocumentAnalysis, PdfPageAnalysis,
+        };
         use crate::vcp_modules::media_processor::pdf_renderer::PreparedPdfDocument;
         use crate::vcp_modules::settings_manager::PdfProcessingMode;
         use std::collections::{BTreeMap, BTreeSet};
@@ -6474,7 +6474,10 @@ mod active_request_tests {
             35,
         );
         assert_eq!(all_img[0]["type"], "text");
-        assert_eq!(all_img[1]["image_url"]["url"], "data:image/jpeg;base64,PAGE1");
+        assert_eq!(
+            all_img[1]["image_url"]["url"],
+            "data:image/jpeg;base64,PAGE1"
+        );
         assert_eq!(all_img[2]["type"], "text");
         assert!(all_img[2]["text"].as_str().unwrap().contains("预算限制"));
 
@@ -6515,7 +6518,10 @@ mod active_request_tests {
             ],
         };
         let mut failed_pages = BTreeMap::new();
-        failed_pages.insert(0usize, "单页图像在 960px 降采样后仍超过字节预算".to_string());
+        failed_pages.insert(
+            0usize,
+            "单页图像在 960px 降采样后仍超过字节预算".to_string(),
+        );
         let mut budget_skipped_pages = BTreeSet::new();
         budget_skipped_pages.insert(1usize);
         let partial_prepared = PreparedPdfDocument {
@@ -6558,6 +6564,9 @@ mod active_request_tests {
             &mut b,
             1024,
         );
-        assert!(enc_parts[0]["text"].as_str().unwrap().contains("受密码保护"));
+        assert!(enc_parts[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("受密码保护"));
     }
 }

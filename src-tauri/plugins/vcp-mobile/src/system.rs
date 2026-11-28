@@ -561,23 +561,25 @@ pub async fn pick_file<R: Runtime>(
             return Err("invalid_file_budget".into());
         }
         let normalized_extensions = if matches!(mode.as_str(), "file" | "gallery") {
-            allowed_extensions.map(|exts| -> Result<Vec<String>, String> {
-                if exts.len() > 256 {
-                    return Err("invalid_allowed_extensions".into());
-                }
-                let mut out = Vec::with_capacity(exts.len());
-                for ext in exts {
-                    let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-                    if clean.is_empty()
-                        || clean.len() > 16
-                        || !clean.bytes().all(|b| b.is_ascii_alphanumeric())
-                    {
+            allowed_extensions
+                .map(|exts| -> Result<Vec<String>, String> {
+                    if exts.len() > 256 {
                         return Err("invalid_allowed_extensions".into());
                     }
-                    out.push(clean);
-                }
-                Ok(out)
-            }).transpose()?
+                    let mut out = Vec::with_capacity(exts.len());
+                    for ext in exts {
+                        let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+                        if clean.is_empty()
+                            || clean.len() > 16
+                            || !clean.bytes().all(|b| b.is_ascii_alphanumeric())
+                        {
+                            return Err("invalid_allowed_extensions".into());
+                        }
+                        out.push(clean);
+                    }
+                    Ok(out)
+                })
+                .transpose()?
         } else {
             None
         };
@@ -764,13 +766,19 @@ pub fn extract_video_thumbnail<R: Runtime>(
 ) -> Result<DerivedImageInfo, String> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        app.state::<VcpMobileState<R>>().mobile_plugin_handle()?.run_mobile_plugin("extractVideoThumbnail", serde_json::json!({
-            "sourcePath": source_path,
-            "outputPath": output_path,
-            "maxDimension": max_dimension,
-            "maxBytes": max_bytes,
-            "quality": quality,
-        })).map_err(|e| e.to_string())
+        app.state::<VcpMobileState<R>>()
+            .mobile_plugin_handle()?
+            .run_mobile_plugin(
+                "extractVideoThumbnail",
+                serde_json::json!({
+                    "sourcePath": source_path,
+                    "outputPath": output_path,
+                    "maxDimension": max_dimension,
+                    "maxBytes": max_bytes,
+                    "quality": quality,
+                }),
+            )
+            .map_err(|e| e.to_string())
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {

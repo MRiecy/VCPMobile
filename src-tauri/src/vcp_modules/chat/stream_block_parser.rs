@@ -3,11 +3,11 @@ use serde::{Deserialize, Serialize};
 use crate::vcp_modules::content_parser::{
     extract_tool_name, find_tool_batch_end, find_tool_request_end, find_tool_result_end,
     parse_daily_note_tool_request, parse_jev_tool_request, parse_legacy_daily_note,
-    scan_tool_batch_segments, BatchInnerSegment, BlockType, ParsedDailyNote,
-    ToolCallSummaryItem, ToolResultDetail, BUTTON_CLICK, DIARY_END, DIARY_START,
-    GENERIC_CODE_FENCE_START, HTML_DOC_END, HTML_DOC_START, ROLE_DIVIDER, STYLE_TAG_END,
-    STYLE_TAG_START, THINK_END, THINK_START, THOUGHT_END, THOUGHT_START, TOOL_BATCH_START,
-    TOOL_RESULT_START, TOOL_START, VOICE_GUIDANCE_END, VOICE_GUIDANCE_START,
+    scan_tool_batch_segments, BatchInnerSegment, BlockType, ParsedDailyNote, ToolCallSummaryItem,
+    ToolResultDetail, BUTTON_CLICK, DIARY_END, DIARY_START, GENERIC_CODE_FENCE_START, HTML_DOC_END,
+    HTML_DOC_START, ROLE_DIVIDER, STYLE_TAG_END, STYLE_TAG_START, THINK_END, THINK_START,
+    THOUGHT_END, THOUGHT_START, TOOL_BATCH_START, TOOL_RESULT_START, TOOL_START,
+    VOICE_GUIDANCE_END, VOICE_GUIDANCE_START,
 };
 use crate::vcp_modules::pre_renderer::MarkdownNode;
 use crate::vcp_modules::sync_hash::HashAggregator;
@@ -455,10 +455,9 @@ impl StreamBlockParser {
                             | BlockType::Thought
                             | BlockType::Diary
                             | BlockType::ToolCallSummary => line_start_of(remaining, rel),
-                            BlockType::ToolBatch => floor_char_boundary(
-                                remaining,
-                                rel.saturating_sub(p.marker_len),
-                            ),
+                            BlockType::ToolBatch => {
+                                floor_char_boundary(remaining, rel.saturating_sub(p.marker_len))
+                            }
                             BlockType::Think => floor_char_boundary(
                                 remaining,
                                 rel.saturating_sub(THINK_END_LOOKBEHIND),
@@ -830,27 +829,30 @@ fn build_stream_block(
     end_end: usize,
 ) -> StreamBlock {
     match block_type {
-        BlockType::ToolBatch => unreachable!("ToolBatch expands via build_tool_batch_stream_blocks"),
+        BlockType::ToolBatch => {
+            unreachable!("ToolBatch expands via build_tool_batch_stream_blocks")
+        }
         BlockType::Tool => {
-            if let Some(note) = parse_daily_note_tool_request(inner_content) {
+            let trimmed_content = inner_content.trim_matches(&['\r', '\n'][..]);
+            if let Some(note) = parse_daily_note_tool_request(trimmed_content) {
                 build_daily_note_stream_block(note)
-            } else if let Some(tool_name) = parse_jev_tool_request(inner_content) {
+            } else if let Some(tool_name) = parse_jev_tool_request(trimmed_content) {
                 let hash = HashAggregator::compute_content_hash(&format!(
                     "jev-tool-use:{}:{}",
-                    tool_name, inner_content
+                    tool_name, trimmed_content
                 ));
                 StreamBlock::JevToolUse {
                     tool_name,
-                    content: inner_content.to_string(),
+                    content: trimmed_content.to_string(),
                     hash,
                 }
             } else {
-                let tool_name = extract_tool_name(inner_content);
+                let tool_name = extract_tool_name(trimmed_content);
                 let hash = HashAggregator::compute_content_hash(&format!(
                     "{}:{}",
-                    tool_name, inner_content
+                    tool_name, trimmed_content
                 ));
-                StreamBlock::tool(tool_name, inner_content.to_string(), hash)
+                StreamBlock::tool(tool_name, trimmed_content.to_string(), hash)
             }
         }
         BlockType::Thought => {
@@ -1654,19 +1656,28 @@ mod tests {
         fed.clear();
         for ch in raw.chars() {
             fed.push(ch);
-            if fed.len() % 11 == 0 {
+            if fed.len().is_multiple_of(11) {
                 streamed.extend(parser.process(&fed).0);
             }
         }
         streamed.extend(parser.finalize(&fed));
 
-        assert!(streamed.iter().any(|b| matches!(b, StreamBlock::ToolResult { tool_name, .. } if tool_name == "ReadFile")));
-        assert!(streamed.iter().any(|b| matches!(b, StreamBlock::ToolCallSummary { items, .. } if items.len() == 1)));
-        assert!(!streamed.iter().any(|b| matches!(b, StreamBlock::Tool { .. })));
-        assert!(matches!(streamed.last(), Some(StreamBlock::Markdown { content, .. }) if content == "结束正文"));
+        assert!(streamed.iter().any(
+            |b| matches!(b, StreamBlock::ToolResult { tool_name, .. } if tool_name == "ReadFile")
+        ));
+        assert!(streamed
+            .iter()
+            .any(|b| matches!(b, StreamBlock::ToolCallSummary { items, .. } if items.len() == 1)));
+        assert!(!streamed
+            .iter()
+            .any(|b| matches!(b, StreamBlock::Tool { .. })));
+        assert!(
+            matches!(streamed.last(), Some(StreamBlock::Markdown { content, .. }) if content == "结束正文")
+        );
 
         let mut speech_parser = StreamBlockParser::new();
-        let truncated = "<<<[VCP_TOOL_BATCH_START:2026-11-28T00:00:00.999+08:00]>>>\n秘钥原文不应朗读";
+        let truncated =
+            "<<<[VCP_TOOL_BATCH_START:2026-11-28T00:00:00.999+08:00]>>>\n秘钥原文不应朗读";
         let (_, terminal) = speech_parser.finish_for_speech(truncated);
         assert_eq!(terminal.unwrap().unclosed_block, Some(BlockType::ToolBatch));
     }

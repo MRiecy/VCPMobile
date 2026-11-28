@@ -1097,20 +1097,22 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
     let mime_c = mime_type.clone();
     let (extracted_text, extraction_version) = if is_pdf {
         let app_c = app_handle.clone();
-        match tokio::task::spawn_blocking(move || match super::file_extractor::pdf::analyze_pdf(&path_c) {
-            Ok(analysis) => {
-                let text = super::file_extractor::pdf::format_extracted_text(&analysis);
-                super::media_processor::pdf_renderer::save_pdf_analysis_cache(
-                    &app_c, &path_c, analysis,
-                );
-                (
-                    Some(text),
-                    super::file_extractor::pdf::PDF_EXTRACTOR_VERSION,
-                )
-            }
-            Err(error) => {
-                log::warn!("附件已注册，但 PDF v2 解析失败: {}", error);
-                (None, 0)
+        match tokio::task::spawn_blocking(move || {
+            match super::file_extractor::pdf::analyze_pdf(&path_c) {
+                Ok(analysis) => {
+                    let text = super::file_extractor::pdf::format_extracted_text(&analysis);
+                    super::media_processor::pdf_renderer::save_pdf_analysis_cache(
+                        &app_c, &path_c, analysis,
+                    );
+                    (
+                        Some(text),
+                        super::file_extractor::pdf::PDF_EXTRACTOR_VERSION,
+                    )
+                }
+                Err(error) => {
+                    log::warn!("附件已注册，但 PDF v2 解析失败: {}", error);
+                    (None, 0)
+                }
             }
         })
         .await
@@ -1122,13 +1124,14 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
             }
         }
     } else {
-        let text = match tokio::task::spawn_blocking(move || try_extract_text(&path_c, &mime_c)).await {
-            Ok(text) => text,
-            Err(error) => {
-                log::warn!("附件已注册，但文本提取任务异常: {}", error);
-                None
-            }
-        };
+        let text =
+            match tokio::task::spawn_blocking(move || try_extract_text(&path_c, &mime_c)).await {
+                Ok(text) => text,
+                Err(error) => {
+                    log::warn!("附件已注册，但文本提取任务异常: {}", error);
+                    None
+                }
+            };
         let version = if text.is_some() { 1 } else { 0 };
         (text, version)
     };
@@ -1983,15 +1986,14 @@ pub async fn ensure_extracted_text_for_context<R: tauri::Runtime>(
     // 2. 若 PDF 已有文本，仅在 extraction_version < PDF_EXTRACTOR_VERSION 时重提升级
     if is_pdf && current_extracted_text.is_some() {
         let pool = &db_state.pool;
-        let existing_version =
-            sqlx::query_scalar::<_, i32>("SELECT extraction_version FROM attachments WHERE hash = ?")
-                .bind(hash)
-                .fetch_optional(pool)
-                .await;
+        let existing_version = sqlx::query_scalar::<_, i32>(
+            "SELECT extraction_version FROM attachments WHERE hash = ?",
+        )
+        .bind(hash)
+        .fetch_optional(pool)
+        .await;
         match existing_version {
-            Ok(Some(ver))
-                if ver >= super::file_extractor::pdf::PDF_EXTRACTOR_VERSION =>
-            {
+            Ok(Some(ver)) if ver >= super::file_extractor::pdf::PDF_EXTRACTOR_VERSION => {
                 return current_extracted_text;
             }
             Err(_) => {
@@ -2028,7 +2030,11 @@ pub async fn ensure_extracted_text_for_context<R: tauri::Runtime>(
                     )
                 }
                 Err(error) => {
-                    log::warn!("[FileManager] PDF self-healing failed for {:?}: {}", path_c, error);
+                    log::warn!(
+                        "[FileManager] PDF self-healing failed for {:?}: {}",
+                        path_c,
+                        error
+                    );
                     (None, 0)
                 }
             }
@@ -2071,24 +2077,6 @@ pub async fn ensure_extracted_text_for_context<R: tauri::Runtime>(
     } else {
         current_extracted_text
     }
-}
-
-/// 按需懒加载/自愈 (无 AppHandle 的兼容入口)
-pub async fn ensure_extracted_text(
-    db_state: &DbState,
-    hash: &str,
-    internal_path: &str,
-    mime_type: &str,
-) -> Option<String> {
-    ensure_extracted_text_for_context::<tauri::Wry>(
-        None,
-        db_state,
-        hash,
-        internal_path,
-        mime_type,
-        None,
-    )
-    .await
 }
 
 fn invalid_delete_target(message: impl Into<String>) -> std::io::Error {
@@ -2211,7 +2199,9 @@ pub(crate) async fn discard_staged_attachment_at(
         return Ok(false);
     }
 
-    let mut tx = db_state.write_transaction("file.attachment.discard").await?;
+    let mut tx = db_state
+        .write_transaction("file.attachment.discard")
+        .await?;
     if operations::is_hash_active(&normalized) {
         return Ok(false);
     }
@@ -2664,18 +2654,19 @@ mod security_boundary_tests {
         // 1. Unreferenced staged attachment is deleted along with thumbnail/cache and DB row.
         let orphan = "a".repeat(64);
         let (orphan_cas, orphan_thumb, orphan_cache) = insert_cas(orphan.clone()).await;
-        assert!(discard_staged_attachment_at(&db, &attachments, &thumbnails, &multimodal, &orphan)
-            .await
-            .expect("discard orphan"));
+        assert!(
+            discard_staged_attachment_at(&db, &attachments, &thumbnails, &multimodal, &orphan)
+                .await
+                .expect("discard orphan")
+        );
         assert!(!orphan_cas.exists());
         assert!(!orphan_thumb.exists());
         assert!(!orphan_cache.exists());
-        let remaining: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE hash = ?")
-                .bind(&orphan)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE hash = ?")
+            .bind(&orphan)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(remaining, 0);
 
         // 2. Referenced by message_attachments -> kept.
@@ -2688,9 +2679,15 @@ mod security_boundary_tests {
         .execute(&pool)
         .await
         .unwrap();
-        assert!(!discard_staged_attachment_at(&db, &attachments, &thumbnails, &multimodal, &msg_hash)
-            .await
-            .expect("keep message ref"));
+        assert!(!discard_staged_attachment_at(
+            &db,
+            &attachments,
+            &thumbnails,
+            &multimodal,
+            &msg_hash
+        )
+        .await
+        .expect("keep message ref"));
         assert!(msg_cas.exists());
 
         // 3. Referenced by current_share -> kept.
@@ -2717,9 +2714,15 @@ mod security_boundary_tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(!discard_staged_attachment_at(&db, &attachments, &thumbnails, &multimodal, &share_hash)
-            .await
-            .expect("keep share ref"));
+        assert!(!discard_staged_attachment_at(
+            &db,
+            &attachments,
+            &thumbnails,
+            &multimodal,
+            &share_hash
+        )
+        .await
+        .expect("keep share ref"));
         assert!(share_cas.exists());
 
         // 4. Protected by active_hash guard -> kept until guard drops.

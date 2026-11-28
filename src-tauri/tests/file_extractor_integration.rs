@@ -820,8 +820,8 @@ fn test_extract_pdf_scanned_fallback_message() {
     let text = try_extract_text(file.path(), "application/pdf").expect("PDF 提取不应返回 None");
 
     assert_eq!(
-        text, "[此文件可能为扫描件或图片型 PDF，暂不支持文字提取]",
-        "扫描 PDF 应稳定返回回退提示"
+        text, "[PDF 受密码保护或禁止提取文本，请先解除加密保护]",
+        "受保护/加密 PDF 应稳定返回 PDF v2 加密提示"
     );
 }
 

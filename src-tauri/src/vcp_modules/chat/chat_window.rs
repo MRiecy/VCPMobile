@@ -378,7 +378,10 @@ async fn select_window(
             members.drain(..excess);
         }
     }
-    let anchor_cursor = effective_anchor.as_deref().zip(anchor).map(|(id, (ts, _))| (ts, id));
+    let anchor_cursor = effective_anchor
+        .as_deref()
+        .zip(anchor)
+        .map(|(id, (ts, _))| (ts, id));
     let before = members
         .first()
         .or_else(|| (!is_latest).then(|| previous?.members.first()).flatten())
@@ -1311,7 +1314,9 @@ mod tests {
         assert_eq!(shifted.members.len(), CAPACITY);
         assert_eq!(shifted.members.first().unwrap().id, "0006");
         assert_eq!(shifted.members.last().unwrap().id, "0505");
-        assert!(shifted.has_older && !shifted.has_newer && !shifted.pinned && shifted.anchor.is_none());
+        assert!(
+            shifted.has_older && !shifted.has_newer && !shifted.pinned && shifted.anchor.is_none()
+        );
     }
 
     #[tokio::test]

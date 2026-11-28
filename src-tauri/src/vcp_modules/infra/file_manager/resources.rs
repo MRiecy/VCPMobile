@@ -103,13 +103,7 @@ async fn display_image(
     };
     tokio::task::spawn_blocking(move || {
         derive_image(
-            &app,
-            &source,
-            &stem,
-            dimension,
-            max_pixels,
-            max_bytes,
-            quality,
+            &app, &source, &stem, dimension, max_pixels, max_bytes, quality,
         )
     })
     .await
@@ -163,8 +157,12 @@ pub struct AttachmentImage {
 
 #[cfg(test)]
 fn borrow_avif_display(file: &AttachmentCasFile) -> Result<AttachmentImage, String> {
-    let metadata = avif::probe(&file.path, DIRECT_DISPLAY_MAX_BYTES, DIRECT_DISPLAY_MAX_PIXELS)
-        .map_err(|error| format!("此 AVIF 无法在显示预算内预览：{error}。请使用系统预览。"))?;
+    let metadata = avif::probe(
+        &file.path,
+        DIRECT_DISPLAY_MAX_BYTES,
+        DIRECT_DISPLAY_MAX_PIXELS,
+    )
+    .map_err(|error| format!("此 AVIF 无法在显示预算内预览：{error}。请使用系统预览。"))?;
     if metadata.size != file.size_bytes {
         return Err("AVIF 原件大小发生变化，请重新导入".into());
     }
@@ -192,13 +190,8 @@ pub async fn get_attachment_image(
         return Err("无效的图片用途".into());
     }
     let file = resolve_attachment_cas_file(&app_handle, &db_state.pool, &hash).await?;
-    let (image, owned) = prepare_display_image(
-        &app_handle,
-        file.path,
-        purpose == "display",
-        max_dimension,
-    )
-    .await?;
+    let (image, owned) =
+        prepare_display_image(&app_handle, file.path, purpose == "display", max_dimension).await?;
     Ok(AttachmentImage { image, owned })
 }
 
@@ -445,7 +438,8 @@ pub async fn prepare_rendered_image(
         if !mime.starts_with("image/") {
             return Err("文件不是可识别图片".into());
         }
-        let (image, display_owned) = prepare_display_image(&app_handle, path.clone(), true, None).await?;
+        let (image, display_owned) =
+            prepare_display_image(&app_handle, path.clone(), true, None).await?;
         Ok(RenderedImage {
             path: path.to_string_lossy().into_owned(),
             display_path: image.path,

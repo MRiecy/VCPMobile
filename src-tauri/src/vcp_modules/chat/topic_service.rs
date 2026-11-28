@@ -1546,20 +1546,18 @@ mod tests {
     #[test]
     fn branch_title_strips_only_valid_branch_suffix_and_preserves_bare_suffix() {
         assert_eq!(branch_base_title("聊天"), "聊天");
-        assert_eq!(
-            branch_base_title("聊天（12分支 11-28 18:52）"),
-            "聊天"
-        );
-        assert_eq!(
-            branch_base_title("X（备注）"),
-            "X（备注）"
-        );
+        assert_eq!(branch_base_title("聊天（12分支 11-28 18:52）"), "聊天");
+        assert_eq!(branch_base_title("X（备注）"), "X（备注）");
         assert_eq!(
             branch_base_title("（2分支 11-28 18:52）"),
             "（2分支 11-28 18:52）"
         );
         assert_eq!(
-            branch_topic_title(branch_base_title("聊天（12分支 11-28 18:52）"), 4, "11-28 19:00"),
+            branch_topic_title(
+                branch_base_title("聊天（12分支 11-28 18:52）"),
+                4,
+                "11-28 19:00"
+            ),
             "聊天（4分支 11-28 19:00）"
         );
     }

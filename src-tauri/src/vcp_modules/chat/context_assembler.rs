@@ -203,7 +203,11 @@ pub fn assemble_history_for_vcp(
                 ) || attachment_name.to_ascii_lowercase().ends_with(".pdf");
 
                 if (is_image || is_audio || is_video || is_pdf) && is_local_ready {
-                    let effective_mime = if is_pdf { "application/pdf" } else { mime.as_str() };
+                    let effective_mime = if is_pdf {
+                        "application/pdf"
+                    } else {
+                        mime.as_str()
+                    };
                     let mut local_part = json!({
                         "type": "local_file",
                         "hash": valid_hash,
@@ -556,8 +560,9 @@ mod desktop_only_tests {
             extracted_text: Some("桌面 PDF 文本".into()),
             ..Default::default()
         });
-        let desktop_json = serde_json::to_string(&assemble_history_for_vcp(&[desktop_pdf], false, false))
-            .expect("serialize desktop pdf");
+        let desktop_json =
+            serde_json::to_string(&assemble_history_for_vcp(&[desktop_pdf], false, false))
+                .expect("serialize desktop pdf");
         assert!(desktop_json.contains("桌面附件文本"));
         assert!(!desktop_json.contains("local_file"));
     }

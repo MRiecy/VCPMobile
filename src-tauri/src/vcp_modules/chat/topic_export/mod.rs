@@ -115,7 +115,11 @@ pub(super) fn format_message_timestamp(ts_ms: u64) -> String {
         return String::new();
     };
     DateTime::from_timestamp_millis(ms)
-        .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
+        .map(|dt| {
+            dt.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
         .unwrap_or_default()
 }
 

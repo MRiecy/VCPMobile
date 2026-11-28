@@ -111,7 +111,9 @@ fn try_insert_rendered_page_within_cache_limit(
     if let Some(existing) = artifact.rendered_pages.get(&page_index) {
         let old_entry = estimate_rendered_entry_bytes(page_index, existing);
         let new_entry = estimate_rendered_entry_bytes(page_index, &data_url);
-        let next_total = estimated_bytes.saturating_sub(old_entry).saturating_add(new_entry);
+        let next_total = estimated_bytes
+            .saturating_sub(old_entry)
+            .saturating_add(new_entry);
         if next_total > cache_limit_bytes {
             return false;
         }
@@ -150,10 +152,7 @@ pub(crate) fn save_pdf_analysis_cache<R: Runtime>(
     };
     let mut estimated_bytes = estimate_artifact_json_bytes(&artifact);
     let cache_limit = cache_soft_limit_bytes();
-    for (idx, url) in existing
-        .map(|item| item.rendered_pages)
-        .unwrap_or_default()
-    {
+    for (idx, url) in existing.map(|item| item.rendered_pages).unwrap_or_default() {
         if idx < artifact.analysis.page_count && is_valid_page_data_url(&url) {
             let _ = try_insert_rendered_page_within_cache_limit(
                 &mut artifact,
@@ -277,8 +276,9 @@ pub async fn prepare_pdf_for_multimodal<R: Runtime>(
             let work_dir_c = work_dir.clone();
             let cancel_c = cancellation.clone();
 
-            let batch_result = tokio::task::spawn_blocking(
-                move || -> Result<(BTreeMap<usize, String>, BTreeMap<usize, String>), String> {
+            type RenderedPageBatch = (BTreeMap<usize, String>, BTreeMap<usize, String>);
+            let batch_result =
+                tokio::task::spawn_blocking(move || -> Result<RenderedPageBatch, String> {
                     check_cancelled(&cancel_c)?;
                     std::fs::create_dir_all(&work_dir_c)
                         .map_err(|error| format!("无法创建 PDF 渲染临时目录: {error}"))?;
@@ -311,10 +311,9 @@ pub async fn prepare_pdf_for_multimodal<R: Runtime>(
                         encoded_pages.insert(page.page_index, data_url);
                     }
                     Ok((encoded_pages, rendered.failed_pages))
-                },
-            )
-            .await
-            .map_err(|error| format!("PDF 页面渲染任务失败: {error}"))?;
+                })
+                .await
+                .map_err(|error| format!("PDF 页面渲染任务失败: {error}"))?;
 
             if let Err(cancel_err) = check_cancelled(cancellation) {
                 if cache_dirty {

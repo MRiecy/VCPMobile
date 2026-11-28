@@ -874,9 +874,10 @@ mod tests {
             assert_eq!(parsed.domains["conversation"], domains["conversation"]);
         }
 
-        let pdf_only =
-            parse_backup_bytes(&backup(json!({"conversation":{"pdfProcessingMode":"all_images"}})))
-                .unwrap();
+        let pdf_only = parse_backup_bytes(&backup(
+            json!({"conversation":{"pdfProcessingMode":"all_images"}}),
+        ))
+        .unwrap();
         assert_eq!(
             pdf_only.domains["conversation"],
             json!({"pdfProcessingMode":"all_images"})

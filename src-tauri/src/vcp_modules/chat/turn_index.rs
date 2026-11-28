@@ -17,10 +17,8 @@ lazy_static! {
     static ref CLOSED_VCP_THOUGHT_RE: Regex =
         Regex::new(r#"\[--- VCP元思考链(?::\s*"[^"]*")?\s*---\][\s\S]*?\[--- 元思考链结束 ---\]"#)
             .unwrap();
-    static ref UNCLOSED_THINK_TAG_RE: Regex =
-        Regex::new(r"(?is)<think(?:ing)?>[\s\S]*$").unwrap();
-    static ref UNCLOSED_VCP_THOUGHT_RE: Regex =
-        Regex::new(r"\[--- VCP元思考链[\s\S]*$").unwrap();
+    static ref UNCLOSED_THINK_TAG_RE: Regex = Regex::new(r"(?is)<think(?:ing)?>[\s\S]*$").unwrap();
+    static ref UNCLOSED_VCP_THOUGHT_RE: Regex = Regex::new(r"\[--- VCP元思考链[\s\S]*$").unwrap();
     static ref CLOSED_TOOL_REQUEST_RE: Regex =
         Regex::new(r"(?s)<<<\[TOOL_REQUEST\]>>>[\s\S]*?<<<\[END_TOOL_REQUEST\]>>>").unwrap();
     static ref UNCLOSED_TOOL_REQUEST_RE: Regex =
@@ -39,7 +37,8 @@ lazy_static! {
     static ref CODE_FENCE_RE: Regex = Regex::new(r"(?m)^[ \t]*```[^\n]*").unwrap();
     static ref MD_IMAGE_RE: Regex = Regex::new(r"!\[([^\]]*)\]\([^)]*\)").unwrap();
     static ref MD_LINK_RE: Regex = Regex::new(r"\[([^\]]+)\]\([^)]*\)").unwrap();
-    static ref MD_LINE_PREFIX_RE: Regex = Regex::new(r"(?m)^[ \t]*(?:#{1,6}\s+|>\s+|[-*+]\s+)").unwrap();
+    static ref MD_LINE_PREFIX_RE: Regex =
+        Regex::new(r"(?m)^[ \t]*(?:#{1,6}\s+|>\s+|[-*+]\s+)").unwrap();
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -320,13 +319,18 @@ mod tests {
         .await
         .unwrap();
 
-        let index = query_topic_turn_index(&pool, "agent", "a", "t").await.unwrap();
+        let index = query_topic_turn_index(&pool, "agent", "a", "t")
+            .await
+            .unwrap();
         assert_eq!(index.total_turns, 2);
         assert!(!index.truncated);
         assert_eq!(index.items[0].turn_index, 1);
         assert_eq!(index.items[0].msg_id, "u1");
         assert_eq!(index.items[0].user_preview, "第一个问题：怎么实现？");
-        assert_eq!(index.items[0].reply_preview, "核心回答 这里是最终答案，查看详情。");
+        assert_eq!(
+            index.items[0].reply_preview,
+            "核心回答 这里是最终答案，查看详情。"
+        );
 
         assert_eq!(index.items[1].turn_index, 2);
         assert_eq!(index.items[1].msg_id, "u2");

@@ -395,7 +395,9 @@ fn render_content_block(
             if !options.include_tools {
                 return;
             }
-            out.push_str("<details class=\"vcp-fold vcp-fold-summary\"><summary>本轮工具调用摘要 (");
+            out.push_str(
+                "<details class=\"vcp-fold vcp-fold-summary\"><summary>本轮工具调用摘要 (",
+            );
             out.push_str(&items.len().to_string());
             out.push_str(")</summary><div class=\"vcp-fold-body\">");
             if items.is_empty() {
@@ -464,7 +466,9 @@ fn render_content_block(
             out.push_str("</summary><div class=\"vcp-fold-body\">");
             out.push_str("<div class=\"vcp-diff-label\">原片段</div><pre class=\"vcp-raw-pre\">");
             out.push_str(&escape_html(target));
-            out.push_str("</pre><div class=\"vcp-diff-label\">替换为</div><pre class=\"vcp-raw-pre\">");
+            out.push_str(
+                "</pre><div class=\"vcp-diff-label\">替换为</div><pre class=\"vcp-raw-pre\">",
+            );
             out.push_str(&escape_html(replace));
             out.push_str("</pre></div></details>");
         }
@@ -472,7 +476,9 @@ fn render_content_block(
             if !options.include_diary_and_meta {
                 return;
             }
-            out.push_str("<div class=\"vcp-voice-guidance\"><span class=\"vcp-badge\">语音指导</span> ");
+            out.push_str(
+                "<div class=\"vcp-voice-guidance\"><span class=\"vcp-badge\">语音指导</span> ",
+            );
             out.push_str(&escape_html(content));
             out.push_str("</div>");
         }
@@ -615,7 +621,8 @@ pub(super) fn render(
     };
 
     let runtime_script = if state.has_math || state.has_mermaid {
-        let mut s = String::from("<script>window.addEventListener('DOMContentLoaded', function() {");
+        let mut s =
+            String::from("<script>window.addEventListener('DOMContentLoaded', function() {");
         if state.has_math {
             s.push_str(
                 "if (typeof renderMathInElement === 'function') { \
@@ -933,8 +940,9 @@ mod tests {
 
         let rich_msg = ChatMessage {
             role: "assistant".to_string(),
-            content: "公式 $E=mc^2$\n\n```mermaid\ngraph TD;\nA-->B;\n```\n\n```html\n<div>3D</div>\n```"
-                .to_string(),
+            content:
+                "公式 $E=mc^2$\n\n```mermaid\ngraph TD;\nA-->B;\n```\n\n```html\n<div>3D</div>\n```"
+                    .to_string(),
             ..Default::default()
         };
         let rich_html = render(&test_ctx(), &[rich_msg], &ExportContentOptions::default());

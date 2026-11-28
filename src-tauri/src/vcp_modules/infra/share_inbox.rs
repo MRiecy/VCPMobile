@@ -1,10 +1,7 @@
 //! A single durable share slot. Its file lock is also used by the iOS extension.
 //! Copy/render work happens before the short identity + SQLite commit boundary.
 use crate::vcp_modules::{
-    chat_manager::Attachment,
-    db_manager::DbState,
-    sync_hash::HashAggregator,
-    topic_types::TopicKey,
+    chat_manager::Attachment, db_manager::DbState, sync_hash::HashAggregator, topic_types::TopicKey,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -268,16 +265,12 @@ async fn refresh_share_attachment_paths<R: tauri::Runtime>(
     // One file may occur in both the original items and the editable draft.
     // Reuse only its path projection, preserving each copy's other fields.
     let mut paths: HashMap<_, (String, String, Option<String>, Option<String>)> = HashMap::new();
-    for attachment in share
-        .attachments
-        .iter_mut()
-        .chain(
-            share
-                .items
-                .iter_mut()
-                .filter_map(|item| item.attachment.as_mut()),
-        )
-    {
+    for attachment in share.attachments.iter_mut().chain(
+        share
+            .items
+            .iter_mut()
+            .filter_map(|item| item.attachment.as_mut()),
+    ) {
         let key = (
             attachment.hash.clone(),
             attachment.size,
@@ -1419,7 +1412,6 @@ pub async fn bind_current_share(
     Ok(share)
 }
 
-
 #[tauri::command]
 pub async fn discard_current_share(
     app: AppHandle,
@@ -1445,7 +1437,6 @@ pub async fn discard_current_share(
     cleanup_finished(root, delivery_id, &state).await;
     Ok(())
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1906,7 +1897,6 @@ mod tests {
         assert_eq!(slot(root).unwrap().unwrap().state, "ready");
         drop(guard);
     }
-
 
     async fn share_wal_database(root: &Path) -> DbState {
         let path = root.join("share-read.sqlite");
