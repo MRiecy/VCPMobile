@@ -25,6 +25,22 @@ interface ModelTestProgressDto {
   error: string | null;
 }
 
+const isSameModelList = (a: ModelInfo[], b: ModelInfo[]): boolean => {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || a[i].owned_by !== b[i].owned_by) return false;
+  }
+  return true;
+};
+
+const isSameStringList = (a: string[], b: string[]): boolean => {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+};
+
 export const useModelStore = defineStore('model', () => {
   // --- State ---
   const models = ref<ModelInfo[]>([]);
@@ -72,7 +88,9 @@ export const useModelStore = defineStore('model', () => {
   const triggerSilentSync = async () => {
     try {
       const freshModels = await invoke<ModelInfo[]>('refresh_models');
-      models.value = freshModels;
+      if (!isSameModelList(models.value, freshModels)) {
+        models.value = freshModels;
+      }
       modelDiscoveryUnavailable.value = false;
       lastRefreshed.value = Date.now();
       await Promise.all([fetchHotModels(), fetchFavorites()]);
@@ -88,7 +106,10 @@ export const useModelStore = defineStore('model', () => {
     // 1. 如果没有任何内存模型，优先极速加载本地 SQLite 数据库缓存，让 UI 开屏瞬间呈现！
     if (models.value.length === 0) {
       try {
-        models.value = await invoke<ModelInfo[]>('get_cached_models');
+        const cached = await invoke<ModelInfo[]>('get_cached_models');
+        if (!isSameModelList(models.value, cached)) {
+          models.value = cached;
+        }
         await Promise.all([fetchHotModels(), fetchFavorites()]);
       } catch (e) {
         console.error('Failed to load cached models:', e);
@@ -112,7 +133,10 @@ export const useModelStore = defineStore('model', () => {
       const startTime = Date.now();
       isLoading.value = true;
       try {
-        models.value = await invoke<ModelInfo[]>('refresh_models');
+        const freshModels = await invoke<ModelInfo[]>('refresh_models');
+        if (!isSameModelList(models.value, freshModels)) {
+          models.value = freshModels;
+        }
         modelDiscoveryUnavailable.value = false;
         lastRefreshed.value = Date.now();
         await Promise.all([fetchHotModels(), fetchFavorites()]);
@@ -152,7 +176,10 @@ export const useModelStore = defineStore('model', () => {
 
   const fetchHotModels = async () => {
     try {
-      hotModels.value = await invoke<string[]>('get_hot_models', { limit: 10 });
+      const next = await invoke<string[]>('get_hot_models', { limit: 10 });
+      if (!isSameStringList(hotModels.value, next)) {
+        hotModels.value = next;
+      }
     } catch (error) {
       console.error('Failed to fetch hot models:', error);
     }
@@ -160,7 +187,10 @@ export const useModelStore = defineStore('model', () => {
 
   const fetchFavorites = async () => {
     try {
-      favorites.value = await invoke<string[]>('get_favorite_models');
+      const next = await invoke<string[]>('get_favorite_models');
+      if (!isSameStringList(favorites.value, next)) {
+        favorites.value = next;
+      }
     } catch (error) {
       console.error('Failed to fetch favorite models:', error);
     }
