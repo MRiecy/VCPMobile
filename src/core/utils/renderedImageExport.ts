@@ -90,23 +90,56 @@ export function exportCanvas(source: HTMLCanvasElement, signal?: AbortSignal): P
   }, signal);
 }
 
+function parseViewBoxAttr(raw: string | null) {
+  if (!raw) return null;
+  const parts = raw.trim().split(/[\s,]+/).map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
+  const [x, y, width, height] = parts;
+  if (width <= 0 || height <= 0) return null;
+  return { x, y, width, height };
+}
+
+function measureSvgDimensions(source: SVGSVGElement) {
+  const base = source.viewBox?.baseVal;
+  if (base && base.width > 0 && base.height > 0) {
+    return { x: base.x, y: base.y, width: base.width, height: base.height, hasViewBox: true };
+  }
+  const parsedViewBox = parseViewBoxAttr(source.getAttribute('viewBox'));
+  if (parsedViewBox) {
+    return { ...parsedViewBox, hasViewBox: true };
+  }
+  const bounds = source.getBBox?.();
+  const attrWidth = Number.parseFloat(source.getAttribute('width') || '');
+  const attrHeight = Number.parseFloat(source.getAttribute('height') || '');
+  const width = bounds?.width || source.clientWidth || (Number.isFinite(attrWidth) && attrWidth > 0 ? attrWidth : 600);
+  const height = bounds?.height || source.clientHeight || (Number.isFinite(attrHeight) && attrHeight > 0 ? attrHeight : 400);
+  return { x: bounds?.x || 0, y: bounds?.y || 0, width, height, hasViewBox: false };
+}
+
+export function prepareSvgVectorMarkup(
+  source: SVGSVGElement,
+  options: { preferredScale?: number } = {},
+): { markup: string; width: number; height: number } {
+  const { x, y, width, height, hasViewBox } = measureSvgDimensions(source);
+  const scale = options.preferredScale ?? Math.max(1, 1600 / Math.max(width, height));
+  const size = boundedImageSize(width, height, scale);
+  const svg = cloneSvgWithThemeVariables(source);
+  if (!hasViewBox) svg.setAttribute('viewBox', `${x} ${y} ${width} ${height}`);
+  svg.setAttribute('width', String(size.width));
+  svg.setAttribute('height', String(size.height));
+  svg.style.width = `${size.width}px`;
+  svg.style.height = `${size.height}px`;
+  svg.style.maxWidth = 'none';
+  svg.style.maxHeight = 'none';
+  const markup = new XMLSerializer().serializeToString(svg);
+  if (new Blob([markup]).size > IMAGE_EXPORT_MAX_BYTES) throw new Error('SVG 图片超过 8 MiB');
+  return { markup, width: size.width, height: size.height };
+}
+
 export function exportSvg(source: SVGSVGElement, signal?: AbortSignal, options: { preferredScale?: number; background?: string } = {}): Promise<Blob> {
   return withImageExportQueue(async () => {
-    const viewBox = source.viewBox?.baseVal;
-    const bounds = viewBox?.width && viewBox?.height ? viewBox : source.getBBox?.();
-    const width = bounds?.width || source.clientWidth || Number(source.getAttribute('width')) || 600;
-    const height = bounds?.height || source.clientHeight || Number(source.getAttribute('height')) || 400;
-    const size = boundedImageSize(width, height, options.preferredScale ?? 1);
-    const svg = cloneSvgWithThemeVariables(source);
-    if (!viewBox?.width || !viewBox?.height) svg.setAttribute('viewBox', `${bounds?.x || 0} ${bounds?.y || 0} ${width} ${height}`);
-    svg.setAttribute('width', String(size.width));
-    svg.setAttribute('height', String(size.height));
-    svg.style.width = `${size.width}px`;
-    svg.style.height = `${size.height}px`;
-    svg.style.maxWidth = 'none';
-    svg.style.maxHeight = 'none';
-    const markup = new XMLSerializer().serializeToString(svg);
-    if (new Blob([markup]).size > IMAGE_EXPORT_MAX_BYTES) throw new Error('SVG 图片超过 8 MiB');
+    const { markup, width, height } = prepareSvgVectorMarkup(source, options);
+    const size = { width, height };
     const image = new Image(size.width, size.height);
     const canvas = document.createElement('canvas');
     try {

@@ -70,7 +70,7 @@ export function sandboxImageBridge(nonce: string): string {
         const href = link.getAttribute('href');
         if (!href || href === '#' || href.startsWith('javascript:')) event.preventDefault();
       }
-      const image = target.closest('img, canvas');
+      const image = target.closest('img');
       if (!image) return;
       event.preventDefault();
       if (busy) return;
@@ -82,21 +82,17 @@ export function sandboxImageBridge(nonce: string): string {
       try {
         await acquireExportSlot(requestId);
         const details = { alt: image.alt || '', title: image.title || '' };
-        let blob;
-        if (image instanceof HTMLCanvasElement) blob = await canvasBlob(image);
-        else {
-          const src = image.currentSrc || image.src;
-          if (!/^(blob:|data:)/i.test(src)) {
-            if (!disposed) window.parent.postMessage({ source: 'vcp-mobile', type: 'rendered-image-click', nonce, requestId, image: { ...details, src } }, '*');
-            return;
-          }
-          blob = await readBlob(src);
-          if (blob.type.split(';')[0] === 'image/svg+xml') blob = await canvasBlob(image);
+        const src = image.currentSrc || image.src;
+        if (!/^(blob:|data:)/i.test(src)) {
+          if (!disposed) window.parent.postMessage({ source: 'vcp-mobile', type: 'rendered-image-click', nonce, requestId, image: { ...details, src } }, '*');
+          return;
         }
+        let blob = await readBlob(src);
+        if (blob.type.split(';')[0] === 'image/svg+xml') blob = await canvasBlob(image);
         if (!blob.size || blob.size > maxBytes) throw new Error('图片数据超过 8 MiB');
         const bytes = await blob.arrayBuffer();
         if (controller.signal.aborted) throw new Error('图片操作已取消或超时');
-        if (!disposed && !controller.signal.aborted) window.parent.postMessage({ source: 'vcp-mobile', type: 'rendered-image-click', nonce, requestId, image: { ...details, bytes, mime: blob.type, fileName: image instanceof HTMLCanvasElement ? 'vcp-canvas.png' : '' } }, '*', [bytes]);
+        if (!disposed && !controller.signal.aborted) window.parent.postMessage({ source: 'vcp-mobile', type: 'rendered-image-click', nonce, requestId, image: { ...details, bytes, mime: blob.type, fileName: '' } }, '*', [bytes]);
       } catch (error) {
         if (!disposed) window.parent.postMessage({ source: 'vcp-mobile', type: 'rendered-image-error', nonce, requestId, error: String(error) }, '*');
       } finally { clearTimeout(timeout); controller = null; currentRequestId = ''; busy = false; }

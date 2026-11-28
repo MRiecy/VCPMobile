@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { saveImageToGallery } from 'tauri-plugin-vcp-mobile';
-import { exportSvg, IMAGE_EXPORT_MAX_BYTES, readBoundedImageBlob, withImageExportQueue } from '../../core/utils/renderedImageExport';
+import { exportSvg, IMAGE_EXPORT_MAX_BYTES, prepareSvgVectorMarkup, readBoundedImageBlob, withImageExportQueue } from '../../core/utils/renderedImageExport';
 import { Download, Minus, Plus, RotateCcw, X } from "@lucide/vue";
 import { useModalHistory } from "../../core/composables/useModalHistory";
 import { useImageZoomPan } from "../../core/composables/useImageZoomPan";
@@ -42,14 +42,25 @@ const displaySrc = ref('');
 const preparationError = ref('');
 const isPreparing = ref(false);
 interface PreparedImage { path: string; displayPath: string; displayOwned?: boolean; mime: string; size: number; width: number; height: number; svgMarkup?: string }
-interface ImageLease { image: PreparedImage; temporaryPath?: string; users: number }
+interface ImageLease { image: PreparedImage; temporaryPath?: string; svgMarkup?: string; vectorObjectUrl?: string; users: number }
 let currentLease: ImageLease | null = null;
 let preparationController: AbortController | null = null;
 
+function parseAndNormalizeSvg(rawMarkup: string) {
+  const svg = new DOMParser().parseFromString(rawMarkup, 'image/svg+xml').documentElement;
+  if (svg.localName !== 'svg' || svg.querySelector('parsererror')) throw new Error('SVG 图片格式无效');
+  const { markup, width, height } = prepareSvgVectorMarkup(svg as unknown as SVGSVGElement);
+  const objectUrl = URL.createObjectURL(new Blob([markup], { type: 'image/svg+xml;charset=utf-8' }));
+  return { markup, width, height, objectUrl };
+}
+
 async function releaseLease(lease: ImageLease) {
   if (--lease.users !== 0) return;
-  const displayPath = lease.image.displayOwned === false ? '' : lease.image.displayPath;
-  await invoke('release_rendered_image', { path: lease.image.path, displayPath }).catch(console.warn);
+  if (lease.vectorObjectUrl) URL.revokeObjectURL(lease.vectorObjectUrl);
+  if (lease.image.path) {
+    const displayPath = lease.image.displayOwned === false ? '' : lease.image.displayPath;
+    await invoke('release_rendered_image', { path: lease.image.path, displayPath }).catch(console.warn);
+  }
   if (lease.temporaryPath) await invoke('release_temporary_export', { path: lease.temporaryPath }).catch(console.warn);
 }
 
@@ -71,11 +82,29 @@ watch(() => state.revision, async () => {
   isPreparing.value = true;
   try {
     if (/^(blob:|data:)/i.test(source)) {
-      let blob = await readBoundedImageBlob(source, controller.signal);
+      const blob = await readBoundedImageBlob(source, controller.signal);
       if (blob.type.split(';')[0] === 'image/svg+xml') {
-        const svg = new DOMParser().parseFromString(await blob.text(), 'image/svg+xml').documentElement;
-        if (svg.localName !== 'svg' || svg.querySelector('parsererror')) throw new Error('SVG 图片格式无效');
-        blob = await exportSvg(svg as unknown as SVGSVGElement, controller.signal);
+        const normalized = parseAndNormalizeSvg(await blob.text());
+        if (controller.signal.aborted || state.revision !== revision) {
+          URL.revokeObjectURL(normalized.objectUrl);
+          return;
+        }
+        currentLease = {
+          image: {
+            path: '',
+            displayPath: '',
+            displayOwned: false,
+            mime: 'image/svg+xml',
+            size: new Blob([normalized.markup]).size,
+            width: normalized.width,
+            height: normalized.height,
+          },
+          svgMarkup: normalized.markup,
+          vectorObjectUrl: normalized.objectUrl,
+          users: 1,
+        };
+        displaySrc.value = normalized.objectUrl;
+        return;
       }
       const bytes = new Uint8Array(await blob.arrayBuffer());
       if (controller.signal.aborted) return;
@@ -89,19 +118,37 @@ watch(() => state.revision, async () => {
     if (prepared.svgMarkup && !controller.signal.aborted) {
       const vector = prepared;
       prepared = undefined;
+      let objectUrl = '';
       try {
-        const svg = new DOMParser().parseFromString(vector.svgMarkup!, 'image/svg+xml').documentElement;
-        if (svg.localName !== 'svg' || svg.querySelector('parsererror')) throw new Error('SVG 图片格式无效');
-        const blob = await exportSvg(svg as unknown as SVGSVGElement, controller.signal);
-        const bytes = new Uint8Array(await blob.arrayBuffer());
-        if (controller.signal.aborted) return;
-        const raster = await invoke<{path: string}>('store_temporary_export', { fileBytes: Array.from(bytes), originalName: 'rendered-svg.png' });
-        if (temporaryPath) await invoke('release_temporary_export', { path: temporaryPath }).catch(console.warn);
-        temporaryPath = raster.path;
-        if (controller.signal.aborted) return;
-        prepared = await invoke<PreparedImage>('prepare_rendered_image', { source: raster.path });
+        const normalized = parseAndNormalizeSvg(vector.svgMarkup!);
+        objectUrl = normalized.objectUrl;
+        if (controller.signal.aborted || state.revision !== revision) {
+          URL.revokeObjectURL(objectUrl);
+          return;
+        }
+        currentLease = {
+          image: {
+            path: '',
+            displayPath: '',
+            displayOwned: false,
+            mime: 'image/svg+xml',
+            size: new Blob([normalized.markup]).size,
+            width: normalized.width,
+            height: normalized.height,
+          },
+          svgMarkup: normalized.markup,
+          vectorObjectUrl: objectUrl,
+          users: 1,
+        };
+        displaySrc.value = objectUrl;
+        objectUrl = '';
+        return;
+      } catch (err) {
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+        throw err;
       } finally {
-        await invoke('release_rendered_image', { path: vector.path, displayPath: vector.displayPath }).catch(console.warn);
+        const vectorDisplayPath = vector.displayOwned === false ? '' : vector.displayPath;
+        await invoke('release_rendered_image', { path: vector.path, displayPath: vectorDisplayPath }).catch(console.warn);
       }
     }
     if (controller.signal.aborted || state.revision !== revision) return;
@@ -180,7 +227,26 @@ async function saveImage(): Promise<void> {
   const fileName = lease.image.mime === 'image/png' && /\.svg$/i.test(requestedName) ? requestedName.replace(/\.svg$/i, '.png') : requestedName;
 
   try {
-    await saveImageToGallery(lease.image.path, fileName);
+    if (lease.svgMarkup) {
+      const svg = new DOMParser().parseFromString(lease.svgMarkup, 'image/svg+xml').documentElement;
+      if (svg.localName !== 'svg' || svg.querySelector('parsererror')) throw new Error('SVG 图片格式无效');
+      const blob = await exportSvg(svg as unknown as SVGSVGElement);
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const pngFileName = /\.svg$/i.test(requestedName)
+        ? requestedName.replace(/\.svg$/i, '.png')
+        : (/\.png$/i.test(requestedName) ? requestedName : `${requestedName}.png`);
+      const temporary = await invoke<{ path: string }>('store_temporary_export', {
+        fileBytes: Array.from(bytes),
+        originalName: pngFileName,
+      });
+      try {
+        await saveImageToGallery(temporary.path, pngFileName);
+      } finally {
+        await invoke('release_temporary_export', { path: temporary.path }).catch(console.warn);
+      }
+    } else {
+      await saveImageToGallery(lease.image.path, fileName);
+    }
 
     notificationStore.addNotification({
       type: "success",

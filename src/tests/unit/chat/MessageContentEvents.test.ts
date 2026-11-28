@@ -113,16 +113,22 @@ describe('message content event ownership', () => {
       innerHTML: '<button data-send="hello"><span>send</span></button><span data-vcp-button="vcp">vcp</span>'
         + '<a href="https://example.com/external">external</a><a href="#msg-target">reference</a>'
         + '<img data-image src="image.png"><svg data-image><path /></svg>'
-        + '<img class="vcp-emoticon"><div class="vcp-attachment-preview"><img></div>',
+        + '<img class="vcp-emoticon"><div class="vcp-attachment-preview"><img></div>'
+        + '<canvas width="100" height="100"></canvas>'
+        + '<span class="katex"><svg><path class="katex-sqrt" /></svg></span>'
+        + '<button type="button"><svg><path class="btn-icon" /></svg></button>',
     }));
     await wrapper.get('button span').trigger('click');
     await wrapper.get('[data-vcp-button]').trigger('click');
     await wrapper.get('a[href^="https:"]').trigger('click');
     await wrapper.get('a[href^="#msg-"]').trigger('click');
     await wrapper.get('img[data-image]').trigger('click');
-    await wrapper.get('svg path').trigger('click');
+    await wrapper.get('svg[data-image] path').trigger('click');
     await wrapper.get('.vcp-emoticon').trigger('click');
     await wrapper.get('.vcp-attachment-preview img').trigger('click');
+    await wrapper.get('canvas').trigger('click');
+    await wrapper.get('.katex-sqrt').trigger('click');
+    await wrapper.get('.btn-icon').trigger('click');
     expect(send.mock.calls.map(call => call[0])).toEqual(['[[点击按钮:hello]]', 'vcp']);
     expect(openExternal).toHaveBeenCalledExactlyOnceWith('https://example.com/external');
     expect(scrollToMessage).toHaveBeenCalledExactlyOnceWith('target');

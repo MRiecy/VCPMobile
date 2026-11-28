@@ -1,6 +1,6 @@
 import type { RenderedImageViewerPayload } from "../composables/useRenderedImageViewer";
 import { sanitizeRenderedImageSrc } from "../composables/useRenderedImageViewer";
-import { exportCanvas, exportSvg } from './renderedImageExport';
+import { ensureExportActive, prepareSvgVectorMarkup } from './renderedImageExport';
 
 const URL_IN_CSS_RE = /url\((["']?)(.*?)\1\)/i;
 
@@ -66,18 +66,10 @@ async function imagePayloadFromElement(
     };
   }
 
-  if (element instanceof HTMLCanvasElement) {
-    const src = URL.createObjectURL(await exportCanvas(element, signal));
-    return {
-      src,
-      ownedObjectUrl: true,
-      title: element.getAttribute("aria-label") || "",
-      fileName: "vcp-canvas.png",
-    };
-  }
-
   if (element instanceof SVGSVGElement) {
-    const src = URL.createObjectURL(await exportSvg(element, signal));
+    ensureExportActive(signal);
+    const { markup } = prepareSvgVectorMarkup(element);
+    const src = URL.createObjectURL(new Blob([markup], { type: "image/svg+xml;charset=utf-8" }));
     return {
       src,
       ownedObjectUrl: true,
@@ -85,7 +77,7 @@ async function imagePayloadFromElement(
         element.getAttribute("aria-label") ||
         element.querySelector("title")?.textContent ||
         "",
-      fileName: "vcp-svg.png",
+      fileName: "vcp-svg.svg",
     };
   }
 
@@ -119,7 +111,7 @@ export async function findRenderedImagePayload(
 ): Promise<RenderedImageViewerPayload | null> {
   if (!(target instanceof Element)) return null;
 
-  const directImage = target.closest("img, image, canvas, svg");
+  const directImage = target.closest("img, image, svg");
   if (directImage && (!container || container.contains(directImage))) {
     const payload = await imagePayloadFromElement(directImage, signal);
     if (payload) return payload;

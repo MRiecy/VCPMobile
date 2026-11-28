@@ -107,13 +107,17 @@ export function useMessageEvents(
       return;
     }
 
-    // 4. 气泡内普通图片点击劫持 (排除带有 vcp-emoticon 的表情包以及消息附件缩略图)
-    const imageElement = closestContent('img, image, svg, canvas');
+    // 4. 气泡内普通图片点击劫持 (排除表情包、附件缩略图、数学公式及控件图标)
+    const imageElement = closestContent('img, image, svg');
     if (imageElement) {
       const isEmoticon = imageElement.classList.contains("vcp-emoticon");
       const isAttachment = target.closest(".vcp-attachment-preview") !== null;
+      const isMath = closestContent(".katex") !== null;
+      const isControlIcon =
+        imageElement.tagName.toLowerCase() === "svg" &&
+        closestContent("button, a, [role='button']") !== null;
 
-      if (!isEmoticon && !isAttachment) {
+      if (!isEmoticon && !isAttachment && !isMath && !isControlIcon) {
         e.preventDefault();
         e.stopPropagation();
 

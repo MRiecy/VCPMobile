@@ -120,4 +120,36 @@ describe('rendered-image file lifetimes', () => {
     expect(showConfirm).toHaveBeenCalledWith(expect.objectContaining({ title: '保存到相册' }));
     expect(save).not.toHaveBeenCalled();
   });
+
+  it('displays SVG markup directly as a vector blob URL and revokes it on close without raster export', async () => {
+    const svgPrepared = {
+      path: '/vector.svg',
+      displayPath: '',
+      displayOwned: false,
+      mime: 'image/svg+xml',
+      size: 120,
+      width: 0,
+      height: 0,
+      svgMarkup: '<svg width="150" height="150" viewBox="0 0 150 150" xmlns="http://www.w3.org/2000/svg"><circle cx="75" cy="75" r="50"/></svg>',
+    };
+    const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:vector-preview');
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    invoke.mockImplementation(async (command: string) => command === 'prepare_rendered_image' ? svgPrepared : undefined);
+
+    openRenderedImageViewer({ src: 'https://example.com/chart.svg', fileName: 'chart.svg' });
+    await flushPromises();
+
+    expect(wrapper.get('img').attributes('src')).toBe('blob:vector-preview');
+    expect(invoke).toHaveBeenCalledWith('release_rendered_image', { path: '/vector.svg', displayPath: '' });
+    expect(invoke).not.toHaveBeenCalledWith('store_temporary_export', expect.anything());
+
+    invoke.mockClear();
+    closeRenderedImageViewer();
+    await flushPromises();
+
+    expect(revokeSpy).toHaveBeenCalledWith('blob:vector-preview');
+    expect(invoke).not.toHaveBeenCalledWith('release_rendered_image', expect.anything());
+    createSpy.mockRestore();
+    revokeSpy.mockRestore();
+  });
 });
