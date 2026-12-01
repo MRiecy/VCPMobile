@@ -1,1 +1,4 @@
 allowBuilds: {}
+overrides:
+  # GHSA-ghv9-86vm-4v8m: cross-spawn <7.1.0 command injection (eslint chain, dev-only)
+  cross-spawn: ^7.1.0
