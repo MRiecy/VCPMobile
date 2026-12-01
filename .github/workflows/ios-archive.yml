@@ -81,11 +81,30 @@ jobs:
         with:
           python-version: '3.12'
       - name: Build the voice runtime for iPhoneOS
+        id: voice-runtime
         run: |
           python3 -m venv "$RUNNER_TEMP/voice-venv"
           source "$RUNNER_TEMP/voice-venv/bin/activate"
           python -m pip install --disable-pip-version-check -r src-tauri/runtime-assets/voice/requirements-build.txt
           python src-tauri/runtime-assets/voice/build_runtime.py ios --cache-dir "$RUNNER_TEMP/voice-cache"
+          if python -c "import json, sys; sys.exit(0 if json.load(open('src-tauri/runtime-assets/voice/ios/build-report.json'))['runtimeSource'] == 'built' else 1)"; then
+            echo "rebuilt=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload the rebuilt voice runtime for vendoring
+        # The runtime is committed to the repository and consumed via
+        # runtime.lock.json hashes; keep the one-time source build output so it
+        # can be vendored without local macOS access.
+        if: steps.voice-runtime.outputs.rebuilt == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ios-voice-runtime-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            src-tauri/plugins/vcp-mobile/ios/Runtime/
+            src-tauri/plugins/vcp-mobile/ios/OrtObjC/
+            src-tauri/runtime-assets/voice/ios/build-report.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
       - name: Generate the Xcode project
         run: pnpm tauri ios init --ci --skip-targets-install
       - name: Check the Apple project and archive tools

@@ -1,0 +1,4 @@
+# Vendored voice runtime bytes must survive checkout on every host unchanged,
+# otherwise the tree hashes in runtime-assets/voice/runtime.lock.json break.
+/OrtObjC/** text eol=lf
+/Runtime/** binary

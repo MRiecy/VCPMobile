@@ -31,7 +31,7 @@ iOS 用户根据签名工具选择其中一种格式，校验下载文件的 SHA
 | 主应用用途声明、单 Scene 和分享组标识 | [主应用 Info.plist 输入](../src-tauri/Info.ios.plist) |
 | XcodeGen 工程模板、分享扩展和原生资源输入 | 在基于官方 Tauri 模板的 [project.yml.hbs](../src-tauri/gen/apple/project.yml.hbs) 中维护主 target、扩展 target、资源与嵌入关系。同一次 `ios init` 根据该模板生成 Xcode 工程。 |
 | 原生能力 | [Swift 插件](../src-tauri/plugins/vcp-mobile/ios/Sources/) |
-| 本地语音 | [语音构建输入](../src-tauri/runtime-assets/voice/)。沿用现有 Python 构建，从锁定源码和裁剪算子清单生成 ONNX Runtime，再编译 Swift 绑定并将所需模型与许可证装入应用。 |
+| 本地语音 | [语音构建输入](../src-tauri/runtime-assets/voice/)。裁剪后的 iOS 运行库（`Runtime/` 与 `OrtObjC/`）已作为哈希锁定产物入库，归档直接消费；只有锁定哈希缺失或显式 `--force-source-build` 时，Python 构建才从锁定源码重新编译 ONNX Runtime 与 Swift 绑定，并把模型与许可证装入应用。 |
 
 在仓库根目录运行 `pnpm check:ios`，在 Windows 或 CI 上检查版本管理的工程输入，并运行归档校验逻辑的 Node 测试。实际 Swift 编译、链接和产物核验由 macOS 工作流完成。更新说明时请使用对应提交的结果，分别记录本地检查、归档和设备运行情况。
 

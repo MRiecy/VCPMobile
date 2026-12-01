@@ -21,6 +21,17 @@ PLUGIN_IOS = ROOT.parents[1] / "plugins/vcp-mobile/ios"
 LOCK = json.loads((ROOT / "runtime.lock.json").read_text(encoding="utf-8"))
 MODEL = ROOT / "assets/voice/silero_vad.ort"
 OPS = ROOT / "required_operators_and_types.config"
+# microsoft/onnxruntime is the canonical source; the GitCode mirror is an
+# official GitHub sync. Integrity never relies on the host: the checkout must
+# sit exactly at LOCK["ortCommit"] and stay clean (verified in source()/main()).
+SOURCES = [
+    "https://github.com/microsoft/onnxruntime.git",
+    "https://gitcode.com/GitHub_Trending/on/onnxruntime.git",
+]
+IOS_RUNTIME_ARCHIVE = PLUGIN_IOS / "Runtime/libonnxruntime.a"
+IOS_XCFRAMEWORK = PLUGIN_IOS / "Runtime/onnxruntime.xcframework"
+IOS_ORTOBJC = PLUGIN_IOS / "OrtObjC"
+IOS_VENDORED_KEYS = ("iosRuntimeArchiveSha256", "iosXcframeworkTreeSha256", "iosOrtObjcTreeSha256")
 COMMON = [
     "--minimal_build", "--disable_ml_ops", "--disable_rtti",
     "--enable_reduced_operator_type_support", "--enable_lto",
@@ -37,6 +48,18 @@ DEFINES = [
 
 def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def tree_sha256(root: Path) -> str:
+    """Order-independent digest of every file below root (posix relpath + content hash)."""
+    digest = hashlib.sha256()
+    for item in sorted(root.rglob("*")):
+        if item.is_file():
+            digest.update(item.relative_to(root).as_posix().encode())
+            digest.update(b"\0")
+            digest.update(sha(item).encode())
+            digest.update(b"\n")
+    return digest.hexdigest()
 
 
 def run(*args: object, cwd: Path | None = None, env: dict | None = None) -> None:
@@ -61,8 +84,22 @@ def source(cache: Path) -> Path:
     path = cache / "onnxruntime"
     if not path.exists():
         # Full checkout fetches hundreds of MB of unrelated model fixtures.
-        run("git", "clone", "--sparse", "--filter=blob:none", "--depth=1", "--branch",
-            "v" + LOCK["ortVersion"], "https://github.com/microsoft/onnxruntime.git", path)
+        # Servers without partial-clone support reject --filter; retry plainly.
+        errors = []
+        for remote in SOURCES:
+            for extra in (["--filter=blob:none"], []):
+                try:
+                    run("git", "clone", "--sparse", *extra, "--depth=1", "--branch",
+                        "v" + LOCK["ortVersion"], remote, path)
+                    break
+                except subprocess.CalledProcessError as error:
+                    errors.append(f"{remote} ({' '.join(extra) or 'full'}): {error}")
+                    shutil.rmtree(path, ignore_errors=True)
+            else:
+                continue
+            break
+        else:
+            raise RuntimeError("No ORT source mirror could provide the locked tag:\n" + "\n".join(errors))
         run("git", "-C", path, "sparse-checkout", "set", "cmake", "include", "objectivec",
             "java", "onnxruntime/core", "onnxruntime/contrib_ops", "onnxruntime/lora",
             "tools/ci_build", "tools/python", "orttraining/orttraining/training_ops")
@@ -229,6 +266,48 @@ def android(args: argparse.Namespace, cache: Path, src: Path) -> None:
     print(json.dumps(report, indent=2))
 
 
+def ios_vendored_hashes() -> dict:
+    return {
+        "iosRuntimeArchiveSha256": sha(IOS_RUNTIME_ARCHIVE),
+        "iosXcframeworkTreeSha256": tree_sha256(IOS_XCFRAMEWORK),
+        "iosOrtObjcTreeSha256": tree_sha256(IOS_ORTOBJC),
+    }
+
+
+def ios_report(runtime_source: str, archive: Path, target: Path, vendored: dict) -> dict:
+    return {"ortVersion": LOCK["ortVersion"], "ortCommit": LOCK["ortCommit"],
+            "target": "iphoneos-arm64", "deploymentTarget": LOCK["iosDeploymentTarget"],
+            "modelSha256": sha(MODEL), "operatorsSha256": sha(OPS),
+            "runtimeSource": runtime_source,
+            "libraryBytes": archive.stat().st_size, "librarySha256": sha(archive),
+            "xcframeworkBytes": sum(path.stat().st_size for path in target.rglob("*") if path.is_file()),
+            "buildFlags": COMMON + DEFINES, "rustLinkLibraries": ["onnxruntime", "c++", "objc", "Foundation"],
+            "vendored": vendored}
+
+
+def write_ios_report(report: dict) -> None:
+    (ROOT / "ios").mkdir(parents=True, exist_ok=True)
+    (ROOT / "ios/build-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+
+def vendored_ios_report() -> dict | None:
+    """Consume the committed, hash-locked iOS runtime instead of building from source."""
+    if not all(LOCK.get(key) for key in IOS_VENDORED_KEYS):
+        return None
+    if not all(path.exists() for path in (IOS_RUNTIME_ARCHIVE, IOS_XCFRAMEWORK, IOS_ORTOBJC)):
+        return None  # Locked but not checked out: fall through to a verified source build.
+    if any(IOS_XCFRAMEWORK.rglob("coreml_provider_factory.h")):
+        raise RuntimeError("CPU-only framework must not expose CoreML headers to the Objective-C bridge")
+    if IOS_RUNTIME_ARCHIVE.read_bytes()[:8] != b"!<arch>\n":
+        raise RuntimeError("Rust must link a thin static archive, not a Mach-O dylib/fat container")
+    vendored = ios_vendored_hashes()
+    mismatched = [key for key in IOS_VENDORED_KEYS if vendored[key] != LOCK[key]]
+    if mismatched:
+        raise RuntimeError(f"Vendored iOS runtime does not match runtime.lock.json ({', '.join(mismatched)}); "
+                           "restore the committed artifacts or rebuild with --force-source-build and review the diff")
+    return ios_report("vendored", IOS_RUNTIME_ARCHIVE, IOS_XCFRAMEWORK, vendored)
+
+
 def ios(args: argparse.Namespace, cache: Path, src: Path) -> None:
     if platform.system() != "Darwin":
         raise RuntimeError("iOS XCFramework must be built with Xcode on macOS; full runtime fallback is prohibited")
@@ -266,15 +345,17 @@ def ios(args: argparse.Namespace, cache: Path, src: Path) -> None:
         run("xcrun", "lipo", framework_library, "-thin", "arm64", "-output", archive)
     if archive.read_bytes()[:8] != b"!<arch>\n":
         raise RuntimeError("Rust must link a thin static archive, not a Mach-O dylib/fat container")
-    report = {"ortVersion": LOCK["ortVersion"], "ortCommit": LOCK["ortCommit"],
-              "target": "iphoneos-arm64", "deploymentTarget": LOCK["iosDeploymentTarget"],
-              "modelSha256": sha(MODEL), "operatorsSha256": sha(OPS),
-              "libraryBytes": archive.stat().st_size, "librarySha256": sha(archive),
-              "xcframeworkBytes": sum(path.stat().st_size for path in target.rglob("*") if path.is_file()),
-              "buildFlags": COMMON + DEFINES, "rustLinkLibraries": ["onnxruntime", "c++", "objc", "Foundation"]}
-    (ROOT / "ios").mkdir(parents=True, exist_ok=True)
-    (ROOT / "ios/build-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     copy_apple_inputs(src)
+    vendored = ios_vendored_hashes()
+    # --force-source-build is the explicit re-vendoring flow: its output becomes
+    # the new lock content, so only an implicit rebuild must match the lock.
+    if not args.force_source_build:
+        mismatched = [key for key in IOS_VENDORED_KEYS if key in LOCK and LOCK[key] != vendored[key]]
+        if mismatched:
+            raise RuntimeError(f"Freshly built iOS runtime does not match runtime.lock.json ({', '.join(mismatched)}); "
+                               "review the build inputs, then rebuild with --force-source-build to re-vendor")
+    report = ios_report("built", archive, target, vendored)
+    write_ios_report(report)
     print(json.dumps(report, indent=2))
 
 
@@ -283,6 +364,8 @@ def main() -> None:
     parser.add_argument("target", choices=["prepare", "android", "ios", "apple-inputs"])
     parser.add_argument("--cache-dir", type=Path, default=Path(tempfile.gettempdir()) / "vcpmobile-silero-runtime")
     parser.add_argument("--regenerate-model", action="store_true")
+    parser.add_argument("--force-source-build", action="store_true",
+                        help="Rebuild the iOS runtime from source even when locked vendored artifacts are present")
     parser.add_argument("--source-dir", type=Path, help="Existing checkout of the exact locked ORT commit")
     parser.add_argument("--build-dir", type=Path, help="Reuse an existing platform build directory")
     parser.add_argument("--android-sdk")
@@ -295,6 +378,14 @@ def main() -> None:
     prepare(cache, args.regenerate_model)
     if args.target == "prepare":
         return
+    if args.target == "ios" and not args.force_source_build:
+        if platform.system() != "Darwin":
+            raise RuntimeError("iOS XCFramework must be built with Xcode on macOS; full runtime fallback is prohibited")
+        report = vendored_ios_report()
+        if report is not None:
+            write_ios_report(report)
+            print(json.dumps(report, indent=2))
+            return
     src = args.source_dir.resolve() if args.source_dir else source(cache)
     if subprocess.check_output(["git", "-C", str(src), "rev-parse", "HEAD"], text=True).strip() != LOCK["ortCommit"]:
         raise RuntimeError("ORT source commit differs from runtime.lock.json")
