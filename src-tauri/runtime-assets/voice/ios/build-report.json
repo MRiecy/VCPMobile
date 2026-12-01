@@ -1,0 +1,41 @@
+{
+  "ortVersion": "1.24.2",
+  "ortCommit": "058787ceead760166e3c50a0a4cba8a833a6f53f",
+  "target": "iphoneos-arm64",
+  "deploymentTarget": "26.0",
+  "modelSha256": "8f7f66bd57462e7212c61a86ed4dca1559838f01cf2a47947f60cffcc2ab2520",
+  "operatorsSha256": "f84a943a3e406e93bc5057c97acf32d6fa8c8fc83e38a2f9ead4c345680afb68",
+  "runtimeSource": "built",
+  "libraryBytes": 5781944,
+  "librarySha256": "8af33541c52217d94de1177d6fb8448ef8d5ee9fff82e4bac676aa65adb76611",
+  "xcframeworkBytes": 6673741,
+  "buildFlags": [
+    "--minimal_build",
+    "--disable_ml_ops",
+    "--disable_rtti",
+    "--enable_reduced_operator_type_support",
+    "--enable_lto",
+    "--no_kleidiai",
+    "--no_sve",
+    "--skip_tests",
+    "--skip_submodule_sync",
+    "onnxruntime_BUILD_UNIT_TESTS=OFF",
+    "onnxruntime_DISABLE_FLOAT8_TYPES=ON",
+    "onnxruntime_DISABLE_FLOAT4_TYPES=ON",
+    "onnxruntime_DISABLE_SPARSE_TENSORS=ON",
+    "onnxruntime_DISABLE_OPTIONAL_TYPE=ON",
+    "onnxruntime_USE_KLEIDIAI=OFF",
+    "onnxruntime_USE_SVE=OFF"
+  ],
+  "rustLinkLibraries": [
+    "onnxruntime",
+    "c++",
+    "objc",
+    "Foundation"
+  ],
+  "vendored": {
+    "iosRuntimeArchiveSha256": "8af33541c52217d94de1177d6fb8448ef8d5ee9fff82e4bac676aa65adb76611",
+    "iosXcframeworkTreeSha256": "8a3b8c9ca498320f67c44a1db86379107cafa4ab4c8de82d319e0bf84b2c968a",
+    "iosOrtObjcTreeSha256": "73c00e4d1176d2b6257cb32d410ffcd7ff86854426d62658a2573ef4ee8eedd4"
+  }
+}
