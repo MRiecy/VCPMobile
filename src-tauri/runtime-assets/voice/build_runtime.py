@@ -51,14 +51,23 @@ def sha(path: Path) -> str:
 
 
 def tree_sha256(root: Path) -> str:
-    """Order-independent digest of every file below root (posix relpath + content hash)."""
+    """Order-independent digest of every file below root (posix relpath + content hash).
+
+    Entries are sorted by their relative posix path string. Sorting Path objects
+    directly would be platform-dependent because pathlib comparison normalizes
+    case on Windows, which would reorder names like LICENSE vs include/.
+    """
+    entries = [
+        (item.relative_to(root).as_posix(), sha(item))
+        for item in root.rglob("*")
+        if item.is_file()
+    ]
     digest = hashlib.sha256()
-    for item in sorted(root.rglob("*")):
-        if item.is_file():
-            digest.update(item.relative_to(root).as_posix().encode())
-            digest.update(b"\0")
-            digest.update(sha(item).encode())
-            digest.update(b"\n")
+    for relpath, filehash in sorted(entries):
+        digest.update(relpath.encode())
+        digest.update(b"\0")
+        digest.update(filehash.encode())
+        digest.update(b"\n")
     return digest.hexdigest()
 
 

@@ -9,7 +9,7 @@
   "officialAarSha256": "bc461499a735653dff285a6a3477d28b9cfd119a09c7753eaf003426b577f223",
   "iosRuntimeArchiveSha256": "8af33541c52217d94de1177d6fb8448ef8d5ee9fff82e4bac676aa65adb76611",
   "iosXcframeworkTreeSha256": "8a3b8c9ca498320f67c44a1db86379107cafa4ab4c8de82d319e0bf84b2c968a",
-  "iosOrtObjcTreeSha256": "a9d2b0def64e906b98d88af721ccbaa0fca7695db9eb331c5543cbf70a4980fc",
+  "iosOrtObjcTreeSha256": "73c00e4d1176d2b6257cb32d410ffcd7ff86854426d62658a2573ef4ee8eedd4",
   "androidNdk": "29.0.14206865",
   "androidApi": 26,
   "iosDeploymentTarget": "26.0"
