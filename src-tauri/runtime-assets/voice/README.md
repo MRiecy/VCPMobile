@@ -12,7 +12,7 @@
 
 ## 裁剪范围
 
-`build_runtime.py` 调用锁定上游源码的正式构建工具，使用 basic `--minimal_build`、`--include_ops_by_config`、`--enable_reduced_operator_type_support`、`MinSizeRel` 和 LTO。只保留 CPU，移除 ONNX 解析/运行期图优化、ML 类型、稀疏/Optional 类型、Float8/Float4、RTTI、KleidiAI 和 SVE；没有 CoreML、NNAPI、XNNPACK、训练和扩展执行提供方。
+入库产物按以下配置从锁定上游源码编译（historical provenance，编译链已随产物入库后移除）：basic `--minimal_build`、`--include_ops_by_config`、`--enable_reduced_operator_type_support`、`MinSizeRel` 和 LTO。只保留 CPU，移除 ONNX 解析/运行期图优化、ML 类型、稀疏/Optional 类型、Float8/Float4、RTTI、KleidiAI 和 SVE；没有 CoreML、NNAPI、XNNPACK、训练和扩展执行提供方。
 
 保留模型需要的 `FusedConv`，不能笼统禁用全部 contrib 算子。保留 C++ 异常，让模型/资源错误正常返回，避免用 `--disable_exceptions` 把错误改成进程 abort。没有量化模型或改变数值精度。
 
@@ -20,31 +20,18 @@ Android 核心 `libonnxruntime.so` 真正从以上配置编译；Java `classes.j
 
 iOS 使用同一算子/类型配置构建静态 `onnxruntime.xcframework`（仅 iphoneos arm64，最低 iOS 26），再从同一 commit 复制官方 Objective-C inference bindings，由本地 `onnxruntime_objc` SwiftPM target 编译。SwiftPM 的 binaryTarget 不会合入插件静态产物，因此脚本另外提取纯 arm64 的 `Runtime/libonnxruntime.a`，插件 `build.rs` 的 iOS 分支显式链接它以及 libc++、Objective-C runtime、Foundation。CPU MLAS 不需要 Accelerate。缺少裁剪产物会明确失败，不下载完整运行库兜底。Windows 不伪造 Apple framework，也不加入 macOS 产品目标。
 
-构建产物（`Runtime/` 与 `OrtObjC/`）连同 `ios/build-report.json` 一起入库，逐文件 SHA-256 记入 `runtime.lock.json`（`iosRuntimeArchiveSha256`、`iosXcframeworkTreeSha256`、`iosOrtObjcTreeSha256`）。归档工作流默认直接消费这些 vendored 产物，不再实时依赖上游 onnxruntime 仓库；入库产物与锁定哈希不符会明确失败。需要重建时传 `--force-source-build`，构建结果会重新与锁定哈希核对。上游仓库不可用时，`source()` 按顺序尝试 GitHub 与 GitCode 官方同步镜像，完整性始终由 `ortCommit` 精确校验保证，不信任任何单一主机。
+构建产物（`Runtime/` 与 `OrtObjC/`）连同 `ios/build-report.json` 一起入库，逐文件 SHA-256 记入 `runtime.lock.json`（`iosRuntimeArchiveSha256`、`iosXcframeworkTreeSha256`、`iosOrtObjcTreeSha256`）。归档工作流直接消费这些 vendored 产物并逐文件核对锁定哈希，不实时依赖任何上游仓库；入库产物与锁定哈希不符会明确失败，没有源码编译兜底路径。
 
-## 复现
+## 验证与复现
 
-在独立 Python 3.11+ 环境安装 `requirements-build.txt`；该环境仅供构建和验数，不进入 App。CMake、Ninja、Git 与目标平台工具链应可执行；Android 还需要项目已有的 JDK 17（`javac`），用于从同版本 Java 源码生成 JNI 头。首次构建下载上游源码及其固定依赖，源与中间文件留在 `--cache-dir`，不进入仓库。
-
-Android（Windows PowerShell 示例，SDK 路径按本机替换）：
-
-```powershell
-python -m pip install -r src-tauri/runtime-assets/voice/requirements-build.txt
-python src-tauri/runtime-assets/voice/build_runtime.py android --android-sdk D:/Android/Sdk --cmake-bin D:/Android/Sdk/cmake/4.1.2/bin --jobs 8
-```
-
-只支持 Android `arm64-v8a`、API 26，NDK 固定 `29.0.14206865`。输出 `android/onnxruntime-silero-1.24.2.aar` 与 `android/build-report.json`，后者记录库/包实际字节数、哈希和裁剪参数。Android 普通构建使用已生成的 AAR，不临时下载或构建 ORT。
-
-iOS（macOS + Xcode，必须先于 SwiftPM 解析）：
+`build_runtime.py` 不再编译运行库：它校验入库产物与锁定哈希（`prepare` 校验模型与算子配置，`ios` 校验 vendored iOS 运行库并生成 `ios/build-report.json`），是纯 Python 脚本，无第三方依赖。只有 `--regenerate-model` 重建模型时才需要在独立 Python 3.11+ 环境安装 `requirements-build.txt`（该环境仅供构建和验数，不进入 App），此时下载的上游 ONNX 与中间文件留在 `--cache-dir`，不进入仓库。
 
 ```sh
-python3 -m pip install -r src-tauri/runtime-assets/voice/requirements-build.txt
-python3 src-tauri/runtime-assets/voice/build_runtime.py ios --cache-dir /tmp/vcpmobile-silero-runtime --jobs 6
+python3 src-tauri/runtime-assets/voice/build_runtime.py prepare
+python3 src-tauri/runtime-assets/voice/build_runtime.py ios   # 仅 macOS，归档工作流调用
 ```
 
-Apple 归档工作流默认校验并直接使用入库的裁剪运行库，再由 SwiftPM 消费 `Runtime/` 和 `OrtObjC/`；仅锁缺失或 `--force-source-build` 时才实时编译。原始模型派生产物、配置、许可证和构建入口在此目录维护。绑定使用 C++17，并显式从自建 `ios-arm64/onnxruntime.framework/Headers` 读取平铺头文件，不定义面向官方 pod 包目录布局的 `SPM_BUILD`。Xcode 26 下的 `swift-rs` 将 iOS target 传给编译器，但 SwiftPM 仍按 host triple 规划，不能依赖 binaryTarget 自动提供 iOS framework 搜索路径；核心静态库仍由 Cargo 显式链接。成功后生成 `ios/build-report.json`，记录实际 arm64 静态库与 XCFramework 大小和哈希。见 [iOS 构建说明](../../../docs/IOS_BUILD.md)。
-
-已有锁定源码/构建目录可传 `--source-dir`、`--build-dir` 复用。`apple-inputs` 只复制 Apple 源码与资源，供 Windows 源码审计，**不产生 Apple 编译/链接证据**。
+Android 普通构建使用已入库的 `android/onnxruntime-silero-1.24.2.aar`（只支持 `arm64-v8a`、API 26，NDK 固定 `29.0.14206865`），不临时下载或构建 ORT；`android/build-report.json` 记录该 AAR 的实际字节数、哈希和裁剪参数。iOS 归档工作流校验并直接使用入库的裁剪运行库，再由 SwiftPM 消费 `Runtime/` 和 `OrtObjC/`。原始模型派生产物、配置、许可证和构建入口在此目录维护。绑定使用 C++17，并显式从自建 `ios-arm64/onnxruntime.framework/Headers` 读取平铺头文件，不定义面向官方 pod 包目录布局的 `SPM_BUILD`。Xcode 26 下的 `swift-rs` 将 iOS target 传给编译器，但 SwiftPM 仍按 host triple 规划，不能依赖 binaryTarget 自动提供 iOS framework 搜索路径；核心静态库仍由 Cargo 显式链接。成功后生成 `ios/build-report.json`，记录实际 arm64 静态库与 XCFramework 大小和哈希。见 [iOS 构建说明](../../../docs/IOS_BUILD.md)。
 
 ## 模型与产物验证
 
