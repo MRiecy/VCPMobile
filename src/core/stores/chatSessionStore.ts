@@ -210,7 +210,12 @@ export const useChatSessionStore = defineStore("chatSession", () => {
   const selectItem = (item: ConversationOwnerItem, sequence = beginNavigation()) =>
     navigate(targetOf(item, null), sequence, {
       selectRecent: true,
-      rememberedTopicId: lastActiveTopicMap.value[ownerMapKey(item.type, item.id)],
+      rememberedTopicId:
+        currentSelectedItem.value?.id === item.id &&
+        currentSelectedItem.value?.type === item.type &&
+        currentTopicId.value
+          ? currentTopicId.value
+          : lastActiveTopicMap.value[ownerMapKey(item.type, item.id)],
       sortMode: useTopicStore().effectiveSortMode,
     });
 

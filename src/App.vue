@@ -313,7 +313,8 @@ const processNotificationClick = async (
 
 // --- Global Swipe Logic for Sidebar ---
 const appRootRef = ref<HTMLElement | null>(null);
-useSidebarSwipe(appRootRef, { type: "global" });
+const workspaceMainRef = ref<HTMLElement | null>(null);
+useSidebarSwipe(workspaceMainRef, { type: "global" });
 const renderedConversationEpoch = ref<number | null>(null);
 const handleContentSettled = (key: ConversationKey | null) => {
   if (key && sessionStore.isConversationCurrent(key)) renderedConversationEpoch.value = key.epoch;
@@ -596,7 +597,7 @@ onUnmounted(() => {
 
       <AgentSidebar v-show="!voiceCallStore.active" class="vcp-workspace-left" />
 
-      <main class="vcp-workspace-main flex-1 min-w-0 min-h-0 relative overflow-hidden">
+      <main ref="workspaceMainRef" class="vcp-workspace-main flex-1 min-w-0 min-h-0 relative overflow-hidden">
         <router-view v-slot="{ Component }">
           <component v-if="Component" :is="Component" @content-settled="handleContentSettled"
             @content-pending="handleContentPending" />

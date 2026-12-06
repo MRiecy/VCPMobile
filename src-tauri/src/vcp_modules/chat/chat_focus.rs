@@ -222,7 +222,11 @@ impl Navigation {
 
     fn set(&mut self, target: FocusTarget, anchor: Option<String>) {
         self.restoring = None;
-        if self.snapshot.focus_revision == 0 || self.snapshot.target != target {
+        let same_target = self.snapshot.focus_revision != 0 && self.snapshot.target == target;
+        if same_target && anchor.is_none() {
+            return;
+        }
+        if !same_target {
             self.snapshot.focus_revision += 1;
         }
         self.snapshot.target = target;

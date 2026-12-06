@@ -525,4 +525,90 @@ mod tests {
         };
         assert_eq!(focus, accepted);
     }
+
+    #[tokio::test]
+    async fn reselecting_current_topic_without_anchor_preserves_window_revision() {
+        let db = pool().await;
+        let calls = VoiceCallState::default();
+        let (doc, _) = calls.attach_chat_document().unwrap();
+        calls.begin_navigation(doc, 1).unwrap();
+        let NavigationResult::Accepted { focus: initial } =
+            navigate(&db, &calls, doc, 1, topic("second"), Selection::default())
+                .await
+                .unwrap()
+        else {
+            panic!("initial topic was not accepted");
+        };
+
+        // An older in-flight navigation to another topic is still superseded when
+        // re-selecting the active owner resolves back to the current topic.
+        calls.begin_navigation(doc, 2).unwrap();
+        calls.begin_navigation(doc, 3).unwrap();
+        let owner = FocusTarget::Owner {
+            owner_type: "agent".into(),
+            owner_id: "a".into(),
+        };
+        let reselect = Selection {
+            select_recent: true,
+            remembered_topic_id: Some("second"),
+            ..Selection::default()
+        };
+        let NavigationResult::Accepted { focus: repeated } =
+            navigate(&db, &calls, doc, 3, owner.clone(), reselect)
+                .await
+                .unwrap()
+        else {
+            panic!("re-selecting active owner was not accepted");
+        };
+        assert_eq!(repeated, initial);
+        assert!(matches!(
+            navigate(&db, &calls, doc, 2, topic("first"), Selection::default())
+                .await
+                .unwrap(),
+            NavigationResult::Stale
+        ));
+
+        // Anchored navigation to the same topic still advances window_revision,
+        // while a later unanchored re-selection preserves it.
+        calls.begin_navigation(doc, 4).unwrap();
+        let NavigationResult::Accepted { focus: anchored } = navigate(
+            &db,
+            &calls,
+            doc,
+            4,
+            topic("second"),
+            Selection {
+                anchor_id: Some("newer-anchor"),
+                ..Selection::default()
+            },
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("anchored navigation was not accepted");
+        };
+        assert_eq!(anchored.focus_revision, initial.focus_revision);
+        assert_eq!(anchored.window_revision, initial.window_revision + 1);
+        assert_eq!(anchored.anchor_id.as_deref(), Some("newer-anchor"));
+
+        calls.begin_navigation(doc, 5).unwrap();
+        let NavigationResult::Accepted { focus: kept } = navigate(
+            &db,
+            &calls,
+            doc,
+            5,
+            owner,
+            Selection {
+                select_recent: true,
+                remembered_topic_id: Some("second"),
+                ..Selection::default()
+            },
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("unanchored re-selection after anchor was not accepted");
+        };
+        assert_eq!(kept, anchored);
+    }
 }

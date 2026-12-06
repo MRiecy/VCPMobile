@@ -141,4 +141,34 @@ describe('accepted chat window', () => {
     expect(history.currentChatHistory.map(m => m.id)).toEqual(['m1', 'm2', 'm3', 'm4']);
     expect(history.hasEvictedNewer).toBe(false);
   });
+
+  it('keeps the loaded window intact when re-selecting the active owner resolves to the same revision', async () => {
+    const session = useChatSessionStore();
+    const history = useChatHistoryStore();
+    const currentFocus = {
+      target: { kind: 'topic', ownerType: 'agent', ownerId: 'a', topicId: 't' },
+      focusRevision: 1,
+      windowRevision: 1,
+      anchorId: null,
+    };
+    mockInvoke('connect_chat_view', () => ({ documentId: 1, focus: currentFocus }));
+    mockInvoke('register_chat_navigation_intent', () => ({ focus: currentFocus }));
+    mockInvoke('request_chat_navigation', () => ({ status: 'accepted', focus: currentFocus }));
+    installWindow(session, owner, 't');
+    session.lastActiveTopicMap = {};
+    mockWindowRead([row('m1', 1), row('m2', 2)]);
+    await history.ensureWindow();
+    const windowBefore = session.acceptedWindow;
+    const readsBefore = invokeMock.mock.calls.filter(([cmd]) => cmd === 'read_chat_window').length;
+
+    await expect(session.selectItem(owner)).resolves.toBe('accepted');
+    expect(invokeMock).toHaveBeenCalledWith('request_chat_navigation', expect.objectContaining({
+      selectRecent: true,
+      rememberedTopicId: 't',
+    }));
+    expect(session.acceptedWindow).toBe(windowBefore);
+    expect(history.ready).toBe(true);
+    await history.ensureWindow();
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'read_chat_window')).toHaveLength(readsBefore);
+  });
 });
