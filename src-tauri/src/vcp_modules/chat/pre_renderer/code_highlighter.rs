@@ -391,19 +391,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flat_emitter_merges_adjacent_tokens_sharing_top_scope() {
+    fn flat_emitter_merges_same_scope_splits_on_change_and_escapes_bare_text() {
         let scope = Scope::new("source.rust").expect("valid scope");
-        // Noop 制造 op 边界但栈顶不变：两段 token 应合并进同一个 span。
         let ops = [(0, ScopeStackOp::Push(scope)), (2, ScopeStackOp::Noop)];
         let mut stack = ScopeStack::new();
         let html = classed_line_html("aabb", &ops, &mut stack).expect("emit should succeed");
         assert_eq!(html, "<span class=\"source rust\">aabb</span>");
-    }
 
-    #[test]
-    fn flat_emitter_splits_on_top_scope_change_and_escapes_bare_text() {
         let keyword = Scope::new("keyword.control.rust").expect("valid scope");
-        // "if" 在 keyword 内，"<" 弹栈后为无 scope 裸文本，必须转义且不包 span。
         let ops = [(0, ScopeStackOp::Push(keyword)), (2, ScopeStackOp::Pop(1))];
         let mut stack = ScopeStack::new();
         let html = classed_line_html("if<", &ops, &mut stack).expect("emit should succeed");
@@ -411,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn highlight_code_block_preserves_source_text_exactly() {
+    fn highlight_code_block_preserves_source_and_html_shell_edges() {
         let code =
             "fn main() {\n    let x = 1;\n    if x > 0 {\n        println!(\"{}\", x);\n    }\n}";
         let html = highlight_code_block(code, "rust", CodeBlockShell::Code)
@@ -421,6 +416,14 @@ mod tests {
             .and_then(|s| s.strip_suffix("</code></pre>"))
             .expect("shell wrapper");
         assert_eq!(strip_tags_for_test(inner), code);
+
+        let html = highlight_code_block("\n<div>hi</div>\n\n", "html", CodeBlockShell::Html)
+            .expect("highlight");
+        let inner = html
+            .strip_prefix("<pre class=\"vcp-html-block vcp-scrollable\"><code>")
+            .and_then(|s| s.strip_suffix("</code></pre>"))
+            .expect("shell wrapper");
+        assert_eq!(strip_tags_for_test(inner), "\n<div>hi</div>\n\n");
     }
 
     #[test]
@@ -443,18 +446,6 @@ mod tests {
             strip_tags_for_test(&patch.active_html),
         );
         assert_eq!(dom_text, v2);
-    }
-
-    #[test]
-    fn html_shell_preserves_blank_edges_verbatim() {
-        // 内容自身的首尾空行属于原文，原样保留（不再有围栏工件剥离逻辑）
-        let html = highlight_code_block("\n<div>hi</div>\n\n", "html", CodeBlockShell::Html)
-            .expect("highlight");
-        let inner = html
-            .strip_prefix("<pre class=\"vcp-html-block vcp-scrollable\"><code>")
-            .and_then(|s| s.strip_suffix("</code></pre>"))
-            .expect("shell wrapper");
-        assert_eq!(strip_tags_for_test(inner), "\n<div>hi</div>\n\n");
     }
 
     fn strip_tags_for_test(html: &str) -> String {

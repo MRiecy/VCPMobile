@@ -1448,8 +1448,9 @@ mod tests {
     }
 
     #[test]
-    fn advanced_generation_rejects_late_connection_ack() {
-        let mut status = DistributedStatus {
+    fn connection_ack_rejects_stale_generation_and_malformed_ids() {
+        {
+            let mut status = DistributedStatus {
             state: ConnectionState::Disconnecting,
             session_id: 2,
             ..DistributedStatus::default()
@@ -1465,11 +1466,10 @@ mod tests {
         assert_eq!(status.state, ConnectionState::Disconnecting);
         assert!(!status.connected);
         assert_eq!(status.session_id, 2);
-    }
+        }
 
-    #[test]
-    fn malformed_ack_cannot_commit_connection_or_admit_registration() {
-        let mut status = DistributedStatus {
+        {
+            let mut status = DistributedStatus {
             state: ConnectionState::Connecting,
             session_id: 3,
             ..DistributedStatus::default()
@@ -1499,11 +1499,13 @@ mod tests {
         assert!(status.connected);
         assert_eq!(status.server_id.as_deref(), Some("server"));
         assert_eq!(status.client_id.as_deref(), Some("client"));
+        }
     }
 
     #[tokio::test]
-    async fn session_tracker_cancels_and_joins_children() {
-        let tracker = Arc::new(SessionTaskTracker::new(CancellationToken::new()));
+    async fn session_tracker_cancels_children_while_preserving_durable_cli_execution() {
+        {
+            let tracker = Arc::new(SessionTaskTracker::new(CancellationToken::new()));
         let (started_tx, started_rx) = oneshot::channel();
         let (dropped_tx, dropped_rx) = oneshot::channel();
 
@@ -1523,11 +1525,10 @@ mod tests {
             .await
             .expect("cancelled child should be dropped")
             .expect("drop signal should be delivered");
-    }
+        }
 
-    #[tokio::test]
-    async fn session_shutdown_drops_waiter_but_not_durable_cli_execution() {
-        let tracker = Arc::new(SessionTaskTracker::new(CancellationToken::new()));
+        {
+            let tracker = Arc::new(SessionTaskTracker::new(CancellationToken::new()));
         let (release_tx, release_rx) = oneshot::channel();
         let (completed_tx, completed_rx) = oneshot::channel();
         let result_rx = spawn_durable_tool_execution(async move {
@@ -1556,6 +1557,7 @@ mod tests {
             .await
             .expect("durable execution should outlive session waiter")
             .expect("durable execution completion signal");
+        }
     }
 
     #[tokio::test]
@@ -1585,7 +1587,7 @@ mod tests {
     }
 
     #[test]
-    fn registered_tool_count_clear_is_generation_guarded() {
+    fn registered_tool_clear_generation_guard_and_remote_identity_normalization() {
         let mut status = DistributedStatus {
             state: ConnectionState::Connected,
             connected: true,
@@ -1602,10 +1604,7 @@ mod tests {
         DistributedClient::clear_registered_tools_for_session(&mut status, 7);
 
         assert_eq!(status.registered_tools, 0);
-    }
 
-    #[test]
-    fn remote_identity_normalizes_endpoint_and_excludes_connection_epoch() {
         let first = compile_distributed_connection(
             "WS://Example.COM:80/vcp/",
             "first-key",
@@ -1628,7 +1627,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inactive_start_retires_existing_session_and_replaces_its_error() {
+    async fn prepare_start_retires_inactive_sessions_and_compiles_channel_prefixes() {
         for (url, key, should_fail) in [
             ("example.invalid", "configured-key", true),
             ("", "configured-key", false),
@@ -1685,10 +1684,7 @@ mod tests {
             assert_eq!(status.session_id, 8);
             assert_eq!(status.last_error, error);
         }
-    }
 
-    #[tokio::test]
-    async fn start_uses_compiled_channel_and_preserves_distributed_prefix() {
         let client = DistributedClient::new();
         for (base_kind, address, expected) in [
             (
@@ -1767,8 +1763,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_request_gate_rejects_duplicates_oversized_args_and_fanout() {
-        let gate = ToolRequestGate::new();
+    async fn tool_request_gate_limits_duplicates_and_cli_exact_replay() {
+        {
+            let gate = ToolRequestGate::new();
         let first = gate
             .try_claim(
                 "request-1",
@@ -1841,11 +1838,10 @@ mod tests {
             )
             .await
             .is_ok());
-    }
+        }
 
-    #[tokio::test]
-    async fn cli_exact_replay_is_admitted_but_changed_args_or_context_conflicts() {
-        let gate = ToolRequestGate::new();
+        {
+            let gate = ToolRequestGate::new();
         let args = serde_json::json!({"action": "list"});
         let context = serde_json::json!({"river": "text"});
         let first = gate
@@ -1893,5 +1889,6 @@ mod tests {
                 .expect("ordinary duplicate must be rejected"),
             "duplicate requestId rejected"
         );
+        }
     }
 }

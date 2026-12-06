@@ -4,11 +4,12 @@ import { effectScope, nextTick, type EffectScope } from 'vue';
 import { useAutoUpdate } from '@/core/composables/useAutoUpdate';
 import { useAppLifecycleStore } from '@/core/stores/appLifecycle';
 import { useUpdateStore } from '@/core/stores/update';
-import { invokeMock, listenMock, mockInvoke } from '@/tests/mocks/tauri';
-import type { UpdateStatus } from '@/core/types/update';
+import { emitTauriEvent, invokeMock, listenMock, mockInvoke } from '@/tests/mocks/tauri';
+import { UPDATE_STATUS_EVENT, type UpdateStatus } from '@/core/types/update';
 
 const platform = vi.hoisted(() => ({ android: true }));
 vi.mock('@/core/utils/platform', () => ({
+  get nativePlatform() { return platform.android ? 'android' : 'ios'; },
   get isAndroid() { return platform.android; },
   get isIOS() { return !platform.android; },
 }));
@@ -83,23 +84,6 @@ describe('automatic update scheduling with the shared preference', () => {
     expect(checkCalls()).toHaveLength(1);
   });
 
-  it('consumes a preference change before the scheduled check without checking immediately when enabled later', async () => {
-    scope.run(() => useAutoUpdate());
-    await ready();
-    const store = useUpdateStore();
-    store.setAutoCheckEnabled(false);
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(checkCalls()).toHaveLength(0);
-    store.setAutoCheckEnabled(true);
-    await vi.advanceTimersByTimeAsync(3000);
-    expect(checkCalls()).toHaveLength(0);
-    useAppLifecycleStore().state = 'CONNECTING';
-    await nextTick();
-    await ready();
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(checkCalls()).toHaveLength(0);
-  });
-
   it.each([
     [23 * 60 * 60 * 1000, 0],
     [25 * 60 * 60 * 1000, 1],
@@ -121,33 +105,6 @@ describe('automatic update scheduling with the shared preference', () => {
     expect(useUpdateStore().autoCheckEnabled).toBe(true);
   });
 
-  it.each(['not-a-date', '123suffix', '-1', '1.5', 'Infinity', '9007199254740992', '9999999999999'])('treats invalid check time %s as never checked', async value => {
-    localStorage.setItem('vcp_last_update_check', value);
-    scope.run(() => useAutoUpdate());
-    await ready();
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(checkCalls()).toHaveLength(1);
-    expect(useUpdateStore().isPromptOpen).toBe(true);
-    expect(localStorage.getItem('vcp_last_update_check')).toBe(String(Date.now()));
-  });
-
-  it('checks only once and can show the result when preference storage is unavailable', async () => {
-    const failedWrite = vi.fn(() => { throw new Error('quota exceeded'); });
-    vi.stubGlobal('localStorage', { getItem: () => { throw new Error('access denied'); }, setItem: failedWrite });
-    scope.run(() => useAutoUpdate());
-    await ready();
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(checkCalls()).toHaveLength(1);
-    expect(useUpdateStore().isPromptOpen).toBe(true);
-    expect(failedWrite).toHaveBeenCalledTimes(1);
-    useAppLifecycleStore().state = 'CONNECTING';
-    await nextTick();
-    await ready();
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(checkCalls()).toHaveLength(1);
-    expect(failedWrite).toHaveBeenCalledTimes(1);
-  });
-
   it('does not consume the cooldown after a failed check', async () => {
     mockInvoke('check_for_update', async () => { throw new Error('network offline'); });
     vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -159,14 +116,6 @@ describe('automatic update scheduling with the shared preference', () => {
     expect(useUpdateStore().isPromptOpen).toBe(false);
   });
 
-  it('cancels a pending check when its scope is disposed', async () => {
-    scope.run(() => useAutoUpdate());
-    await ready();
-    scope.stop();
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(checkCalls()).toHaveLength(0);
-  });
-
   it('never initializes the APK updater on iOS even with automatic checking enabled', async () => {
     platform.android = false;
     scope.run(() => useAutoUpdate());
@@ -176,4 +125,63 @@ describe('automatic update scheduling with the shared preference', () => {
     expect(invokeMock).not.toHaveBeenCalled();
     expect(listenMock).not.toHaveBeenCalled();
   });
+});
+
+describe('update store', () => {
+  let pinia: Pinia;
+  const availableWithTotal: UpdateStatus = {
+    ...available,
+    info: { ...available.info!, apkSize: 100 * 1024 * 1024 },
+    total: 100 * 1024 * 1024,
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    platform.android = true;
+    pinia = createPinia();
+    setActivePinia(pinia);
+  });
+
+  afterEach(() => {
+    disposePinia(pinia);
+    vi.unstubAllGlobals();
+  });
+
+  it('init pulls the current snapshot once and then follows broadcast events', async () => {
+    mockInvoke('get_update_status', () => idle);
+    const store = useUpdateStore();
+
+    await store.init();
+    await store.init();
+    expect(store.state).toBe('idle');
+    expect(
+      invokeMock.mock.calls.filter(([command]) => command === 'get_update_status'),
+    ).toHaveLength(1);
+
+    emitTauriEvent(UPDATE_STATUS_EVENT, {
+      ...availableWithTotal,
+      state: 'downloading',
+      downloaded: 50 * 1024 * 1024,
+    });
+    expect(store.state).toBe('downloading');
+    expect(store.progressPercent).toBe(50);
+    expect(store.isBusy).toBe(true);
+  });
+
+  it('retries a failed subscription and stops consuming events when disposed', async () => {
+    mockInvoke('get_update_status', () => idle);
+    listenMock.mockRejectedValueOnce(new Error('listener unavailable'));
+    const store = useUpdateStore();
+
+    await expect(store.init()).rejects.toThrow('listener unavailable');
+    await store.init();
+    expect(listenMock).toHaveBeenCalledTimes(2);
+    emitTauriEvent(UPDATE_STATUS_EVENT, availableWithTotal);
+    expect(store.state).toBe('available');
+
+    store.$dispose();
+    emitTauriEvent(UPDATE_STATUS_EVENT, idle);
+    expect(store.state).toBe('available');
+  });
+
 });

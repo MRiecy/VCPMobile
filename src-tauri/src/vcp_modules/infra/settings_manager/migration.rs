@@ -182,10 +182,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn voice_mode_migration_uses_default_for_invalid_input_without_changing_other_voice_fields() {
+    fn split_legacy_defaults_invalid_voice_mode_and_log_levels_while_preserving_valid_fields() {
         let domains = split_legacy(&json!({
             "voiceTtsMode":"unavailable-mode", "voiceTtsVoice":"Mia",
             "voiceTtsStream":false, "voiceApiKey":"retained-key",
+            "syncLogLevel":"WARN",
         }))
         .unwrap();
         let voice = &domains[&ConfigDomain::Voice];
@@ -193,10 +194,8 @@ mod tests {
         assert_eq!(voice["tts"]["voice"], "Mia");
         assert_eq!(voice["tts"]["stream"], false);
         assert_eq!(voice["connection"]["apiKey"], "retained-key");
-    }
+        assert_eq!(domains[&ConfigDomain::Sync]["logLevel"], "WARN");
 
-    #[test]
-    fn legacy_log_levels_follow_current_values_and_defaults() {
         for old in [" debug ", "WARNING", "trace", " custom "] {
             let domains = split_legacy(&json!({"syncLogLevel":old})).unwrap();
             assert_eq!(
@@ -204,7 +203,5 @@ mod tests {
                 domain_defaults(ConfigDomain::Sync)["logLevel"]
             );
         }
-        let valid = split_legacy(&json!({"syncLogLevel":"WARN"})).unwrap();
-        assert_eq!(valid[&ConfigDomain::Sync]["logLevel"], "WARN");
     }
 }

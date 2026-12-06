@@ -577,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_audio_contents_instead_of_trusting_file_names() {
+    fn detect_format_and_duration_inspect_real_audio_contents() {
         assert_eq!(detect_format(&wav()).unwrap(), CloneSampleFormat::Wav);
         assert_eq!(detect_format(&mp3()).unwrap(), CloneSampleFormat::Mp3);
         let mut with_tag = b"ID3\x04\0\0\0\0\0\x03abc".to_vec();
@@ -587,10 +587,7 @@ mod tests {
         assert!(detect_format(&mp3()[..416]).is_err());
         assert!(detect_format(&wav()[..47]).is_err());
         assert!(detect_format(b"not an audio file.mp3").is_err());
-    }
 
-    #[test]
-    fn measures_pcm_frames_and_real_mp3_packets_instead_of_file_size() {
         let mut pcm_wav = wav();
         pcm_wav.resize(44 + 32_000, 0);
         pcm_wav[4..8].copy_from_slice(&(36u32 + 32_000).to_le_bytes());
@@ -598,8 +595,6 @@ mod tests {
         assert_eq!(duration_ms(&pcm_wav).unwrap(), 1000);
         let encoded = vcp_voice_mp3::encode_pcm16_mono(&vec![0; 16_000], || false).unwrap();
         assert_eq!(detect_format(&encoded).unwrap(), CloneSampleFormat::Mp3);
-        // This encoder omits LAME/Xing metadata, so measured packets retain the
-        // actual encoder delay/padding instead of inventing a trim interval.
         let duration = duration_ms(&encoded).unwrap();
         assert!((500..670).contains(&duration), "duration={duration}");
     }
@@ -616,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn sample_budget_and_cancel_apply_before_submission() {
+    fn encode_sample_budget_cancel_and_chunked_roundtrip() {
         let mut bytes = mp3();
         bytes.resize(MAX_SAMPLE_BYTES as usize, 0);
         let prepared = encode_sample(
@@ -634,13 +629,11 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
         assert!(encode_sample(mp3(), CloneSampleFormat::Mp3, &cancel).is_err());
-    }
 
-    #[test]
-    fn chunked_encoding_preserves_the_whole_file() {
-        let bytes: Vec<_> = (0..100_001).map(|n| (n % 251) as u8).collect();
+        // Chunked encoding preserves exact bytes across chunk boundaries.
+        let payload: Vec<_> = (0..100_001).map(|n| (n % 251) as u8).collect();
         let prepared = encode_sample(
-            bytes.clone(),
+            payload.clone(),
             CloneSampleFormat::Mp3,
             &CancellationToken::new(),
         )
@@ -649,7 +642,7 @@ mod tests {
             .data_url
             .strip_prefix("data:audio/mpeg;base64,")
             .unwrap();
-        assert_eq!(STANDARD.decode(encoded).unwrap(), bytes);
+        assert_eq!(STANDARD.decode(encoded).unwrap(), payload);
     }
 
     #[tokio::test]
@@ -707,7 +700,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn importing_and_removing_one_sample_preserves_other_files_and_prepared_audio() {
+    async fn delete_or_missing_asset_preserves_prepared_audio_and_unrelated_files() {
         let temp = tempfile::tempdir_in(".").unwrap();
         let uploads = temp.path().join("uploads");
         let root = temp.path().join("voice-samples");
@@ -727,19 +720,36 @@ mod tests {
                 .file_name,
             "spoken.wav"
         );
-        let prepared = encode_sample(
-            bounded_read(&audio, MAX_SAMPLE_BYTES).await.unwrap(),
-            sample.format,
-            &CancellationToken::new(),
-        )
-        .unwrap();
+        let (metadata, bytes) = read_sample(&root, &sample.id, MAX_SAMPLE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.duration_ms, 1);
+        let prepared = encode_prepared(bytes, metadata.format, &CancellationToken::new())
+            .await
+            .unwrap();
         let unrelated = root.join("unrelated");
         tokio::fs::write(&unrelated, "keep").await.unwrap();
+        assert!(picked_path(&uploads, &unrelated).await.is_err());
+
+        // Missing backing file surfaces as an error while unrelated files and prepared audio stay intact.
         tokio::fs::remove_file(audio).await.unwrap();
         assert!(read_metadata(&root, &sample.id).await.is_err());
-        assert!(prepared.data_url.starts_with("data:audio/wav;base64,"));
         assert_eq!(tokio::fs::read(&unrelated).await.unwrap(), b"keep");
-        assert!(picked_path(&uploads, &unrelated).await.is_err());
+
+        // Deleting via registry resolves future reads to None and is idempotent.
+        assert!(registry::delete(&root, &sample.id).await.unwrap());
+        assert!(read_sample(&root, &sample.id, MAX_SAMPLE_BYTES)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!registry::delete(&root, &sample.id).await.unwrap());
+        assert_eq!(
+            STANDARD
+                .decode(prepared.data_url.split_once(',').unwrap().1)
+                .unwrap(),
+            wav()
+        );
     }
 
     #[tokio::test]
@@ -798,34 +808,4 @@ mod tests {
         assert_eq!(tokio::fs::read(audio).await.unwrap(), corrupt);
     }
 
-    #[tokio::test]
-    async fn deleted_asset_resolves_to_none_and_prepared_audio_remains_owned() {
-        let temp = tempfile::tempdir_in(".").unwrap();
-        let root = temp.path().join("library");
-        let source = temp.path().join("spoken.wav");
-        tokio::fs::write(&source, wav()).await.unwrap();
-        let sample = import_picked(&root, &source, "声音", Some("spoken.wav"))
-            .await
-            .unwrap();
-        let (metadata, bytes) = read_sample(&root, &sample.id, MAX_SAMPLE_BYTES)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(metadata.duration_ms, 1);
-        let prepared = encode_prepared(bytes, metadata.format, &CancellationToken::new())
-            .await
-            .unwrap();
-        assert!(registry::delete(&root, &sample.id).await.unwrap());
-        assert!(read_sample(&root, &sample.id, MAX_SAMPLE_BYTES)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(!registry::delete(&root, &sample.id).await.unwrap());
-        assert_eq!(
-            STANDARD
-                .decode(prepared.data_url.split_once(',').unwrap().1)
-                .unwrap(),
-            wav()
-        );
-    }
 }

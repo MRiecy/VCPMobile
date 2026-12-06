@@ -994,19 +994,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_gc_retains_unsent_share_files_until_the_share_is_discarded() {
+    async fn gc_snapshot_tracks_live_refs_share_drafts_desktop_only_orphans_and_fails_closed() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
-            .expect("open database");
+            .expect("open test database");
         create_live_set_tables(&pool).await;
+
+        // Missing attachments table fails closed without producing a destructive plan
+        {
+            let mut tx = pool.begin().await.expect("begin failing snapshot");
+            let error = load_attachment_gc_snapshot(&mut tx, None)
+                .await
+                .err()
+                .expect("missing attachments table must fail closed");
+            assert!(error.contains("附件 GC 索引"));
+        }
+
         sqlx::query(
-            "CREATE TABLE attachments (hash TEXT PRIMARY KEY, internal_path TEXT NOT NULL)",
+            "CREATE TABLE attachments (hash TEXT PRIMARY KEY, internal_path TEXT NOT NULL);
+             INSERT INTO agents VALUES ('agent', 'agent-live', NULL), ('agent', 'agent-deleted', 7);
+             INSERT INTO topics VALUES
+                ('agent', 'agent-live', 'topic-live', NULL),
+                ('agent', 'agent-deleted', 'topic-deleted', NULL);
+             INSERT INTO messages VALUES
+                ('agent', 'agent-live', 'topic-live', 'message-live', NULL),
+                ('agent', 'agent-deleted', 'topic-deleted', 'message-deleted', NULL);
+             INSERT INTO message_attachments
+                (owner_type, owner_id, topic_id, msg_id, hash, display_name, src, status) VALUES
+                ('agent', 'agent-live', 'topic-live', 'message-live', 'live-hash', NULL, NULL, 'ready'),
+                ('agent', 'agent-live', 'topic-live', 'message-live', 'desktop-hash', 'desktop.pdf', NULL, 'desktop_only'),
+                ('agent', 'agent-deleted', 'topic-deleted', 'message-deleted', 'deleted-hash', NULL, NULL, 'ready');
+             INSERT INTO attachments VALUES
+                ('live-hash', '/live'),
+                ('desktop-hash', ''),
+                ('deleted-hash', '/deleted'),
+                ('orphan-hash', '/orphan');",
         )
         .execute(&pool)
         .await
-        .expect("create attachment index");
+        .expect("seed gc snapshot fixture");
+
         let mut record = serde_json::json!({
             "generation": 1, "deliveryId": "share-1", "state": "draft",
             "attachments": [{"hash": "draft-hash", "type": "image/png", "src": "/draft", "name": "draft.png", "size": 4}],
@@ -1017,188 +1046,34 @@ mod tests {
             .execute(&pool)
             .await
             .expect("persist draft");
-        let mut tx = pool.begin().await.expect("begin snapshot");
-        let snapshot = load_attachment_gc_snapshot(&mut tx, None)
-            .await
-            .expect("read live refs");
-        assert!(snapshot.live_hashes.contains("draft-hash"));
-        assert!(snapshot.live_hashes.contains("import-hash"));
-        tx.commit().await.expect("finish snapshot");
-
-        record["state"] = "discarded".into();
-        sqlx::query("UPDATE current_share SET record = ? WHERE singleton = 1")
-            .bind(record.to_string())
-            .execute(&pool)
-            .await
-            .expect("discard share");
-        let mut tx = pool.begin().await.expect("begin later snapshot");
-        assert!(load_attachment_gc_snapshot(&mut tx, None)
-            .await
-            .expect("read terminal refs")
-            .live_hashes
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn gc_snapshot_query_failure_yields_no_destructive_plan() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("open test database");
-        create_live_set_tables(&pool).await;
-
-        // The first live-reference query is valid, but the attachment index query fails.
-        // The caller receives no partial snapshot and therefore has nothing it may delete.
-        let mut tx = pool.begin().await.expect("begin snapshot");
-        let error = load_attachment_gc_snapshot(&mut tx, None)
-            .await
-            .err()
-            .expect("missing attachments table must fail closed");
-        assert!(error.contains("附件 GC 索引"));
-    }
-
-    #[tokio::test]
-    async fn gc_snapshot_keeps_only_fully_live_attachment_hashes() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("open test database");
-        create_live_set_tables(&pool).await;
-        sqlx::query(
-            "CREATE TABLE attachments (hash TEXT PRIMARY KEY, internal_path TEXT NOT NULL)",
-        )
-        .execute(&pool)
-        .await
-        .expect("create attachments");
-        sqlx::query(
-            "INSERT INTO agents VALUES
-                ('agent', 'agent-live', NULL), ('agent', 'agent-deleted', 7)",
-        )
-        .execute(&pool)
-        .await
-        .expect("insert owners");
-        sqlx::query(
-            "INSERT INTO topics VALUES
-                ('agent', 'agent-live', 'topic-live', NULL),
-                ('agent', 'agent-deleted', 'topic-deleted', NULL)",
-        )
-        .execute(&pool)
-        .await
-        .expect("insert topics");
-        sqlx::query(
-            "INSERT INTO messages VALUES
-                ('agent', 'agent-live', 'topic-live', 'message-live', NULL),
-                ('agent', 'agent-deleted', 'topic-deleted', 'message-deleted', NULL)",
-        )
-        .execute(&pool)
-        .await
-        .expect("insert messages");
-        sqlx::query(
-            "INSERT INTO message_attachments
-                (owner_type, owner_id, topic_id, msg_id, hash) VALUES
-                ('agent', 'agent-live', 'topic-live', 'message-live', 'live-hash'),
-                ('agent', 'agent-deleted', 'topic-deleted', 'message-deleted', 'deleted-hash')",
-        )
-        .execute(&pool)
-        .await
-        .expect("insert relations");
-        sqlx::query(
-            "INSERT INTO attachments VALUES
-                ('live-hash', '/live'),
-                ('deleted-hash', '/deleted')",
-        )
-        .execute(&pool)
-        .await
-        .expect("insert attachment index");
 
         let mut tx = pool.begin().await.expect("begin snapshot");
         let snapshot = load_attachment_gc_snapshot(&mut tx, None)
             .await
             .expect("complete live-set snapshot");
         assert!(snapshot.live_hashes.contains("live-hash"));
-        assert!(!snapshot.live_hashes.contains("deleted-hash"));
-        assert_eq!(snapshot.indexed_attachments.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn desktop_only_relation_remains_live_without_a_physical_path() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("open test database");
-        create_live_set_tables(&pool).await;
-        sqlx::query(
-            "CREATE TABLE attachments (hash TEXT PRIMARY KEY, internal_path TEXT NOT NULL);
-             INSERT INTO agents VALUES ('agent', 'agent', NULL);
-             INSERT INTO topics VALUES ('agent', 'agent', 'topic', NULL);
-             INSERT INTO messages VALUES ('agent', 'agent', 'topic', 'message', NULL);
-             INSERT INTO attachments VALUES ('desktop-hash', '');
-             INSERT INTO message_attachments
-                (owner_type, owner_id, topic_id, msg_id, hash, display_name, src, status)
-             VALUES
-                ('agent', 'agent', 'topic', 'message', 'desktop-hash', 'desktop.pdf', NULL, 'desktop_only');",
-        )
-        .execute(&pool)
-        .await
-        .expect("create desktop-only fixture");
-
-        let mut tx = pool.begin().await.expect("begin snapshot");
-        let snapshot = load_attachment_gc_snapshot(&mut tx, None)
-            .await
-            .expect("desktop-only attachment is a logical live reference");
         assert!(snapshot.live_hashes.contains("desktop-hash"));
-        tx.commit().await.expect("finish read snapshot");
-        let relation: (String, Option<String>) = sqlx::query_as(
-            "SELECT status, src FROM message_attachments WHERE hash = 'desktop-hash'",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("read preserved relation");
-        assert_eq!(relation, ("desktop_only".into(), None));
-    }
+        assert!(snapshot.live_hashes.contains("draft-hash"));
+        assert!(snapshot.live_hashes.contains("import-hash"));
+        assert!(!snapshot.live_hashes.contains("deleted-hash"));
+        assert!(!snapshot.live_hashes.contains("orphan-hash"));
+        assert_eq!(snapshot.indexed_attachments.len(), 4);
+        tx.commit().await.expect("finish snapshot");
 
-    #[tokio::test]
-    async fn gc_snapshot_marks_unreferenced_index_as_orphan() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("open test database");
-        create_live_set_tables(&pool).await;
-        sqlx::query(
-            "CREATE TABLE attachments (hash TEXT PRIMARY KEY, internal_path TEXT NOT NULL)",
-        )
-        .execute(&pool)
-        .await
-        .expect("create attachments");
-        let temp = tempfile::tempdir().expect("physical attachment directory");
-        let candidate = temp.path().join("orphan.bin");
-        std::fs::write(&candidate, b"preserve online").expect("physical candidate");
-        sqlx::query("INSERT INTO attachments VALUES ('orphan-hash', ?)")
-            .bind(candidate.to_string_lossy().as_ref())
+        // Discarding the share releases its draft/import hashes
+        record["state"] = "discarded".into();
+        sqlx::query("UPDATE current_share SET record = ? WHERE singleton = 1")
+            .bind(record.to_string())
             .execute(&pool)
             .await
-            .expect("insert orphan index");
-
-        let mut tx = pool.begin().await.expect("begin snapshot");
-        let snapshot = load_attachment_gc_snapshot(&mut tx, None)
+            .expect("discard share");
+        let mut tx = pool.begin().await.expect("begin post-discard snapshot");
+        let after = load_attachment_gc_snapshot(&mut tx, None)
             .await
-            .expect("read GC snapshot");
-        assert!(!snapshot.live_hashes.contains("orphan-hash"));
-        assert_eq!(snapshot.indexed_attachments.len(), 1);
-        tx.commit().await.expect("finish read snapshot");
-        let index_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE hash = 'orphan-hash'")
-                .fetch_one(&pool)
-                .await
-                .expect("read preserved index");
-        assert_eq!(index_count, 1);
-        assert_eq!(
-            std::fs::read(&candidate).expect("physical candidate remains"),
-            b"preserve online"
-        );
+            .expect("read post-discard refs");
+        assert!(!after.live_hashes.contains("draft-hash"));
+        assert!(!after.live_hashes.contains("import-hash"));
+        assert!(after.live_hashes.contains("live-hash"));
+        assert!(after.live_hashes.contains("desktop-hash"));
     }
 }

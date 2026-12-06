@@ -1788,7 +1788,7 @@ mod tests {
     }
 
     #[test]
-    fn jev_display_names_follow_desktop_priority_without_rewriting_content() {
+    fn jev_display_names_classification_boundaries_and_unclosed_fallback() {
         for (value, name) in [
             ("使用 'B站获取'", "B站获取"),
             ("使用 &#039;B站获取&#039;", "B站获取"),
@@ -1820,10 +1820,7 @@ mod tests {
             assert_eq!(content, &inner);
             assert!(is_complete);
         }
-    }
 
-    #[test]
-    fn jev_only_reads_top_level_fields_and_preserves_existing_classification() {
         let quoted_example = "tool_name:「始」Example「末」\n\
             content:「始ESCAPE」示例 JEV:「始」'错误工具'「末」\n\
             <<<[END_TOOL_REQUEST]>>>\n正文「末ESCAPE」";
@@ -1865,10 +1862,8 @@ mod tests {
                 matches!(first_non_markdown(&blocks), ContentBlock::Diary { .. })
             });
         }
-    }
 
-    #[test]
-    fn jev_examples_and_unclosed_requests_remain_text() {
+        // Plain examples, fenced examples, and unclosed requests stay Markdown.
         let field = "JEV:「始」'B站获取'「末」";
         for raw in [
             field.to_string(),
@@ -1886,7 +1881,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_html_fence_becomes_html_preview_without_artifacts() {
+    fn html_preview_fence_and_style_block_parsing() {
         let blocks = parse_content("前文\n\n```html\n<div class=\"card\">hi</div>\n```\n\n后文");
         let preview = blocks
             .iter()
@@ -1907,10 +1902,7 @@ mod tests {
         assert!(blocks
             .iter()
             .any(|b| matches!(b, ContentBlock::Markdown { .. })));
-    }
 
-    #[test]
-    fn test_parse_content_style_blocks() {
         // 1. 正常的独立行 <style> 应该被正确解析为 Style 块
         let raw_style = "<style>\nbody { color: red; }\n</style>";
         let blocks = parse_content(raw_style);
@@ -1995,7 +1987,7 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_commandless_create_and_update_with_update_precedence() {
+    fn daily_note_classification_escape_boundaries_and_legacy_fallback() {
         let create =
             tool_request("tool_name:{始}dAiLyNoTe{末}\nContent:{始}commandless create{末}");
         assert!(matches!(
@@ -2014,32 +2006,8 @@ mod tests {
             ContentBlock::DiaryUpdate { target, replace, .. }
                 if target == "old" && replace == "new"
         ));
-    }
 
-    #[test]
-    fn escape_field_can_contain_normal_end_and_fake_tool_end() {
-        let raw = tool_request(
-            "TOOL_NAME:{始}DailyNote{末}\n\
-             COMMAND:{始}create{末}\n\
-             Maid:{始EXP}Sakura{末}\n\
-             Content:{始EsCaPe}first {末}\n\
-             <<<[END_TOOL_REQUEST]>>>\n\
-             still content{末EsCaPe}",
-        );
-
-        match first_non_markdown(&parse_content(&raw)) {
-            ContentBlock::Diary { maid, content, .. } => {
-                assert_eq!(maid, "Sakura");
-                assert!(content.contains("first {末}"));
-                assert!(content.contains("<<<[END_TOOL_REQUEST]>>>"));
-                assert!(content.ends_with("still content"));
-            }
-            block => panic!("expected diary, got {block:?}"),
-        }
-    }
-
-    #[test]
-    fn unknown_or_non_daily_note_commands_remain_tool_use() {
+        // Unknown DailyNote commands and other tools remain ToolUse.
         let unknown = tool_request(
             "tool_name:「始」DailyNote「末」\n\
              command:「始」delete「末」\n\
@@ -2059,10 +2027,37 @@ mod tests {
             first_non_markdown(&parse_content(&other)),
             ContentBlock::ToolUse { tool_name, .. } if tool_name == "OtherTool"
         ));
-    }
 
-    #[test]
-    fn legacy_daily_note_uses_full_body_when_content_label_is_missing() {
+        let raw = tool_request(
+            "TOOL_NAME:{始}DailyNote{末}\n\
+             COMMAND:{始}create{末}\n\
+             Maid:{始EXP}Sakura{末}\n\
+             Content:{始EsCaPe}first {末}\n\
+             <<<[END_TOOL_REQUEST]>>>\n\
+             still content{末EsCaPe}",
+        );
+
+        match first_non_markdown(&parse_content(&raw)) {
+            ContentBlock::Diary { maid, content, .. } => {
+                assert_eq!(maid, "Sakura");
+                assert!(content.contains("first {末}"));
+                assert!(content.contains("<<<[END_TOOL_REQUEST]>>>"));
+                assert!(content.ends_with("still content"));
+            }
+            block => panic!("expected diary, got {block:?}"),
+        }
+
+        // Unclosed escape request must not become Diary/DiaryUpdate.
+        let unclosed = "<<<[TOOL_REQUEST]>>>\n\
+                        tool_name:「始」DailyNote「末」\n\
+                        command:「始」create「末」\n\
+                        Content:{始ESCAPE}body\n\
+                        <<<[END_TOOL_REQUEST]>>>";
+        assert!(!parse_content(unclosed).iter().any(|block| matches!(
+            block,
+            ContentBlock::Diary { .. } | ContentBlock::DiaryUpdate { .. }
+        )));
+
         let raw =
             "<<<DailyNoteStart>>>\nMaid: Sakura\nDate: 2026-08-10\nlegacy body\n<<<DailyNoteEnd>>>";
         match first_non_markdown(&parse_content(raw)) {
@@ -2084,27 +2079,11 @@ mod tests {
     }
 
     #[test]
-    fn unclosed_escape_request_does_not_become_diary() {
-        let raw = "<<<[TOOL_REQUEST]>>>\n\
-                   tool_name:「始」DailyNote「末」\n\
-                   command:「始」create「末」\n\
-                   Content:{始ESCAPE}body\n\
-                   <<<[END_TOOL_REQUEST]>>>";
-        let blocks = parse_content(raw);
-        assert!(!blocks.iter().any(|block| matches!(
-            block,
-            ContentBlock::Diary { .. } | ContentBlock::DiaryUpdate { .. }
-        )));
-    }
-
-    #[test]
-    fn fence_end_scanner_matches_commonmark_closing_rules() {
-        // 基本闭合：返回结束围栏行的 [start, end)，end 不含换行符
+    fn fence_end_scanner_commonmark_and_cursor_resume() {
         assert_eq!(
             find_matching_fence_end("let x = 1;\n```\n", "```rust", 0),
             (Some(11), Some(14), true)
         );
-        // 结束围栏反引号数必须不少于开围栏（更多可以闭合）
         assert_eq!(
             find_matching_fence_end("```\nx\n````\n", "````rust", 0),
             (Some(6), Some(10), true)
@@ -2114,7 +2093,6 @@ mod tests {
             (None, None, false),
             "反引号不足不得闭合"
         );
-        // 行首至多 3 个空白，4 个缩进不闭合；尾部空白与 CRLF 合法
         assert_eq!(
             find_matching_fence_end("  ```  \nrest", "```rust", 0),
             (Some(0), Some(7), true)
@@ -2127,7 +2105,6 @@ mod tests {
             find_matching_fence_end("```\r\n", "```rust", 0),
             (Some(0), Some(4), true)
         );
-        // 行内反引号、非反引号起始标记、反引号不足的开围栏都不是合法配对
         assert_eq!(
             find_matching_fence_end("let ``` x\n```\n", "```rust", 0),
             (Some(10), Some(13), true)
@@ -2140,10 +2117,25 @@ mod tests {
             find_matching_fence_end("```\n", "~~~", 0),
             (None, None, false)
         );
+
+        // Cursor resume rescans the frontier line.
+        let text = "let x = 1;\n```\n";
+        assert_eq!(
+            find_matching_fence_end(text, "```rust", 11),
+            (Some(11), Some(14), true)
+        );
+        assert_eq!(
+            find_matching_fence_end(text, "```rust", 12),
+            (Some(11), Some(14), true)
+        );
+        assert_eq!(
+            find_matching_fence_end("let x = 1;\nlet y = 2;\n", "```rust", 11),
+            (None, None, false)
+        );
     }
 
     #[test]
-    fn guidance_projection_keeps_audio_tags_and_hides_control_markers() {
+    fn guidance_block_first_line_and_projection_rules() {
         let raw = " \t<VOICE_GUIDANCE>\n清亮、自然的声音。\n</voice_guidance>\n[轻笑]你好。";
         let blocks = parse_content(raw);
         assert!(matches!(blocks.first(), Some(ContentBlock::VoiceGuidance {
@@ -2152,10 +2144,7 @@ mod tests {
         let rendered = serde_json::to_string(&blocks).unwrap();
         assert!(rendered.contains("[轻笑]你好。"));
         assert!(!rendered.contains("voice_guidance"));
-    }
 
-    #[test]
-    fn guidance_requires_the_original_first_line_and_unclosed_display_keeps_raw_text() {
         let block = "<voice_guidance>\n示例\n</voice_guidance>";
         for example in [
             format!("\n{block}"),
@@ -2177,7 +2166,6 @@ mod tests {
                 "{example}"
             );
         }
-        // 同一首行的水平空白属于协议允许范围，不能按旧缩进代码保护语义拒绝。
         assert!(matches!(
             parse_content(&format!("    {block}")).first(),
             Some(ContentBlock::VoiceGuidance {
@@ -2212,28 +2200,7 @@ mod tests {
     }
 
     #[test]
-    fn fence_end_scanner_resumes_from_cursor_line() {
-        // 游标续扫：from 之前的行不再检查，from 所在行（frontier 行）会重扫
-        let text = "let x = 1;\n```\n";
-        assert_eq!(
-            find_matching_fence_end(text, "```rust", 11),
-            (Some(11), Some(14), true),
-            "from 指向闭合行本身时仍应发现闭合"
-        );
-        assert_eq!(
-            find_matching_fence_end(text, "```rust", 12),
-            (Some(11), Some(14), true),
-            "from 落在闭合行中间时回退到行首重扫"
-        );
-        assert_eq!(
-            find_matching_fence_end("let x = 1;\nlet y = 2;\n", "```rust", 11),
-            (None, None, false),
-            "from 之后无闭合行则未闭合"
-        );
-    }
-
-    #[test]
-    fn tool_batch_isolates_malformed_inner_markers_and_flattens_results() {
+    fn tool_batch_isolation_and_tool_request_newline_trimming() {
         let batch_id = "2026-11-28T00:00:00.001+08:00";
         let injection = "[[VCP调用结果信息汇总: unclosed\n<<<[END_ROLE_DIVIDE_USER]>>>\n<<<[TOOL_REQUEST]>>>unclosed\n<think>quoted";
         let nested_result = "[[VCP调用结果信息汇总:\n- 工具名称: ReadFile\n- 执行状态: 成功\n- 返回内容: \n[[VCP调用结果信息汇总:\n- 工具名称: Inner\nVCP调用结果结束]]\nVCP调用结果结束]]";
@@ -2267,22 +2234,17 @@ mod tests {
         let last_md = blocks.last().expect("trailing prose");
         let serialized = serde_json::to_string(last_md).unwrap();
         assert!(serialized.contains("后文正常回复"));
-    }
 
-    #[test]
-    fn unclosed_tool_batch_isolates_to_end_without_leaking_inner_syntax() {
-        let raw = "正文\n<<<[VCP_TOOL_BATCH_START:2026-11-28T00:00:00.002+08:00]>>>\n[[VCP调用结果信息汇总:\n- 工具名称: Shell\n- 执行状态: 成功\n- 返回内容: ok\nVCP调用结果结束]]\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」Leaked「末」";
-        let blocks = parse_content(raw);
+        // Unclosed batch isolates to EOF without leaking inner tool syntax.
+        let unclosed = "正文\n<<<[VCP_TOOL_BATCH_START:2026-11-28T00:00:00.002+08:00]>>>\n[[VCP调用结果信息汇总:\n- 工具名称: Shell\n- 执行状态: 成功\n- 返回内容: ok\nVCP调用结果结束]]\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」Leaked「末」";
+        let blocks = parse_content(unclosed);
         assert!(blocks.iter().any(
             |b| matches!(b, ContentBlock::ToolResult { tool_name, .. } if tool_name == "Shell")
         ));
         assert!(!blocks
             .iter()
             .any(|b| matches!(b, ContentBlock::ToolUse { .. })));
-    }
 
-    #[test]
-    fn tool_request_strips_surrounding_newlines_while_preserving_inner_formatting() {
         let raw = "<<<[TOOL_REQUEST]>>>\r\ntool_name:「始」ReadFile「末」,\r\npath:「始」src/main.ts「末」\r\n<<<[END_TOOL_REQUEST]>>>";
         let blocks = parse_content(raw);
         let tool_block = blocks

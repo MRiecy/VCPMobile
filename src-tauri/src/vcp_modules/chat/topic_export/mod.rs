@@ -407,13 +407,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitize_filename_replaces_illegal_chars_and_falls_back() {
+    fn export_filename_sanitization_and_format_suffixes() {
         assert_eq!(sanitize_filename_stem("a/b:c*d?"), "a-b-c-d-");
         assert_eq!(sanitize_filename_stem("   ...  "), "topic-export");
-    }
 
-    #[test]
-    fn build_export_filename_uses_expected_suffixes_and_extensions() {
         let (clean, clean_mime) = build_export_filename("Demo", ExportFormat::CleanMarkdown);
         assert!(clean.starts_with("Demo-") && clean.ends_with(".md"));
         assert!(!clean.contains("-原文-"));

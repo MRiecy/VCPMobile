@@ -167,7 +167,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn final_budget_counts_utf8_and_json_escaping_before_writing() {
+    fn limited_writer_enforces_exact_byte_budget_and_cancellation() {
         let value = json!({"text": "中文\n\"😀"});
         let expected = serde_json::to_vec(&value).unwrap();
         let mut writer = LimitedWriter {
@@ -183,19 +183,16 @@ mod tests {
         writer.limit -= 1;
         assert!(serde_json::to_writer(&mut writer, &value).is_err());
         assert!(writer.output.len() <= writer.limit as usize);
-    }
 
-    #[test]
-    fn cancelled_writer_does_not_append_bytes() {
         let cancellation = CancellationToken::new();
         cancellation.cancel();
-        let mut writer = LimitedWriter {
+        let mut cancelled = LimitedWriter {
             output: Vec::new(),
             length: 0,
             limit: MAX_REQUEST_BYTES,
             cancellation,
         };
-        assert!(writer.write_all(b"body").is_err());
-        assert!(writer.output.is_empty());
+        assert!(cancelled.write_all(b"body").is_err());
+        assert!(cancelled.output.is_empty());
     }
 }

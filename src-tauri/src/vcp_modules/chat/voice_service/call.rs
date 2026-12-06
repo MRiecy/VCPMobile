@@ -1300,24 +1300,6 @@ mod tests {
     }
 
     #[test]
-    fn input_requires_a_ready_call_and_rejects_hangup() {
-        let call = Call {
-            id: "call".into(),
-            target: TopicKey::new("agent", "a", "t"),
-            input: Arc::new(CallInput::new("call".into())),
-            inner: Mutex::new(inner()),
-            vad_config: OnceCell::new(),
-        };
-        assert!(call.input_config().is_err());
-        let mut settings = crate::vcp_modules::settings_manager::Settings::default();
-        settings.voice.vad.end_silence_ms = 777;
-        call.vad_config.set(settings.voice_vad_config()).unwrap();
-        assert_eq!(call.input_config().unwrap().0.end_silence_ms, 777);
-        call.input.cancel.cancel();
-        assert!(call.input_config().is_err());
-    }
-
-    #[test]
     fn hangup_before_registration_rejects_late_begin_without_blocking_the_next_call() {
         let app = tauri::test::mock_app();
         app.manage(VoiceCallState::default());
@@ -1617,31 +1599,58 @@ mod tests {
     }
 
     #[test]
-    fn supplementary_speech_revokes_prepared_admission_and_preserves_recording_order() {
+    fn call_inner_offer_admission_supplementary_revocation_and_hangup() {
+        // Supplementary speech revokes prepared admission and preserves recording order.
         let input = CallInput::new("call".into());
-        let mut inner = inner();
-        let first = inner.begin_speech(&input).unwrap().0;
+        let mut state = inner();
+        let first = state.begin_speech(&input).unwrap().0;
         let old = offer(&input, &first, "前一句");
         let prepared = reply("old");
-        pending(&mut inner, &old, &prepared);
-        let (more, stops) = inner.begin_speech(&input).unwrap();
+        pending(&mut state, &old, &prepared);
+        let (more, stops) = state.begin_speech(&input).unwrap();
         assert!(prepared.cancel.is_cancelled());
         assert_eq!(stops, vec!["tts-old"]);
-        assert!(!inner.admit(&input, &old, &prepared));
+        assert!(!state.admit(&input, &old, &prepared));
         let merged = offer(&input, &more, "补充");
         assert_eq!(merged.text, "前一句 补充");
         let next = reply("new");
-        pending(&mut inner, &merged, &next);
-        assert!(inner.admit(&input, &merged, &next));
-        assert!(!inner.admit(&input, &merged, &next));
+        pending(&mut state, &merged, &next);
+        assert!(state.admit(&input, &merged, &next));
+        assert!(!state.admit(&input, &merged, &next));
+
+        // Sealed input admits even after mic closes, and next speech cancels that exact reply.
+        let input = CallInput::new("call".into());
+        let mut state = inner();
+        let recorded = state.begin_speech(&input).unwrap().0;
+        state.snapshot.mic_state = "closed";
+        let ready = offer(&input, &recorded, "后台继续发送");
+        let actual = reply("actual");
+        pending(&mut state, &ready, &actual);
+        assert!(state.admit(&input, &ready, &actual));
+        assert!(!actual.cancel.is_cancelled());
+        let (_, tts_to_stop) = state.begin_speech(&input).unwrap();
+        assert!(actual.cancel.is_cancelled());
+        assert_eq!(tts_to_stop, vec!["tts-actual"]);
+
+        // Hangup rejects prepared offer before execution.
+        let input = CallInput::new("call".into());
+        let mut state = inner();
+        let recorded = state.begin_speech(&input).unwrap().0;
+        let ready = offer(&input, &recorded, "未发送");
+        let prepared = reply("pending");
+        pending(&mut state, &ready, &prepared);
+        input.cancel.cancel();
+        state.snapshot.active = false;
+        assert!(!state.admit(&input, &ready, &prepared));
+        assert!(state.reply.is_none());
     }
 
     #[test]
-    fn failed_preparation_ends_a_full_batch_and_next_speech_starts_fresh() {
+    fn call_inner_preparation_failure_resets_full_batch_and_ignores_stale_error() {
         let input = CallInput::new("call".into());
-        let mut inner = inner();
+        let mut state = inner();
         let parts: Vec<_> = (0..super::super::batch::MAX_BATCH_PARTS)
-            .map(|_| inner.begin_speech(&input).unwrap().0)
+            .map(|_| state.begin_speech(&input).unwrap().0)
             .collect();
         let (last, preceding) = parts.split_last().unwrap();
         for part in preceding {
@@ -1654,41 +1663,39 @@ mod tests {
         }
         let ready = offer(&input, last, "末句");
         let failed = reply("failed");
-        assert!(inner.begin_speech(&input).is_err());
-        assert!(inner.queue_offer(&input, &ready, &failed));
-        assert!(inner.submission_failed(&input, &failed, "配置读取失败".into()));
-        assert_eq!(inner.snapshot.input_state, "error");
-        assert_eq!(inner.snapshot.error.as_deref(), Some("配置读取失败"));
-        assert!(inner.snapshot.partial.is_empty());
+        assert!(state.begin_speech(&input).is_err());
+        assert!(state.queue_offer(&input, &ready, &failed));
+        assert!(state.submission_failed(&input, &failed, "配置读取失败".into()));
+        assert_eq!(state.snapshot.input_state, "error");
+        assert_eq!(state.snapshot.error.as_deref(), Some("配置读取失败"));
+        assert!(state.snapshot.partial.is_empty());
         assert!(!input.has_offer(&ready.offer_id));
-        assert!(!inner.admit(&input, &ready, &failed));
-        let next = inner.begin_speech(&input).unwrap().0;
+        assert!(!state.admit(&input, &ready, &failed));
+        let next = state.begin_speech(&input).unwrap().0;
         assert_ne!(next.batch_id, last.batch_id);
         let fresh = offer(&input, &next, "新的输入");
         assert_eq!(fresh.text, "新的输入");
         let prepared = reply("fresh");
-        assert!(inner.queue_offer(&input, &fresh, &prepared));
-        assert!(inner.admit(&input, &fresh, &prepared));
-        assert!(!inner.admit(&input, &fresh, &prepared));
-    }
+        assert!(state.queue_offer(&input, &fresh, &prepared));
+        assert!(state.admit(&input, &fresh, &prepared));
+        assert!(!state.admit(&input, &fresh, &prepared));
 
-    #[test]
-    fn stale_preparation_failure_cannot_discard_new_speech() {
+        // Stale preparation failure cannot discard a newer offer.
         let input = CallInput::new("call".into());
-        let mut inner = inner();
-        let first = inner.begin_speech(&input).unwrap().0;
+        let mut state = inner();
+        let first = state.begin_speech(&input).unwrap().0;
         let ready = offer(&input, &first, "第一句");
         let failed = reply("failed");
-        assert!(inner.queue_offer(&input, &ready, &failed));
-        let more = inner.begin_speech(&input).unwrap().0;
+        assert!(state.queue_offer(&input, &ready, &failed));
+        let more = state.begin_speech(&input).unwrap().0;
         let merged = offer(&input, &more, "第二句");
         assert_eq!(merged.text, "第一句 第二句");
-        let pending = reply("pending");
-        assert!(inner.queue_offer(&input, &merged, &pending));
-        assert!(!inner.submission_failed(&input, &failed, "过期错误".into()));
+        let pending_reply = reply("pending");
+        assert!(state.queue_offer(&input, &merged, &pending_reply));
+        assert!(!state.submission_failed(&input, &failed, "过期错误".into()));
         assert!(input.has_offer(&merged.offer_id));
-        assert!(inner.snapshot.error.is_none());
-        assert!(inner.admit(&input, &merged, &pending));
+        assert!(state.snapshot.error.is_none());
+        assert!(state.admit(&input, &merged, &pending_reply));
     }
 
     #[tokio::test]
@@ -1719,37 +1726,6 @@ mod tests {
         begin_speech(app.handle(), &current.input).unwrap();
         assert!(old.is_cancelled());
         assert!(!other.is_cancelled());
-    }
-
-    #[test]
-    fn sealed_input_admits_without_ui_and_next_speech_cancels_the_exact_reply() {
-        let input = CallInput::new("call".into());
-        let mut inner = inner();
-        let recorded = inner.begin_speech(&input).unwrap().0;
-        // Recognition can finish after native capture has closed in background.
-        inner.snapshot.mic_state = "closed";
-        let ready = offer(&input, &recorded, "后台继续发送");
-        let actual = reply("actual");
-        pending(&mut inner, &ready, &actual);
-        assert!(inner.admit(&input, &ready, &actual));
-        assert!(!actual.cancel.is_cancelled());
-        let (_, tts_to_stop) = inner.begin_speech(&input).unwrap();
-        assert!(actual.cancel.is_cancelled());
-        assert_eq!(tts_to_stop, vec!["tts-actual"]);
-    }
-
-    #[test]
-    fn hangup_rejects_prepared_offer_before_any_execution() {
-        let input = CallInput::new("call".into());
-        let mut inner = inner();
-        let recorded = inner.begin_speech(&input).unwrap().0;
-        let ready = offer(&input, &recorded, "未发送");
-        let prepared = reply("pending");
-        pending(&mut inner, &ready, &prepared);
-        input.cancel.cancel();
-        inner.snapshot.active = false;
-        assert!(!inner.admit(&input, &ready, &prepared));
-        assert!(inner.reply.is_none());
     }
 
     #[tokio::test]

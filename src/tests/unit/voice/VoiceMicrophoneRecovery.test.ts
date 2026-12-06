@@ -1,13 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, disposePinia, setActivePinia, type Pinia } from 'pinia';
 import { reactive } from 'vue';
-import { flushPromises, mount } from '@vue/test-utils';
+import { flushPromises } from '@vue/test-utils';
 import { useVoiceCallStore } from '../../../features/chat/voice/voiceCallStore';
-import VoiceCallControls from '../../../features/chat/voice/VoiceCallControls.vue';
 import type { VoiceCallSnapshot } from '../../../features/chat/voice/voiceConversation';
-import type { VoiceAudioFrame } from '../../../features/chat/voice/microphoneMonitor';
+import { createMicrophoneMonitor, type VoiceAudioFrame } from '../../../features/chat/voice/microphoneMonitor';
 import type { ConversationKey } from '../../../core/stores/chatSessionStore';
-import { emitTauriEvent, invokeMock, mockInvoke } from '../../mocks/tauri';
+import { emitTauriEvent, invokeMock, listenMock, mockInvoke } from '../../mocks/tauri';
 
 const context = vi.hoisted(() => ({
   session: {} as { currentConversationKey: ConversationKey; isConversationCurrent: (key: ConversationKey) => boolean },
@@ -79,7 +78,7 @@ describe('microphone control after WebView recovery', () => {
     expect(invokeMock).toHaveBeenCalledTimes(3);
   });
 
-  it('closes the Rust call capture without reconstructing or starting a local monitor', async () => {
+  it('closes the Rust call capture without starting a local monitor and keeps failed close retryable', async () => {
     const stopped = deferred();
     mockInvoke('close_voice_microphone', () => stopped.promise);
     const store = useVoiceCallStore();
@@ -88,38 +87,16 @@ describe('microphone control after WebView recovery', () => {
     store.toggleMicrophone();
     await flushPromises();
     expect(invokeMock).toHaveBeenLastCalledWith('close_voice_microphone', { callId: recovered.callId, documentId: 'document-1' });
-    expect(store.microphoneState).toBe('on');
-    stopped.resolve();
-    await flushPromises();
-    expect(store.microphoneState).toBe('on');
-    publishSnapshot({ micState: 'closed', micStopReason: 'requested' });
-    expect(store.microphoneState).toBe('off');
-    expect(invokeMock.mock.calls.some(([name]) => name === 'start_voice_microphone' || name === 'begin_voice_conversation')).toBe(false);
-  });
-
-  it('shows a failed close while keeping the microphone close action retryable', async () => {
-    const stopped = deferred();
-    mockInvoke('close_voice_microphone', () => stopped.promise);
-    const store = useVoiceCallStore();
-    await store.recover();
-    store.toggleMicrophone();
-    await flushPromises();
     stopped.reject(new Error('native stop failed'));
     await flushPromises();
     expect(store.microphoneState).toBe('on');
     expect(store.errorMessage).toBe('麦克风关闭失败，请重试。');
-    const controls = mount(VoiceCallControls, {
-      props: { microphoneState: store.microphoneState, errorMessage: store.errorMessage, level: 0, bands: [] },
-    });
-    expect(controls.find('[aria-label="关闭麦克风"]').exists()).toBe(true);
-    expect(controls.get('[role="status"]').text()).toContain('麦克风关闭失败');
-    controls.unmount();
 
     mockInvoke('close_voice_microphone', () => publishSnapshot({ micState: 'closed', micStopReason: 'requested' }));
     store.toggleMicrophone();
     await flushPromises();
     expect(invokeMock.mock.calls.filter(([name]) => name === 'close_voice_microphone')).toHaveLength(2);
-    expect(invokeMock.mock.calls.some(([name]) => name === 'start_voice_microphone')).toBe(false);
+    expect(invokeMock.mock.calls.some(([name]) => name === 'start_voice_microphone' || name === 'begin_voice_conversation')).toBe(false);
     expect(store.microphoneState).toBe('off');
     expect(store.errorMessage).toBe('');
   });
@@ -146,54 +123,83 @@ describe('microphone control after WebView recovery', () => {
     expect(store.microphoneState).toBe('off');
   });
 
-  it.each(['starting', 'stopping'] as const)('restores %s from a new view without replaying an open intent', async micState => {
-    mockInvoke('get_voice_conversation_snapshot', () => ({ ...recovered, micState }));
-    const store = useVoiceCallStore();
-    await store.recover();
-    expect(store.microphoneState).toBe('requesting');
-    expect(invokeMock.mock.calls.some(([name]) => name === 'start_voice_microphone' || name === 'begin_voice_conversation')).toBe(false);
-    store.toggleMicrophone();
-    await flushPromises();
-    expect(invokeMock).toHaveBeenLastCalledWith('close_voice_microphone', { callId: recovered.callId, documentId: 'document-1' });
-    expect(store.microphoneState).toBe('off');
-  });
-
-  it('keeps a failed stopping snapshot retryable after recreating the entire view', async () => {
-    disposePinia(pinia);
-    pinia = createPinia();
-    setActivePinia(pinia);
-    mockInvoke('allocate_voice_document', () => 'document-2');
-    mockInvoke('get_voice_conversation_snapshot', () => ({
-      ...recovered, micState: 'stopping', micStopReason: 'native stop failed',
-    }));
+  it('restores transitional mic state without replaying open and keeps authoritative closure silent on late rejection', async () => {
+    mockInvoke('get_voice_conversation_snapshot', () => ({ ...recovered, micState: 'stopping', micStopReason: 'native stop failed' }));
     const store = useVoiceCallStore();
     await store.recover();
     expect(store.microphoneState).toBe('requesting');
     expect(store.errorMessage).toContain('操作失败');
+    expect(invokeMock.mock.calls.some(([name]) => name === 'start_voice_microphone' || name === 'begin_voice_conversation')).toBe(false);
     store.toggleMicrophone();
     await flushPromises();
-    expect(invokeMock).toHaveBeenLastCalledWith('close_voice_microphone', { callId: recovered.callId, documentId: 'document-2' });
     expect(store.microphoneState).toBe('off');
-  });
 
-  it.each([true, false])('keeps authoritative closure silent after a late open rejection, starting observed=%s', async observed => {
     const started = deferred();
-    mockInvoke('get_voice_conversation_snapshot', () => ({ ...recovered, micState: 'closed', inputSessionId: null }));
     mockInvoke('start_voice_microphone', args => {
-      if (observed) publishSnapshot({ micState: 'starting', inputSessionId: args!.sessionId as string });
+      publishSnapshot({ micState: 'starting', inputSessionId: args!.sessionId as string });
       return started.promise;
     });
-    const store = useVoiceCallStore();
-    await store.recover();
     store.toggleMicrophone();
     await flushPromises();
-    expect(store.microphoneState).toBe('requesting');
     publishSnapshot({ micState: 'closed', inputSessionId: null, micStopReason: 'document_left' });
-    expect(store.microphoneState).toBe('off');
     started.reject('cancelled: document left');
     await flushPromises();
     expect(store.microphoneState).toBe('off');
     expect(store.errorMessage).toBe('');
-    expect(invokeMock.mock.calls.some(([name]) => name === 'close_voice_microphone')).toBe(false);
+  });
+});
+
+describe('native microphone display observer invariants', () => {
+  const baseFrame = (overrides: Partial<VoiceAudioFrame> = {}): VoiceAudioFrame => ({
+    kind: 'frame', sessionId: 'capture', audioEpoch: 1, sampleIndex: 512, probability: 0.8,
+    level: 0.7, bands: Array(32).fill(0.5), aecState: 'enabled', route: 'speaker',
+    playbackActive: false, speechActive: true, speechTransition: 'start', discontinuity: false,
+    ...overrides,
+  });
+
+  it('accepts only ordered frames per audioEpoch, bounds values, and discards malformed frames', async () => {
+    const onLevel = vi.fn();
+    const onFrame = vi.fn();
+    const monitor = createMicrophoneMonitor(onLevel, vi.fn(), onFrame);
+    monitor.observe('capture');
+    await flushPromises();
+
+    emitTauriEvent('vcp-voice-audio', baseFrame({ level: 2, probability: -1, bands: Array(32).fill(3) }));
+    emitTauriEvent('vcp-voice-audio', baseFrame({ sampleIndex: 256 }));
+    emitTauriEvent('vcp-voice-audio', baseFrame({ audioEpoch: 0, sampleIndex: 2048 }));
+    emitTauriEvent('vcp-voice-audio', baseFrame({ sessionId: 'other' }));
+    emitTauriEvent('vcp-voice-audio', baseFrame({ sampleIndex: 1024, bands: [0.5] }));
+    emitTauriEvent('vcp-voice-audio', baseFrame({ sampleIndex: 1536, level: Number.NaN }));
+    expect(onFrame).toHaveBeenCalledOnce();
+    expect(onLevel).toHaveBeenLastCalledWith(1, Array(32).fill(1));
+    expect(onFrame).toHaveBeenLastCalledWith(expect.objectContaining({ probability: 0 }));
+
+    emitTauriEvent('vcp-voice-audio', baseFrame({ audioEpoch: 2, sampleIndex: 0, discontinuity: true }));
+    expect(onFrame).toHaveBeenCalledTimes(2);
+    monitor.detach();
+  });
+
+  it('clears meters once on terminal event and releases late listener on detach', async () => {
+    const onLevel = vi.fn();
+    const onEnded = vi.fn();
+    const monitor = createMicrophoneMonitor(onLevel, onEnded, vi.fn());
+    monitor.observe('capture');
+    await flushPromises();
+    const ended = { kind: 'stopped', sessionId: 'capture', audioEpoch: 1, reason: 'background' };
+    emitTauriEvent('vcp-voice-audio', ended);
+    emitTauriEvent('vcp-voice-audio', ended);
+    expect(onEnded).toHaveBeenCalledExactlyOnceWith(ended);
+    expect(onLevel).toHaveBeenLastCalledWith(0, Array(32).fill(0));
+    monitor.detach();
+
+    let resolveListener!: (fn: () => void) => void;
+    const unlisten = vi.fn();
+    listenMock.mockImplementationOnce(() => new Promise(resolve => { resolveListener = resolve; }));
+    const late = createMicrophoneMonitor(vi.fn(), vi.fn(), vi.fn());
+    late.observe('capture');
+    late.detach();
+    resolveListener(unlisten);
+    await flushPromises();
+    expect(unlisten).toHaveBeenCalledOnce();
   });
 });

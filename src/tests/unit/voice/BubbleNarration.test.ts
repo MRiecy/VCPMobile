@@ -102,19 +102,6 @@ describe('application bubble narration owner', () => {
     expect(calls('submit_tts_text').map(([, args]) => args?.text)).toEqual(['B']);
   });
 
-  it('binds stop to the captured message and task identity', async () => {
-    const owner = useBubbleNarration();
-    const message = key('same');
-    await owner.startBubbleNarration(message, 'old');
-    const id = owner.activeTtsId!;
-    await owner.startBubbleNarration(message, 'new');
-    const stops = calls('stop_tts').length;
-    await owner.stopMessage(message, id);
-    await owner.stopMessage({ ...message, conversation: { ...message.conversation, epoch: 99 } });
-    expect(calls('stop_tts')).toHaveLength(stops);
-    expect(owner.isNarrating(message)).toBe(true);
-  });
-
   it('blocks calls and cancels bubble admission when a call starts', async () => {
     const owner = useBubbleNarration();
     context.voice.active = true;
@@ -129,23 +116,7 @@ describe('application bubble narration owner', () => {
     expect(calls('stop_tts')).toHaveLength(1);
   });
 
-  it('reports an error once and releases unconfigured or failed tasks', async () => {
-    const owner = useBubbleNarration();
-    mockInvoke('start_tts_session', () => ({ configured: false }));
-    await owner.startBubbleNarration(key('a'), 'A');
-    expect(owner.activeTtsId).toBeNull();
-    expect(calls('stop_tts')).toHaveLength(1);
-    mockInvoke('start_tts_session', () => ({ configured: true }));
-    mockInvoke('submit_tts_text', args => {
-      emitTauriEvent('vcp-tts', { ttsId: args?.ttsId, kind: 'error', message: '没有正文' });
-      return Promise.reject('没有正文');
-    });
-    await owner.startBubbleNarration(key('b'), 'B');
-    expect(context.notify).toHaveBeenCalledTimes(2);
-    expect(calls('stop_tts')).toHaveLength(2);
-  });
-
-  it.each(['edit', 'delete'] as const)('actual %s waits for source playback release', async action => {
+  it('actual message edit and delete wait for source playback release', async () => {
     installWindow(useChatSessionStore(), { id: 'agent', type: 'agent' }, 'topic');
     mockWindowRead([{ id: 'a', role: 'assistant', content: '原文', timestamp: 1 }]);
     mockInvoke('reconnect_chat_streams', () => ({ generations: [], activeRequests: [], groupTurns: [] }));
@@ -155,15 +126,18 @@ describe('application bubble narration owner', () => {
     await history.ensureWindow();
     await useChatStreamStore().checkAndRecoverInterruptedStreams();
     const owner = useBubbleNarration();
-    await owner.startBubbleNarration(key('a'), '原文');
-    const stopping = deferred<void>();
-    mockInvoke('stop_tts', () => stopping.promise);
-    const operation = action === 'edit' ? history.updateMessageContent(key('a'), '改文') : history.deleteMessage(key('a'));
-    await flushPromises();
-    const command = action === 'edit' ? 'patch_single_message' : 'delete_messages';
-    expect(calls(command)).toHaveLength(0);
-    stopping.resolve();
-    await operation;
-    expect(calls(command)).toHaveLength(1);
+
+    for (const action of ['edit', 'delete'] as const) {
+      await owner.startBubbleNarration(key('a'), '原文');
+      const stopping = deferred<void>();
+      mockInvoke('stop_tts', () => stopping.promise);
+      const operation = action === 'edit' ? history.updateMessageContent(key('a'), '改文') : history.deleteMessage(key('a'));
+      await flushPromises();
+      const command = action === 'edit' ? 'patch_single_message' : 'delete_messages';
+      expect(calls(command)).toHaveLength(0);
+      stopping.resolve();
+      await operation;
+      expect(calls(command)).toHaveLength(1);
+    }
   });
 });

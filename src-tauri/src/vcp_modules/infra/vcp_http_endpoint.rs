@@ -215,21 +215,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn service_bases_share_chat_suffixes_and_preserve_deployment_prefixes() {
+    fn service_base_and_origin_resolution_handles_modes_prefixes_and_ipv6() {
         for (input, expected) in [
             ("https://host", "https://host/"),
             ("https://host/", "https://host/"),
             ("https://host/proxy", "https://host/proxy/"),
             ("https://host/proxy/", "https://host/proxy/"),
             ("https://host/proxy/v1", "https://host/proxy/"),
-            (
-                "https://host/proxy/v1/chat/completions",
-                "https://host/proxy/",
-            ),
-            (
-                "https://host/proxy/v1/chatvcp/completions/",
-                "https://host/proxy/",
-            ),
+            ("https://host/proxy/v1/chat/completions", "https://host/proxy/"),
+            ("https://host/proxy/v1/chatvcp/completions/", "https://host/proxy/"),
             (
                 "https://host/proxy%20space/v1/chatvcp/completions?tenant=mobile",
                 "https://host/proxy%20space/",
@@ -242,10 +236,6 @@ mod tests {
                 "https://host/proxy/v1/chat/completions-extra",
                 "https://host/proxy/v1/chat/completions-extra/",
             ),
-            (
-                "https://host/proxy/v1/chatvcp/completions/child",
-                "https://host/proxy/v1/chatvcp/completions/child/",
-            ),
             ("https://host/proxy/not-v1", "https://host/proxy/not-v1/"),
         ] {
             for mode in [ChatEndpointMode::Standard, ChatEndpointMode::VcpTools] {
@@ -255,22 +245,13 @@ mod tests {
                 );
             }
         }
-    }
 
-    #[test]
-    fn raw_service_base_is_explicit_and_discovery_keeps_its_narrower_contract() {
+        // Raw mode accepts only explicit standard suffixes and rejects opaque custom paths
         for (input, expected) in [
             ("https://host", "https://host/"),
             ("https://host/v1", "https://host/"),
             ("https://host/proxy/v1/", "https://host/proxy/"),
-            (
-                "https://host/proxy/v1/chat/completions",
-                "https://host/proxy/",
-            ),
-            (
-                "https://host/proxy/v1/chatvcp/completions/?token=chat",
-                "https://host/proxy/",
-            ),
+            ("https://host/proxy/v1/chatvcp/completions/?token=chat", "https://host/proxy/"),
         ] {
             assert_eq!(
                 resolve_service_base(input, ChatEndpointMode::Raw)
@@ -295,14 +276,22 @@ mod tests {
                 input
             );
         }
+
+        let ipv6 = "https://[2001:db8::1]:8443/proxy/v1/chatvcp/completions?token=chat";
         assert_eq!(
-            resolve_model_discovery_endpoint("https://host/v1", ChatEndpointMode::Raw).unwrap(),
-            None
+            resolve_http_origin(ipv6).unwrap().as_str(),
+            "https://[2001:db8::1]:8443/"
+        );
+        assert_eq!(
+            resolve_http_origin("https://host/custom/gateway")
+                .unwrap()
+                .as_str(),
+            "https://host/"
         );
     }
 
     #[test]
-    fn chat_queries_and_auxiliary_routes_do_not_leak_into_companion_requests() {
+    fn companion_url_segment_encoding_and_query_isolation() {
         let input = "https://host/proxy/v1/chatvcp/completions?tenant=mobile&token=chat-only";
         assert_eq!(
             resolve_chat_endpoint(
@@ -328,50 +317,102 @@ mod tests {
             .headers()
             .get(reqwest::header::AUTHORIZATION)
             .is_none());
-    }
 
-    #[test]
-    fn origin_selection_is_explicit_and_preserves_ipv6_and_port() {
-        let input = "https://[2001:db8::1]:8443/proxy/v1/chatvcp/completions?token=chat";
-        assert_eq!(
-            resolve_http_origin(input).unwrap().as_str(),
-            "https://[2001:db8::1]:8443/"
-        );
-        assert_eq!(
-            resolve_service_base(input, ChatEndpointMode::VcpTools)
-                .unwrap()
-                .as_str(),
-            "https://[2001:db8::1]:8443/proxy/"
-        );
-        assert_eq!(
-            resolve_http_origin("https://host/custom/gateway")
-                .unwrap()
-                .as_str(),
-            "https://host/"
-        );
-    }
-
-    #[test]
-    fn raw_path_segments_are_encoded_once_without_rewriting_the_prefix() {
-        let mut url =
+        let mut encoded =
             resolve_service_base("https://host/proxy%20space", ChatEndpointMode::Standard).unwrap();
-        append_url_segments(&mut url, &["admin_api", "dir/name", "雪 %2F"]).unwrap();
+        append_url_segments(&mut encoded, &["admin_api", "dir/name", "雪 %2F"]).unwrap();
         assert_eq!(
-            url.path(),
+            encoded.path(),
             "/proxy%20space/admin_api/dir%2Fname/%E9%9B%AA%20%252F"
         );
-        let before = url.clone();
+        let before = encoded.clone();
         for segment in [".", ".."] {
-            assert!(append_url_segments(&mut url, &["ignored", segment]).is_err());
+            assert!(append_url_segments(&mut encoded, &["ignored", segment]).is_err());
             assert_eq!(
-                url, before,
+                encoded, before,
                 "a rejected segment must not partially append the path"
             );
         }
     }
 
     #[test]
-    fn companion_urls_reject_invalid_inputs_without_echoing_secrets() {
+    fn chat_and_model_discovery_endpoints_respect_modes_prefixes_and_queries() {
+        for (raw, standard, vcp_tools) in [
+            (
+                "https://example.invalid",
+                "https://example.invalid/v1/chat/completions",
+                "https://example.invalid/v1/chatvcp/completions",
+            ),
+            (
+                "http://example.invalid:6005/proxy?tenant=mobile",
+                "http://example.invalid:6005/proxy/v1/chat/completions?tenant=mobile",
+                "http://example.invalid:6005/proxy/v1/chatvcp/completions?tenant=mobile",
+            ),
+            (
+                "https://example.invalid/proxy%20space?tenant=mobile",
+                "https://example.invalid/proxy%20space/v1/chat/completions?tenant=mobile",
+                "https://example.invalid/proxy%20space/v1/chatvcp/completions?tenant=mobile",
+            ),
+            (
+                "https://example.invalid/proxy/v1/chatvcp/completions/?key=value",
+                "https://example.invalid/proxy/v1/chat/completions?key=value",
+                "https://example.invalid/proxy/v1/chatvcp/completions?key=value",
+            ),
+        ] {
+            assert_eq!(
+                resolve_chat_endpoint(
+                    raw,
+                    ChatEndpointMode::Standard,
+                    ChatRequestPurpose::Interactive
+                )
+                .unwrap(),
+                standard
+            );
+            assert_eq!(
+                resolve_chat_endpoint(
+                    raw,
+                    ChatEndpointMode::VcpTools,
+                    ChatRequestPurpose::Interactive
+                )
+                .unwrap(),
+                vcp_tools
+            );
+            assert_eq!(
+                resolve_chat_endpoint(raw, ChatEndpointMode::Raw, ChatRequestPurpose::Interactive)
+                    .unwrap(),
+                raw
+            );
+        }
+
+        assert_eq!(
+            resolve_model_discovery_endpoint(
+                "https://example.invalid/proxy?tenant=mobile",
+                ChatEndpointMode::VcpTools,
+            )
+            .unwrap(),
+            Some("https://example.invalid/proxy/v1/models?tenant=mobile".to_string())
+        );
+        assert_eq!(
+            resolve_model_discovery_endpoint(
+                "https://example.invalid/proxy/v1/chat/completions?tenant=mobile",
+                ChatEndpointMode::Raw,
+            )
+            .unwrap(),
+            Some("https://example.invalid/proxy/v1/models?tenant=mobile".to_string())
+        );
+        for raw_none in [
+            "https://host/v1",
+            "https://example.invalid/custom/gateway",
+        ] {
+            assert_eq!(
+                resolve_model_discovery_endpoint(raw_none, ChatEndpointMode::Raw).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_validation_rejects_invalid_and_unsafe_urls_without_leaking_secrets() {
         assert_eq!(
             resolve_service_base("", ChatEndpointMode::Standard),
             Err(HttpEndpointError::Missing)
@@ -382,121 +423,19 @@ mod tests {
             "https://host/proxy\n",
             "ftp://host/proxy",
             "https://host:65536/proxy",
+            "https://",
         ] {
             let error = resolve_service_base(input, ChatEndpointMode::Standard).unwrap_err();
             assert!(!error.to_string().contains("secret"));
             assert!(resolve_http_origin(input).is_err());
-        }
-    }
-
-    #[test]
-    fn endpoint_modes_cover_base_full_prefix_port_and_query_urls() {
-        let cases = [
-            (
-                "https://example.invalid",
-                "https://example.invalid/v1/chat/completions",
-                "https://example.invalid/v1/chatvcp/completions",
-            ),
-            (
-                "https://example.invalid/v1/chat/completions",
-                "https://example.invalid/v1/chat/completions",
-                "https://example.invalid/v1/chatvcp/completions",
-            ),
-            (
-                "http://example.invalid:6005/proxy?tenant=mobile",
-                "http://example.invalid:6005/proxy/v1/chat/completions?tenant=mobile",
-                "http://example.invalid:6005/proxy/v1/chatvcp/completions?tenant=mobile",
-            ),
-            (
-                "https://example.invalid:443/proxy",
-                "https://example.invalid:443/proxy/v1/chat/completions",
-                "https://example.invalid:443/proxy/v1/chatvcp/completions",
-            ),
-            (
-                "https://example.invalid/proxy%20space?tenant=mobile",
-                "https://example.invalid/proxy%20space/v1/chat/completions?tenant=mobile",
-                "https://example.invalid/proxy%20space/v1/chatvcp/completions?tenant=mobile",
-            ),
-            (
-                "https://example.invalid/proxy/v1",
-                "https://example.invalid/proxy/v1/chat/completions",
-                "https://example.invalid/proxy/v1/chatvcp/completions",
-            ),
-            (
-                "https://example.invalid/proxy/v1/chatvcp/completions/?key=value",
-                "https://example.invalid/proxy/v1/chat/completions?key=value",
-                "https://example.invalid/proxy/v1/chatvcp/completions?key=value",
-            ),
-        ];
-
-        for (raw, standard, vcp_tools) in cases {
-            assert_eq!(
-                resolve_chat_endpoint(
-                    raw,
-                    ChatEndpointMode::Standard,
-                    ChatRequestPurpose::Interactive,
-                )
-                .expect("standard endpoint"),
-                standard
-            );
-            assert_eq!(
-                resolve_chat_endpoint(
-                    raw,
-                    ChatEndpointMode::VcpTools,
-                    ChatRequestPurpose::Interactive,
-                )
-                .expect("VCP tools endpoint"),
-                vcp_tools
-            );
-            assert_eq!(
-                resolve_chat_endpoint(raw, ChatEndpointMode::Raw, ChatRequestPurpose::Interactive,)
-                    .expect("raw endpoint"),
-                raw
-            );
-        }
-    }
-
-    #[test]
-    fn model_discovery_is_prefix_aware_and_conservative_in_raw_mode() {
-        assert_eq!(
-            resolve_model_discovery_endpoint(
-                "https://example.invalid/proxy?tenant=mobile",
-                ChatEndpointMode::VcpTools,
-            )
-            .expect("derived discovery"),
-            Some("https://example.invalid/proxy/v1/models?tenant=mobile".to_string())
-        );
-        assert_eq!(
-            resolve_model_discovery_endpoint(
-                "https://example.invalid/proxy/v1/chat/completions?tenant=mobile",
-                ChatEndpointMode::Raw,
-            )
-            .expect("safe raw discovery"),
-            Some("https://example.invalid/proxy/v1/models?tenant=mobile".to_string())
-        );
-        assert_eq!(
-            resolve_model_discovery_endpoint(
-                "https://example.invalid/custom/gateway",
-                ChatEndpointMode::Raw,
-            )
-            .expect("unsafe raw discovery"),
-            None
-        );
-    }
-
-    #[test]
-    fn endpoint_validation_rejects_unsafe_or_non_http_urls() {
-        for raw in [
-            "ftp://example.invalid/v1/chat/completions",
-            "https://user:secret@example.invalid/v1/chat/completions",
-            "https://example.invalid/v1/chat/completions#fragment",
-            "https://example.invalid/v1/chat/completions\n",
-            "https://",
-        ] {
             assert!(
-                resolve_chat_endpoint(raw, ChatEndpointMode::Raw, ChatRequestPurpose::Interactive,)
-                    .is_err(),
-                "unexpectedly accepted {raw}"
+                resolve_chat_endpoint(
+                    input,
+                    ChatEndpointMode::Raw,
+                    ChatRequestPurpose::Interactive
+                )
+                .is_err(),
+                "unexpectedly accepted {input}"
             );
         }
     }

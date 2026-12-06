@@ -229,7 +229,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn image_cache_rejects_changed_derivation_profile() {
+    fn image_cache_validates_profile_and_exact_byte_limit() {
         let mut cached = CachedModelImage {
             profile: model_image_profile(),
             data_url: "data:image/png;base64,AQID".into(),
@@ -240,19 +240,14 @@ mod tests {
         cached.profile = model_image_profile();
         cached.profile.version += 1;
         assert!(!cached_image_is_valid(&cached));
-    }
 
-    #[test]
-    fn image_cache_enforces_original_byte_limit_even_with_equal_base64_length() {
         let engine = &base64::engine::general_purpose::STANDARD;
         let byte_limit = MODEL_IMAGE_MAX_BYTES as usize;
         let encoded_at_limit = engine.encode(vec![0; byte_limit]);
         let encoded_over_limit = engine.encode(vec![0; byte_limit + 1]);
         assert_eq!(encoded_at_limit.len(), encoded_over_limit.len());
-        let mut cached = CachedModelImage {
-            profile: model_image_profile(),
-            data_url: format!("data:image/jpeg;base64,{encoded_at_limit}"),
-        };
+        cached.profile = model_image_profile();
+        cached.data_url = format!("data:image/jpeg;base64,{encoded_at_limit}");
         assert!(cached_image_is_valid(&cached));
         cached.data_url = format!("data:image/jpeg;base64,{encoded_over_limit}");
         assert!(!cached_image_is_valid(&cached));

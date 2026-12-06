@@ -452,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn image_key_and_names_are_encoded_once_as_independent_segments() {
+    fn emoticon_url_encoding_and_origin_resolution() {
         let origin = resolve_http_origin("https://example.invalid/v1/chatvcp/completions").unwrap();
         let category = "角色 #?%25 表情包";
         let filename = "你好 #?%23.png";
@@ -473,10 +473,7 @@ mod tests {
         }
         let url = build_emoticon_image_url(&origin, "a%23b", "a%2Fb", "c%25.png").unwrap();
         assert_eq!(url.path(), "/pw=a%2523b/images/a%252Fb/c%2525.png");
-    }
 
-    #[test]
-    fn emoticon_service_uses_origin_with_ports_and_ipv6() {
         for address in [
             "https://example.invalid:8443/v1/chat/completions?tenant=unused",
             "https://example.invalid:8443/v1/chatvcp/completions",

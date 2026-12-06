@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, disposePinia, setActivePinia, type Pinia } from 'pinia';
+
 import { useAssistantStore } from '@/core/stores/assistant';
+import { useNotificationStore } from '@/core/stores/notification';
 import { useSettingsStore } from '@/core/stores/settings';
 import { useAgentOrderStore } from '@/features/agent/agentOrderStore';
 import { sortByOrder } from '@/features/agent/agentOrder';
@@ -8,48 +10,47 @@ import type { ConfigSaveResult, ConfigSnapshot, ConfigUpdate } from '@/core/conf
 import { applyConfigRequest, makeConfigSnapshot, makeSettings } from '../../helpers/config';
 import { mockInvoke } from '../../mocks/tauri';
 
-const { notify } = vi.hoisted(() => ({ notify: vi.fn() }));
-vi.mock('@/core/stores/notification', () => ({
-  useNotificationStore: () => ({ addNotification: notify }),
-}));
-
 interface Write {
   request: ConfigUpdate;
   resolve(result: ConfigSaveResult): void;
   reject(error: Error): void;
 }
-let pinia: Pinia;
-let persisted: ConfigSnapshot;
-let writes: Write[];
+
 const agents = (ids: string[]) => ids.map(id => ({ id, name: id, model: 'test', avatarCalculatedColor: null }));
-const displayed = () => useAgentOrderStore().orderedAgents.map(item => item.id);
-const commit = (index: number) => {
-  persisted = applyConfigRequest(persisted, writes[index].request);
-  writes[index].resolve({ status: 'saved', snapshot: persisted });
-};
 const settle = async () => { for (let i = 0; i < 20; i += 1) await Promise.resolve(); };
 
-beforeEach(async () => {
-  vi.useFakeTimers();
-  pinia = createPinia();
-  setActivePinia(pinia);
-  writes = [];
-  notify.mockClear();
-  persisted = makeConfigSnapshot(makeSettings({ 'navigation.agentOrder': ['a', 'b', 'c'] }));
-  mockInvoke('read_settings', () => persisted);
-  mockInvoke('update_settings', args => new Promise<ConfigSaveResult>((resolve, reject) => {
-    writes.push({ request: args!.request as ConfigUpdate, resolve, reject });
-  }));
-  useAssistantStore().agents = agents(['a', 'b', 'c']);
-  await useSettingsStore().fetchSettings();
-});
-
-afterEach(() => {
-  disposePinia(pinia);
-  vi.useRealTimers();
-});
-
 describe('debounced assistant order persistence', () => {
+  let pinia: Pinia;
+  let persisted: ConfigSnapshot;
+  let writes: Write[];
+  let notify: ReturnType<typeof vi.spyOn>;
+
+  const displayed = () => useAgentOrderStore().orderedAgents.map(item => item.id);
+  const commit = (index: number) => {
+    persisted = applyConfigRequest(persisted, writes[index].request);
+    writes[index].resolve({ status: 'saved', snapshot: persisted });
+  };
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    pinia = createPinia();
+    setActivePinia(pinia);
+    writes = [];
+    notify = vi.spyOn(useNotificationStore(), 'addNotification');
+    persisted = makeConfigSnapshot(makeSettings({ 'navigation.agentOrder': ['a', 'b', 'c'] }));
+    mockInvoke('read_settings', () => persisted);
+    mockInvoke('update_settings', args => new Promise<ConfigSaveResult>((resolve, reject) => {
+      writes.push({ request: args!.request as ConfigUpdate, resolve, reject });
+    }));
+    useAssistantStore().agents = agents(['a', 'b', 'c']);
+    await useSettingsStore().fetchSettings();
+  });
+
+  afterEach(() => {
+    disposePinia(pinia);
+    vi.useRealTimers();
+  });
+
   it('shows every drag immediately but saves only the last order after 300 quiet milliseconds', async () => {
     const order = useAgentOrderStore();
     order.setOrder('agent', ['b', 'a', 'c']);
@@ -124,17 +125,6 @@ describe('debounced assistant order persistence', () => {
       changes: { agentOrder: ['c', 'd'] },
     });
     commit(1);
-    await settle();
-  });
-
-  it('does not postpone saving for an inventory refresh that only changes labels', async () => {
-    const order = useAgentOrderStore();
-    order.setOrder('agent', ['c', 'a', 'b']);
-    await vi.advanceTimersByTimeAsync(250);
-    useAssistantStore().agents = agents(['a', 'b', 'c']).map(item => ({ ...item, name: `${item.name} updated` }));
-    await vi.advanceTimersByTimeAsync(50);
-    expect(writes).toHaveLength(1);
-    commit(0);
     await settle();
   });
 

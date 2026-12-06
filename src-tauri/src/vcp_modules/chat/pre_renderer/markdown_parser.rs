@@ -1790,17 +1790,14 @@ x' \\ y'
     }
 
     #[test]
-    fn display_math_does_not_join_blank_lines_or_complete_missing_delimiters() {
+    fn display_math_protection_boundaries_and_regular_markdown() {
         for input in ["$$\nx\n\ny\n$$", "$$\nx\n="] {
             let nodes = parse_markdown_to_ast(input);
             let serialized = serde_json::to_string(&nodes).unwrap();
             assert!(!serialized.contains("\"inline_math\""), "{input}");
             assert!(!serialized.contains("\"code_block\""), "{input}");
         }
-    }
 
-    #[test]
-    fn display_math_protection_preserves_code_and_regular_markdown() {
         let source = "$$\nx\n=\ny\n$$\n";
         for fence in ["```", "~~~"] {
             let nodes = parse_markdown_to_ast(&format!("{fence}text\n{source}{fence}"));
@@ -1912,7 +1909,8 @@ x' \\ y'
     }
 
     #[test]
-    fn quote_merging_keeps_mixed_pairs_after_consuming_cjk_closer() {
+    fn quote_merging_nested_mixed_and_opaque_invariants() {
+        // Mixed CJK + ASCII pairs after consuming a closer
         let mut children = vec![InlineNode::text("“closed”““\"ascii\"“\"".into())];
         apply_inline_quote_merging(&mut children);
         assert_eq!(
@@ -1926,10 +1924,8 @@ x' \\ y'
                 InlineNode::text("\"".into()),
             ]
         );
-    }
 
-    #[test]
-    fn quote_merging_keeps_nested_quotes_across_inline_nodes() {
+        // Nested quotes across inline nodes
         let bold = InlineNode::strong(vec![InlineNode::text("bold".into())]);
         let mut children = vec![
             InlineNode::text("“before ".into()),
@@ -1951,11 +1947,9 @@ x' \\ y'
                 "”",
             )]
         );
-    }
 
-    #[test]
-    fn quote_merging_keeps_closer_scope_in_nested_inline_containers() {
-        fn nested(child: InlineNode) -> InlineNode {
+        // Closer scope inside nested inline containers
+        let nested = |child: InlineNode| {
             InlineNode::strong(vec![InlineNode::link(
                 "https://example.com".into(),
                 None,
@@ -1965,8 +1959,7 @@ x' \\ y'
                     Some(vec![child]),
                 )],
             )])
-        }
-
+        };
         let mut children = vec![
             InlineNode::text("“outside".into()),
             nested(InlineNode::text("“inside”".into())),
@@ -1987,10 +1980,8 @@ x' \\ y'
                 InlineNode::text("tail".into()),
             ]
         );
-    }
 
-    #[test]
-    fn quote_merging_preserves_opaque_content_and_empty_text_behavior() {
+        // Opaque nodes and empty text handling
         let opaque = vec![
             InlineNode::text("plain".into()),
             InlineNode::code("\"code\"".into()),
@@ -2072,29 +2063,23 @@ x' \\ y'
     }
 
     #[test]
-    fn parse_fenced_code_block_handles_nested_fences_by_backtick_count() {
-        // 外层 4 反引号、内层 3 反引号：内层不构成闭合（CommonMark：闭合数必须 ≥ 开围栏数）
+    fn parse_fenced_code_block_nested_unclosed_and_non_fence_cases() {
+        // Nested 3-backtick fence inside 4-backtick outer fence
         let text = "````html\n<div>\n```js\nconsole.log(1)\n```\n</div>\n````\nafter";
         let (lang, code, block_len) = parse_fenced_code_block(text).expect("fenced code block");
         assert_eq!(lang, "html");
         assert_eq!(code, "<div>\n```js\nconsole.log(1)\n```\n</div>\n");
         assert_eq!(&text[block_len..], "\nafter");
-    }
 
-    #[test]
-    fn parse_fenced_code_block_extends_unclosed_fence_to_eof() {
+        // Unclosed fence extends to EOF
         let text = "```html\n<div>partial";
         let (lang, code, block_len) = parse_fenced_code_block(text).expect("unclosed fence");
         assert_eq!(lang, "html");
         assert_eq!(code, "<div>partial");
         assert_eq!(block_len, text.len());
-    }
 
-    #[test]
-    fn parse_fenced_code_block_rejects_non_fence_starts() {
-        // 起始缩进 ≥4：按 CommonMark 属于缩进代码块而非围栏，返回 None 让调用方回退
+        // Indented code block (>=4 spaces) and regular paragraph return None
         assert_eq!(parse_fenced_code_block("    ```rust\nx\n```"), None);
-        // 起始是普通段落
         assert_eq!(parse_fenced_code_block("hello\n\n```rust\nx\n```"), None);
     }
 }

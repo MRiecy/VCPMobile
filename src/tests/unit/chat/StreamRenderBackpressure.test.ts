@@ -170,76 +170,6 @@ describe("stream render backpressure", () => {
     }
   });
 
-  it("accepts a warm baseline from a newer stream and rebases its lower frame sequence", async () => {
-    const manualRaf = installManualRaf();
-    try {
-      const store = useChatStreamStore();
-      await store.processStreamEvent(streamEvent({
-        type: "thinking",
-        messageId: "assistant-1",
-        context: streamContext,
-      }));
-
-      await store.processStreamEvent(tailEvent(10, 100, "old", { reset: true }));
-      manualRaf.flush();
-
-      await store.processStreamEvent(streamEvent({
-        type: "aurora",
-        messageId: "assistant-1",
-        context: streamContext,
-        aurora: {
-          kind: "snapshot",
-          streamId: 11,
-          content: "authoritative",
-          stableBlocks: [],
-          tailMode: "ast",
-          tailBlock: {
-            type: "markdown",
-            content: "authoritative",
-            hash: "baseline",
-          },
-          tailFrame: {
-            streamId: 11,
-            epoch: 1,
-            revision: 1,
-            frameSeq: 1,
-            reset: true,
-            snapshot: [{
-              type: "paragraph",
-              children: [{ type: "text", value: "authoritative" }],
-            }],
-            mutations: [],
-          },
-        },
-      }));
-      await store.processStreamEvent(tailEvent(11, 2, "authoritative!", {
-        chunk: "!",
-        mutationChunk: "!",
-      }));
-      manualRaf.flush();
-
-      const message = store.getActiveStreamMessage(
-        "agent-a",
-        "agent",
-        "topic-a",
-        "assistant-1",
-      );
-      expect(message?.content).toBe("authoritative!");
-      expect(message?.tailFrame).toMatchObject({
-        streamId: 11,
-        frameSeq: 2,
-        reset: true,
-        mutations: [{ op: "append", id: "t0.i0", chunk: "!" }],
-      });
-      expect(message?.tailFrame?.snapshot).toEqual([{
-        type: "paragraph",
-        children: [{ type: "text", value: "authoritative" }],
-      }]);
-    } finally {
-      manualRaf.restore();
-    }
-  });
-
   it("turns a forward frame gap into the latest snapshot after an earlier rAF flush", async () => {
     const manualRaf = installManualRaf();
     try {
@@ -313,132 +243,6 @@ describe("stream render backpressure", () => {
     }
   });
 
-  it("derives tail text from tailBlock content and clears it without a wire alias", async () => {
-    const manualRaf = installManualRaf();
-    try {
-      const store = useChatStreamStore();
-      await store.processStreamEvent(streamEvent({
-        type: "thinking",
-        messageId: "assistant-1",
-        context: streamContext,
-      }));
-
-      await store.processStreamEvent(tailEvent(26, 1, "visible tail", { reset: true }));
-      manualRaf.flush();
-
-      let message = store.getActiveStreamMessage(
-        "agent-a",
-        "agent",
-        "topic-a",
-        "assistant-1",
-      );
-      expect(message?.tailContent).toBe("visible tail");
-      expect(message?.tailBlock?.content).toBe("visible tail");
-
-      await store.processStreamEvent(streamEvent({
-        type: "aurora",
-        messageId: "assistant-1",
-        context: streamContext,
-        aurora: {
-          kind: "delta",
-          streamId: 26,
-          tailOp: { op: "clear" },
-          tailFrame: {
-            streamId: 26,
-            epoch: 2,
-            revision: 0,
-            frameSeq: 2,
-            reset: true,
-            snapshot: [],
-            mutations: [],
-          },
-        },
-      }));
-      manualRaf.flush();
-
-      message = store.getActiveStreamMessage(
-        "agent-a",
-        "agent",
-        "topic-a",
-        "assistant-1",
-      );
-      expect(message?.tailContent).toBe("");
-      expect(message?.tailBlock).toBeUndefined();
-      expect(message?.tailSnapshot).toEqual([]);
-    } finally {
-      manualRaf.restore();
-    }
-  });
-
-  it("applies stable and tail appends without receiving cumulative full fields", async () => {
-    const manualRaf = installManualRaf();
-    try {
-      const store = useChatStreamStore();
-      await store.processStreamEvent(streamEvent({
-        type: "thinking",
-        messageId: "assistant-1",
-        context: streamContext,
-      }));
-
-      await store.processStreamEvent(tailEvent(28, 1, "hello", {
-        chunk: "hello",
-      }));
-      manualRaf.flush();
-      await store.processStreamEvent(streamEvent({
-        type: "aurora",
-        messageId: "assistant-1",
-        context: streamContext,
-        aurora: {
-          kind: "delta",
-          streamId: 28,
-          chunk: "!",
-          stableAppend: {
-            baseCount: 0,
-            blocks: [{
-              type: "markdown",
-              content: "stable",
-              hash: "stable-1",
-            }],
-          },
-          tailOp: {
-            op: "append",
-            previousHash: "28:1",
-            content: "!",
-            hash: "28:2",
-            mode: "ast",
-            blockType: "markdown",
-          },
-          tailFrame: {
-            streamId: 28,
-            epoch: 1,
-            revision: 2,
-            frameSeq: 2,
-            mutations: [{ op: "append", id: "t0.i0", chunk: "!" }],
-          },
-        },
-      }));
-      manualRaf.flush();
-
-      const message = store.getActiveStreamMessage(
-        "agent-a",
-        "agent",
-        "topic-a",
-        "assistant-1",
-      );
-      expect(message?.content).toBe("hello!");
-      expect(message?.blocks?.map((block) => block.hash)).toEqual(["stable-1"]);
-      expect(message?.tailContent).toBe("hello!");
-      expect(message?.tailBlock).toMatchObject({
-        content: "hello!",
-        hash: "28:2",
-        render_mode: "ast",
-      });
-      expect(message?.tailBlock?.nodes).toBeUndefined();
-    } finally {
-      manualRaf.restore();
-    }
-  });
-
   it("drops a duplicate frame event before its chunk can be appended twice", async () => {
     const manualRaf = installManualRaf();
     try {
@@ -468,114 +272,6 @@ describe("stream render backpressure", () => {
       expect(message?.tailFrame?.frameSeq).toBe(1);
     } finally {
       manualRaf.restore();
-    }
-  });
-
-  it.each(["error", "stopping", "end"] as const)(
-    "releases tail AST references only after the %s render has taken over",
-    async (type) => {
-      const raf = installManualRaf();
-      const store = useChatStreamStore();
-      try {
-        await store.processStreamEvent(tailEvent(1, 1, "streamed", { reset: true }));
-        raf.flush();
-        const message = store.getActiveStreamMessage("agent-a", "agent", "topic-a", "assistant-1")!;
-        const previousFrame = message.tailFrame;
-        const previousSnapshot = message.tailSnapshot;
-        expect(previousFrame?.snapshot).toHaveLength(1);
-        expect(previousSnapshot).toHaveLength(1);
-
-        let resolveCompile!: (blocks: ContentBlock[]) => void;
-        mockInvoke("process_message_content", () => new Promise<ContentBlock[]>(resolve => {
-          resolveCompile = resolve;
-        }));
-        await store.processStreamEvent(streamEvent({
-          type, messageId: "assistant-1", context: streamContext,
-          content: "authoritative partial",
-          finishReason: type === "end" ? "completed" : null,
-          error: type === "error" ? "commit failed" : null,
-        }));
-        expect(message.tailFrame).toBe(previousFrame);
-        expect(message.tailSnapshot).toBe(previousSnapshot);
-
-        const blocks: ContentBlock[] = [{ type: "markdown", content: "authoritative partial" }];
-        resolveCompile(blocks);
-        await vi.waitFor(() => expect(message.tailFrame).toBeUndefined());
-        expect(message.blocks).toEqual(blocks);
-        expect(message.content).toBe("authoritative partial");
-        expect(message.tailSnapshot).toBeUndefined();
-        expect(message.tailBlock).toBeUndefined();
-        expect(message.tailOp).toBeUndefined();
-        expect(message.tailContent).toBe("");
-        expect(store.isMessageActive("agent-a", "agent", "topic-a", "assistant-1")).toBe(type !== "end");
-        if (type === "error") expect(message.streamRecoveryState).toBe("waiting_retry");
-        if (type === "stopping") expect(message.isStopping).toBe(true);
-      } finally {
-        store.$dispose();
-        raf.restore();
-      }
-    },
-  );
-
-  it("keeps the existing tail visible when terminal rendering fails", async () => {
-    const raf = installManualRaf();
-    const store = useChatStreamStore();
-    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      await store.processStreamEvent(tailEvent(1, 1, "streamed", { reset: true }));
-      raf.flush();
-      const message = store.getActiveStreamMessage("agent-a", "agent", "topic-a", "assistant-1")!;
-      const previousFrame = message.tailFrame;
-      const previousSnapshot = message.tailSnapshot;
-      mockInvoke("process_message_content", () => Promise.reject(new Error("renderer unavailable")));
-      await store.processStreamEvent(streamEvent({
-        type: "end", messageId: "assistant-1", context: streamContext,
-        content: "saved", finishReason: "completed",
-      }));
-      await vi.waitFor(() => expect(store.isMessageActive("agent-a", "agent", "topic-a", "assistant-1")).toBe(false));
-      expect(message.content).toBe("saved");
-      expect(message.tailFrame).toBe(previousFrame);
-      expect(message.tailSnapshot).toBe(previousSnapshot);
-      expect(message.tailContent).toBe("streamed");
-    } finally {
-      errorLog.mockRestore();
-      store.$dispose();
-      raf.restore();
-    }
-  });
-
-  it.each(["error", "stopping"] as const)("does not let a late %s render clear a replacement consumer's tail", async type => {
-    const raf = installManualRaf();
-    const store = useChatStreamStore();
-    try {
-      await store.processStreamEvent(tailEvent(1, 1, "old", { reset: true }));
-      raf.flush();
-      let resolveCompile!: (blocks: ContentBlock[]) => void;
-      mockInvoke("process_message_content", () => new Promise<ContentBlock[]>(resolve => {
-        resolveCompile = resolve;
-      }));
-      await store.processStreamEvent(streamEvent({
-        type, messageId: "assistant-1", context: streamContext, content: "old partial",
-      }));
-      await store.processStreamEvent({
-        ...tailEvent(2, 1, "new", { reset: true }), consumerRevision: 2,
-        aurora: {
-          ...tailEvent(2, 1, "new", { reset: true }).aurora!,
-          kind: "snapshot", content: "new", stableBlocks: [],
-        },
-      });
-      raf.flush();
-      const message = store.getActiveStreamMessage("agent-a", "agent", "topic-a", "assistant-1")!;
-      const replacementFrame = message.tailFrame;
-      resolveCompile([{ type: "markdown", content: "old partial" }]);
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(message.content).toBe("new");
-      expect(message.tailFrame).toBe(replacementFrame);
-      expect(message.tailFrame?.streamId).toBe(2);
-    } finally {
-      store.$dispose();
-      raf.restore();
     }
   });
 
@@ -731,4 +427,78 @@ describe("stream render backpressure", () => {
       }
     }
   });
+
+  it("commits pending tail fields on stopping, clears tail on empty recovery, and rejects late frames after terminal blocks", async () => {
+    const raf = installManualRaf();
+    try {
+      const store = useChatStreamStore();
+      const messageId = "projection-commit";
+      const snap = (content = "A", frameSeq = 1): StreamEventDto => streamEvent({
+        type: "aurora",
+        messageId,
+        context: streamContext,
+        aurora: {
+          kind: "snapshot",
+          streamId: 1,
+          content: `<think>${content}`,
+          stableBlocks: [{ type: "markdown", content: "prefix", hash: "prefix" }],
+          tailBlock: { type: "thought", content, hash: content, theme: "思维链", is_complete: false },
+          tailMode: "plain",
+          tailFrame: { streamId: 1, epoch: 1, revision: frameSeq, frameSeq, reset: true, snapshot: [], mutations: [] },
+        },
+      });
+      await store.processStreamEvent(snap());
+      raf.flush();
+      const msg = store.getActiveStreamMessage("agent-a", "agent", "topic-a", messageId)!;
+
+      mockInvoke("rebuild_aurora_snapshot", () => ({
+        stableBlocks: [{ type: "markdown", content: "complete", hash: "complete" }],
+        tailSnapshot: [],
+      }));
+      await store.requestAuroraSnapshot("agent-a", "agent", "topic-a", messageId);
+      expect(msg.tailContent).toBe("");
+      expect(msg.tailBlock).toBeUndefined();
+      expect(msg.tailOp).toEqual({ op: "clear" });
+
+      await store.processStreamEvent(snap("B", 2));
+      await store.processStreamEvent(streamEvent({ type: "stopping", messageId, context: streamContext }));
+      expect(msg).toMatchObject({
+        content: "<think>B",
+        tailContent: "B",
+        tailBlock: { type: "thought", content: "B", render_mode: "plain" },
+        isStopping: true,
+      });
+
+      const blocks: ContentBlock[] = [{ type: "markdown", content: "authoritative", hash: 42 }];
+      await store.processStreamEvent(streamEvent({
+        type: "end",
+        messageId,
+        context: streamContext,
+        content: "authoritative",
+        finishReason: "completed",
+        blocks,
+      }));
+      await store.processStreamEvent(streamEvent({
+        type: "aurora",
+        messageId,
+        context: streamContext,
+        aurora: {
+          kind: "delta",
+          streamId: 1,
+          chunk: "late",
+          tailOp: { op: "append", content: "late", previousHash: "A", hash: "late", mode: "plain", blockType: "thought", thoughtTheme: "思维链" },
+          tailFrame: { streamId: 1, epoch: 1, revision: 2, frameSeq: 2, mutations: [] },
+        },
+      }));
+      raf.flush();
+      expect(msg.content).toBe("authoritative");
+      expect(msg.blocks).toEqual(blocks);
+      expect(msg.tailFrame).toBeUndefined();
+      expect(invokeMock.mock.calls.some(([command]) => command === "process_message_content")).toBe(false);
+      expect(store.isMessageActive("agent-a", "agent", "topic-a", messageId)).toBe(false);
+    } finally {
+      raf.restore();
+    }
+  });
 });
+

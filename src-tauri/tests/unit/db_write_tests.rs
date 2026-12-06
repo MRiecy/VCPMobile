@@ -32,7 +32,7 @@ async fn wait_until_unlocked(coordinator: &WriteCoordinator) {
 }
 
 #[tokio::test]
-async fn committed_write_emits_one_complete_metric() {
+async fn write_metrics_cover_committed_write_and_preexisting_lease() {
     let (_temp_dir, pool, coordinator) = file_backed_writer().await;
     let mut metrics = coordinator.subscribe_metrics();
 
@@ -58,22 +58,18 @@ async fn committed_write_emits_one_complete_metric() {
         metrics.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
-}
 
-#[tokio::test]
-async fn subscription_observes_a_preexisting_lease_when_it_finishes() {
-    let (_temp_dir, _pool, coordinator) = file_backed_writer().await;
+    // A subscription created while a lease is already held observes its release.
     let holder = coordinator.acquire_lease("test.preexisting-holder").await;
-    let mut metrics = coordinator.subscribe_metrics();
-
+    let mut late_metrics = coordinator.subscribe_metrics();
     drop(holder);
 
-    let metric = tokio::time::timeout(Duration::from_secs(1), metrics.recv())
+    let late_metric = tokio::time::timeout(Duration::from_secs(1), late_metrics.recv())
         .await
         .expect("preexisting holder metric timed out")
         .expect("preexisting holder metric stream closed");
-    assert_eq!(metric.operation, "test.preexisting-holder");
-    assert_eq!(metric.outcome, "released");
+    assert_eq!(late_metric.operation, "test.preexisting-holder");
+    assert_eq!(late_metric.outcome, "released");
     assert!(!coordinator.is_locked());
 }
 

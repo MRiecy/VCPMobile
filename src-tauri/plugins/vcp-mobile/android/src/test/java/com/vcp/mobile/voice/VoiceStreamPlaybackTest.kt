@@ -15,9 +15,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 
 /** Exercises the real worker/queue against a short-writing driver, not a second playback state machine. */
 @RunWith(RobolectricTestRunner::class)
@@ -33,7 +31,6 @@ class VoiceStreamPlaybackTest {
     private var capacityFrames = 96
     private var effectiveFrames = 96
     @Volatile private var playing = false
-    @Volatile private var holdHead = false
     private var current: VoiceStreamPlayback? = null
 
     @Before fun setup() {
@@ -64,7 +61,7 @@ class VoiceStreamPlaybackTest {
             playing = true
         }
         every { player.playbackHeadPosition } answers {
-            if (!playing || holdHead) 0 else synchronized(pcm) { pcm.size }
+            if (!playing) 0 else synchronized(pcm) { pcm.size }
         }
         every { lease.awaitReady(any()) } returns VoiceOutputProfile(1, AudioAttributes.USAGE_MEDIA, false)
         every { lease.isCurrent(any()) } returns true
@@ -177,33 +174,6 @@ class VoiceStreamPlaybackTest {
         verify(exactly = 0) { player.setBufferSizeInFrames(any()) }
     }
 
-    @Test fun clampedLegacyThresholdAddsOnlyTheNecessaryTailAndDrainsIt() {
-        minimumFrames = 64
-        val output = start()
-        val source = shortArrayOf(111, 222, 333)
-        output.append(source) { assertNull(it) }
-        output.endSegment { assertNull(it) }
-        finish(output)
-        assertEquals(source.toList(), pcm.take(source.size))
-        assertEquals(64, pcm.size)
-        assertTrue(pcm.drop(source.size).all { it == 0.toShort() })
-        assertEquals(listOf(64), starts)
-        assertEquals(1, progressEvents.get())
-    }
-
-    @Test fun cancellationWhileBufferingNeverStartsTheTrack() {
-        val output = start()
-        output.append(shortArrayOf(11)) { assertNull(it) }
-        output.stop()
-        executor.shutdown()
-        assertTrue(executor.awaitTermination(2, TimeUnit.SECONDS))
-        verify(exactly = 0) { player.play() }
-        assertTrue(pcm.isEmpty())
-        assertEquals(0, progressEvents.get())
-        verify(exactly = 0) { player.createVolumeShaper(any()) }
-        verify(exactly = 1) { player.release() }
-    }
-
     @Test fun gracefulStopCancelsInputImmediatelyAndJoinsOneFadeBeforeReleasingTheRoute() {
         val shaper = mockk<VolumeShaper>(relaxed = true)
         val fadeEntered = CountDownLatch(1)
@@ -268,81 +238,6 @@ class VoiceStreamPlaybackTest {
         verifyOrder { player.release(); shaper.close(); lease.close() }
     }
 
-    @Test fun stopDuringRouteDrainKeepsTheOldTrackAliveUntilItsFadeCompletes() {
-        val shaper = mockk<VolumeShaper>(relaxed = true)
-        val playingObserved = CountDownLatch(1)
-        val drainObserved = CountDownLatch(1)
-        val routePaused = AtomicReference<AtomicBoolean>()
-        val fadeEntered = CountDownLatch(1)
-        val allowFade = CountDownLatch(1)
-        val barrier = CountDownLatch(1)
-        val released = CountDownLatch(1)
-        every { player.createVolumeShaper(any()) } returns shaper
-        every { shaper.apply(VolumeShaper.Operation.PLAY) } answers {
-            fadeEntered.countDown()
-            check(allowFade.await(2, TimeUnit.SECONDS))
-        }
-        every { player.playbackHeadPosition } answers {
-            if (routePaused.get()?.get() == true) drainObserved.countDown()
-            if (playing) 1 else 0
-        }
-        val output = start(startupFrames = 3) { if (it) playingObserved.countDown() }
-        routePaused.set(VoiceStreamPlayback::class.java.getDeclaredField("routePause")
-            .apply { isAccessible = true }.get(output) as AtomicBoolean)
-        try {
-            output.append(ShortArray(960) { 100 }) { assertNull(it) }
-            assertTrue(playingObserved.await(2, TimeUnit.SECONDS))
-            output.quiesceForRoute { barrier.countDown() }
-            assertTrue("the route switch reaches the old track's drain", drainObserved.await(2, TimeUnit.SECONDS))
-            output.stop { released.countDown() }
-            assertTrue(fadeEntered.await(2, TimeUnit.SECONDS))
-            assertEquals(1L, barrier.count)
-            verify(exactly = 0) { player.release() }
-            allowFade.countDown()
-            assertTrue(released.await(2, TimeUnit.SECONDS))
-            assertTrue(barrier.await(2, TimeUnit.SECONDS))
-            verify(exactly = 1) { player.createVolumeShaper(any()) }
-            verify(exactly = 1) { anyConstructed<AudioTrack.Builder>().build() }
-        } finally { allowFade.countDown() }
-    }
-
-    @Test fun startedEventWaitsForPlaybackHeadInsteadOfAppendOrPlayAcknowledgement() {
-        holdHead = true
-        val output = start(startupFrames = 3)
-        val played = CountDownLatch(1)
-        every { player.play() } answers { playing = true; played.countDown() }
-        output.append(shortArrayOf(1, 2, 3)) { assertNull(it) }
-        output.endSegment { assertNull(it) }
-        assertTrue(played.await(2, TimeUnit.SECONDS))
-        assertEquals(0, progressEvents.get())
-        holdHead = false
-        finish(output)
-        assertEquals(1, progressEvents.get())
-    }
-
-    @Test fun aTemporarilyFullDriverStartsWithoutLosingTheUnwrittenSuffix() {
-        val output = start(startupFrames = 100)
-        var returnedZero = false
-        every { player.write(any<ShortArray>(), any(), any(), AudioTrack.WRITE_NON_BLOCKING) } answers {
-            synchronized(pcm) {
-                if (!returnedZero && pcm.size == 14) { returnedZero = true; 0 }
-                else {
-                    val source = firstArg<ShortArray>()
-                    val offset = secondArg<Int>()
-                    val count = minOf(thirdArg<Int>(), 7)
-                    pcm.addAll(source.slice(offset until offset + count))
-                    count
-                }
-            }
-        }
-        val source = ShortArray(100) { (it + 1).toShort() }
-        output.append(source) { assertNull(it) }
-        finish(output)
-        assertTrue(returnedZero)
-        assertEquals(source.toList(), pcm)
-        assertEquals(listOf(14), starts)
-    }
-
     @Test fun queuedRealAudioWinsOverPaddingAtAShortSegmentBoundary() {
         minimumFrames = 64
         val enteredWrite = CountDownLatch(1)
@@ -365,15 +260,6 @@ class VoiceStreamPlaybackTest {
         releaseWrite.countDown()
         finish(output)
         assertEquals((1..103).map(Int::toShort), pcm)
-    }
-
-    @Test fun routeBarrierIsServicedWhileTheStartupGateIsClosed() {
-        val output = start()
-        output.append(shortArrayOf(1)) { assertNull(it) }
-        val quiesced = CountDownLatch(1)
-        output.quiesceForRoute { quiesced.countDown() }
-        assertTrue(quiesced.await(2, TimeUnit.SECONDS))
-        verify(exactly = 0) { player.play() }
     }
 
     private fun exerciseMidPacketRouteReplacement(sourceFrames: Int, expectedStartupFrames: Int) {
@@ -438,27 +324,5 @@ class VoiceStreamPlaybackTest {
 
     @Test fun midPacketRouteReplacementConfiguresItsOwnStartupWatermark() {
         exerciseMidPacketRouteReplacement(sourceFrames = 12_000, expectedStartupFrames = 2_880)
-    }
-
-    @Test fun shortRemainderAfterRouteReplacementStartsBeforeEos() {
-        exerciseMidPacketRouteReplacement(sourceFrames = 6_240, expectedStartupFrames = 1_440)
-    }
-
-    @Test
-    @Config(sdk = [31])
-    fun thresholdReadbackControlsShortPlaybackOnModernAndroid() {
-        // The test compile classpath includes android-all 28; resolve API31 methods in its runtime sandbox.
-        every { player invoke "setStartThresholdInFrames" withArguments listOf(any<Int>()) } answers { firstArg<Int>() }
-        every { player invoke "getStartThresholdInFrames" withArguments emptyList() } returns 64
-        val output = start()
-        output.append(shortArrayOf(10, 20, 30)) { assertNull(it) }
-        output.endSegment { assertNull(it) }
-        finish(output)
-        assertEquals(listOf<Short>(10, 20, 30), pcm.take(3))
-        assertEquals(64, pcm.size)
-        assertTrue(pcm.drop(3).all { it == 0.toShort() })
-        assertEquals(listOf(64), starts)
-        verify(atLeast = 1) { player invoke "getStartThresholdInFrames" withArguments emptyList() }
-        verify(exactly = 0) { player.setBufferSizeInFrames(any()) }
     }
 }

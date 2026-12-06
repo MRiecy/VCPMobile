@@ -156,22 +156,13 @@ pub fn finish_file_operation(operation_id: String) {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn cancellation_and_commit_share_the_same_arbitration() {
+    async fn cancellation_and_commit_arbitrate_and_wait_without_revoking_committed() {
         let id = uuid::Uuid::new_v4().to_string();
         let op = begin(&id).expect("begin");
         assert_eq!(cancel_attachment_operation(&id).await.status, "cancelled");
         assert!(op.check().is_err());
         finish(&id);
-        let id = uuid::Uuid::new_v4().to_string();
-        let op = begin(&id).expect("begin");
-        *op.status.lock().await = Status::Committed;
-        assert_eq!(cancel_attachment_operation(&id).await.status, "committed");
-        assert!(op.check().is_ok());
-        finish(&id);
-    }
 
-    #[tokio::test]
-    async fn cancellation_during_commit_waits_and_does_not_revoke_published_data() {
         let id = uuid::Uuid::new_v4().to_string();
         let op = begin(&id).expect("begin");
         let mut transaction = op.status.lock().await;

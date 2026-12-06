@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from 'pinia';
 import {
+  CONFIG_BACKUP_KIND,
   buildBackupPayload,
   applyConfigBackup,
   captureBackupPreferences,
@@ -11,6 +12,8 @@ import {
 import { THEME_PREFERENCE_DEFAULTS, useThemeStore } from '../../../core/stores/theme';
 import { useChatPreferencesStore } from '../../../features/chat/preferences/store';
 import { CHAT_PREFERENCE_DEFAULTS } from '../../../features/chat/preferences/model';
+import { useTopicStore, type Topic } from '../../../core/stores/topicListManager';
+import { useDiaryStore } from '../../../features/diary/diaryStore';
 
 
 beforeEach(() => {
@@ -46,126 +49,81 @@ function makeDomains(): BackupDomains {
 
 
 describe('配置恢复的真实领域状态与失败边界', () => {
-  it('群设置只传递已提供的嵌套字段，显式空值仍保留给同一次数据库提交', async () => {
+  it('多个SQLite领域与嵌套群设置合为一次提交，缺失叶字段不补默认值', async () => {
     const groupPreferences = {
       'group-a': { chatMode: 'sequential' as const, modeSettings: { jev: { speakerThreshold: 0.25, memberStyles: {} } } },
-      'group-b': { enableContextMessageWindow: false, modeSettings: { sequential: { speakerOrder: [] } } },
     };
-    const backup = { domains: { jev: { enabled: true } }, groupPreferences, exportedAt: '' };
-    const applySettings = vi.fn(async () => ({ missingGroups: false, missingAgents: false }));
-    expect(configBackupScopes(backup)).toEqual(['JEV 设置', '群聊设置']);
-    const result = await applyConfigBackup(backup, applySettings);
-    expect(applySettings).toHaveBeenCalledExactlyOnceWith({ 'jev.enabled': true }, groupPreferences, {}, undefined);
-    expect(result.applied).toEqual(['JEV 设置', '群聊设置']);
-  });
-
-  it('多个SQLite领域合为一次提交，缺失叶字段不补默认值', async () => {
-    const applySettings = vi.fn(async () => ({ missingGroups: false, missingAgents: false }));
-    const result = await applyConfigBackup({
-      domains: { identity: { userName: '新用户名' }, server: { apiKey: 'new-key' }, voice: { guidance: { rules: '' } } }, exportedAt: '',
-    }, applySettings);
-    expect(applySettings).toHaveBeenCalledExactlyOnceWith({ 'identity.userName': '新用户名', 'server.apiKey': 'new-key', 'voice.guidance.rules': '' }, {}, {}, undefined);
-    expect(result.applied).toEqual(['用户身份', '主服务器连接', '语音服务']);
-  });
-
-  it('复刻恢复明确提示音频需在本机存在', async () => {
-    const fields = {
-      tts: { mode: 'clone' as const, cloneSampleId: 'sample-id' },
-      guidance: { rules: '按角色描述，必要时生成标签' },
-    };
-    const applySettings = vi.fn(async () => ({ missingGroups: false, missingAgents: false }));
-    const result = await applyConfigBackup({ domains: { voice: fields }, exportedAt: '' }, applySettings);
-    expect(applySettings).toHaveBeenCalledExactlyOnceWith({ 'voice.tts.mode': 'clone', 'voice.tts.cloneSampleId': 'sample-id', 'voice.guidance.rules': '按角色描述，必要时生成标签' }, {}, {}, undefined);
-    expect(result.applied).toEqual(['语音服务']);
-    expect(result.skipped).toEqual([expect.stringContaining('参考音频不包含在配置备份中')]);
-  });
-
-  it('捕获已应用的主题与聊天偏好，不使用 SQLite 中未消费的主题字段', async () => {
-    const theme = useThemeStore();
-    await theme.restorePreferences({ themeKey: 'themes-simple-bw.ts', mode: 'system' });
-    const chat = useChatPreferencesStore();
-    chat.setPresentationMode('panel');
-    chat.setMessageHapticsEnabled(false);
-    const payload = buildBackupPayload(makeDomains(), captureBackupPreferences());
-    expect(payload.preferences.theme).toEqual({ themeKey: 'themes-simple-bw.ts', mode: 'system' });
-    expect(payload.preferences.chat.presentationMode).toBe('panel');
-    expect(payload.preferences.chat.messageHapticsEnabled).toBe(false);
-  });
-
-  it('备份缺失偏好和总结模型时保留当前状态，只交付备份中的设置', async () => {
-    const theme = useThemeStore();
-    await theme.restorePreferences({ themeKey: 'themes-simple-bw.ts', mode: 'dark' });
-    const chat = useChatPreferencesStore();
-    chat.setPresentationMode('panel');
-    const applySettings = vi.fn(async () => ({ missingGroups: false, missingAgents: false }));
-    const result = await applyConfigBackup({ domains: { server: { apiKey: 'new-key' } }, exportedAt: '' }, applySettings);
-    expect(applySettings).toHaveBeenCalledExactlyOnceWith({ 'server.apiKey': 'new-key' }, {}, {}, undefined);
-    expect(theme.currentTheme).toBe('themes-simple-bw.ts');
-    expect(theme.mode).toBe('dark');
-    expect(chat.presentationMode).toBe('panel');
-    expect(result).toEqual({ applied: ['主服务器连接'], skipped: [], failed: [] });
-  });
-
-  it('不可用主题回退默认，合法深浅模式和其他偏好仍独立恢复', async () => {
-    const theme = useThemeStore();
-    await theme.restorePreferences({ themeKey: 'themes-simple-bw.ts', mode: 'dark' });
-    const applySettings = vi.fn(async () => ({ missingGroups: false, missingAgents: false }));
     const backup = {
+      domains: {
+        identity: { userName: '新用户名' },
+        server: { apiKey: 'new-key' },
+        conversation: { pdfProcessingMode: 'all_images' as const },
+        voice: { guidance: { rules: '' } },
+      },
+      groupPreferences,
+      exportedAt: '',
+    };
+    const applySettings = vi.fn(async () => ({ missingGroups: false, missingAgents: false }));
+    expect(configBackupScopes(backup)).toEqual(['用户身份', '主服务器连接', '对话辅助', '语音服务', '群聊设置']);
+    const result = await applyConfigBackup(backup, applySettings);
+    expect(applySettings).toHaveBeenCalledExactlyOnceWith(
+      { 'identity.userName': '新用户名', 'server.apiKey': 'new-key', 'conversation.pdfProcessingMode': 'all_images', 'voice.guidance.rules': '' },
+      groupPreferences, {}, undefined,
+    );
+    expect(result.applied).toEqual(['用户身份', '主服务器连接', '对话辅助', '语音服务', '群聊设置']);
+  });
+
+  it('备份缺失偏好时保留当前状态，不可用主题回退默认且合法偏好独立恢复', async () => {
+    const theme = useThemeStore();
+    await theme.restorePreferences({ themeKey: 'themes-simple-bw.ts', mode: 'dark' });
+    const chat = useChatPreferencesStore();
+    chat.setPresentationMode('panel');
+    const applySettings = vi.fn(async () => ({ missingGroups: false, missingAgents: false }));
+
+    const partial = await applyConfigBackup({ domains: { server: { apiKey: 'new-key' } }, exportedAt: '' }, applySettings);
+    expect(theme.currentTheme).toBe('themes-simple-bw.ts');
+    expect(chat.presentationMode).toBe('panel');
+    expect(partial).toEqual({ applied: ['主服务器连接'], skipped: [], failed: [] });
+
+    const fallback = await applyConfigBackup({
       domains: { conversation: { topicSummaryModel: '' } }, exportedAt: '',
       preferences: { theme: { themeKey: 'future-theme.ts', mode: 'light' as const }, chat: { messageHapticsEnabled: false } },
-    };
-    expect(configBackupScopes(backup)).toEqual(['对话辅助', '主题与深浅模式', '聊天偏好']);
-    const result = await applyConfigBackup(backup, applySettings);
-    expect(applySettings).toHaveBeenCalledExactlyOnceWith({ 'conversation.topicSummaryModel': '' }, {}, {}, undefined);
+    }, applySettings);
     expect(theme.mode).toBe('light');
     expect(theme.currentTheme).toBe(THEME_PREFERENCE_DEFAULTS.themeKey);
-    expect(useChatPreferencesStore().messageHapticsEnabled).toBe(false);
-    expect(result.skipped).toEqual([]);
-    expect(result.failed).toEqual([]);
+    expect(chat.messageHapticsEnabled).toBe(false);
+    expect(fallback.failed).toEqual([]);
   });
 
-  it('导入确认前按各偏好owner规范化坏值，缺项不补而合法兄弟保留', async () => {
-    const theme = useThemeStore();
-    await theme.restorePreferences({ themeKey: 'themes-bear-holiday.ts', mode: 'dark' });
-    const chat = useChatPreferencesStore();
-    chat.setToolPresentation('grouped');
-    chat.setToolExpansion('all');
+  it('导入确认前规范化坏值、坏偏好组与已移除旧字段，缺项不补而合法兄弟保留', async () => {
     const normalized = normalizeParsedConfigBackup({
       domains: {}, exportedAt: '', preferences: {
         theme: { mode: null, ignored: true },
-        chat: { presentationMode: 'future-mode', smoothStreamingEnabled: 'true', messageHapticsEnabled: false },
+        chat: {
+          presentationMode: 'future-mode',
+          smoothStreamingEnabled: 'true',
+          messageHapticsEnabled: false,
+          toolPresentation: 'unknown-style',
+          toolExpansion: 'invalid-mode',
+          collapseToolsWhileStreaming: true,
+        },
         unknown: { enabled: true },
       },
     });
     expect(normalized.preferences).toEqual({
       theme: { mode: THEME_PREFERENCE_DEFAULTS.mode },
-      chat: { presentationMode: CHAT_PREFERENCE_DEFAULTS.presentationMode, smoothStreamingEnabled: false, messageHapticsEnabled: false },
+      chat: {
+        presentationMode: CHAT_PREFERENCE_DEFAULTS.presentationMode,
+        smoothStreamingEnabled: false,
+        messageHapticsEnabled: false,
+        toolPresentation: CHAT_PREFERENCE_DEFAULTS.toolPresentation,
+        toolExpansion: CHAT_PREFERENCE_DEFAULTS.toolExpansion,
+      },
     });
-    expect(configBackupScopes(normalized)).toEqual(['主题与深浅模式', '聊天偏好']);
-    const applySettings = vi.fn(async () => ({ missingGroups: false, missingAgents: false }));
-    const result = await applyConfigBackup(normalized, applySettings);
-    expect(applySettings).not.toHaveBeenCalled();
-    expect(result.failed).toEqual([]);
-    expect(theme.currentTheme).toBe('themes-bear-holiday.ts');
-    expect(theme.mode).toBe('light');
-    expect(chat.presentationMode).toBe('bubble');
-    expect(chat.smoothStreamingEnabled).toBe(false);
-    expect(chat.messageHapticsEnabled).toBe(false);
-    expect(chat.toolPresentation).toBe('grouped');
-    expect(chat.toolExpansion).toBe('all');
-  });
-
-  it('坏偏好组回退该owner默认，缺失或仅含未知字段不生成恢复项', () => {
-    expect(normalizeParsedConfigBackup({ domains: {}, exportedAt: '', preferences: { theme: false } }).preferences)
-      .toEqual({ theme: THEME_PREFERENCE_DEFAULTS });
-    expect(normalizeParsedConfigBackup({ domains: {}, exportedAt: '', preferences: { chat: null } }).preferences)
-      .toEqual({ chat: CHAT_PREFERENCE_DEFAULTS });
     expect(normalizeParsedConfigBackup({ domains: {}, exportedAt: '', preferences: null }).preferences)
       .toEqual({ theme: THEME_PREFERENCE_DEFAULTS, chat: CHAT_PREFERENCE_DEFAULTS });
-    const missing = { domains: {}, exportedAt: '' };
-    expect(normalizeParsedConfigBackup(missing)).toEqual(missing);
     expect(configBackupScopes(normalizeParsedConfigBackup({
-      domains: {}, exportedAt: '', preferences: { theme: { unknown: true }, chat: {}, unknown: false },
+      domains: {}, exportedAt: '', preferences: { theme: { unknown: true }, chat: { collapseToolsWhileStreaming: true } },
     }))).toEqual([]);
   });
 
@@ -206,46 +164,91 @@ describe('配置恢复的真实领域状态与失败边界', () => {
     expect(localStorage.getItem('vcp-message-haptics-enabled')).toBe('false');
   });
 
-  it('局部导入 conversation.pdfProcessingMode 不补全总结模型，并归属对话辅助范围', async () => {
-    const applySettings = vi.fn(async () => ({ missingGroups: false, missingAgents: false }));
-    const backup = { domains: { conversation: { pdfProcessingMode: 'all_images' as const } }, exportedAt: '' };
-    expect(configBackupScopes(backup)).toEqual(['对话辅助']);
-    const result = await applyConfigBackup(backup, applySettings);
-    expect(applySettings).toHaveBeenCalledExactlyOnceWith({ 'conversation.pdfProcessingMode': 'all_images' }, {}, {}, undefined);
-    expect(result).toEqual({ applied: ['对话辅助'], skipped: [], failed: [] });
+  it('导出版本化信封、导航排序与群聊偏好，并排除易失状态和诊断键', () => {
+    localStorage.setItem('vcp-developer-mode', 'true');
+    localStorage.setItem('vcp_last_update_check', '1761800000000');
+    localStorage.setItem('vcp_notification_intro_v1', 'seen');
+    localStorage.setItem('guide', JSON.stringify({ completed: ['welcome-guide'] }));
+    localStorage.setItem('chatSession', JSON.stringify({ currentSelectedItem: 'agent-001', currentTopicId: 't-1' }));
+
+    const topicStore = useTopicStore();
+    topicStore.sortMode = 'updated';
+    topicStore.pinnedTopicKeys = [JSON.stringify(['agent', 'agent-001', 'topic-101'])];
+    const diaryStore = useDiaryStore();
+    diaryStore.hiddenFolders = ['archive'];
+    diaryStore.folderOrder = ['work', 'personal'];
+    diaryStore.collapsedCategories = ['cluster'];
+
+    const domains: BackupDomains = {
+      ...makeDomains(),
+      navigation: { agentOrder: ['agent-001', 'agent-002'], groupOrder: ['group-dev'] },
+    };
+    const groupPreferences = {
+      'group-dev': {
+        chatMode: 'jev' as const,
+        modeSettings: {
+          sequential: { speakerOrder: [] },
+          jev: {
+            navigatorPrompt: '',
+            speakerThreshold: 0.4,
+            continueThreshold: 0.6,
+            stopThreshold: 0.8,
+            maxSpeakersPerRound: 2,
+            maxAutonomousRounds: 3,
+            historyWindow: 12,
+            continueDebounceMs: 1200,
+            fallbackPolicy: 'stop' as const,
+            memberStyles: {},
+          },
+        },
+        enableContextMessageWindow: false,
+        contextMessageWindowSize: 60,
+      },
+    };
+    const payload = buildBackupPayload(domains, captureBackupPreferences(), new Date('2026-10-31T08:30:00.000Z'), groupPreferences);
+
+    expect(payload.app).toBe('vcp-mobile');
+    expect(payload.kind).toBe(CONFIG_BACKUP_KIND);
+    expect(payload.version).toBe(2);
+    expect(payload.exportedAt).toBe('2026-10-31T08:30:00.000Z');
+    expect(payload.domains.navigation).toEqual({ agentOrder: ['agent-001', 'agent-002'], groupOrder: ['group-dev'] });
+    expect(payload.groupPreferences).toEqual(groupPreferences);
+    expect(payload.preferences.topic).toEqual({ sortMode: 'updated', pinnedTopicKeys: topicStore.pinnedTopicKeys });
+    expect(payload.preferences.diary).toEqual({ hiddenFolders: ['archive'], folderOrder: ['work', 'personal'], collapsedCategories: ['cluster'] });
+
+    const serialized = JSON.stringify(payload);
+    for (const excluded of ['vcp-developer-mode', '1761800000000', 'welcome-guide', 'currentSelectedItem', 'vcp_notification_intro_v1']) {
+      expect(serialized).not.toContain(excluded);
+    }
   });
 
-  it('规范化非法 toolPresentation 与 toolExpansion 回退默认，保留合法兄弟字段并忽略已移除的 collapseToolsWhileStreaming', () => {
-    const normalized = normalizeParsedConfigBackup({
-      domains: {},
-      exportedAt: '',
-      preferences: {
-        chat: {
-          presentationMode: 'panel',
-          toolPresentation: 'unknown-style',
-          toolExpansion: 'invalid-mode',
-          collapseToolsWhileStreaming: true,
-        },
-      },
-    });
-    expect(normalized.preferences).toEqual({
-      chat: {
-        presentationMode: 'panel',
-        toolPresentation: CHAT_PREFERENCE_DEFAULTS.toolPresentation,
-        toolExpansion: CHAT_PREFERENCE_DEFAULTS.toolExpansion,
-      },
-    });
+  it('恢复话题排序偏好并如实汇报复刻音频与缺失群聊跳过提示', async () => {
+    const store = useTopicStore();
+    const older: Topic = {
+      id: 'older', name: 'Older', ownerId: 'agent-alpha', ownerType: 'agent',
+      createdAt: 1, updatedAt: 3, locked: false, unread: false, unreadCount: 0, msgCount: 0,
+    };
+    const newer: Topic = { ...older, id: 'newer', name: 'Newer', createdAt: 2, updatedAt: 2 };
+    store.topics = [newer, older];
 
-    const legacyOnly = normalizeParsedConfigBackup({
-      domains: {},
-      exportedAt: '',
-      preferences: {
-        chat: {
-          collapseToolsWhileStreaming: true,
-        },
+    const applySettings = vi.fn(async (_changes, groupPrefs) => ({
+      missingGroups: Object.keys(groupPrefs).includes('group-dev'),
+      missingAgents: false,
+    }));
+    const result = await applyConfigBackup({
+      domains: {
+        server: { url: 'https://chat.vcp.internal' },
+        voice: { tts: { mode: 'clone' as const, cloneSampleId: 'sample-id' } },
       },
-    });
-    expect(legacyOnly.preferences).toEqual({});
-    expect(configBackupScopes(legacyOnly)).toEqual([]);
+      groupPreferences: { 'group-dev': { chatMode: 'jev', modeSettings: {} } },
+      preferences: { topic: { sortMode: 'updated' } },
+      exportedAt: '',
+    }, applySettings);
+    expect(result.failed).toEqual([]);
+    expect(store.topicSections.regular.map(topic => topic.id)).toEqual(['older', 'newer']);
+    expect(result.skipped).toEqual(expect.arrayContaining([
+      expect.stringContaining('参考音频不包含在配置备份中'),
+      '部分群聊尚未同步到本机，请先同步，再次导入',
+    ]));
   });
 });

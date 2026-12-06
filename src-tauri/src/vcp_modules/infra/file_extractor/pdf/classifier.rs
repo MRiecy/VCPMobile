@@ -130,19 +130,16 @@ mod tests {
     }
 
     #[test]
-    fn routes_empty_and_clean_cjk_text_pages() {
+    fn route_page_input_classifies_empty_text_hybrid_and_visual_pages() {
         let mut empty = base_input(PageKind::Empty);
         empty.page_is_empty = true;
         empty.text_glyph_count = 0;
         assert_eq!(route_page_input(&empty), PdfPageRoute::Empty);
+        assert_eq!(
+            route_page_input(&base_input(PageKind::TextLayer)),
+            PdfPageRoute::TextOnly
+        );
 
-        // Clean born-digital CJK TextLayer stays TextOnly without fragmented_word_ratio false positives.
-        let clean_cjk = base_input(PageKind::TextLayer);
-        assert_eq!(route_page_input(&clean_cjk), PdfPageRoute::TextOnly);
-    }
-
-    #[test]
-    fn routes_hybrid_and_ocr_sidecar_pages() {
         let mut mixed = base_input(PageKind::TextLayer);
         mixed.image_area_ratio = 0.25;
         assert_eq!(route_page_input(&mixed), PdfPageRoute::Hybrid);
@@ -159,10 +156,7 @@ mod tests {
         ocr_sidecar.invisible_text_ratio = 0.85;
         ocr_sidecar.text_glyph_count = 120;
         assert_eq!(route_page_input(&ocr_sidecar), PdfPageRoute::Hybrid);
-    }
 
-    #[test]
-    fn routes_scanned_garbled_and_thin_ocr_pages_to_visual_only() {
         let mut scanned = base_input(PageKind::Scanned);
         scanned.text_glyph_count = 0;
         scanned.image_area_ratio = 0.96;

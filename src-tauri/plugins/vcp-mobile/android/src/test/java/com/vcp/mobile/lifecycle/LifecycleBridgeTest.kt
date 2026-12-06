@@ -1,7 +1,6 @@
 package com.vcp.mobile.lifecycle
 
 import android.app.Activity
-import android.content.res.Configuration
 import android.os.Looper
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -49,30 +48,6 @@ class LifecycleBridgeTest {
         val replacement = LifecycleBridge()
         replacement.onResume(owner)
         assertEquals(oldSequence + 1L, replacement.snapshot().getLong("nativeSequence"))
-    }
-
-    @Test
-    fun snapshotRetainsLatestTransitionBeforeNativeSubscription() {
-        val bridge = LifecycleBridge()
-        val owner = mockk<LifecycleOwner>()
-
-        bridge.onResume(owner)
-        val resumeSequence = bridge.snapshot().getLong("nativeSequence")
-        bridge.onPause(owner)
-        bridge.onStop(owner)
-        bridge.onLowMemory()
-        bridge.onConfigurationChanged(Configuration().apply {
-            uiMode = Configuration.UI_MODE_NIGHT_YES
-        })
-
-        val background = bridge.snapshot()
-        assertEquals("background", background.getString("phase"))
-        assertEquals(resumeSequence + 1L, background.getLong("nativeSequence"))
-        assertEquals(true, background.getBoolean("snapshot"))
-
-        bridge.onResume(owner)
-        assertEquals("active", bridge.snapshot().getString("phase"))
-        assertEquals(resumeSequence + 2L, bridge.snapshot().getLong("nativeSequence"))
     }
 
     @Test

@@ -75,11 +75,17 @@ describe('persisted voice message projection', () => {
   });
 
 
-  it('keeps a deep history window while merging corrections and showing the latest-message affordance', async () => {
+  it('keeps a deep history window and does not trim visible rows when voice messages arrive', async () => {
     const { history, key } = await setup();
+    history.currentChatHistory = Array.from({ length: MAX_HISTORY_MESSAGES }, (_, index) => ({
+      id: 'existing-' + index, role: 'user', timestamp: index,
+    }));
+    history.mergePersistedVoiceMessage(key, { id: 'new-voice', role: 'user', timestamp: 1000 }, 1000);
+    expect(history.currentChatHistory).toHaveLength(MAX_HISTORY_MESSAGES);
+    expect(history.currentChatHistory[0].id).toBe('existing-0');
+    expect(history.hasEvictedNewer).toBe(true);
+
     history.currentChatHistory = [{ id: 'anchor', role: 'assistant', content: '旧内容', timestamp: 1 }];
-    history.hasEvictedNewer = true;
-    history.mergePersistedVoiceMessage(key, { id: 'voice-user', role: 'user', timestamp: 9 }, 9);
     mockInvoke('reconcile_chat_window', () => windowPage([
       { id: 'anchor', role: 'assistant', content: '已保存内容', timestamp: 1 },
     ], { hasMoreNewer: true }));
@@ -89,19 +95,8 @@ describe('persisted voice message projection', () => {
     expect(history.hasEvictedNewer).toBe(true);
   });
 
-  it('does not trim the visible oldest row when an automatic voice message fills the window', async () => {
-    const { history, key } = await setup();
-    history.currentChatHistory = Array.from({ length: MAX_HISTORY_MESSAGES }, (_, index) => ({
-      id: 'existing-' + index, role: 'user', timestamp: index,
-    }));
-    history.mergePersistedVoiceMessage(key, { id: 'new-voice', role: 'user', timestamp: 1000 }, 1000);
-    expect(history.currentChatHistory).toHaveLength(MAX_HISTORY_MESSAGES);
-    expect(history.currentChatHistory[0].id).toBe('existing-0');
-    expect(history.hasEvictedNewer).toBe(true);
-  });
-
-  it('reconciles missed user and reply rows by ID without loading older rows or replaying sends', async () => {
-    const { history } = await setup();
+  it('reconciles missed rows by ID and ignores stale responses after conversation epoch changes', async () => {
+    const { history, session } = await setup();
     history.currentChatHistory = [{ id: 'anchor', role: 'assistant', timestamp: 10 }];
     mockInvoke('reconcile_chat_window', () => windowPage([
       { id: 'anchor', role: 'assistant', timestamp: 10 },
@@ -112,21 +107,7 @@ describe('persisted voice message projection', () => {
     await history.reconcileWindow();
     expect(history.currentChatHistory.map(message => message.id)).toEqual(['anchor', 'voice-user', 'voice-reply']);
     expect(invokeMock.mock.calls.some(([name]) => ['append_single_message', 'start_tts_session', 'handle_agent_chat_message'].includes(name))).toBe(false);
-  });
 
-  it('keeps an old anchor when the latest DB page no longer overlaps the current window', async () => {
-    const { history } = await setup();
-    history.currentChatHistory = [{ id: 'anchor', role: 'assistant', timestamp: 1 }];
-    mockInvoke('reconcile_chat_window', () => ({
-      ...windowPage([], { hasMoreNewer: true }), memberIds: ['anchor'],
-    }));
-    await history.reconcileWindow();
-    expect(history.currentChatHistory.map(message => message.id)).toEqual(['anchor']);
-    expect(history.hasEvictedNewer).toBe(true);
-  });
-
-  it('ignores a DB reconciliation response after the visible conversation epoch changes', async () => {
-    const { history, session } = await setup();
     const loaded = deferred<ChatMessage[]>();
     mockInvoke('reconcile_chat_window', async () => windowPage(await loaded.promise));
     const reconciliation = history.reconcileWindow();

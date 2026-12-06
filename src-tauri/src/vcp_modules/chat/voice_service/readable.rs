@@ -309,13 +309,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn markdown_formatting_preserves_literal_characters_and_short_inline_code() {
-        assert_eq!(
-            project_markdown_block(
-                "请将参数设为 `true`，文件是 `config.json`。 **重点**，a_b 与 x~y。"
+    fn project_markdown_block_formatting_html_links_and_controls() {
+        for (input, expected) in [
+            (
+                "请将参数设为 `true`，文件是 `config.json`。 **重点**，a_b 与 x~y。",
+                "请将参数设为 true，文件是 config.json。 重点，a_b 与 x~y。",
             ),
-            "请将参数设为 true，文件是 config.json。 重点，a_b 与 x~y。"
-        );
+            (
+                "保留~~废弃~~![图片](image.png)文字。\n\n```rust\nsecret()\n```\n\n<div>内部<span>文字</span></div>结尾。",
+                "保留文字。\n结尾。",
+            ),
+            ("    hidden_code()\n", ""),
+            ("```html\n<div>\n```\n\n后续正文", "后续正文"),
+            (
+                "前文<br>后文<hr/><img src='x'>继续<widget/>结尾。",
+                "前文\n后文\n继续结尾。",
+            ),
+            (
+                "详情 https://example.com。下一句必须保留。",
+                "详情 。下一句必须保留。",
+            ),
+            (
+                "查看[官方文档](https://example.com)，或 <https://example.com>。",
+                "查看官方文档，或 。",
+            ),
+            (
+                "[button:运行] [[点击按钮:运行]] @tag(动作信息)你好 @Agent @!Agent。邮箱 user@example.com 可用。",
+                "你好 。邮箱 user@example.com 可用。",
+            ),
+            ("prefix@Agent <user@example.com>", "prefix@Agent user@example.com"),
+            (
+                "(温柔)[轻笑]你好。[叹气]继续。",
+                "(温柔)[轻笑]你好。[叹气]继续。",
+            ),
+        ] {
+            assert_eq!(project_markdown_block(input), expected, "{input}");
+        }
         assert!(!is_speakable_inline_code("https://example.com"));
         assert!(!is_speakable_inline_code("C:\\\\long\\path"));
         assert!(!is_speakable_inline_code("{}[]()"));
@@ -323,52 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_code_images_strikethrough_and_html_do_not_enter_speech() {
-        let raw = "保留~~废弃~~![图片](image.png)文字。\n\n```rust\nsecret()\n```\n\n<div>内部<span>文字</span></div>结尾。";
-        assert_eq!(project_markdown_block(raw), "保留文字。\n结尾。");
-        assert_eq!(project_markdown_block("    hidden_code()\n"), "");
-        assert_eq!(
-            project_markdown_block("```html\n<div>\n```\n\n后续正文"),
-            "后续正文"
-        );
-    }
-
-    #[test]
-    fn void_and_self_closing_elements_keep_the_following_prose() {
-        assert_eq!(
-            project_markdown_block("前文<br>后文<hr/><img src='x'>继续<widget/>结尾。"),
-            "前文\n后文\n继续结尾。"
-        );
-    }
-
-    #[test]
-    fn urls_preserve_the_following_chinese_prose_and_links_keep_their_labels() {
-        assert_eq!(
-            project_markdown_block("详情 https://example.com。下一句必须保留。"),
-            "详情 。下一句必须保留。"
-        );
-        assert_eq!(
-            project_markdown_block(
-                "查看[官方文档](https://example.com)，或 <https://example.com>。"
-            ),
-            "查看官方文档，或 。"
-        );
-    }
-
-    #[test]
-    fn inline_controls_and_mentions_are_removed_without_damaging_email() {
-        assert_eq!(
-            project_markdown_block("[button:运行] [[点击按钮:运行]] @tag(动作信息)你好 @Agent @!Agent。邮箱 user@example.com 可用。"),
-            "你好 。邮箱 user@example.com 可用。"
-        );
-        assert_eq!(
-            project_markdown_block("prefix@Agent <user@example.com>"),
-            "prefix@Agent user@example.com"
-        );
-    }
-
-    #[test]
-    fn headings_lists_tables_and_blank_lines_keep_structural_pauses() {
+    fn project_markdown_block_structure_whitespace_and_math() {
         assert_eq!(
             project_markdown_block("### 核心结论\n\n- 第一点\n- 第二点\n\n| 名称 | 状态 |\n| --- | --- |\n| 服务 | 正常 |"),
             "核心结论\n第一点\n第二点\n名称，状态\n服务，正常"
@@ -377,10 +361,6 @@ mod tests {
             normalize_speech_whitespace("  第一行 \t文字 \r\n\n  第二行  \n"),
             "第一行 文字\n第二行"
         );
-    }
-
-    #[test]
-    fn renderer_math_delimiters_are_skipped_without_losing_explanation() {
         assert_eq!(
             project_markdown_block(r"先看 $x=1$，然后 \(y=2\)，最后 $$z=3$$。"),
             "先看 ，然后 ，最后 。"
@@ -392,14 +372,6 @@ mod tests {
         assert_eq!(
             project_markdown_block("公式 $x<y>z$ 后续正文"),
             "公式 后续正文"
-        );
-    }
-
-    #[test]
-    fn style_and_audio_tags_are_not_markdown_control_artifacts() {
-        assert_eq!(
-            project_markdown_block("(温柔)[轻笑]你好。[叹气]继续。"),
-            "(温柔)[轻笑]你好。[叹气]继续。"
         );
     }
 

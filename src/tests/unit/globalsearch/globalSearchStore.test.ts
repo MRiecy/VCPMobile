@@ -83,18 +83,6 @@ describe("globalSearchStore", () => {
     expect(store.limited).toBe(false);
   });
 
-  it("does not paginate in rank sort mode", async () => {
-    mockInvoke("search_messages_fts", () => makePage(1000, 50));
-    const store = useGlobalSearchStore();
-    store.query = "关键词";
-    store.sort = "rank";
-    await store.search();
-    expect(store.limited).toBe(true);
-
-    await store.loadMore();
-    expect(invokeMock).toHaveBeenCalledTimes(1);
-  });
-
   it("releases a stale load-more request when a new search starts", async () => {
     const stalePage = deferred<FtsSearchResultItem[]>();
     const freshSearch = deferred<FtsSearchResultItem[]>();

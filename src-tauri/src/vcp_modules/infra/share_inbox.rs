@@ -1545,7 +1545,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeated_android_ready_keeps_identity_and_the_existing_handoff_lease() {
+    async fn repeated_android_ready_and_late_failure_preserve_published_slot() {
         let temporary = tempfile::tempdir_in("tests").unwrap();
         let root = temporary.path();
         let db = intake_database().await;
@@ -1578,6 +1578,19 @@ mod tests {
         drop(owner);
         try_lock_file(&contender).unwrap();
         assert_eq!(slot(root).unwrap().unwrap().generation, first.generation);
+
+        // Late failure cannot revoke published ("ready") or replaced slots
+        write_slot(root, &test_slot(first.generation, "published")).unwrap();
+        assert!(
+            !mark_android_share_failed(root, first.generation, "published", "late database error")
+                .await
+        );
+        assert_eq!(slot(root).unwrap().unwrap().state, "ready");
+        write_slot(root, &test_slot(first.generation + 1, "newer")).unwrap();
+        assert!(
+            !mark_android_share_failed(root, first.generation, "published", "late failure").await
+        );
+        assert_eq!(slot(root).unwrap().unwrap().delivery_id, "newer");
     }
 
     #[tokio::test]
@@ -1652,7 +1665,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn android_copy_consumes_upload_on_success_and_budget_rejection() {
+    async fn android_copy_consumes_upload_and_cleans_up_on_budget_or_io_failure() {
         let temporary = tempfile::tempdir_in("tests").unwrap();
         let source = temporary.path().join("upload");
         let target = temporary.path().join("item");
@@ -1665,6 +1678,7 @@ mod tests {
         assert!(!source.exists());
         assert_eq!(total, 8);
 
+        // Over-budget rejection consumes source and leaves target untouched
         tokio::fs::write(&source, b"over budget").await.unwrap();
         let rejected = temporary.path().join("rejected-item");
         total = 512 * 1024 * 1024;
@@ -1674,15 +1688,10 @@ mod tests {
         assert!(!source.exists());
         assert!(!rejected.exists());
         assert_eq!(tokio::fs::read(&target).await.unwrap(), b"complete");
-    }
 
-    #[tokio::test]
-    async fn android_copy_failure_removes_upload_and_owned_partial_target() {
-        let temporary = tempfile::tempdir_in("tests").unwrap();
-        let source = temporary.path().join("upload");
+        // Destination open failure consumes upload and removes owned partial target
+        total = 0;
         tokio::fs::write(&source, b"original").await.unwrap();
-        let mut total = 0;
-        // Opening the destination fails, as it does when storage cannot accept a copy.
         let unavailable = temporary.path().join("missing-parent/item");
         assert!(
             copy_android_share_file(&source, &unavailable, &mut total, 8)
@@ -1696,18 +1705,6 @@ mod tests {
             .await
             .is_err());
         assert!(!partial.exists());
-    }
-
-    #[tokio::test]
-    async fn late_android_failure_cannot_revoke_published_or_replaced_files() {
-        let temporary = tempfile::tempdir_in("tests").unwrap();
-        let root = temporary.path();
-        write_slot(root, &test_slot(1, "published")).unwrap();
-        assert!(!mark_android_share_failed(root, 1, "published", "late database error").await);
-        assert_eq!(slot(root).unwrap().unwrap().state, "ready");
-        write_slot(root, &test_slot(2, "newer")).unwrap();
-        assert!(!mark_android_share_failed(root, 1, "published", "late failure").await);
-        assert_eq!(slot(root).unwrap().unwrap().delivery_id, "newer");
     }
     fn test_slot(generation: u64, id: &str) -> Slot {
         Slot {
@@ -1731,36 +1728,14 @@ mod tests {
     }
 
     #[test]
-    fn independent_share_lock_handles_exclude_until_the_owner_drops() {
-        let temporary = tempfile::tempdir_in("tests").unwrap();
-        let owner = directory(temporary.path(), "lease");
-        let path = temporary.path().join("lease/lease.lock");
-        let contender = File::options().read(true).write(true).open(&path).unwrap();
-        lock_file(&owner).unwrap();
-        assert!(matches!(
-            try_lock_file(&contender),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
-        drop(owner);
-        try_lock_file(&contender).unwrap();
-        let next = File::options().read(true).write(true).open(path).unwrap();
-        assert!(matches!(
-            try_lock_file(&next),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
-        drop(contender);
-        try_lock_file(&next).unwrap();
-    }
-
-    #[test]
-    fn blocking_share_lock_waits_and_error_exit_releases_the_lease() {
+    fn share_file_lock_excludes_blocks_and_releases_on_drop() {
         use std::sync::mpsc;
-        use std::time::Duration;
 
         let temporary = tempfile::tempdir_in("tests").unwrap();
         let owner = directory(temporary.path(), "lease");
         let path = temporary.path().join("lease/lease.lock");
         lock_file(&owner).unwrap();
+
         let (waiting_tx, waiting_rx) = mpsc::channel();
         let (acquired_tx, acquired_rx) = mpsc::channel();
         let waiting_path = path.clone();
@@ -1790,8 +1765,16 @@ mod tests {
         drop(owner);
         acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         waiter.join().unwrap();
-        let next = File::options().read(true).write(true).open(path).unwrap();
+
+        let next = File::options().read(true).write(true).open(&path).unwrap();
         try_lock_file(&next).unwrap();
+        let third = File::options().read(true).write(true).open(path).unwrap();
+        assert!(matches!(
+            try_lock_file(&third),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(next);
+        try_lock_file(&third).unwrap();
     }
 
     #[tokio::test]
@@ -1822,74 +1805,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn receiving_is_interrupted_only_after_its_provider_lease_disappears() {
-        let temporary = tempfile::tempdir_in("tests").unwrap();
-        let root = temporary.path();
-        let mut source = test_slot(1, "receiving");
-        source.state = "receiving".into();
-        let lease = directory(root, "receiving");
-        lock_file(&lease).unwrap();
-        assert!(!acquisition_interrupted(root, &source, None));
-        drop(lease);
-        assert!(acquisition_interrupted(root, &source, None));
-        // Android provider IO lives in the native process before the app-folder copy begins.
-        let mut android = AndroidOwnerSnapshot {
-            observed_slot: Some(source.clone()),
-            owner_id: Some("receiving".into()),
-        };
-        assert!(!acquisition_interrupted(root, &source, Some(&android)));
-        android.owner_id = None;
-        assert!(acquisition_interrupted(root, &source, Some(&android)));
-    }
-
-    #[tokio::test]
-    async fn stale_android_owner_cannot_fail_a_share_accepted_during_the_native_query() {
+    async fn receiving_interruption_tracks_provider_lease_and_ignores_stale_android_owner() {
         let temporary = tempfile::tempdir_in("tests").unwrap();
         let root = temporary.path();
         let mut first = test_slot(1, "first");
         first.state = "receiving".into();
+        let lease = directory(root, "first");
+        lock_file(&lease).unwrap();
+        assert!(!acquisition_interrupted(root, &first, None));
+        drop(lease);
+        assert!(acquisition_interrupted(root, &first, None));
+
         let guard = lock(root).await.unwrap();
         write_slot(root, &first).unwrap();
         let observed_slot = slot(root).unwrap();
         drop(guard);
 
-        // The old read is awaiting its native owner response. A new acceptance
-        // can acquire the slot and publish B before that response is reconciled.
         let guard = lock(root).await.unwrap();
         let mut second = test_slot(2, "second");
         second.state = "receiving".into();
         write_slot(root, &second).unwrap();
         drop(guard);
-        let stale = AndroidOwnerSnapshot {
-            observed_slot,
-            owner_id: Some("first".into()),
-        };
 
         let guard = lock(root).await.unwrap();
         let current = slot(root).unwrap().unwrap();
         assert!(!root.join("second/lease.lock").exists());
-        assert!(!acquisition_interrupted(root, &current, Some(&stale)));
-        // The same protection applies when the old read started before any
-        // share existed; absence is not owner evidence for a later acceptance.
-        let before_first_share = AndroidOwnerSnapshot {
-            observed_slot: None,
-            owner_id: None,
-        };
         assert!(!acquisition_interrupted(
             root,
             &current,
-            Some(&before_first_share)
+            Some(&AndroidOwnerSnapshot {
+                observed_slot,
+                owner_id: Some("first".into()),
+            })
         ));
-        // A fresh observation of the same receiving slot can still detect a
-        // crashed native provider, without requiring another lease or polling.
-        let crashed = AndroidOwnerSnapshot {
-            observed_slot: Some(current.clone()),
-            owner_id: None,
-        };
-        assert!(acquisition_interrupted(root, &current, Some(&crashed)));
+        assert!(!acquisition_interrupted(
+            root,
+            &current,
+            Some(&AndroidOwnerSnapshot {
+                observed_slot: None,
+                owner_id: None,
+            })
+        ));
+        assert!(!acquisition_interrupted(
+            root,
+            &current,
+            Some(&AndroidOwnerSnapshot {
+                observed_slot: Some(current.clone()),
+                owner_id: Some("second".into()),
+            })
+        ));
+        assert!(acquisition_interrupted(
+            root,
+            &current,
+            Some(&AndroidOwnerSnapshot {
+                observed_slot: Some(current.clone()),
+                owner_id: None,
+            })
+        ));
         drop(guard);
 
-        // B's provider handoff remains able to publish its normal ready state.
         let guard = lock(root).await.unwrap();
         let mut ready = assert_current(root, 2, "second").unwrap();
         ready.state = "ready".into();

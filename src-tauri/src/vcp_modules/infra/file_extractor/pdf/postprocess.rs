@@ -211,41 +211,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn joins_cjk_soft_wraps_and_english_hyphens_while_preserving_structure() {
+    fn clean_page_markdown_handles_wraps_hyphens_ligatures_and_code_blocks() {
         let raw = "# 标题\r\n这是第一行中\r\n文续行。\r\n\r\n第一段结束。\n第二段开始。\r\n\r\n- hyphen-\r\n  ated item\r\n\r\ninter-\r\nnational standard\r\n\r\n| A | B |\r\n| - | - |\r\n| 1 | 2 |\r\n";
         let cleaned = clean_page_markdown(raw);
         assert!(cleaned.contains("# 标题\n这是第一行中文续行。"));
         assert!(cleaned.contains("第一段结束。\n第二段开始。"));
         assert!(cleaned.contains("international standard"));
-        // Structural list marker prevents cross-type corruption while preserving table rows.
         assert!(cleaned.contains("| A | B |\n| - | - |\n| 1 | 2 |"));
-    }
 
-    #[test]
-    fn strips_replacement_chars_and_preserves_code_blocks() {
-        let raw = "```rust\nlet x = 1;\n// keep-\n// line\n```\nHello\u{fffd}World";
-        let cleaned = clean_page_markdown(raw);
-        assert!(cleaned.contains("```rust\nlet x = 1;\n// keep-\n// line\n```"));
-        assert!(cleaned.contains("HelloWorld"));
-    }
+        let code = clean_page_markdown(
+            "```rust\nlet x = 1;\n// keep-\n// line\n```\nHello\u{fffd}World",
+        );
+        assert!(code.contains("```rust\nlet x = 1;\n// keep-\n// line\n```"));
+        assert!(code.contains("HelloWorld"));
 
-    #[test]
-    fn normalizes_latin_ligatures() {
-        let raw = "Con\u{fb01}gurations and af\u{fb01}ne \u{fb02}ow in o\u{fb03}ce ba\u{fb04}e \u{fb00} \u{fb05} \u{fb06}";
-        let cleaned = clean_page_markdown(raw);
         assert_eq!(
-            cleaned,
+            clean_page_markdown(
+                "Con\u{fb01}gurations and af\u{fb01}ne \u{fb02}ow in o\u{fb03}ce ba\u{fb04}e \u{fb00} \u{fb05} \u{fb06}"
+            ),
             "Configurations and affine flow in office baffle ff st st"
         );
-    }
 
-    #[test]
-    fn joins_mixed_cjk_ascii_lines_and_preserves_pure_english_and_bold_headers() {
-        let raw = "**前言**\n使用同一款\nAI 工具完成。\n关于 VCP\n架构说明\n\nPlain English line one\nPlain English line two\n\n**加粗一**普通文字**加粗二**\n续行中文";
-        let cleaned = clean_page_markdown(raw);
-        assert!(cleaned.contains("**前言**\n使用同一款 AI 工具完成。"));
-        assert!(cleaned.contains("关于 VCP 架构说明"));
-        assert!(cleaned.contains("Plain English line one\nPlain English line two"));
-        assert!(cleaned.contains("**加粗一**普通文字**加粗二**续行中文"));
+        let mixed = clean_page_markdown(
+            "**前言**\n使用同一款\nAI 工具完成。\n关于 VCP\n架构说明\n\nPlain English line one\nPlain English line two\n\n**加粗一**普通文字**加粗二**\n续行中文",
+        );
+        assert!(mixed.contains("**前言**\n使用同一款 AI 工具完成。"));
+        assert!(mixed.contains("关于 VCP 架构说明"));
+        assert!(mixed.contains("Plain English line one\nPlain English line two"));
+        assert!(mixed.contains("**加粗一**普通文字**加粗二**续行中文"));
     }
 }

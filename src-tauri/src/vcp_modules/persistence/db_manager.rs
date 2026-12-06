@@ -1567,15 +1567,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn archive_preserves_database_wal_and_shm_as_one_unit() {
+    async fn archive_and_sidecar_validation_treat_db_wal_shm_as_one_unit() {
         let temp = tempfile::tempdir().expect("tempdir");
         let db_path = temp.path().join("vcp_avatar.db");
         let wal_path = sqlite_sidecar_path(&db_path, "-wal");
         let shm_path = sqlite_sidecar_path(&db_path, "-shm");
 
-        tokio::fs::write(&db_path, b"main-db")
-            .await
-            .expect("write database fixture");
+        // Orphaned sidecars without a main database are rejected and preserved untouched
         tokio::fs::write(&wal_path, b"committed-wal")
             .await
             .expect("write wal fixture");
@@ -1583,6 +1581,28 @@ mod tests {
             .await
             .expect("write shm fixture");
 
+        let validate_err = validate_sqlite_file_set(&db_path)
+            .expect_err("orphaned sidecars must stop initialization before SQLite open");
+        assert!(validate_err.contains("主文件缺失"));
+        assert!(!db_path.exists());
+
+        let archive_err = archive_corrupt_db(&db_path)
+            .await
+            .expect_err("missing main database must fail closed");
+        assert!(archive_err.contains("主数据库文件不存在"));
+        assert_eq!(
+            tokio::fs::read(&wal_path).await.expect("wal remains"),
+            b"committed-wal"
+        );
+        assert_eq!(
+            tokio::fs::read(&shm_path).await.expect("shm remains"),
+            b"shared-memory"
+        );
+
+        // When main DB exists, archive moves main DB + WAL + SHM together
+        tokio::fs::write(&db_path, b"main-db")
+            .await
+            .expect("write database fixture");
         let archive = archive_corrupt_db(&db_path).await.expect("archive unit");
 
         assert!(!db_path.exists());
@@ -1604,54 +1624,6 @@ mod tests {
             tokio::fs::read(archive.join("vcp_avatar.db-shm"))
                 .await
                 .expect("read archived shm"),
-            b"shared-memory"
-        );
-    }
-
-    #[tokio::test]
-    async fn missing_main_database_never_discards_sidecars() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let db_path = temp.path().join("vcp_avatar.db");
-        let wal_path = sqlite_sidecar_path(&db_path, "-wal");
-        tokio::fs::write(&wal_path, b"orphaned-committed-wal")
-            .await
-            .expect("write wal fixture");
-
-        let error = archive_corrupt_db(&db_path)
-            .await
-            .expect_err("missing main database must fail closed");
-
-        assert!(error.contains("主数据库文件不存在"));
-        assert_eq!(
-            tokio::fs::read(wal_path).await.expect("wal remains"),
-            b"orphaned-committed-wal"
-        );
-    }
-
-    #[tokio::test]
-    async fn orphaned_sidecars_are_rejected_before_sqlite_can_create_a_new_main_file() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let db_path = temp.path().join("vcp_avatar.db");
-        let wal_path = sqlite_sidecar_path(&db_path, "-wal");
-        let shm_path = sqlite_sidecar_path(&db_path, "-shm");
-        tokio::fs::write(&wal_path, b"committed-wal")
-            .await
-            .expect("write wal fixture");
-        tokio::fs::write(&shm_path, b"shared-memory")
-            .await
-            .expect("write shm fixture");
-
-        let error = validate_sqlite_file_set(&db_path)
-            .expect_err("orphaned sidecars must stop initialization before SQLite open");
-
-        assert!(error.contains("主文件缺失"));
-        assert!(!db_path.exists());
-        assert_eq!(
-            tokio::fs::read(&wal_path).await.expect("wal remains"),
-            b"committed-wal"
-        );
-        assert_eq!(
-            tokio::fs::read(&shm_path).await.expect("shm remains"),
             b"shared-memory"
         );
     }

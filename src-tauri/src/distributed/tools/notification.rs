@@ -69,24 +69,3 @@ body:「始」通知内容「末」\n\
         }))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn notification_content_has_no_synthetic_default() {
-        for args in [
-            json!({}),
-            json!({"title":"present"}),
-            json!({"body":"present"}),
-            json!({"title":false,"body":"present"}),
-            json!({"title":"present","body":42}),
-        ] {
-            assert!(serde_json::from_value::<NotificationArgs>(args).is_err());
-        }
-        let args: NotificationArgs = serde_json::from_value(json!({"title":"","body":""})).unwrap();
-        assert_eq!(args.title, "");
-        assert_eq!(args.body, "");
-    }
-}

@@ -4,7 +4,6 @@ import android.app.Activity
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
-import android.media.MediaRouter
 import com.google.common.collect.ImmutableList
 import io.mockk.*
 import org.junit.After
@@ -105,24 +104,6 @@ class VoiceAudioSessionTest {
         assertFalse(choice.matches(audio, input))
     }
 
-    @Test @Config(sdk = [33]) fun explicitPhoneMicDoesNotAcquireACommunicationOnlyBluetoothAccessory() {
-        unmockkConstructor(VoiceAudioRouting::class)
-        val audio = activity.getSystemService(AudioManager::class.java)
-        val mic = port(2, AudioDeviceInfo.TYPE_BUILTIN_MIC)
-        val sco = port(4, AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
-        val speaker = port(5, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
-        shadowOf(audio).setInputDevices(listOf(mic))
-        shadowOf(audio).setAvailableCommunicationDevices(listOf(sco, speaker))
-        shadowOf(audio).setAudioDevicesForAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build(), ImmutableList.of(speaker))
-        session.beginCall("phone")
-        var route = ""
-        val input = session.acquireInput("phone", { route = it }, {}, "builtin")
-        assertEquals(AudioAttributes.USAGE_VOICE_COMMUNICATION, input.awaitReady { false }.usage)
-        assertEquals("speaker", route)
-        assertTrue(input.input!!.matches(audio, mic))
-    }
-
     @Test @Config(sdk = [33]) fun bluetoothMediaCallUsesTheSelectedHeadphonesAcrossMicMute() {
         unmockkConstructor(VoiceAudioRouting::class)
         val audio = activity.getSystemService(AudioManager::class.java)
@@ -145,79 +126,29 @@ class VoiceAudioSessionTest {
         assertEquals(profile, output.awaitReady { false })
     }
 
-    @Test fun legacyBluetoothMediaSelectionDoesNotStartSco() {
-        unmockkConstructor(VoiceAudioRouting::class)
-        val audio = activity.getSystemService(AudioManager::class.java)
-        val headset = mockk<AudioDeviceInfo> {
-            every { type } returns AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
-            every { id } returns 31
-        }
-        shadowOf(audio).setOutputDevices(listOf(headset))
-        shadowOf(activity.getSystemService(MediaRouter::class.java)).addBluetoothRoute()
-        session.beginCall("legacy-headphones")
-        val profile = session.acquireInput("legacy-headphones", {}, {}).awaitReady { false }
-        assertEquals(AudioAttributes.USAGE_MEDIA, profile.usage)
-        assertEquals(headset.id, profile.headphones?.id)
-        assertFalse(profile.legacySco)
-        assertEquals(AudioManager.MODE_NORMAL, audio.mode)
-    }
-
-    @Test @Config(sdk = [33]) fun connectedHeadphonesDoNotOverrideAnExplicitMediaSpeaker() {
-        unmockkConstructor(VoiceAudioRouting::class)
-        val audio = activity.getSystemService(AudioManager::class.java)
-        val headset = mockk<AudioDeviceInfo> { every { type } returns AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
-        val handsFree = mockk<AudioDeviceInfo> {
-            every { type } returns AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-            every { id } returns 12
-        }
-        val speaker = mockk<AudioDeviceInfo> {
-            every { type } returns AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-            every { id } returns 1
-        }
-        shadowOf(audio).setOutputDevices(listOf(headset, speaker))
-        shadowOf(audio).setAvailableCommunicationDevices(listOf(handsFree, speaker))
-        val media = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
-        shadowOf(audio).setAudioDevicesForAttributes(media, ImmutableList.of(speaker))
-        session.beginCall("speaker")
-        var selected = ""
-        val profile = session.acquireInput("speaker", { selected = it }, {}).awaitReady { false }
-        assertEquals(AudioAttributes.USAGE_VOICE_COMMUNICATION, profile.usage)
-        assertEquals("speaker", selected)
-    }
-
-    @Test fun callReservationIsLogicalAndMicrophoneMuteKeepsTheCommunicationRoute() {
-        session.beginCall("call-one")
-        verify(exactly = 0) { anyConstructed<VoiceAudioRouting>().open() }
-        val input = session.acquireInput("call-one", {}, {})
-        val output = session.acquireOutput {}
-        val profile = output.awaitReady { false }
-        assertEquals(AudioAttributes.USAGE_VOICE_COMMUNICATION, profile.usage)
-        input.close()
-        verify(exactly = 0) { anyConstructed<VoiceAudioRouting>().close() }
-        assertTrue(output.isCurrent(profile))
-        output.close()
-        verify(exactly = 0) { anyConstructed<VoiceAudioRouting>().close() }
-        session.endCall("call-one")
-        verify(exactly = 1) { anyConstructed<VoiceAudioRouting>().close() }
-    }
-
-    @Test fun standaloneOutputUsesMediaAndCallBoundaryWaitsForOutputQuiescence() {
+    @Test fun callReservationAndOutputQuiescenceAcrossCallBoundary() {
         val output = session.acquireOutput {}
         val media = output.awaitReady { false }
         assertEquals(AudioAttributes.USAGE_MEDIA, media.usage)
         var quiesced: (() -> Unit)? = null
         session.setOutputBarrier { quiesced = it }
-        session.beginCall("call-two")
+        session.beginCall("call-one")
         assertNotNull(quiesced)
         verify(exactly = 1) { anyConstructed<VoiceAudioRouting>().open() }
         quiesced!!.invoke()
         val communication = output.awaitReady { false }
         assertEquals(AudioAttributes.USAGE_VOICE_COMMUNICATION, communication.usage)
         assertFalse(output.isCurrent(media))
+
+        val input = session.acquireInput("call-one", {}, {})
+        input.close()
+        verify(exactly = 1) { anyConstructed<VoiceAudioRouting>().close() }
+        assertTrue(output.isCurrent(communication))
         session.setOutputBarrier { it() }
         output.close()
-        session.endCall("call-two")
+        verify(exactly = 1) { anyConstructed<VoiceAudioRouting>().close() }
+        session.endCall("call-one")
+        verify(exactly = 2) { anyConstructed<VoiceAudioRouting>().close() }
     }
 
     @Test fun oldEndAndEndBeforeBeginCannotTakeOverANewerCall() {

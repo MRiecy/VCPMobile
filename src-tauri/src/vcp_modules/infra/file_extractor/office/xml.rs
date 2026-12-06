@@ -450,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn namespace_identity_and_start_end_depth_do_not_depend_on_prefix() {
+    fn xml_namespaces_depths_whitespace_and_entities() {
         for ns in [NS, "http://purl.oclc.org/ooxml/spreadsheetml/main"] {
             let xml = format!("<x:sst xmlns:x='{ns}' xmlns:r='http://purl.oclc.org/ooxml/officeDocument/relationships' xmlns:e='urn:extension'><x:si e:id='wrong' id='plain' r:id='linked'/></x:sst>");
             let mut depths = Vec::new();
@@ -492,10 +492,7 @@ mod tests {
             .unwrap();
             assert_eq!(depths, [(true, 1), (true, 2), (false, 2), (false, 1)]);
         }
-    }
 
-    #[test]
-    fn text_preserves_whitespace_and_resolves_only_xml_entities() {
         let xml = document("<si><t> a\r\nb &amp; &#x4e2d; &#128578; <![CDATA[<&>]]></t></si>");
         assert_eq!(
             collect(xml.as_bytes(), MAX_XML_BYTES).unwrap(),
@@ -504,8 +501,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_incomplete_documents_entities_and_namespace_spoofing() {
-        let cases = [
+    fn xml_rejects_malformed_docs_entities_spoofing_and_duplicate_attrs() {
+        for xml in [
             "".to_string(),
             "<sst/>".to_string(),
             format!("<sst xmlns='{NS}'>"),
@@ -524,21 +521,15 @@ mod tests {
             format!("<?xml version='1.1'?>{}", document("")),
             format!(" <?xml version='1.0'?>{}", document("")),
             format!("<?xml version='1.0' encoding='UTF-16'?>{}", document("")),
-            format!(
-                "<?xml version='1.0' encoding='ISO-8859-1'?>{}",
-                document("")
-            ),
-        ];
-        for xml in cases {
+            format!("<?xml version='1.0' encoding='ISO-8859-1'?>{}", document("")),
+        ] {
             assert!(
                 collect(xml.as_bytes(), MAX_XML_BYTES).is_err(),
                 "accepted {xml}"
             );
         }
-    }
 
-    #[test]
-    fn duplicate_attributes_remain_rejected_after_small_storage_promotes() {
+        // Duplicate attributes remain rejected after small storage promotes to set
         let attributes: String = (0..12).map(|index| format!("a{index}='value' ")).collect();
         assert_eq!(
             collect(
@@ -553,14 +544,13 @@ mod tests {
             let error = collect(xml.as_bytes(), MAX_XML_BYTES).unwrap_err();
             assert!(error.contains("重复属性"), "{error}");
         }
-        // A different prefix still denotes the same expanded name across the
-        // stack-to-set boundary (six plain attributes plus two declarations).
-        let attributes: String = (0..6).map(|index| format!("a{index}='value' ")).collect();
+        let attrs6: String = (0..6).map(|index| format!("a{index}='value' ")).collect();
         let xml = document(&format!(
-            "<si {attributes} xmlns:p='urn:extension' xmlns:q='urn:extension' p:value='first' q:value='duplicate'/>"
+            "<si {attrs6} xmlns:p='urn:extension' xmlns:q='urn:extension' p:value='first' q:value='duplicate'/>"
         ));
-        let error = collect(xml.as_bytes(), MAX_XML_BYTES).unwrap_err();
-        assert!(error.contains("重复属性"), "{error}");
+        assert!(collect(xml.as_bytes(), MAX_XML_BYTES)
+            .unwrap_err()
+            .contains("重复属性"));
     }
 
     fn utf16(xml: &str, little_endian: bool) -> Vec<u8> {
@@ -592,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn utf16_both_endiannesses_stream_across_surrogate_boundaries() {
+    fn xml_utf16_streaming_surrogates_and_byte_caps() {
         let xml = format!(
             "<?xml version='1.0' encoding='UTF-16'?>{}",
             document("<si><t>中🙂 &amp; 文</t></si>")
@@ -606,36 +596,33 @@ mod tests {
             assert!(collect(ByteAtATime(&bytes[..bytes.len() - 1]), MAX_XML_BYTES).is_err());
         }
         let mut malformed = utf16(&format!("<sst xmlns='{NS}'><si><t>"), true);
-        // An unpaired high surrogate is an encoding error, never replacement text.
         malformed.extend_from_slice(&0xd800u16.to_le_bytes());
         for unit in "</t></si></sst>".encode_utf16() {
             malformed.extend_from_slice(&unit.to_le_bytes());
         }
-        let error = collect(ByteAtATime(&malformed), MAX_XML_BYTES).unwrap_err();
-        assert!(error.contains("decode"), "{error}");
-    }
+        assert!(collect(ByteAtATime(&malformed), MAX_XML_BYTES)
+            .unwrap_err()
+            .contains("decode"));
 
-    #[test]
-    fn utf16_raw_expansion_and_decoded_utf8_have_independent_caps() {
+        // Raw UTF-16 bytes and decoded UTF-8 bytes have independent caps
         let ascii = document("<si><t>ascii</t></si>");
-        let bytes = utf16(&ascii, true);
-        assert!(bytes.len() > ascii.len());
-        assert!(collect(bytes.as_slice(), ascii.len()).is_err());
+        let ascii_bytes = utf16(&ascii, true);
+        assert!(collect(ascii_bytes.as_slice(), ascii.len()).is_err());
         let chinese = document(&format!("<si><t>{}</t></si>", "中".repeat(1000)));
-        let bytes = utf16(&chinese, true);
-        assert!(chinese.len() > bytes.len());
-        assert!(collect(bytes.as_slice(), bytes.len()).is_err());
+        let chinese_bytes = utf16(&chinese, true);
+        assert!(collect(chinese_bytes.as_slice(), chinese_bytes.len()).is_err());
         assert_eq!(
-            collect(bytes.as_slice(), chinese.len()).unwrap(),
+            collect(chinese_bytes.as_slice(), chinese.len()).unwrap(),
             "中".repeat(1000)
         );
     }
 
     #[test]
-    fn exact_byte_budget_allows_eof_but_not_one_more_byte() {
-        let xml = document("");
-        assert_eq!(collect(xml.as_bytes(), xml.len()).unwrap(), "");
-        assert!(collect(format!("{xml} ").as_bytes(), xml.len()).is_err());
+    fn xml_enforces_byte_depth_and_token_budgets() {
+        // Exact byte budget
+        let empty = document("");
+        assert_eq!(collect(empty.as_bytes(), empty.len()).unwrap(), "");
+        assert!(collect(format!("{empty} ").as_bytes(), empty.len()).is_err());
         let mut remaining = 32;
         let mut reader = BudgetReader {
             inner: io::Cursor::new(vec![b'x'; 1024]),
@@ -646,16 +633,14 @@ mod tests {
         let mut result = Vec::new();
         assert!(reader.read_to_end(&mut result).is_err());
         assert_eq!(result.len(), 32);
-    }
 
-    #[test]
-    fn depth_limit_and_intentional_early_stop_are_bounded() {
-        let xml = document(&format!(
+        // Depth limit and intentional early stop
+        let deep = document(&format!(
             "{}{}",
             "<si>".repeat(MAX_DEPTH),
             "</si>".repeat(MAX_DEPTH)
         ));
-        assert!(collect(xml.as_bytes(), MAX_XML_BYTES).is_err());
+        assert!(collect(deep.as_bytes(), MAX_XML_BYTES).is_err());
         let mut remaining = MAX_XML_BYTES;
         read(
             document("<si/>").as_bytes(),
@@ -665,15 +650,13 @@ mod tests {
             |_, _, _| Ok(false),
         )
         .unwrap();
-    }
 
-    #[test]
-    fn oversized_xml_token_never_reaches_the_consumer() {
-        let xml = document(&"x".repeat(MAX_BUFFER_BYTES + 1));
+        // Oversized XML token never reaches consumer
+        let huge = document(&"x".repeat(MAX_BUFFER_BYTES + 1));
         let mut remaining = MAX_XML_BYTES;
         let mut text_events = 0;
-        let result = read(
-            xml.as_bytes(),
+        let err = read(
+            huge.as_bytes(),
             &mut remaining,
             MAX_XML_BYTES,
             (Namespace::Spreadsheet, "sst"),
@@ -684,7 +667,7 @@ mod tests {
                 Ok(true)
             },
         );
-        assert!(result.is_err());
+        assert!(err.is_err());
         assert_eq!(text_events, 0);
         assert_eq!(
             collect(document("<si><t>next</t></si>").as_bytes(), MAX_XML_BYTES).unwrap(),

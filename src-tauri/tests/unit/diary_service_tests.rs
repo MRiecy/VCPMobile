@@ -64,7 +64,7 @@ fn service_endpoint_settings(base: &str) -> Vec<(Settings, &'static str)> {
 }
 
 #[test]
-fn serializes_human_tool_escape_protocol_without_outer_marker_breakout() {
+fn tool_escape_protocol_and_lightmemo_chunk_folding() {
     let request = serialize_tool_request(&[
         ("tool_name", "DailyNote".to_string()),
         (
@@ -95,10 +95,7 @@ fn serializes_human_tool_escape_protocol_without_outer_marker_breakout() {
             "reserved marker variant must be rejected: {unsafe_value}"
         );
     }
-}
 
-#[test]
-fn folds_lightmemo_chunks_into_openable_file_hits() {
     let output = r#"
 [--- LightMemo 轻量回忆 ---]
 --- (来源: Nova 的知识, 相关性: 92.5%(向量))
@@ -125,29 +122,9 @@ fn folds_lightmemo_chunks_into_openable_file_hits() {
 }
 
 #[tokio::test]
-async fn text_search_fails_closed_before_sending_empty_admin_credentials() {
-    let service = DiaryServiceState::new().expect("service");
-    let mut settings = test_settings("http://127.0.0.1:9/proxy");
-    settings.server.admin_username.clear();
-    settings.server.admin_password.clear();
-
-    let error = service
-        .search(
-            &settings,
-            &DiarySearchRequest {
-                request_id: "missing-admin-config".to_string(),
-                term: "query".to_string(),
-                folder: Some("F".to_string()),
-            },
-        )
-        .await
-        .expect_err("missing credentials must not reach the network");
-    assert_eq!(error.code, DiaryErrorCode::ConfigMissing);
-}
-
-#[tokio::test]
-async fn admin_requests_preserve_proxy_prefix_and_send_basic_auth() {
-    let captured_paths = Arc::new(StdMutex::new(Vec::new()));
+async fn admin_and_human_tool_requests_preserve_proxy_prefix_and_auth() {
+    {
+        let captured_paths = Arc::new(StdMutex::new(Vec::new()));
     let paths_for_route = captured_paths.clone();
     let folders_route = get(move |uri: Uri, headers: HeaderMap| {
         let paths = paths_for_route.clone();
@@ -196,11 +173,10 @@ async fn admin_requests_preserve_proxy_prefix_and_send_basic_auth() {
         );
     }
     server.abort();
-}
+    }
 
-#[tokio::test]
-async fn human_tool_uses_bearer_and_official_escape_fields() {
-    let captured_body = Arc::new(StdMutex::new(String::new()));
+    {
+        let captured_body = Arc::new(StdMutex::new(String::new()));
     let body_for_route = captured_body.clone();
     let captured_path = Arc::new(StdMutex::new(String::new()));
     let path_for_route = captured_path.clone();
@@ -268,10 +244,11 @@ async fn human_tool_uses_bearer_and_official_escape_fields() {
         assert!(request_body.contains("folder:「始ESCAPE」Nova 的知识「末ESCAPE」"));
     }
     server.abort();
+    }
 }
 
 #[tokio::test]
-async fn unknown_raw_service_address_is_rejected_before_any_http_request() {
+async fn invalid_config_and_endpoint_errors_fail_closed_with_categories() {
     let requests = Arc::new(AtomicUsize::new(0));
     let captured_requests = requests.clone();
     let router = Router::new().fallback(move || {
@@ -283,6 +260,23 @@ async fn unknown_raw_service_address_is_rejected_before_any_http_request() {
     });
     let (base, server) = spawn_test_server(router).await;
     let service = DiaryServiceState::new().expect("service");
+
+    let mut missing_creds = test_settings(&base);
+    missing_creds.server.admin_username.clear();
+    missing_creds.server.admin_password.clear();
+    let cred_error = service
+        .search(
+            &missing_creds,
+            &DiarySearchRequest {
+                request_id: "missing-admin-config".to_string(),
+                term: "query".to_string(),
+                folder: Some("F".to_string()),
+            },
+        )
+        .await
+        .expect_err("missing credentials must not reach the network");
+    assert_eq!(cred_error.code, DiaryErrorCode::ConfigMissing);
+
     let mut settings = test_settings(&base);
     settings.server.url = format!("{base}/custom-chat-endpoint");
     settings.server.endpoint_mode = crate::vcp_modules::settings_manager::ChatEndpointMode::Raw;
@@ -298,10 +292,7 @@ async fn unknown_raw_service_address_is_rejected_before_any_http_request() {
     assert_eq!(tool_error.code, DiaryErrorCode::InvalidRequest);
     assert_eq!(requests.load(AtomicOrdering::SeqCst), 0);
     server.abort();
-}
 
-#[test]
-fn shared_endpoint_errors_keep_diary_error_categories() {
     for (address, code) in [
         ("", DiaryErrorCode::ConfigMissing),
         ("example.invalid", DiaryErrorCode::InvalidRequest),
@@ -322,8 +313,9 @@ fn shared_endpoint_errors_keep_diary_error_categories() {
 }
 
 #[tokio::test]
-async fn refuses_redirects_even_when_the_target_would_succeed() {
-    let followed = Arc::new(AtomicUsize::new(0));
+async fn http_client_refuses_redirects_and_enforces_size_json_timeout_limits() {
+    {
+        let followed = Arc::new(AtomicUsize::new(0));
     let followed_route = followed.clone();
     let router = Router::new()
         .route(
@@ -349,37 +341,23 @@ async fn refuses_redirects_even_when_the_target_would_succeed() {
     assert_eq!(error.code, DiaryErrorCode::Forbidden);
     assert_eq!(followed.load(AtomicOrdering::SeqCst), 0);
     server.abort();
-}
+    }
 
-#[tokio::test]
-async fn enforces_actual_stream_size_without_content_length() {
-    let router = Router::new().route(
-        "/chunked",
-        get(|| async {
-            let chunks = stream::iter([
-                Ok::<Bytes, Infallible>(Bytes::from_static(b"12345678901234567890")),
-                Ok::<Bytes, Infallible>(Bytes::from_static(b"12345678901234567890")),
-            ]);
-            HttpResponse::builder()
-                .status(StatusCode::OK)
-                .body(Body::from_stream(chunks))
-                .expect("chunked response")
-        }),
-    );
-    let (base, server) = spawn_test_server(router).await;
-    let service = DiaryServiceState::new().expect("service");
-    let request = service.client.get(format!("{base}/chunked"));
-    let error = service
-        .request_bytes(request, 32, Duration::from_secs(2), None)
-        .await
-        .expect_err("stream must exceed budget");
-    assert_eq!(error.code, DiaryErrorCode::ResponseTooLarge);
-    server.abort();
-}
-
-#[tokio::test]
-async fn rejects_declared_oversize_malformed_json_and_total_timeout() {
-    let router = Router::new()
+    {
+        let router = Router::new()
+        .route(
+            "/chunked",
+            get(|| async {
+                let chunks = stream::iter([
+                    Ok::<Bytes, Infallible>(Bytes::from_static(b"12345678901234567890")),
+                    Ok::<Bytes, Infallible>(Bytes::from_static(b"12345678901234567890")),
+                ]);
+                HttpResponse::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::from_stream(chunks))
+                    .expect("chunked response")
+            }),
+        )
         .route("/malformed", get(|| async { (StatusCode::OK, "not-json") }))
         .route(
             "/slow",
@@ -390,6 +368,17 @@ async fn rejects_declared_oversize_malformed_json_and_total_timeout() {
         );
     let (base, server) = spawn_test_server(router).await;
     let service = DiaryServiceState::new().expect("service");
+
+    let chunked = service
+        .request_bytes(
+            service.client.get(format!("{base}/chunked")),
+            32,
+            Duration::from_secs(2),
+            None,
+        )
+        .await
+        .expect_err("stream must exceed budget");
+    assert_eq!(chunked.code, DiaryErrorCode::ResponseTooLarge);
 
     let declared_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -443,6 +432,7 @@ async fn rejects_declared_oversize_malformed_json_and_total_timeout() {
         .expect_err("total timeout");
     assert_eq!(timeout.code, DiaryErrorCode::Timeout);
     server.abort();
+    }
 }
 
 #[derive(Clone)]
@@ -454,6 +444,7 @@ struct SaveFixture {
 #[derive(Clone, Default)]
 struct RenameFixture {
     target_content: Arc<StdMutex<Option<String>>>,
+    fail_delete: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -463,75 +454,7 @@ struct AmbiguousWriteFixture {
 }
 
 #[tokio::test]
-async fn rename_reports_source_retained_when_delete_request_fails() {
-    let fixture = RenameFixture::default();
-    let router = Router::new()
-            .route(
-                "/proxy/admin_api/dailynotes/note/F/old.txt",
-                get(|| async { Json(json!({"content": "source"})) }),
-            )
-            .route(
-                "/proxy/admin_api/dailynotes/note/F/new.txt",
-                get(|AxumState(state): AxumState<RenameFixture>| async move {
-                    match state
-                        .target_content
-                        .lock()
-                        .expect("read target")
-                        .clone()
-                    {
-                        Some(content) => (StatusCode::OK, Json(json!({"content": content}))),
-                        None => (
-                            StatusCode::NOT_FOUND,
-                            Json(json!({"error": "not found"})),
-                        ),
-                    }
-                })
-                .post(
-                    |AxumState(state): AxumState<RenameFixture>, Json(payload): Json<Value>| async move {
-                        let content = payload
-                            .get("content")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        *state.target_content.lock().expect("write target") = Some(content);
-                        Json(json!({"success": true}))
-                    },
-                ),
-            )
-            .route(
-                "/proxy/admin_api/dailynotes/delete-batch",
-                post(|| async {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": "delete unavailable"})),
-                    )
-                }),
-            )
-            .with_state(fixture);
-    let (base, server) = spawn_test_server(router).await;
-    let service = DiaryServiceState::new().expect("service");
-    let outcome = service
-        .rename_note(
-            &test_settings(&base),
-            &DiaryRenameRequest {
-                source: DiaryNoteKey {
-                    folder: "F".to_string(),
-                    file: "old.txt".to_string(),
-                },
-                target_file: "new.txt".to_string(),
-                baseline_hash: content_hash("source"),
-            },
-        )
-        .await
-        .expect("verified target is a partial rename outcome");
-
-    assert_eq!(outcome.status, DiaryRenameStatus::CopiedSourceRetained);
-    assert_eq!(outcome.key.file, "new.txt");
-    server.abort();
-}
-
-#[tokio::test]
-async fn rename_completes_after_verified_copy_and_rejects_known_target() {
+async fn rename_handles_complete_conflict_and_delete_failure() {
     let fixture = RenameFixture::default();
     let router = Router::new()
         .route(
@@ -568,9 +491,21 @@ async fn rename_completes_after_verified_copy_and_rejects_known_target() {
         )
         .route(
             "/proxy/admin_api/dailynotes/delete-batch",
-            post(|| async { Json(json!({"deleted": ["F/old.txt"], "errors": []})) }),
+            post(|AxumState(state): AxumState<RenameFixture>| async move {
+                if state.fail_delete.load(AtomicOrdering::SeqCst) {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": "delete unavailable"})),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(json!({"deleted": ["F/old.txt"], "errors": []})),
+                    )
+                }
+            }),
         )
-        .with_state(fixture);
+        .with_state(fixture.clone());
     let (base, server) = spawn_test_server(router).await;
     let service = DiaryServiceState::new().expect("service");
     let request = DiaryRenameRequest {
@@ -582,17 +517,30 @@ async fn rename_completes_after_verified_copy_and_rejects_known_target() {
         baseline_hash: content_hash("source"),
     };
 
-    let outcome = service
+    // Delete failure after verified copy reports partial outcome
+    fixture.fail_delete.store(true, AtomicOrdering::SeqCst);
+    let partial = service
         .rename_note(&test_settings(&base), &request)
         .await
-        .expect("complete rename");
-    assert_eq!(outcome.status, DiaryRenameStatus::Renamed);
+        .expect("verified target is a partial rename outcome");
+    assert_eq!(partial.status, DiaryRenameStatus::CopiedSourceRetained);
+    assert_eq!(partial.key.file, "new.txt");
 
+    // Existing target triggers Conflict
     let conflict = service
         .rename_note(&test_settings(&base), &request)
         .await
         .expect_err("verified target now exists");
     assert_eq!(conflict.code, DiaryErrorCode::Conflict);
+
+    // Clean target with working delete completes rename
+    *fixture.target_content.lock().expect("reset target") = None;
+    fixture.fail_delete.store(false, AtomicOrdering::SeqCst);
+    let outcome = service
+        .rename_note(&test_settings(&base), &request)
+        .await
+        .expect("complete rename");
+    assert_eq!(outcome.status, DiaryRenameStatus::Renamed);
     server.abort();
 }
 
@@ -735,8 +683,9 @@ async fn classifies_ambiguous_write_readback_without_retrying() {
 }
 
 #[tokio::test]
-async fn create_success_without_a_final_key_is_uncertain() {
-    let router = Router::new().route(
+async fn create_uncertain_and_save_baseline_readback_verification() {
+    {
+        let router = Router::new().route(
         "/proxy/v1/human/tool",
         post(|| async { Json(json!({"status": "success", "result": {"message": "created"}})) }),
     );
@@ -758,11 +707,10 @@ async fn create_success_without_a_final_key_is_uncertain() {
         .expect_err("a missing final key cannot prove which file was created");
     assert_eq!(error.code, DiaryErrorCode::CreateUncertain);
     server.abort();
-}
+    }
 
-#[tokio::test]
-async fn save_checks_baseline_and_reads_back_the_written_content() {
-    let fixture = SaveFixture {
+    {
+        let fixture = SaveFixture {
         content: Arc::new(StdMutex::new("baseline".to_string())),
         post_count: Arc::new(AtomicUsize::new(0)),
     };
@@ -844,6 +792,7 @@ async fn save_checks_baseline_and_reads_back_the_written_content() {
     assert_eq!(forced.content_hash, content_hash("forced"));
     assert_eq!(fixture.post_count.load(AtomicOrdering::SeqCst), 2);
     server.abort();
+    }
 }
 
 #[tokio::test]
@@ -956,33 +905,55 @@ async fn create_move_delete_and_folder_delete_keep_wire_contracts_and_partial_re
 }
 
 #[tokio::test]
-async fn a_new_text_search_cancels_the_previous_request_owner() {
-    let slow_started = Arc::new(Notify::new());
-    let route_notify = slow_started.clone();
-    let router = Router::new().route(
-        "/proxy/admin_api/dailynotes/search",
-        get(move |Query(query): Query<HashMap<String, String>>| {
-            let slow_started = route_notify.clone();
-            async move {
-                if query.get("term").is_some_and(|term| term == "slow") {
-                    slow_started.notify_one();
-                    tokio::time::sleep(Duration::from_secs(10)).await;
+async fn new_search_cancels_previous_in_flight_text_and_semantic_search() {
+    let text_slow_started = Arc::new(Notify::new());
+    let text_notify = text_slow_started.clone();
+    let semantic_slow_started = Arc::new(Notify::new());
+    let semantic_notify = semantic_slow_started.clone();
+    let router = Router::new()
+        .route(
+            "/proxy/admin_api/dailynotes/search",
+            get(move |Query(query): Query<HashMap<String, String>>| {
+                let slow_started = text_notify.clone();
+                async move {
+                    if query.get("term").is_some_and(|term| term == "slow") {
+                        slow_started.notify_one();
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    Json(json!({
+                        "notes": [{
+                            "name": "latest.txt",
+                            "lastModified": "2026-08-12T10:00:00.000Z",
+                            "preview": "latest"
+                        }],
+                        "total": 1,
+                        "limited": false
+                    }))
                 }
-                Json(json!({
-                    "notes": [{
-                        "name": "latest.txt",
-                        "lastModified": "2026-08-12T10:00:00.000Z",
-                        "preview": "latest"
-                    }],
-                    "total": 1,
-                    "limited": false
-                }))
-            }
-        }),
-    );
+            }),
+        )
+        .route(
+            "/proxy/v1/human/tool",
+            post(move |body: String| {
+                let slow_started = semantic_notify.clone();
+                async move {
+                    if body.contains("query:「始ESCAPE」slow「末ESCAPE」") {
+                        slow_started.notify_one();
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    Json(json!({
+                        "result": {
+                            "content": "--- (来源: F, 相关性: 90%)\n[路径: /srv/F/latest.txt]\nlatest"
+                        }
+                    }))
+                }
+            }),
+        );
     let (base, server) = spawn_test_server(router).await;
     let service = Arc::new(DiaryServiceState::new().expect("service"));
     let settings = test_settings(&base);
+
+    // Text search cancellation
     let first_service = service.clone();
     let first_settings = settings.clone();
     let first = tokio::spawn(async move {
@@ -997,7 +968,7 @@ async fn a_new_text_search_cancels_the_previous_request_owner() {
             )
             .await
     });
-    slow_started.notified().await;
+    text_slow_started.notified().await;
 
     let second = service
         .search(
@@ -1016,39 +987,14 @@ async fn a_new_text_search_cancels_the_previous_request_owner() {
         .expect_err("first search cancelled");
     assert_eq!(first_error.code, DiaryErrorCode::Cancelled);
     assert_eq!(second.notes[0].file, "latest.txt");
-    server.abort();
-}
 
-#[tokio::test]
-async fn a_new_semantic_search_cancels_the_previous_semantic_owner() {
-    let slow_started = Arc::new(Notify::new());
-    let route_notify = slow_started.clone();
-    let router = Router::new().route(
-        "/proxy/v1/human/tool",
-        post(move |body: String| {
-            let slow_started = route_notify.clone();
-            async move {
-                if body.contains("query:「始ESCAPE」slow「末ESCAPE」") {
-                    slow_started.notify_one();
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                }
-                Json(json!({
-                    "result": {
-                        "content": "--- (来源: F, 相关性: 90%)\n[路径: /srv/F/latest.txt]\nlatest"
-                    }
-                }))
-            }
-        }),
-    );
-    let (base, server) = spawn_test_server(router).await;
-    let service = Arc::new(DiaryServiceState::new().expect("service"));
-    let settings = test_settings(&base);
-    let first_service = service.clone();
-    let first_settings = settings.clone();
-    let first = tokio::spawn(async move {
-        first_service
+    // Semantic search cancellation
+    let sem_service = service.clone();
+    let sem_settings = settings.clone();
+    let sem_first = tokio::spawn(async move {
+        sem_service
             .semantic_search(
-                &first_settings,
+                &sem_settings,
                 &DiarySemanticSearchRequest {
                     request_id: "semantic-first".to_string(),
                     query: "slow".to_string(),
@@ -1059,9 +1005,9 @@ async fn a_new_semantic_search_cancels_the_previous_semantic_owner() {
             )
             .await
     });
-    slow_started.notified().await;
+    semantic_slow_started.notified().await;
 
-    let second = service
+    let sem_second = service
         .semantic_search(
             &settings,
             &DiarySemanticSearchRequest {
@@ -1074,11 +1020,11 @@ async fn a_new_semantic_search_cancels_the_previous_semantic_owner() {
         )
         .await
         .expect("latest semantic search");
-    let first_error = first
+    let sem_error = sem_first
         .await
         .expect("first semantic task")
         .expect_err("first semantic search cancelled");
-    assert_eq!(first_error.code, DiaryErrorCode::Cancelled);
-    assert_eq!(second.hits[0].key.file, "latest.txt");
+    assert_eq!(sem_error.code, DiaryErrorCode::Cancelled);
+    assert_eq!(sem_second.hits[0].key.file, "latest.txt");
     server.abort();
 }

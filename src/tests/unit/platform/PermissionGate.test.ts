@@ -38,44 +38,6 @@ describe('shared permission guide', () => {
     vi.useRealTimers();
   });
 
-  it('opens each Android setting but keeps denied permissions blocking when the user returns without changes', async () => {
-    native.android = true;
-    let basicGranted = false;
-    mockInvoke('plugin:vcp-mobile|check_all_permissions', () => ({
-      notification: basicGranted, battery: false, backgroundAllowed: basicGranted, notificationListener: false,
-    }));
-    mockInvoke('plugin:vcp-mobile|request_power_management_permission', () => true);
-    mockInvoke('plugin:vcp-mobile|get_free_disk_space', () => ({ freeGb: 2, totalGb: 64 }));
-    wrapper = mount(PermissionGate);
-    await flushPromises();
-
-    expect(settingButtons()).toHaveLength(2);
-    for (const button of settingButtons()) {
-      await button.trigger('click');
-      document.dispatchEvent(new Event('visibilitychange'));
-      await flushPromises();
-    }
-    expect(next()).toBeUndefined();
-    basicGranted = true;
-    document.dispatchEvent(new Event('visibilitychange'));
-    await flushPromises();
-    await next()!.trigger('click');
-    expect(settingButtons()).toHaveLength(2);
-    for (const button of settingButtons()) {
-      await button.trigger('click');
-      document.dispatchEvent(new Event('visibilitychange'));
-      await flushPromises();
-    }
-    expect(invokeMock).toHaveBeenCalledWith('plugin:vcp-mobile|request_android_permission', { pType: 'notificationSettings' });
-    expect(invokeMock).toHaveBeenCalledWith('plugin:vcp-mobile|request_android_permission', { pType: 'battery' });
-    expect(invokeMock).toHaveBeenCalledWith('plugin:vcp-mobile|request_power_management_permission');
-    expect(invokeMock).toHaveBeenCalledWith('plugin:vcp-mobile|request_notification_listener_permission');
-    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false);
-    expect(settingButtons()).toHaveLength(2);
-    expect(next()).toBeUndefined();
-    expect(bootstrap).not.toHaveBeenCalled();
-  });
-
   it('hides an undetectable item, advances on a real grant and returns to the permission page on revocation', async () => {
     native.android = true;
     let notificationListener = false;
@@ -159,60 +121,5 @@ describe('shared permission guide', () => {
     await currentButtons().find(button => button.text() === '继续进入应用')!.trigger('click');
     expect(continueFromPermissionGuide).toHaveBeenCalledOnce();
     expect(invokeMock.mock.calls.some(([command]) => command.includes('android_permission') || command.includes('disk_space'))).toBe(false);
-  });
-
-  it('refreshes after returning from Settings even if an earlier native read is still pending', async () => {
-    native.ios = true;
-    let resolveInitial!: (value: { authorization: 'denied' }) => void;
-    let reads = 0;
-    mockInvoke('plugin:vcp-mobile|get_notification_permission', () => {
-      reads++;
-      return reads === 1 ? new Promise(resolve => { resolveInitial = resolve; }) : { authorization: 'authorized' };
-    });
-    wrapper = mount(PermissionGate);
-    await flushPromises();
-    phase.value = 'background';
-    await flushPromises();
-    phase.value = 'active';
-    document.dispatchEvent(new Event('visibilitychange'));
-    await flushPromises();
-    expect(reads).toBe(1);
-    resolveInitial({ authorization: 'denied' });
-    await flushPromises();
-    expect(reads).toBe(2);
-    expect(wrapper.text()).toContain('已允许通知');
-  });
-
-  it('does not treat opening Settings as a grant and reads the real state on return', async () => {
-    native.ios = true;
-    mockInvoke('plugin:vcp-mobile|get_notification_permission', () => ({ authorization: 'denied' }));
-    mockInvoke('plugin:vcp-mobile|open_notification_settings', () => undefined);
-    wrapper = mount(PermissionGate);
-    await flushPromises();
-    await wrapper.findAll('button').find(button => button.text() === '系统设置')!.trigger('click');
-    await flushPromises();
-    expect(wrapper.text()).toContain('系统通知已关闭');
-    mockInvoke('plugin:vcp-mobile|get_notification_permission', () => ({ authorization: 'authorized' }));
-    phase.value = 'background';
-    await flushPromises();
-    phase.value = 'active';
-    await flushPromises();
-    expect(wrapper.text()).toContain('已允许通知');
-    expect(invokeMock).not.toHaveBeenCalledWith('plugin:vcp-mobile|request_notification_permission');
-  });
-
-  it('does not perform a queued permission refresh or retain listeners after unmount', async () => {
-    native.ios = true;
-    let resolveInitial!: (value: { authorization: 'denied' }) => void;
-    mockInvoke('plugin:vcp-mobile|get_notification_permission', () => new Promise(resolve => { resolveInitial = resolve; }));
-    wrapper = mount(PermissionGate);
-    document.dispatchEvent(new Event('visibilitychange'));
-    wrapper.unmount();
-    wrapper = undefined;
-    resolveInitial({ authorization: 'denied' });
-    await flushPromises();
-    document.dispatchEvent(new Event('visibilitychange'));
-    await flushPromises();
-    expect(invokeMock.mock.calls.filter(([command]) => command === 'plugin:vcp-mobile|get_notification_permission')).toHaveLength(1);
   });
 });

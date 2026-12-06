@@ -298,7 +298,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_encrypted_and_mixed_analyses() {
+    fn formats_encrypted_mixed_and_degraded_pdf_analyses() {
         let encrypted = PdfDocumentAnalysis {
             extractor_version: PDF_EXTRACTOR_VERSION,
             page_count: 3,
@@ -309,9 +309,38 @@ mod tests {
         };
         assert!(format_extracted_text(&encrypted).contains("受密码保护"));
 
+        let garbled_page = PdfPageAnalysis {
+            page_index: 3,
+            page_number: 4,
+            route: PdfPageRoute::VisualOnly,
+            raw_kind: "text_layer".into(),
+            reason: "Garbled".into(),
+            confidence: 0.8,
+            text_glyph_count: 100,
+            image_area_ratio: 0.0,
+            garbled_ratio: 0.25,
+            consecutive_repeat_ratio: 0.0,
+            markdown: Some("broken garbled chars".into()),
+        };
+        let repeated_page = PdfPageAnalysis {
+            page_index: 4,
+            page_number: 5,
+            route: PdfPageRoute::VisualOnly,
+            raw_kind: "text_layer".into(),
+            reason: "Repeated".into(),
+            confidence: 0.8,
+            text_glyph_count: 100,
+            image_area_ratio: 0.0,
+            garbled_ratio: 0.0,
+            consecutive_repeat_ratio: 0.40,
+            markdown: Some("aaaaaaa".into()),
+        };
+        assert!(has_degraded_text_layer(&garbled_page));
+        assert!(has_degraded_text_layer(&repeated_page));
+
         let mixed = PdfDocumentAnalysis {
             extractor_version: PDF_EXTRACTOR_VERSION,
-            page_count: 3,
+            page_count: 5,
             is_encrypted: false,
             is_authenticated: true,
             uses_structure_tree: true,
@@ -355,54 +384,14 @@ mod tests {
                     consecutive_repeat_ratio: 0.0,
                     markdown: None,
                 },
+                garbled_page,
+                repeated_page,
             ],
         };
         let rendered = format_extracted_text(&mixed);
-        assert!(rendered.contains("--- [第 1/3 页] ---\n# 摘要\n这是正文。"));
-        assert!(!rendered.contains("第 2/3 页"));
-        assert!(rendered.contains("--- [第 3/3 页 · 图像/扫描页] ---"));
-    }
-
-    #[test]
-    fn suppresses_degraded_garbled_and_repeated_text_layers() {
-        let garbled_page = PdfPageAnalysis {
-            page_index: 0,
-            page_number: 1,
-            route: PdfPageRoute::VisualOnly,
-            raw_kind: "text_layer".into(),
-            reason: "Garbled".into(),
-            confidence: 0.8,
-            text_glyph_count: 100,
-            image_area_ratio: 0.0,
-            garbled_ratio: 0.25,
-            consecutive_repeat_ratio: 0.0,
-            markdown: Some("broken garbled chars".into()),
-        };
-        let repeated_page = PdfPageAnalysis {
-            page_index: 1,
-            page_number: 2,
-            route: PdfPageRoute::VisualOnly,
-            raw_kind: "text_layer".into(),
-            reason: "Repeated".into(),
-            confidence: 0.8,
-            text_glyph_count: 100,
-            image_area_ratio: 0.0,
-            garbled_ratio: 0.0,
-            consecutive_repeat_ratio: 0.40,
-            markdown: Some("aaaaaaa".into()),
-        };
-        assert!(has_degraded_text_layer(&garbled_page));
-        assert!(has_degraded_text_layer(&repeated_page));
-
-        let analysis = PdfDocumentAnalysis {
-            extractor_version: PDF_EXTRACTOR_VERSION,
-            page_count: 2,
-            is_encrypted: false,
-            is_authenticated: true,
-            uses_structure_tree: false,
-            pages: vec![garbled_page, repeated_page],
-        };
-        let rendered = format_extracted_text(&analysis);
+        assert!(rendered.contains("--- [第 1/5 页] ---\n# 摘要\n这是正文。"));
+        assert!(!rendered.contains("第 2/5 页"));
+        assert!(rendered.contains("--- [第 3/5 页 · 图像/扫描页] ---"));
         assert!(!rendered.contains("broken garbled chars"));
         assert!(!rendered.contains("aaaaaaa"));
         assert!(rendered.contains("疑似乱码/扫描件"));

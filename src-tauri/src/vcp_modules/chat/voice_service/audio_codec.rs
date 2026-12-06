@@ -709,7 +709,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn common_sample_rates_have_exact_output_duration_and_preserve_tone() {
+    async fn wav_resampling_nyquist_filter_and_stereo_mix() {
         for rate in [16_000, 32_000, 44_100, 48_000] {
             let pcm = sine(rate, rate as usize / 10, 1000.0, 2);
             let result = decode(wav(rate, 2, &pcm).into(), &CancellationToken::new())
@@ -718,19 +718,15 @@ mod tests {
             assert_eq!(result.pcm_24k_mono.len(), 4800, "{rate}");
             assert!((rms(&result.pcm_24k_mono) - 8485.0).abs() < 200.0, "{rate}");
         }
-    }
 
-    #[tokio::test]
-    async fn downsampling_filters_frequencies_above_new_nyquist_limit() {
+        // Downsampling filters frequencies above new Nyquist limit.
         let pcm = sine(48_000, 4800, 18_000.0, 1);
         let result = decode(wav(48_000, 1, &pcm).into(), &CancellationToken::new())
             .await
             .unwrap();
         assert!(rms(&result.pcm_24k_mono[500..4300]) < 100.0);
-    }
 
-    #[tokio::test]
-    async fn stereo_is_mean_mixed_without_clipping() {
+        // Stereo is mean-mixed without clipping.
         let pcm: Vec<_> = [i16::MAX, i16::MIN, 12_000, -4000]
             .into_iter()
             .flat_map(i16::to_le_bytes)
@@ -781,7 +777,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malformed_and_truncated_containers_are_rejected() {
+    async fn decode_rejects_malformed_truncated_cancelled_and_oversized_inputs() {
         let bytes = pcm_wav(&[1, 0, 2, 0]).unwrap();
         assert!(decode(
             Bytes::copy_from_slice(&bytes[..bytes.len() - 1]),
@@ -801,13 +797,71 @@ mod tests {
                 .is_err()
         );
         assert!(pcm_wav(&[1]).is_err());
+
+        // Pre-cancelled token and oversized file bytes are rejected immediately.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert_eq!(
+            decode(pcm_wav(&[0, 0]).unwrap().into(), &cancel)
+                .await
+                .unwrap_err(),
+            DecodeError::Cancelled
+        );
+        assert!(decode(
+            vec![0; MAX_AUDIO_FILE_BYTES + 1].into(),
+            &CancellationToken::new()
+        )
+        .await
+        .is_err());
+
+        // PCM fast path validates trailing chunks and output limit before copying.
+        let mut invalid_tail = pcm_wav(&[1, 0]).unwrap();
+        invalid_tail.extend_from_slice(b"JUNK\x08\0\0\0");
+        let size = (invalid_tail.len() - 8) as u32;
+        invalid_tail[4..8].copy_from_slice(&size.to_le_bytes());
+        assert!(decode(invalid_tail.into(), &CancellationToken::new())
+            .await
+            .unwrap_err()
+            .is_corrupt());
+
+        let mut oversized = pcm_wav(&[0, 0]).unwrap();
+        oversized.resize(44 + MAX_PCM_BYTES + 2, 0);
+        oversized[4..8].copy_from_slice(&((36 + MAX_PCM_BYTES + 2) as u32).to_le_bytes());
+        oversized[40..44].copy_from_slice(&((MAX_PCM_BYTES + 2) as u32).to_le_bytes());
+        let error = decode(oversized.into(), &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error, pcm_limit());
+        assert!(!error.is_corrupt());
     }
 
     #[tokio::test]
-    async fn upsampling_limit_is_checked_before_expanding_pcm() {
+    async fn decode_limits_upsampling_and_incremental_normalization() {
         let input = vec![0_u8; MAX_PCM_BYTES / 2];
         let result = decode(wav(8000, 1, &input).into(), &CancellationToken::new()).await;
         assert_eq!(result.unwrap_err(), pcm_limit());
+
+        let cancel = CancellationToken::new();
+        let mut discard = |_: &[u8]| Ok(());
+        let mut output = PcmSink {
+            max_bytes: Some(MAX_PCM_BYTES),
+            frames: 0,
+            write: &mut discard,
+        };
+        let mut normalizer = MonoNormalizer::new(24_000).unwrap();
+        normalizer.source_frames = (MAX_PCM_BYTES / 2) as u64;
+        assert_eq!(
+            normalizer.push(&[0.0], &cancel, &mut output).unwrap_err(),
+            pcm_limit()
+        );
+        let mut normalizer = MonoNormalizer::new(48_000).unwrap();
+        cancel.cancel();
+        assert_eq!(
+            normalizer
+                .push(&[0.0; 1024], &cancel, &mut output)
+                .unwrap_err(),
+            DecodeError::Cancelled
+        );
     }
 
     #[derive(Default)]
@@ -835,8 +889,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn long_local_wav_exceeds_old_budget_in_complete_and_streaming_decode() {
-        // A valid 6.4 MB reference expands to 9.6 MB at native playback rate.
+    async fn long_wav_and_mp3_exceed_old_budget_in_complete_and_streaming_decode() {
+        // A valid 6.4 MB WAV expands to 9.6 MB at native playback rate.
         let reference = Bytes::from(wav(16_000, 1, &vec![0; 16_000 * 2 * 200]));
         assert!(reference.len() < 7_000_000);
         let decoded = decode(reference.clone(), &CancellationToken::new())
@@ -849,12 +903,8 @@ mod tests {
             .unwrap();
         assert_eq!(consumer.bytes, 24_000 * 2 * 200);
         assert_eq!(consumer.largest_packet, PCM_PACKET_BYTES);
-    }
 
-    #[tokio::test]
-    async fn long_real_mp3_exceeds_old_budget_in_complete_and_streaming_decode() {
-        // The project encoder emits plain MPEG frames without a LAME/Xing tag.
-        // Concatenating these independent frame sequences yields a long MP3.
+        // Long concatenated LAME MP3 matches between complete and streaming decode.
         let encoded =
             vcp_voice_mp3::encode_pcm16_mono(&sine(16_000, 160_000, 440.0, 1), || false).unwrap();
         let reference = Bytes::from(encoded.repeat(20));
@@ -867,10 +917,7 @@ mod tests {
         decode_stream(reference, &CancellationToken::new(), &mut consumer)
             .await
             .unwrap();
-        assert!(
-            consumer.bytes > 24_000 * 2 * 200,
-            "retain encoder padding rather than guessing it away"
-        );
+        assert!(consumer.bytes > 24_000 * 2 * 200);
         assert!(consumer.bytes < 24_000 * 2 * 205);
         assert_eq!(consumer.bytes, decoded.pcm_24k_mono.len());
         assert_eq!(consumer.largest_packet, PCM_PACKET_BYTES);
@@ -942,49 +989,6 @@ mod tests {
         assert_eq!(result.unwrap_err(), CANCELLED);
     }
 
-    #[test]
-    fn incremental_normalization_checks_limit_and_cancellation() {
-        let cancel = CancellationToken::new();
-        let mut discard = |_: &[u8]| Ok(());
-        let mut output = PcmSink {
-            max_bytes: Some(MAX_PCM_BYTES),
-            frames: 0,
-            write: &mut discard,
-        };
-        let mut normalizer = MonoNormalizer::new(24_000).unwrap();
-        normalizer.source_frames = (MAX_PCM_BYTES / 2) as u64;
-        assert_eq!(
-            normalizer.push(&[0.0], &cancel, &mut output).unwrap_err(),
-            pcm_limit()
-        );
-        let mut normalizer = MonoNormalizer::new(48_000).unwrap();
-        cancel.cancel();
-        assert_eq!(
-            normalizer
-                .push(&[0.0; 1024], &cancel, &mut output)
-                .unwrap_err(),
-            DecodeError::Cancelled
-        );
-    }
-
-    #[tokio::test]
-    async fn cancelled_decode_is_not_started_and_file_size_is_bounded() {
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        assert_eq!(
-            decode(pcm_wav(&[0, 0]).unwrap().into(), &cancel)
-                .await
-                .unwrap_err(),
-            DecodeError::Cancelled
-        );
-        assert!(decode(
-            vec![0; MAX_AUDIO_FILE_BYTES + 1].into(),
-            &CancellationToken::new()
-        )
-        .await
-        .is_err());
-    }
-
     #[tokio::test]
     async fn float_wav_uses_decoder_instead_of_pcm16_fast_path() {
         let samples: Vec<_> = [-1.0_f32, -0.5, 0.5, 1.0]
@@ -1004,28 +1008,6 @@ mod tests {
             .flat_map(i16::to_le_bytes)
             .collect();
         assert_eq!(decoded.pcm_24k_mono, expected);
-    }
-
-    #[tokio::test]
-    async fn pcm_fast_path_validates_all_chunks_and_output_limit_before_copy() {
-        let mut invalid_tail = pcm_wav(&[1, 0]).unwrap();
-        invalid_tail.extend_from_slice(b"JUNK\x08\0\0\0");
-        let size = (invalid_tail.len() - 8) as u32;
-        invalid_tail[4..8].copy_from_slice(&size.to_le_bytes());
-        assert!(decode(invalid_tail.into(), &CancellationToken::new())
-            .await
-            .unwrap_err()
-            .is_corrupt());
-
-        let mut oversized = pcm_wav(&[0, 0]).unwrap();
-        oversized.resize(44 + MAX_PCM_BYTES + 2, 0);
-        oversized[4..8].copy_from_slice(&((36 + MAX_PCM_BYTES + 2) as u32).to_le_bytes());
-        oversized[40..44].copy_from_slice(&((MAX_PCM_BYTES + 2) as u32).to_le_bytes());
-        let error = decode(oversized.into(), &CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert_eq!(error, pcm_limit());
-        assert!(!error.is_corrupt());
     }
 
     #[test]

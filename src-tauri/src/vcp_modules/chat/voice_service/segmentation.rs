@@ -444,7 +444,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preroll_respects_capture_floor_and_long_speech_has_contiguous_cuts() {
+    fn capture_window_preroll_floor_and_contiguous_cuts() {
         let mut window = CaptureWindow::new(3, 16000, 12000, 192 * 16);
         assert!(window.advance(415999, false).is_empty());
         let first = window.advance(416000, false)[0];
@@ -456,10 +456,20 @@ mod tests {
         let last = window.advance(420000, true)[0];
         assert_eq!((last.start, last.end, last.sequence), (416000, 420000, 1));
         assert!(last.final_segment);
+
+        // Short pause or long confirmation never re-exports a previous segment.
+        let mut previous = CaptureWindow::new(1, 16000, 0, 96 * 16);
+        let previous_end = 32000;
+        let first = previous.advance(previous_end, true)[0];
+        for onset in [96 * 16, 2000 * 16] {
+            let mut next = CaptureWindow::new(1, previous_end + 3 * 512, first.end, onset);
+            let second = next.advance(previous_end + 8 * 512, true)[0];
+            assert_eq!(second.start, first.end);
+        }
     }
 
     #[test]
-    fn long_confirmation_keeps_the_onset_and_stays_within_native_export_budget() {
+    fn capture_window_long_confirmation_and_playback_transition() {
         let confirmed = SAMPLE_RATE * 3;
         let mut window = CaptureWindow::new(1, confirmed, 0, 2000 * 16);
         let first = window.advance(confirmed + CUT_SAMPLES, false)[0];
@@ -468,17 +478,12 @@ mod tests {
         assert!(first.end - first.start < SAMPLE_RATE * 30);
         let last = window.advance(first.end + 512, true)[0];
         assert_eq!(last.start, first.end);
-    }
 
-    #[test]
-    fn playback_ending_during_confirmation_does_not_discard_the_earlier_speech() {
+        // Playback ending during confirmation does not discard earlier speech.
         let config = tauri_plugin_vcp_mobile::voice::VoiceVadConfig {
             playback_onset_ms: 2000,
             ..Default::default()
         };
-        // 1.8 s of speech while playback was active, then ordinary VAD
-        // confirms 96 ms after playback ends. The full prefix still belongs
-        // to this utterance, despite its final frame being output-inactive.
         let speech_start = SAMPLE_RATE;
         let confirmed = speech_start + 30_720;
         let mut window = CaptureWindow::new(
@@ -489,18 +494,6 @@ mod tests {
         );
         let segment = window.advance(confirmed + SAMPLE_RATE, true)[0];
         assert!(segment.start <= speech_start);
-    }
-
-    #[test]
-    fn short_pause_or_long_confirmation_never_reexports_a_previous_segment() {
-        let mut previous = CaptureWindow::new(1, 16000, 0, 96 * 16);
-        let previous_end = 32000;
-        let first = previous.advance(previous_end, true)[0];
-        for onset in [96 * 16, 2000 * 16] {
-            let mut next = CaptureWindow::new(1, previous_end + 3 * 512, first.end, onset);
-            let second = next.advance(previous_end + 8 * 512, true)[0];
-            assert_eq!(second.start, first.end);
-        }
     }
 
     #[test]
@@ -522,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn decimal_and_an_unfinished_tail_wait_for_more_text() {
+    fn english_periods_preserve_decimal_and_identifier_boundaries() {
         let mut reply = ReplyBuffer::new(false);
         reply.update("The value is 3.14".into(), false).unwrap();
         assert!(matches!(reply.next(), ReplyPiece::Wait));
@@ -530,14 +523,12 @@ mod tests {
             .update("The value is 3.14. Next".into(), false)
             .unwrap();
         assert!(matches!(reply.next(), ReplyPiece::Text(text) if text == "The value is 3.14."));
-    }
 
-    #[test]
-    fn long_unpunctuated_text_is_bounded_and_oversize_is_an_explicit_error() {
         let mut reply = ReplyBuffer::new(false);
-        reply.update("字".repeat(200), false).unwrap();
-        assert!(matches!(reply.next(), ReplyPiece::Text(text) if text.chars().count() == 60));
-        assert!(reply.update("字".repeat(MAX_TEXT_BYTES), true).is_err());
+        let sentence = "Use config.json for version 3.14.";
+        reply.update(sentence.into(), false).unwrap();
+        assert!(matches!(reply.next(), ReplyPiece::Text(text) if text == sentence));
+        assert!(matches!(reply.next(), ReplyPiece::Wait));
     }
 
     #[test]
@@ -580,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_global_style_has_a_bound_and_does_not_inherit_a_new_message() {
+    fn global_style_parsing_bounds_and_non_style_parentheses() {
         let mut reply = ReplyBuffer::new(true);
         reply.update("（温柔".into(), false).unwrap();
         assert!(matches!(reply.next(), ReplyPiece::Wait));
@@ -599,18 +590,16 @@ mod tests {
             .update(format!("({}", "字".repeat(200)), false)
             .unwrap();
         assert!(matches!(unclosed.next(), ReplyPiece::Text(_)));
-    }
 
-    #[test]
-    fn standalone_parenthetical_prose_is_not_repeated_as_global_style() {
-        let mut reply = ReplyBuffer::new(false);
-        reply
+        // Standalone parenthetical prose is not repeated as global style.
+        let mut prose = ReplyBuffer::new(false);
+        prose
             .update("(注：这是一段说明)第一句。第二句。".into(), true)
             .unwrap();
         assert!(
-            matches!(reply.next(), ReplyPiece::Text(text) if text == "(注：这是一段说明)第一句。")
+            matches!(prose.next(), ReplyPiece::Text(text) if text == "(注：这是一段说明)第一句。")
         );
-        assert!(matches!(reply.next(), ReplyPiece::Text(text) if text == "第二句。"));
+        assert!(matches!(prose.next(), ReplyPiece::Text(text) if text == "第二句。"));
     }
 
     #[test]
@@ -635,24 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn short_sentences_merge_and_finalization_releases_the_last_short_piece() {
-        let mut reply = ReplyBuffer::new(true);
-        reply.update("嗯。好的。".into(), false).unwrap();
-        assert!(matches!(reply.next(), ReplyPiece::Wait));
-        reply
-            .update("嗯。好的。我们开始吧。再见。".into(), false)
-            .unwrap();
-        assert!(matches!(reply.next(), ReplyPiece::Text(text) if text == "嗯。好的。我们开始吧。"));
-        assert!(matches!(reply.next(), ReplyPiece::Wait));
-        reply
-            .update("嗯。好的。我们开始吧。再见。".into(), true)
-            .unwrap();
-        assert!(matches!(reply.next(), ReplyPiece::Text(text) if text == "再见。"));
-        assert!(matches!(reply.next(), ReplyPiece::Finished));
-    }
-
-    #[test]
-    fn all_transport_modes_share_one_staircase_window() {
+    fn staircase_window_bounds_unpunctuated_text_and_rejects_oversize() {
         let sizes = [60, 150, 180];
         let mut reply = ReplyBuffer::new(false);
         reply.update("字".repeat(500), false).unwrap();
@@ -667,10 +639,25 @@ mod tests {
             matches!(reply.next(), ReplyPiece::Text(text) if text.chars().count() == 500 - sizes.iter().sum::<usize>())
         );
         assert!(matches!(reply.next(), ReplyPiece::Finished));
+        assert!(reply.update("字".repeat(MAX_TEXT_BYTES), true).is_err());
     }
 
     #[test]
-    fn sentence_and_clause_thresholds_advance_only_after_a_spoken_piece() {
+    fn sentence_and_clause_thresholds_merge_short_pieces_and_advance() {
+        let mut reply = ReplyBuffer::new(true);
+        reply.update("嗯。好的。".into(), false).unwrap();
+        assert!(matches!(reply.next(), ReplyPiece::Wait));
+        reply
+            .update("嗯。好的。我们开始吧。再见。".into(), false)
+            .unwrap();
+        assert!(matches!(reply.next(), ReplyPiece::Text(text) if text == "嗯。好的。我们开始吧。"));
+        assert!(matches!(reply.next(), ReplyPiece::Wait));
+        reply
+            .update("嗯。好的。我们开始吧。再见。".into(), true)
+            .unwrap();
+        assert!(matches!(reply.next(), ReplyPiece::Text(text) if text == "再见。"));
+        assert!(matches!(reply.next(), ReplyPiece::Finished));
+
         for (sizes, punctuation) in [([10, 40, 80], '。'), ([24, 80, 120], '，')] {
             let mut reply = ReplyBuffer::new(true);
             let mut cumulative = "(轻松)[轻笑]".to_string();
@@ -747,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn punctuation_and_closing_quotes_attach_but_opening_quotes_stay_with_following_text() {
+    fn punctuation_attachment_and_overlong_punctuation_hard_limit() {
         for (input, expected) in [
             (
                 "“这是第一段足够长的正文？！”“第二段。”",
@@ -772,19 +759,7 @@ mod tests {
             .unwrap();
         assert!(matches!(bounded.next(), ReplyPiece::Text(text) if text == "字".repeat(58)));
         assert!(matches!(bounded.next(), ReplyPiece::Text(text) if text == "字？！”"));
-    }
 
-    #[test]
-    fn english_periods_preserve_decimal_and_identifier_boundaries() {
-        let mut reply = ReplyBuffer::new(false);
-        let sentence = "Use config.json for version 3.14.";
-        reply.update(sentence.into(), false).unwrap();
-        assert!(matches!(reply.next(), ReplyPiece::Text(text) if text == sentence));
-        assert!(matches!(reply.next(), ReplyPiece::Wait));
-    }
-
-    #[test]
-    fn punctuation_longer_than_a_segment_keeps_the_hard_limit() {
         for punctuation_chars in [59, 60, 20_000] {
             let mut reply = ReplyBuffer::new(false);
             reply

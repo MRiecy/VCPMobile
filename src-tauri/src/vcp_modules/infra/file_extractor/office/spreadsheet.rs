@@ -513,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn escaped_strings_decode_once_and_preserve_literals() {
+    fn xstring_decoding_and_cell_coordinate_bounds() {
         assert_eq!(decode_xstring("中_x000D_文").unwrap(), "中\r文");
         assert_eq!(decode_xstring("_x005F_x0041_").unwrap(), "_x0041_");
         assert_eq!(decode_xstring("_x005f_x000D_").unwrap(), "_x000D_");
@@ -525,21 +525,16 @@ mod tests {
         ));
         assert!(decode_xstring("_xD800_a").is_err());
         assert!(decode_xstring("_xDC00_").is_err());
-    }
 
-    #[test]
-    fn coordinate_limits_and_complete_references_are_checked() {
         assert_eq!(column("A1").unwrap(), 0);
         assert_eq!(column("XFD1048576").unwrap(), MAX_COLUMNS - 1);
-        assert!(column("XFE1").is_err());
-        assert!(column("A0").is_err());
-        assert!(column("A1048577").is_err());
-        assert!(column("A1tail").is_err());
-        assert!(column("A").is_err());
+        for bad in ["XFE1", "A0", "A1048577", "A1tail", "A"] {
+            assert!(column(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
-    fn cached_string_values_preserve_whitespace_and_decode_escapes() {
+    fn cell_values_and_rich_text_decode_without_foreign_or_phonetic_text() {
         let mut cell = Cell {
             kind: "str".into(),
             value: "  x_x000D_  ".into(),
@@ -557,10 +552,7 @@ mod tests {
             cell.finish(&[" shared ".into()], true).unwrap().unwrap(),
             " shared "
         );
-    }
 
-    #[test]
-    fn rich_text_uses_only_main_text_and_decodes_before_joining_runs() {
         let values = read_rich_items(
             r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x="urn:extension">
             <si><r><t> A </t></r><rPh><t>phonetic</t></rPh><x:r><x:t>foreign</x:t></x:r><r><x:t>foreign text</x:t></r></si>

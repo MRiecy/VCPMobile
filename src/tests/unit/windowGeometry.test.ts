@@ -1,5 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { attachIOSWindowGeometry } from '../../core/composables/useIOSWindowGeometry';
+import { invokeMock, mockInvoke } from '../mocks/tauri';
 import { normalizeWindowGeometry, type NativeWindowGeometry } from '../../core/utils/windowGeometry';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(complete => { resolve = complete; });
+  return { promise, resolve };
+}
 
 const native: NativeWindowGeometry = {
   webViewGeneration: 1, geometrySequence: 1, sampleId: 1, viewportRevision: 1,
@@ -37,5 +45,56 @@ describe('paired window geometry', () => {
     const result = normalizeWindowGeometry(viewport, safe, { ...native, keyboardVisible: false, dockedTopPoints: 810 });
     expect(result.usableRect.height).toBe(422);
     expect(result.keyboardVisible).toBe(false);
+  });
+});
+
+describe('iOS window sample ownership', () => {
+  let release: (() => void) | undefined;
+  const viewport = {
+    width: 390, height: 844, offsetLeft: 0, offsetTop: 0, scale: 1,
+    addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    viewport.height = 844;
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: viewport });
+    Object.defineProperty(document.documentElement, 'clientWidth', { configurable: true, value: 390 });
+  });
+
+  afterEach(() => {
+    release?.();
+    release = undefined;
+    document.documentElement.removeAttribute('style');
+    delete document.documentElement.dataset.vcpPlatform;
+    vi.useRealTimers();
+  });
+
+  const snapshot = (sampleId: number, viewportRevision: number, generation = 1): NativeWindowGeometry => ({
+    webViewGeneration: generation, geometrySequence: sampleId, sampleId, viewportRevision,
+    boundsPoints: { x: 0, y: 0, width: 390, height: 844 }, keyboardVisible: true, dockedTopPoints: 520,
+  });
+
+  it('rejects mismatched viewport inputs and coalesces dirty events behind one request', async () => {
+    const first = deferred<NativeWindowGeometry>();
+    mockInvoke('plugin:vcp-mobile|get_webview_geometry', args => {
+      if (args?.sampleId === 1) return first.promise;
+      return snapshot(Number(args?.sampleId), Number(args?.viewportRevision));
+    });
+    const applied = vi.fn();
+    release = attachIOSWindowGeometry(applied);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    viewport.height = 520;
+    window.dispatchEvent(new Event('resize'));
+    window.dispatchEvent(new Event('resize'));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    first.resolve(snapshot(1, 1));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+    expect(applied).toHaveBeenCalledTimes(2);
+    expect(applied.mock.calls[1][0].usableRect.height).toBe(520);
+    expect(invokeMock.mock.calls[1][1]?.viewportRevision).toBe(2);
   });
 });

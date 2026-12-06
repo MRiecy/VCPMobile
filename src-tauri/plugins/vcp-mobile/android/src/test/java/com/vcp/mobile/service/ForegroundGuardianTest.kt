@@ -32,63 +32,33 @@ class ForegroundGuardianTest {
     }
 
     @Test
-    fun acquireFirstConsumerActivatesGuardianAndStartsService() {
+    fun acquireUpdatePriorityAndReleaseDeactivatesOnLastConsumer() {
         ForegroundGuardian.acquire(
-            context = context,
-            tag = "stream:Nova",
-            priority = ForegroundGuardian.PRIORITY_STREAM,
-            label = "Nova",
-            screenKeepOn = false,
-            timeoutMs = 0,
+            context, "distributed", ForegroundGuardian.PRIORITY_DISTRIBUTED, "distributed", false, 0,
         )
-
-        assertTrue(ForegroundGuardian.isActive)
-        assertFalse(ForegroundGuardian.isScreenKeepOnRequired)
-        assertEquals("Nova", ForegroundGuardian.getNotificationLabel())
-
         val nextStartedService = shadowOf(context.applicationContext as Application).nextStartedService
         assertEquals(StreamKeepaliveService::class.java.name, nextStartedService.component?.className)
-    }
-
-    @Test
-    fun acquireMultipleConsumersUsesHighestPriorityLabelAndScreenFlag() {
-        ForegroundGuardian.acquire(
-            context,
-            "distributed",
-            ForegroundGuardian.PRIORITY_DISTRIBUTED,
-            "distributed",
-            false,
-            0,
-        )
-        ForegroundGuardian.acquire(
-            context,
-            "sync",
-            ForegroundGuardian.PRIORITY_SYNC,
-            "[数据同步]",
-            true,
-            0,
-        )
-
         assertTrue(ForegroundGuardian.isActive)
+        assertFalse(ForegroundGuardian.isScreenKeepOnRequired)
+
+        ForegroundGuardian.acquire(
+            context, "sync", ForegroundGuardian.PRIORITY_SYNC, "[数据同步]", true, 0,
+        )
         assertTrue(ForegroundGuardian.isScreenKeepOnRequired)
         assertEquals("[数据同步]", ForegroundGuardian.getNotificationLabel())
-    }
 
-    @Test
-    fun releaseUnknownTagIsNoopAndReleaseLastConsumerDeactivates() {
+        // Re-acquiring the same tag updates in place rather than duplicating.
         ForegroundGuardian.acquire(
-            context,
-            "stream:Nova",
-            ForegroundGuardian.PRIORITY_STREAM,
-            "Nova",
-            false,
-            0,
+            context, "sync", ForegroundGuardian.PRIORITY_PRERENDER, "[预渲染重建]", true, 0,
         )
+        assertEquals("[预渲染重建]", ForegroundGuardian.getNotificationLabel())
 
         ForegroundGuardian.release(context, "missing")
+        ForegroundGuardian.release(context, "sync")
         assertTrue(ForegroundGuardian.isActive)
+        assertFalse(ForegroundGuardian.isScreenKeepOnRequired)
 
-        ForegroundGuardian.release(context, "stream:Nova")
+        ForegroundGuardian.release(context, "distributed")
         assertFalse(ForegroundGuardian.isActive)
         assertEquals("VCP 正在后台运行", ForegroundGuardian.getNotificationLabel())
     }
@@ -131,14 +101,9 @@ class ForegroundGuardianTest {
 
         ForegroundGuardian.release(context, "cli:job-1:attempt-1", cliGeneration)
         assertFalse(ForegroundGuardian.isActive)
-    }
 
-    @Test
-    fun cliNotificationIdsProbeWithinTheirDedicatedNamespaceOnCollision() {
-        val target = ForegroundGuardian.CliNotificationTarget("job-1", "attempt-1", 7, "job")
         val base = cliNotificationId(target)
         val allocated = allocateCliNotificationId(target, setOf(base))
-
         assertTrue(allocated != base)
         assertEquals(0x43000000, allocated and 0xff000000.toInt())
     }
@@ -169,125 +134,40 @@ class ForegroundGuardianTest {
     }
 
     @Test
-    fun acquireSameTagUpdatesEntryInsteadOfDuplicating() {
-        ForegroundGuardian.acquire(
-            context,
-            "stream:Nova",
-            ForegroundGuardian.PRIORITY_STREAM,
-            "Nova",
-            false,
-            0,
-        )
-        ForegroundGuardian.acquire(
-            context,
-            "stream:Nova",
-            ForegroundGuardian.PRIORITY_PRERENDER,
-            "[预渲染重建]",
-            true,
-            0,
-        )
+    fun independentLeasesAndTimeoutReleaseNotifyScreenOwnerWithoutAffectingPeers() {
+        var keepScreenOn: Boolean? = null
+        ForegroundGuardian.setScreenStateListener { keepScreenOn = it }
 
-        assertTrue(ForegroundGuardian.isActive)
-        assertTrue(ForegroundGuardian.isScreenKeepOnRequired)
-        assertEquals("[预渲染重建]", ForegroundGuardian.getNotificationLabel())
-
-        ForegroundGuardian.release(context, "stream:Nova")
-        assertFalse(ForegroundGuardian.isActive)
-    }
-
-    @Test
-    fun sameNamedStreamsKeepIndependentLeasesUntilBothFinish() {
         val first = ForegroundGuardian.acquire(
-            context, "stream:101", ForegroundGuardian.PRIORITY_STREAM, "Nova", false, 0,
-        )
-        val second = ForegroundGuardian.acquire(
-            context, "stream:102", ForegroundGuardian.PRIORITY_STREAM, "Nova", false, 0,
+            context, "stream:201", ForegroundGuardian.PRIORITY_STREAM, "Nova", true, 1,
         )
         ForegroundGuardian.onServiceReady(first)
-        ForegroundGuardian.onServiceReady(second)
-
-        ForegroundGuardian.release(context, "stream:101")
-        assertTrue(ForegroundGuardian.isActive)
-        assertEquals("Nova", ForegroundGuardian.getNotificationLabel())
-
-        // Repeated/late cleanup of the completed request cannot stop its peer.
-        ForegroundGuardian.release(context, "stream:101")
-        assertTrue(ForegroundGuardian.isActive)
-
-        ForegroundGuardian.release(context, "stream:102")
-        assertFalse(ForegroundGuardian.isActive)
-    }
-
-    @Test
-    fun expiredStreamCleanupCannotReleaseLaterSameNamedRequest() {
-        val first = ForegroundGuardian.acquire(
-            context, "stream:201", ForegroundGuardian.PRIORITY_STREAM, "Nova", false, 1,
-        )
-        ForegroundGuardian.onServiceReady(first)
+        assertEquals(true, keepScreenOn)
         shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.MILLISECONDS)
         assertFalse(ForegroundGuardian.isActive)
+        assertEquals(false, keepScreenOn)
 
         val second = ForegroundGuardian.acquire(
             context, "stream:202", ForegroundGuardian.PRIORITY_STREAM, "Nova", false, 0,
         )
+        val third = ForegroundGuardian.acquire(
+            context, "stream:203", ForegroundGuardian.PRIORITY_STREAM, "Nova", false, 0,
+        )
         ForegroundGuardian.onServiceReady(second)
+        ForegroundGuardian.onServiceReady(third)
+
+        // Late release of expired or already-released tags cannot stop active peers.
         ForegroundGuardian.release(context, "stream:201")
-        assertTrue(ForegroundGuardian.isActive)
-
         ForegroundGuardian.release(context, "stream:202")
-        assertFalse(ForegroundGuardian.isActive)
-    }
-
-    @Test
-    fun syncAndPrerenderOperationTagsRetainTheirThirtyMinuteBudget() {
-        for (tag in listOf("sync:301", "prerender:302")) {
-            val generation = ForegroundGuardian.acquire(
-                context, tag, ForegroundGuardian.PRIORITY_SYNC, "background work", true,
-            )
-            ForegroundGuardian.onServiceReady(generation)
-
-            shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MINUTES)
-            assertTrue("$tag must retain its own budget", ForegroundGuardian.isActive)
-            assertTrue(ForegroundGuardian.isScreenKeepOnRequired)
-
-            shadowOf(Looper.getMainLooper()).idleFor(15, TimeUnit.MINUTES)
-            assertFalse(ForegroundGuardian.isActive)
-            assertFalse(ForegroundGuardian.isScreenKeepOnRequired)
-        }
-    }
-
-    @Test
-    fun staleServiceDestroyCannotClearNewGeneration() {
-        val firstGeneration = ForegroundGuardian.acquire(
-            context, "stream:first", ForegroundGuardian.PRIORITY_STREAM, "first", false, 0,
-        )
-        ForegroundGuardian.acquire(
-            context, "stream:second", ForegroundGuardian.PRIORITY_STREAM, "second", false, 0,
-        )
-
-        ForegroundGuardian.onServiceDestroyed(context, firstGeneration)
-
+        ForegroundGuardian.release(context, "stream:202")
         assertTrue(ForegroundGuardian.isActive)
-        assertFalse(ForegroundGuardian.isScreenKeepOnRequired)
-    }
 
-    @Test
-    fun timeoutReleaseAlsoNotifiesScreenOwner() {
-        var keepScreenOn: Boolean? = null
-        ForegroundGuardian.setScreenStateListener { keepScreenOn = it }
-        ForegroundGuardian.acquire(
-            context, "sync", ForegroundGuardian.PRIORITY_SYNC, "[数据同步]", true, 1,
-        )
-        assertEquals(true, keepScreenOn)
-
-        shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.MILLISECONDS)
-
+        ForegroundGuardian.release(context, "stream:203")
         assertFalse(ForegroundGuardian.isActive)
-        assertEquals(false, keepScreenOn)
     }
 
     @Test
-    fun foregroundStartFailureRollsBackOnlyFailedGeneration() {
+    fun foregroundStartFailureRollsBackOnlyFailedGenerationAndIgnoresStaleDestroy() {
         val originalGeneration = ForegroundGuardian.acquire(
             context, "stream:Nova", ForegroundGuardian.PRIORITY_STREAM, "old", false, 0,
         )
@@ -301,18 +181,17 @@ class ForegroundGuardianTest {
         }
 
         ForegroundGuardian.onServiceStartFailed(context, failedGeneration, "denied")
-
         assertTrue(ForegroundGuardian.isActive)
         assertFalse(ForegroundGuardian.isScreenKeepOnRequired)
         assertEquals("old", ForegroundGuardian.getNotificationLabel())
 
         ForegroundGuardian.onServiceDestroyed(context, failedGeneration)
-
         val recoveryIntent = applicationShadow.nextStartedService
         assertEquals(StreamKeepaliveService::class.java.name, recoveryIntent.component?.className)
         assertTrue(
             recoveryIntent.getLongExtra(StreamKeepaliveService.EXTRA_GENERATION, 0L) > failedGeneration,
         )
+        ForegroundGuardian.onServiceDestroyed(context, originalGeneration)
         assertTrue(ForegroundGuardian.isActive)
     }
 

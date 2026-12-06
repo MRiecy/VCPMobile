@@ -1052,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn background_log_cache_discards_old_entries_and_rejects_an_oversized_payload() {
+    fn background_log_cache_enforces_entry_and_byte_budgets() {
         let mut cache = BackgroundLogBuffer::default();
         for index in 0..MAX_BACKGROUND_LOGS + 3 {
             cache.push(serde_json::json!({ "index": index }));
@@ -1069,16 +1069,13 @@ mod tests {
         cache.push(serde_json::json!({ "data": "x".repeat(MAX_BACKGROUND_LOG_BYTES) }));
         assert_eq!(cache.bytes, old_bytes);
         assert_eq!(cache.dropped, 4);
-    }
 
-    #[test]
-    fn background_log_byte_budget_eviction_is_independent_of_entry_count() {
-        let mut cache = BackgroundLogBuffer::default();
+        let mut byte_cache = BackgroundLogBuffer::default();
         let payload = serde_json::json!({ "data": "x".repeat(MAX_BACKGROUND_LOG_BYTES / 2) });
-        cache.push(payload.clone());
-        cache.push(payload);
-        assert_eq!(cache.entries.len(), 1);
-        assert!(cache.bytes <= MAX_BACKGROUND_LOG_BYTES);
-        assert_eq!(cache.dropped, 1);
+        byte_cache.push(payload.clone());
+        byte_cache.push(payload);
+        assert_eq!(byte_cache.entries.len(), 1);
+        assert!(byte_cache.bytes <= MAX_BACKGROUND_LOG_BYTES);
+        assert_eq!(byte_cache.dropped, 1);
     }
 }

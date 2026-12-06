@@ -768,27 +768,26 @@ mod tests {
         ));
     }
 
-    // #4：列表新增项走 item 级别增量 AddListItem，而非整表 Replace
+    // #4：列表增删尾项走 item 级别增量 AddListItem / Remove，而非整表 Replace
     #[test]
-    fn test_diff_list_add_item_incremental() {
+    fn test_diff_list_add_and_remove_item_incremental() {
         let mk_item = |s: &str| {
             vec![MarkdownNode::paragraph(vec![InlineNode::text(
                 s.to_string(),
             )])]
         };
 
-        let mut old = vec![MarkdownNode::list(false, vec![mk_item("A"), mk_item("B")])];
-        let mut new = vec![MarkdownNode::list(
+        let mut two = vec![MarkdownNode::list(false, vec![mk_item("A"), mk_item("B")])];
+        let mut three = vec![MarkdownNode::list(
             false,
             vec![mk_item("A"), mk_item("B"), mk_item("C")],
         )];
-        old[0].compute_hashes_recursively();
-        new[0].compute_hashes_recursively();
+        two[0].compute_hashes_recursively();
+        three[0].compute_hashes_recursively();
 
-        let mutations = diff_ast(&old, &new, "t");
-        // 期望恰好一条 AddListItem（li2 挂到 t0 下），绝不出现整表 Replace
-        assert_eq!(mutations.len(), 1, "got: {:?}", mutations);
-        match &mutations[0] {
+        let added = diff_ast(&two, &three, "t");
+        assert_eq!(added.len(), 1, "got: {:?}", added);
+        match &added[0] {
             AstMutation::AddListItem {
                 id,
                 parent,
@@ -800,30 +799,10 @@ mod tests {
             }
             other => panic!("Expected AddListItem, got {:?}", other),
         }
-    }
 
-    // #4：列表删尾项走 Remove，不整表重建
-    #[test]
-    fn test_diff_list_remove_item_incremental() {
-        let mk_item = |s: &str| {
-            vec![MarkdownNode::paragraph(vec![InlineNode::text(
-                s.to_string(),
-            )])]
-        };
-        let mut old = vec![MarkdownNode::list(
-            true,
-            vec![mk_item("A"), mk_item("B"), mk_item("C")],
-        )];
-        let mut new = vec![MarkdownNode::list(true, vec![mk_item("A"), mk_item("B")])];
-        old[0].compute_hashes_recursively();
-        new[0].compute_hashes_recursively();
-
-        let mutations = diff_ast(&old, &new, "t");
-        assert_eq!(mutations.len(), 1, "got: {:?}", mutations);
-        match &mutations[0] {
-            AstMutation::Remove { id } => assert_eq!(id, "t0.li2"),
-            other => panic!("Expected Remove t0.li2, got {:?}", other),
-        }
+        let removed = diff_ast(&three, &two, "t");
+        assert_eq!(removed.len(), 1, "got: {:?}", removed);
+        assert!(matches!(&removed[0], AstMutation::Remove { id } if id == "t0.li2"));
     }
 
     // #5：行内 Code 值不变时零 mutation；Break 同类型零 mutation（杜绝每帧重建 <br>）

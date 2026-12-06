@@ -326,9 +326,103 @@ fn xlsx_root_level_and_cross_directory_main_parts_resolve_relationships() {
 }
 
 #[test]
-fn xlsx_standard_utf16_shared_strings_match_utf8_text() {
+fn xlsx_extracts_cells_strings_escapes_and_cached_values() {
+    // Office string escapes after XML entities + inline strings + shared strings
+    let escaped = write_office(
+        &[
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet_x0020_1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            SINGLE_SHEET_WITH_STRINGS_RELATIONSHIPS,
+            (
+                "xl/sharedStrings.xml",
+                r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>_x0041_ _x005F_x0041_ _xD83D__xDE42_ &amp;</t></si></sst>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><r><t>_x0042_</t></r><r><t xml:space="preserve"> _x005F_x0042_</t></r></is></c><c r="C1" t="inlineStr"><is><r><t>_x00</t></r><r><t>41_</t></r></is></c></row></sheetData></worksheet>"#,
+            ),
+        ],
+        "xlsx",
+    );
+    assert_eq!(
+        extracted(&escaped),
+        "\n--- Sheet 1: Sheet 1 ---\nA _x0041_ 🙂 &\tB _x0042_\t_x0041_\n"
+    );
+
+    // Cached formula values, booleans, errors, numbers
+    let cached = write_office(
+        &[
+            SINGLE_SHEET_WORKBOOK,
+            SINGLE_SHEET_RELATIONSHIPS,
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>12.50</v></c><c r="B1" t="b"><v>1</v></c><c r="C1" t="e"><v>#DIV/0!</v></c><c r="D1"><f>SUM(A1,5)</f><v>17.5</v></c><c r="E1" t="str"><f>CONCAT("A","B")</f><v>Cached_x0020_text</v></c><c r="F1"><f>NOW()</f></c></row></sheetData></worksheet>"#,
+            ),
+        ],
+        "xlsx",
+    );
+    assert_eq!(
+        extracted(&cached),
+        "\n--- Sheet 1: Sheet 1 ---\n12.50\t1\t#DIV/0!\t17.5\tCached text\n"
+    );
+
+    // Inline rich text + sparse columns
+    let sparse = write_office(
+        &[
+            SINGLE_SHEET_WORKBOOK,
+            SINGLE_SHEET_RELATIONSHIPS,
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row>
+        <c r="A1" t="inlineStr"><is><r><t xml:space="preserve">Invoice </t></r><r><t>total</t></r></is></c>
+        <c r="C1"><v>123</v></c>
+        </row></sheetData></worksheet>"#,
+            ),
+        ],
+        "xlsx",
+    );
+    assert!(
+        extracted(&sparse).contains("Invoice total\t\t123\n"),
+        "{}",
+        extracted(&sparse)
+    );
+
+    // Shared rich text with empty items and phonetic runs ignored
+    let shared_rich = write_office(
+        &[
+            SINGLE_SHEET_WORKBOOK,
+            SINGLE_SHEET_WITH_STRINGS_RELATIONSHIPS,
+            (
+                "xl/sharedStrings.xml",
+                r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+            <si><r><t xml:space="preserve">Invoice </t></r><r><t>total</t></r><rPh><t>annotation</t></rPh></si>
+            <si/><si><t>Second cell &amp; &#x4E2D;</t></si>
+            </sst>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row>
+            <c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c>
+            </row></sheetData></worksheet>"#,
+            ),
+        ],
+        "xlsx",
+    );
+    let rich_text = extracted(&shared_rich);
+    assert!(
+        rich_text.contains("Invoice total\t\tSecond cell & 中\n"),
+        "{rich_text}"
+    );
+    assert!(!rich_text.contains("annotation"));
+}
+
+#[test]
+fn xlsx_namespaces_utf16_sheet_order_and_foreign_extensions() {
+    // UTF-16 LE & BE shared strings
     let xml = r#"<?xml version="1.0" encoding="UTF-16"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>中文 🙂 &amp; café</t></si></sst>"#;
-    let file = write_office(
+    let utf16_base = write_office(
         &[
             SINGLE_SHEET_WORKBOOK,
             SINGLE_SHEET_WITH_STRINGS_RELATIONSHIPS,
@@ -337,7 +431,7 @@ fn xlsx_standard_utf16_shared_strings_match_utf8_text() {
         ],
         "xlsx",
     );
-    let original = std::fs::read(file.path()).unwrap();
+    let original = std::fs::read(utf16_base.path()).unwrap();
     for little_endian in [true, false] {
         let encoded = transform_package(&original, "xlsx", |name, content| {
             if name != "xl/sharedStrings.xml" {
@@ -362,11 +456,9 @@ fn xlsx_standard_utf16_shared_strings_match_utf8_text() {
             "\n--- Sheet 1: Sheet 1 ---\n中文 🙂 & café\n"
         );
     }
-}
 
-#[test]
-fn xlsx_strict_namespaces_and_arbitrary_prefixes_preserve_text() {
-    let file = write_office(
+    // Strict namespaces and arbitrary prefixes
+    let strict = write_office(
         &[
             (
                 "_rels/.rels",
@@ -392,60 +484,75 @@ fn xlsx_strict_namespaces_and_arbitrary_prefixes_preserve_text() {
         "xlsx",
     );
     assert_eq!(
-        extracted(&file),
+        extracted(&strict),
         "\n--- Sheet 7: Strict ---\n\tPrefix independent\n"
     );
-}
 
-#[test]
-fn xlsx_decodes_office_string_escapes_once_after_xml_entities() {
-    let file = write_office(
+    // Foreign extension subtrees ignored
+    let foreign = write_office(
         &[
             (
                 "xl/workbook.xml",
-                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet_x0020_1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:x="urn:extension"><sheets><x:sheet name="Foreign" sheetId="99" r:id="missing"/><sheet name="Sheet 1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
             ),
             SINGLE_SHEET_WITH_STRINGS_RELATIONSHIPS,
             (
                 "xl/sharedStrings.xml",
-                r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>_x0041_ _x005F_x0041_ _xD83D__xDE42_ &amp;</t></si></sst>"#,
+                r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x="urn:extension"><x:si><x:t>not an item</x:t></x:si><si><r><t>Actual</t></r><x:t>foreign text</x:t><rPh><t>pronunciation</t></rPh><r><t xml:space="preserve"> value</t></r></si></sst>"#,
             ),
             (
                 "xl/worksheets/sheet1.xml",
-                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><r><t>_x0042_</t></r><r><t xml:space="preserve"> _x005F_x0042_</t></r></is></c><c r="C1" t="inlineStr"><is><r><t>_x00</t></r><r><t>41_</t></r></is></c></row></sheetData></worksheet>"#,
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x="urn:extension"><sheetData><row><x:c r="B1" t="inlineStr"><x:is><x:t>foreign cell</x:t></x:is></x:c><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>"#,
             ),
         ],
         "xlsx",
     );
     assert_eq!(
-        extracted(&file),
-        "\n--- Sheet 1: Sheet 1 ---\nA _x0041_ 🙂 &\tB _x0042_\t_x0041_\n"
+        extracted(&foreign),
+        "\n--- Sheet 1: Sheet 1 ---\nActual value\n"
     );
-}
 
-#[test]
-fn xlsx_preserves_cached_values_without_evaluating_formulas_or_styles() {
-    let file = write_office(
+    // Sheet names and order follow relationships rather than filenames
+    let ordered = write_office(
         &[
-            SINGLE_SHEET_WORKBOOK,
-            SINGLE_SHEET_RELATIONSHIPS,
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Expenses" sheetId="42" r:id="expensePart"/><sheet name="Chart" sheetId="43" r:id="chartPart"/><sheet name="Income" sheetId="7" r:id="incomePart"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="incomePart" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="expensePart" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/expenses.xml"/><Relationship Id="chartPart" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet1.xml"/></Relationships>"#,
+            ),
             (
                 "xl/worksheets/sheet1.xml",
-                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>12.50</v></c><c r="B1" t="b"><v>1</v></c><c r="C1" t="e"><v>#DIV/0!</v></c><c r="D1"><f>SUM(A1,5)</f><v>17.5</v></c><c r="E1" t="str"><f>CONCAT("A","B")</f><v>Cached_x0020_text</v></c><c r="F1"><f>NOW()</f></c></row></sheetData></worksheet>"#,
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c><v>900</v></c></row></sheetData></worksheet>"#,
+            ),
+            (
+                "xl/worksheets/expenses.xml",
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c><v>250</v></c></row></sheetData></worksheet>"#,
+            ),
+            (
+                "xl/chartsheets/sheet1.xml",
+                r#"<chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#,
+            ),
+            (
+                "xl/worksheets/sheet999.xml",
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c><v>Unreferenced</v></c></row></sheetData></worksheet>"#,
             ),
         ],
         "xlsx",
     );
     assert_eq!(
-        extracted(&file),
-        "\n--- Sheet 1: Sheet 1 ---\n12.50\t1\t#DIV/0!\t17.5\tCached text\n"
+        extracted(&ordered),
+        "\n--- Sheet 42: Expenses ---\n250\n\n--- Sheet 7: Income ---\n900\n"
     );
 }
 
 #[test]
-fn xlsx_missing_external_or_duplicate_shared_string_relationships_are_not_guessed() {
+fn office_rejects_malformed_packages_xml_and_invalid_references() {
+    // Missing, external, or duplicate sharedStrings relationships
     for extra in [
-        "", // A physical default-named table is not a relationship.
+        "",
         r#"<Relationship Id="strings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="missing.xml"/>"#,
         r#"<Relationship Id="strings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="https://example.com/sst.xml" TargetMode="External"/>"#,
         r#"<Relationship Id="strings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/><Relationship Id="other" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="other.xml"/>"#,
@@ -473,10 +580,8 @@ fn xlsx_missing_external_or_duplicate_shared_string_relationships_are_not_guesse
         assert_incomplete(&file);
         assert!(!extracted(&file).contains("Unbound text"));
     }
-}
 
-#[test]
-fn office_rejects_incomplete_or_ambiguous_package_entrypoints() {
+    // Incomplete or ambiguous package entrypoints
     for root_relationships in [
         r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#,
         r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="a" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="b" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/other.xml"/></Relationships>"#,
@@ -493,10 +598,8 @@ fn office_rejects_incomplete_or_ambiguous_package_entrypoints() {
         );
         assert_incomplete(&file);
     }
-}
 
-#[test]
-fn office_rejects_truncated_multiple_root_and_dtd_xml() {
+    // Truncated, multi-root, DTD, and wrong-vocabulary XML
     for xml in [
         r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>truncated</t></si>"#,
         r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>first</t></si></sst><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#,
@@ -514,107 +617,39 @@ fn office_rejects_truncated_multiple_root_and_dtd_xml() {
         );
         assert_incomplete(&file);
     }
-}
 
-#[test]
-fn xlsx_foreign_extensions_do_not_add_sheets_cells_or_string_text() {
-    let file = write_office(
-        &[
-            (
-                "xl/workbook.xml",
-                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:x="urn:extension"><sheets><x:sheet name="Foreign" sheetId="99" r:id="missing"/><sheet name="Sheet 1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-            ),
-            SINGLE_SHEET_WITH_STRINGS_RELATIONSHIPS,
-            (
-                "xl/sharedStrings.xml",
-                r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x="urn:extension"><x:si><x:t>not an item</x:t></x:si><si><r><t>Actual</t></r><x:t>foreign text</x:t><rPh><t>pronunciation</t></rPh><r><t xml:space="preserve"> value</t></r></si></sst>"#,
-            ),
-            (
-                "xl/worksheets/sheet1.xml",
-                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x="urn:extension"><sheetData><row><x:c r="B1" t="inlineStr"><x:is><x:t>foreign cell</x:t></x:is></x:c><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>"#,
-            ),
-        ],
-        "xlsx",
-    );
-    assert_eq!(
-        extracted(&file),
-        "\n--- Sheet 1: Sheet 1 ---\nActual value\n"
-    );
-}
+    // Missing manifests are not guessed from filenames
+    for (extension, name, xml) in [
+        ("xlsx", "xl/worksheets/sheet1.xml", "<worksheet/>"),
+        (
+            "pptx",
+            "ppt/slides/slide1.xml",
+            "<slide><p><t>Orphan</t></p></slide>",
+        ),
+    ] {
+        let file = write_office(&[(name, xml)], extension);
+        assert_incomplete(&file);
+    }
 
-#[test]
-fn docx_foreign_extension_subtrees_are_not_document_paragraphs() {
-    let file = write_office(
-        &[(
-            "word/document.xml",
-            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:extension"><w:body><x:p><x:t>Foreign paragraph</x:t></x:p><w:p><w:r><w:t>Actual paragraph</w:t><x:t>Foreign text</x:t></w:r></w:p></w:body></w:document>"#,
-        )],
-        "docx",
-    );
-    assert_eq!(extracted(&file), "Actual paragraph\n");
-}
+    // Invalid worksheet references and out-of-bounds shared string index
+    for relationships in [
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#,
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/missing.xml"/></Relationships>"#,
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="https://example.com/sheet.xml" TargetMode="External"/></Relationships>"#,
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="../../sheet.xml"/></Relationships>"#,
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#,
+    ] {
+        let file = write_office(
+            &[
+                SINGLE_SHEET_WORKBOOK,
+                ("xl/_rels/workbook.xml.rels", relationships),
+            ],
+            "xlsx",
+        );
+        assert_incomplete(&file);
+    }
 
-#[test]
-fn xlsx_inline_strings_keep_labels_and_sparse_columns() {
-    let file = write_office(
-        &[
-            SINGLE_SHEET_WORKBOOK,
-            SINGLE_SHEET_RELATIONSHIPS,
-            (
-                "xl/worksheets/sheet1.xml",
-                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row>
-        <c r="A1" t="inlineStr"><is><r><t xml:space="preserve">Invoice </t></r><r><t>total</t></r></is></c>
-        <c r="C1"><v>123</v></c>
-        </row></sheetData></worksheet>"#,
-            ),
-        ],
-        "xlsx",
-    );
-    let text = try_extract_text(
-        file.path(),
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-    .unwrap();
-    assert!(text.contains("Invoice total\t\t123\n"), "{text}");
-}
-
-#[test]
-fn xlsx_shared_rich_text_is_one_item_including_empty_items() {
-    let file = write_office(
-        &[
-            SINGLE_SHEET_WORKBOOK,
-            SINGLE_SHEET_WITH_STRINGS_RELATIONSHIPS,
-            (
-                "xl/sharedStrings.xml",
-                r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-            <si><r><t xml:space="preserve">Invoice </t></r><r><t>total</t></r><rPh><t>annotation</t></rPh></si>
-            <si/><si><t>Second cell &amp; &#x4E2D;</t></si>
-            </sst>"#,
-            ),
-            (
-                "xl/worksheets/sheet1.xml",
-                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row>
-            <c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c>
-            </row></sheetData></worksheet>"#,
-            ),
-        ],
-        "xlsx",
-    );
-    let text = try_extract_text(
-        file.path(),
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-    .unwrap();
-    assert!(
-        text.contains("Invoice total\t\tSecond cell & 中\n"),
-        "{text}"
-    );
-    assert!(!text.contains("annotation"));
-}
-
-#[test]
-fn xlsx_invalid_shared_index_reports_incomplete_extraction() {
-    let file = write_office(
+    let bad_index = write_office(
         &[
             SINGLE_SHEET_WORKBOOK,
             SINGLE_SHEET_RELATIONSHIPS,
@@ -625,21 +660,26 @@ fn xlsx_invalid_shared_index_reports_incomplete_extraction() {
         ],
         "xlsx",
     );
-    let text = try_extract_text(
-        file.path(),
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-    .unwrap();
+    let bad_index_text = extracted(&bad_index);
     assert!(
-        text.contains("Office 文本提取未完成") && text.contains("共享字符串"),
-        "{text}"
+        bad_index_text.contains("Office 文本提取未完成") && bad_index_text.contains("共享字符串"),
+        "{bad_index_text}"
     );
-    assert!(!text.contains("--- Sheet"));
+    assert!(!bad_index_text.contains("--- Sheet"));
 }
 
 #[test]
-fn docx_preserves_headings_lists_bold_and_tables() {
-    let file = write_office(
+fn docx_preserves_structure_and_ignores_foreign_extensions() {
+    let foreign = write_office(
+        &[(
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:extension"><w:body><x:p><x:t>Foreign paragraph</x:t></x:p><w:p><w:r><w:t>Actual paragraph</w:t><x:t>Foreign text</x:t></w:r></w:p></w:body></w:document>"#,
+        )],
+        "docx",
+    );
+    assert_eq!(extracted(&foreign), "Actual paragraph\n");
+
+    let structured = write_office(
         &[(
             "word/document.xml",
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
@@ -651,7 +691,7 @@ fn docx_preserves_headings_lists_bold_and_tables() {
         "docx",
     );
     let text = try_extract_text(
-        file.path(),
+        structured.path(),
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
     .unwrap();
@@ -698,91 +738,6 @@ fn pptx_reads_manifest_order_through_relationships() {
 }
 
 #[test]
-fn xlsx_binds_sheet_names_and_order_to_relationships_not_filenames() {
-    let file = write_office(
-        &[
-            (
-                "xl/workbook.xml",
-                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Expenses" sheetId="42" r:id="expensePart"/><sheet name="Chart" sheetId="43" r:id="chartPart"/><sheet name="Income" sheetId="7" r:id="incomePart"/></sheets></workbook>"#,
-            ),
-            (
-                "xl/_rels/workbook.xml.rels",
-                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="incomePart" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="expensePart" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/expenses.xml"/><Relationship Id="chartPart" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet1.xml"/></Relationships>"#,
-            ),
-            (
-                "xl/worksheets/sheet1.xml",
-                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c><v>900</v></c></row></sheetData></worksheet>"#,
-            ),
-            (
-                "xl/worksheets/expenses.xml",
-                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c><v>250</v></c></row></sheetData></worksheet>"#,
-            ),
-            (
-                "xl/chartsheets/sheet1.xml",
-                r#"<chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#,
-            ),
-            (
-                "xl/worksheets/sheet999.xml",
-                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c><v>Unreferenced</v></c></row></sheetData></worksheet>"#,
-            ),
-        ],
-        "xlsx",
-    );
-    let text = try_extract_text(
-        file.path(),
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-    .unwrap();
-    assert_eq!(
-        text,
-        "\n--- Sheet 42: Expenses ---\n250\n\n--- Sheet 7: Income ---\n900\n"
-    );
-}
-
-#[test]
-fn office_missing_manifest_does_not_guess_parts_from_filenames() {
-    for (extension, name, xml) in [
-        ("xlsx", "xl/worksheets/sheet1.xml", "<worksheet/>"),
-        (
-            "pptx",
-            "ppt/slides/slide1.xml",
-            "<slide><p><t>Orphan</t></p></slide>",
-        ),
-    ] {
-        let file = write_office(&[(name, xml)], extension);
-        let text = try_extract_text(file.path(), "application/octet-stream").unwrap();
-        assert!(text.contains("Office 文本提取未完成"), "{text}");
-        assert!(text.contains("原附件已保留"), "{text}");
-    }
-}
-
-#[test]
-fn xlsx_invalid_references_report_incomplete_extraction() {
-    for relationships in [
-        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#,
-        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/missing.xml"/></Relationships>"#,
-        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="https://example.com/sheet.xml" TargetMode="External"/></Relationships>"#,
-        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="../../sheet.xml"/></Relationships>"#,
-        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#,
-    ] {
-        let file = write_office(
-            &[
-                SINGLE_SHEET_WORKBOOK,
-                ("xl/_rels/workbook.xml.rels", relationships),
-            ],
-            "xlsx",
-        );
-        let text = try_extract_text(
-            file.path(),
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-        .unwrap();
-        assert!(text.contains("Office 文本提取未完成"), "{text}");
-        assert!(text.contains("原附件已保留"), "{text}");
-    }
-}
-
-#[test]
 fn compressed_docx_with_oversized_xml_event_stops_and_next_document_still_works() {
     let xml = format!(
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:body></w:document>"#,
@@ -826,36 +781,34 @@ fn test_extract_pdf_scanned_fallback_message() {
 }
 
 #[test]
-fn test_extract_text_file_with_bom() {
+fn test_extract_text_bom_and_oversized_guard() {
     // UTF-8 BOM 头的纯文本应能被 read_text_with_mmap 正确解码
     let bom_text = "\u{FEFF}Hello, 文本提取测试";
-    let mut file = NamedTempFile::with_suffix(".txt").expect("创建临时文件失败");
-    file.write_all(bom_text.as_bytes())
+    let mut bom_file = NamedTempFile::with_suffix(".txt").expect("创建临时文件失败");
+    bom_file
+        .write_all(bom_text.as_bytes())
         .expect("写入临时文件失败");
-    let text = try_extract_text(file.path(), "text/plain").expect("文本文件提取不应返回 None");
+    let text =
+        try_extract_text(bom_file.path(), "text/plain").expect("文本文件提取不应返回 None");
     assert!(
         text.contains("Hello") && text.contains("文本提取测试"),
         "BOM 文本应被正确解码，实际: {text:?}"
     );
-}
 
-#[test]
-fn test_extract_oversized_file_returns_warning() {
     // 构造一个超过 50MB 硬上限的稀疏文件，验证 OOM 防护返回提示而非崩溃
     let file = NamedTempFile::with_suffix(".txt").expect("创建临时文件失败");
-    // 用 seek + write 末尾字节构造稀疏大文件，不实际占用磁盘空间
     use std::io::Seek;
-    let oversized = 50 * 1024 * 1024 + 1; // 50MB + 1B
+    let oversized = 50 * 1024 * 1024 + 1;
     let mut f = file.reopen().expect("reopen 失败");
     f.seek(std::io::SeekFrom::Start(oversized - 1))
         .expect("seek 失败");
     f.write_all(&[0u8]).expect("写入末尾字节失败");
     drop(f);
 
-    let text = try_extract_text(file.path(), "text/plain")
+    let warn = try_extract_text(file.path(), "text/plain")
         .expect("超大文件应返回 Some(提示文本) 而非 None");
     assert!(
-        text.contains("文件过大") && text.contains("跳过自动提取"),
-        "超大文件应返回 OOM 防护提示，实际: {text:?}"
+        warn.contains("文件过大") && warn.contains("跳过自动提取"),
+        "超大文件应返回 OOM 防护提示，实际: {warn:?}"
     );
 }

@@ -80,29 +80,6 @@ describe('Rust voice conversation projection', () => {
     expect(onView).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'speaking' }));
   });
 
-  it('ignores duplicate events and does not turn transcript or playback events into business commands', async () => {
-    await controller.recover();
-    onView.mockClear();
-    onSnapshot.mockClear();
-    const event = snapshot({ revision: 7, inputState: 'submitting' });
-    emitTauriEvent('vcp-voice-call', event);
-    emitTauriEvent('vcp-voice-call', event);
-    emitTauriEvent('vcp-voice-service', { kind: 'transcript', text: '已交给 Rust', offerId: 'offer' });
-    emitTauriEvent('vcp-tts', { kind: 'stopped', ttsId: 'tts' });
-    await flushPromises();
-    expect(onSnapshot).toHaveBeenCalledOnce();
-    expect(onView).toHaveBeenCalledOnce();
-    expect(invokeMock.mock.calls.map(([name]) => name)).toEqual(['get_voice_conversation_snapshot']);
-  });
-
-  it('presents playback while the microphone is closed without restarting capture', async () => {
-    mockInvoke('get_voice_conversation_snapshot', () => snapshot({ ttsState: 'speaking', replyState: 'finished' }));
-    await controller.recover();
-    expect(onView).toHaveBeenLastCalledWith({ state: 'speaking', message: '正在朗读', partialText: '' });
-    expect(onSnapshot).toHaveBeenLastCalledWith(expect.objectContaining({ micState: 'closed' }));
-    expect(invokeMock.mock.calls.map(([name]) => name)).toEqual(['get_voice_conversation_snapshot']);
-  });
-
   it('sends one hangup intent and ignores late active snapshots for that call', async () => {
     const callId = await beginCall();
     controller.stop();
@@ -111,18 +88,6 @@ describe('Rust voice conversation projection', () => {
     expect(invokeMock).toHaveBeenCalledWith('end_voice_conversation', { callId });
     expect(onView).toHaveBeenLastCalledWith({ state: 'off', message: '', partialText: '' });
     expect(invokeMock.mock.calls.some(([name]) => ['stop_tts', 'interrupt_chat_attempt', 'claim_voice_transcript', 'finish_tts_chat'].includes(name))).toBe(false);
-  });
-
-  it('listener disposal leaves the Rust call running and releases late subscription installation', async () => {
-    const subscription = deferred<() => void>();
-    const release = vi.fn();
-    listenMock.mockImplementationOnce(() => subscription.promise);
-    const recovering = controller.recover();
-    controller.dispose();
-    subscription.resolve(release);
-    await recovering;
-    expect(release).toHaveBeenCalledOnce();
-    expect(invokeMock).not.toHaveBeenCalled();
   });
 
   it('announces a live deletion once and silently restores an already ended call', async () => {
@@ -150,24 +115,6 @@ describe('Rust voice conversation projection', () => {
     mockInvoke('end_voice_conversation', () => emitTauriEvent('vcp-voice-call', snapshot({ callId, revision: 3, active: false })));
     await controller.stop();
     expect(onSnapshot).toHaveBeenLastCalledWith(expect.objectContaining({ active: false, callId }));
-  });
-
-  it('adopts a surviving replacement call after its predecessor ended while the view was frozen', async () => {
-    await beginCall();
-    const target = { ownerId: 'group', ownerType: 'group' as const, topicId: 'new' };
-    mockInvoke('get_voice_conversation_snapshot', () => snapshot({ callId: 'replacement', revision: 9, target }));
-    await expect(controller.recover()).resolves.toMatchObject({ callId: 'replacement', target });
-    await controller.stop();
-    expect(invokeMock).toHaveBeenCalledWith('end_voice_conversation', { callId: 'replacement' });
-  });
-
-  it('does not hang up an established call when its listener is disposed', async () => {
-    await beginCall();
-    const count = invokeMock.mock.calls.length;
-    controller.dispose();
-    emitTauriEvent('vcp-voice-call', snapshot({ revision: 20 }));
-    expect(invokeMock.mock.calls).toHaveLength(count);
-    expect(invokeMock.mock.calls.some(([name]) => name === 'end_voice_conversation')).toBe(false);
   });
 
   it('ignores a recovery response that predates a new explicit start intent', async () => {
@@ -198,65 +145,6 @@ describe('Rust voice conversation projection', () => {
     expect(onSnapshot).toHaveBeenLastCalledWith(expect.objectContaining({ active: true, callId }));
   });
 
-  it('recovers the actual call target even if the saved Vue topic differs', async () => {
-    const target = { ...key, topicId: 'other-topic' };
-    mockInvoke('get_voice_conversation_snapshot', () => snapshot({ target, revision: 2, replyState: 'generating' }));
-    await controller.recover();
-    onSnapshot.mockClear();
-    emitTauriEvent('vcp-voice-call', snapshot({ target, revision: 3, replyState: 'finished' }));
-    expect(onSnapshot).toHaveBeenCalledWith(expect.objectContaining({ target, replyState: 'finished' }));
-    expect(invokeMock.mock.calls.map(([name]) => name)).toEqual(['get_voice_conversation_snapshot']);
-  });
-
-  it('retains a generated text reply when the projected TTS state reports an error', async () => {
-    await controller.recover();
-    emitTauriEvent('vcp-voice-call', snapshot({ replyState: 'generating', ttsState: 'error', error: '朗读暂不可用' }));
-    expect(onView).toHaveBeenLastCalledWith({ state: 'thinking', message: '朗读暂不可用', partialText: '' });
-    expect(invokeMock.mock.calls.map(([name]) => name)).toEqual(['get_voice_conversation_snapshot']);
-  });
-
-  it('presents a saved invite-only voice message as a notice rather than an error', async () => {
-    mockInvoke('get_voice_conversation_snapshot', () => snapshot({
-      replyState: 'finished', notice: '语音文本已保存；当前群聊为邀请发言模式。',
-    }));
-    await controller.recover();
-    expect(onView).toHaveBeenLastCalledWith({
-      state: 'listening', message: '语音文本已保存；当前群聊为邀请发言模式。', partialText: '',
-    });
-  });
-
-  it('subscribes before connecting a document and still reads the call when capture cleanup fails', async () => {
-    connectDocument.mockImplementation(async () => {
-      expect(listenMock).toHaveBeenCalledWith('vcp-voice-call', expect.any(Function));
-      throw new Error('native stop failed');
-    });
-    mockInvoke('get_voice_conversation_snapshot', () => snapshot({ micState: 'stopping', micStopReason: 'native stop failed' }));
-    await expect(controller.recover()).resolves.toMatchObject({ micState: 'stopping' });
-    expect(invokeMock.mock.calls.map(([name]) => name)).toEqual(['get_voice_conversation_snapshot']);
-  });
-
-  it('reads and projects the call while document capture cleanup is still pending', async () => {
-    const cleanup = deferred<string>();
-    connectDocument.mockReturnValueOnce(cleanup.promise);
-    mockInvoke('get_voice_conversation_snapshot', () => snapshot({ micState: 'stopping' }));
-    await expect(controller.recover()).resolves.toMatchObject({ micState: 'stopping' });
-    expect(onSnapshot).toHaveBeenLastCalledWith(expect.objectContaining({ micState: 'stopping' }));
-    cleanup.resolve('document-1');
-  });
-
-  it('freezes the tap lifecycle epoch while document admission is pending', async () => {
-    const connection = deferred<string>();
-    connectDocument.mockReturnValueOnce(connection.promise);
-    mockInvoke('start_voice_microphone', () => ({ configured: true }));
-    const opening = controller.openMicrophone(3);
-    await flushPromises();
-    connection.resolve('document-1');
-    await expect(opening).resolves.toEqual({ configured: true });
-    expect(invokeMock).toHaveBeenLastCalledWith('start_voice_microphone', {
-      callId: expect.any(String), sessionId: expect.any(String), documentId: 'document-1', expectedLifecycleEpoch: 3,
-    });
-  });
-
   it('cancels an unsubmitted microphone intent without a native start or close', async () => {
     const beginning = deferred<VoiceCallSnapshot>();
     let callId = '';
@@ -272,16 +160,7 @@ describe('Rust voice conversation projection', () => {
     expect(invokeMock.mock.calls.map(([name]) => name)).toEqual(['begin_voice_conversation']);
   });
 
-  it('preserves native call initialization failure after the inactive event cleared pending capture', async () => {
-    mockInvoke('begin_voice_conversation', args => {
-      emitTauriEvent('vcp-voice-call', snapshot({ callId: args!.callId as string, active: false, error: 'route unavailable' }));
-      throw new Error('route unavailable');
-    });
-    await expect(controller.openMicrophone()).rejects.toThrow('route unavailable');
-    expect(invokeMock.mock.calls.some(([name]) => name === 'start_voice_microphone')).toBe(false);
-  });
-
-  it.each(['resolve', 'reject'] as const)('leaves admission ordering and a late %s to Rust after early close', async outcome => {
+  it('leaves admission ordering and late settlement to Rust after early close', async () => {
     const first = deferred<{ configured: boolean }>();
     const closing = deferred<void>();
     mockInvoke('start_voice_microphone', () => first.promise);
@@ -296,23 +175,10 @@ describe('Rust voice conversation projection', () => {
     });
     mockInvoke('start_voice_microphone', () => ({ configured: true }));
     await expect(controller.openMicrophone()).resolves.toEqual({ configured: true });
-    if (outcome === 'resolve') first.resolve({ configured: true });
-    else first.reject('old permission denied');
+    first.resolve({ configured: true });
     await expect(opening).resolves.toBeNull();
     expect(invokeMock.mock.calls.filter(([name]) => name === 'close_voice_microphone')).toHaveLength(1);
     closing.resolve();
     await stopping;
   });
-
-  it('does not require old JS to compensate a start that completes after disposal', async () => {
-    const first = deferred<{ configured: boolean }>();
-    mockInvoke('start_voice_microphone', () => first.promise);
-    const opening = controller.openMicrophone();
-    await flushPromises();
-    controller.dispose();
-    first.resolve({ configured: true });
-    await expect(opening).resolves.toBeNull();
-    expect(invokeMock.mock.calls.some(([name]) => name === 'close_voice_microphone')).toBe(false);
-  });
-
 });

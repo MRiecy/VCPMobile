@@ -1279,8 +1279,30 @@ mod tests {
     }
 
     #[test]
-    fn html_fence_full_and_stream_wires_match() {
+    fn full_and_stream_wires_match_for_html_and_daily_notes() {
         assert_full_and_stream_match("前文\n\n```html\n<div class=\"card\">hi</div>\n```\n\n后文");
+        let create = tool_request(
+            "tool_name:「始」DailyNote「末」\n\
+             command:「始」create「末」\n\
+             maid:「始」Sakura「末」\n\
+             valet:「始」Sebastian「末」\n\
+             Date:「始」2026-08-10「末」\n\
+             fileName:「始」Log「末」\n\
+             folder:「始」daily「末」\n\
+             Content:「始」**done**「末」\n\
+             Tag:「始」mobile「末」",
+        );
+        let update = tool_request(
+            "tool_name:「始」DailyNote「末」\n\
+             target:「始」old「末」\n\
+             replace:「始」new「末」",
+        );
+        let legacy =
+            "<<<DailyNoteStart>>>\nMaid: Sakura\nDate: 2026-08-10\nContent: legacy\n<<<DailyNoteEnd>>>";
+
+        assert_full_and_stream_match(&create);
+        assert_full_and_stream_match(&update);
+        assert_full_and_stream_match(legacy);
     }
 
     #[test]
@@ -1312,7 +1334,7 @@ mod tests {
     }
 
     #[test]
-    fn daily_note_create_only_stabilizes_after_true_end_marker() {
+    fn daily_note_escape_streaming_and_unclosed_finalize() {
         let frame_1 = "<<<[TOOL_REQUEST]>>>\ntool_name:「始」DailyNote「末」";
         let frame_2 = "<<<[TOOL_REQUEST]>>>\n\
                        tool_name:「始」DailyNote「末」\n\
@@ -1338,69 +1360,35 @@ mod tests {
             [StreamBlock::Diary { content, .. }]
                 if content.contains("<<<[END_TOOL_REQUEST]>>>") && content.ends_with("after")
         ));
-    }
 
-    #[test]
-    fn daily_note_update_escape_does_not_close_early() {
-        let raw = tool_request(
+        // Update with escaped end marker does not close early.
+        let update_raw = tool_request(
             "tool_name:{始}DailyNote{末}\n\
              command:{始}update{末}\n\
              target:{始ESCAPE}old\n<<<[END_TOOL_REQUEST]>>>\ntext{末ESCAPE}\n\
              replace:{始}new{末}",
         );
-        let mut parser = StreamBlockParser::new();
-        let blocks = parser.finalize(&raw);
+        let blocks = StreamBlockParser::new().finalize(&update_raw);
         assert!(matches!(
             blocks.as_slice(),
             [StreamBlock::DiaryUpdate { target, replace, .. }]
                 if target.contains("<<<[END_TOOL_REQUEST]>>>") && replace == "new"
         ));
-    }
 
-    #[test]
-    fn full_and_stream_daily_note_wires_match() {
-        let create = tool_request(
-            "tool_name:「始」DailyNote「末」\n\
-             command:「始」create「末」\n\
-             maid:「始」Sakura「末」\n\
-             valet:「始」Sebastian「末」\n\
-             Date:「始」2026-08-10「末」\n\
-             fileName:「始」Log「末」\n\
-             folder:「始」daily「末」\n\
-             Content:「始」**done**「末」\n\
-             Tag:「始」mobile「末」",
-        );
-        let update = tool_request(
-            "tool_name:「始」DailyNote「末」\n\
-             target:「始」old「末」\n\
-             replace:「始」new「末」",
-        );
-        let legacy =
-            "<<<DailyNoteStart>>>\nMaid: Sakura\nDate: 2026-08-10\nContent: legacy\n<<<DailyNoteEnd>>>";
-
-        assert_full_and_stream_match(&create);
-        assert_full_and_stream_match(&update);
-        assert_full_and_stream_match(legacy);
-    }
-
-    #[test]
-    fn finalize_unclosed_daily_note_request_preserves_raw_markdown() {
-        let raw = "<<<[TOOL_REQUEST]>>>\n\
-                   tool_name:「始」DailyNote「末」\n\
-                   command:「始」create「末」\n\
-                   Content:{始ESCAPE}unfinished";
-        let mut parser = StreamBlockParser::new();
-        let blocks = parser.finalize(raw);
+        // Unclosed escape request preserves raw markdown on finalize.
+        let unclosed = "<<<[TOOL_REQUEST]>>>\n\
+                        tool_name:「始」DailyNote「末」\n\
+                        command:「始」create「末」\n\
+                        Content:{始ESCAPE}unfinished";
+        let blocks = StreamBlockParser::new().finalize(unclosed);
         assert!(matches!(
             blocks.as_slice(),
-            [StreamBlock::Markdown { content, .. }] if content == raw.trim()
+            [StreamBlock::Markdown { content, .. }] if content == unclosed.trim()
         ));
     }
 
     #[test]
-    fn pending_block_bookmark_matches_one_shot_parse_across_chunked_growth() {
-        // 未闭合代码围栏逐块增长（书签续扫路径）与整段一次解析必须产出相同的沉淀块。
-        // 7 字节步进会切开围栏起始行（如 "```ru"），覆盖标记未完整时不留书签的回退路径。
+    fn pending_block_bookmark_growth_and_close_invalidation() {
         let full = "intro para\n\n```rust\nfn main() {\n    let x = 1;\n}\n```\n\noutro";
         let mut incremental = StreamBlockParser::new();
         let mut inc_blocks = Vec::new();
@@ -1422,15 +1410,32 @@ mod tests {
         let mut oneshot = StreamBlockParser::new();
         let mut one_blocks = oneshot.process(full).0;
         one_blocks.extend(oneshot.finalize(full));
-        assert_eq!(
-            format!("{:?}", inc_blocks),
-            format!("{:?}", one_blocks),
-            "书签续扫的增量解析必须与整段一次解析产出一致"
-        );
+        assert_eq!(format!("{:?}", inc_blocks), format!("{:?}", one_blocks));
+
+        // Closing a block invalidates its bookmark and keeps idle frames quiet.
+        let mut parser = StreamBlockParser::new();
+        let part1 = "```js\nlet a = 1;";
+        let (_, tail, tail_type) = parser.process(part1);
+        assert_eq!(tail_type, Some(BlockType::CodeFence));
+        assert_eq!(tail, part1);
+        assert!(parser.pending_block.is_some());
+
+        let mut text = part1.to_string();
+        text.push_str("\n```\n\n```py\nprint(1)\n```");
+        let (blocks, tail, tail_type) = parser.process(&text);
+        assert_eq!(blocks.len(), 2);
+        assert!(tail.is_empty());
+        assert_eq!(tail_type, None);
+        assert!(parser.pending_block.is_none());
+
+        let (blocks2, tail2, tail_type2) = parser.process(&text);
+        assert!(blocks2.is_empty());
+        assert!(tail2.is_empty());
+        assert_eq!(tail_type2, None);
     }
 
     #[test]
-    fn guidance_closes_once_across_every_character_boundary() {
+    fn guidance_streaming_close_and_unclosed_eof() {
         let full = " \t<VOICE_GUIDANCE>\n自然清亮\n</voice_guidance>\n[轻笑]你好。";
         let mut parser = StreamBlockParser::new();
         let mut text = String::new();
@@ -1459,23 +1464,20 @@ mod tests {
                 .count(),
             1
         );
-    }
 
-    #[test]
-    fn finalized_guidance_eof_and_ambiguous_prefix_match_terminal_meaning() {
-        let raw = "<voice_guidance>\n自然\n</voice_guidance>";
-        assert!(matches!(StreamBlockParser::new().process(raw).0.as_slice(),
+        let closed = "<voice_guidance>\n自然\n</voice_guidance>";
+        assert!(matches!(StreamBlockParser::new().process(closed).0.as_slice(),
             [StreamBlock::VoiceGuidance { content, is_complete: true, .. }] if content == "自然"));
-        let raw = "<voice_guidance>\n自然";
+        let unclosed = "<voice_guidance>\n自然";
         let mut parser = StreamBlockParser::new();
-        let (active, tail, tail_type) = parser.process(raw);
+        let (active, tail, tail_type) = parser.process(unclosed);
         assert!(active.is_empty());
-        assert_eq!(tail, raw);
+        assert_eq!(tail, unclosed);
         assert_eq!(tail_type, Some(BlockType::VoiceGuidance));
         assert!(
-            matches!(parser.finalize(raw).as_slice(), [StreamBlock::Markdown {
+            matches!(parser.finalize(unclosed).as_slice(), [StreamBlock::Markdown {
             content, ..
-        }] if content == raw)
+        }] if content == unclosed)
         );
         let mut parser = StreamBlockParser::new();
         assert_eq!(parser.process("<").1, "<");
@@ -1518,7 +1520,7 @@ mod tests {
     }
 
     #[test]
-    fn speech_terminal_unwraps_only_the_identified_outer_marker_once() {
+    fn speech_terminal_unwraps_unclosed_tail_while_keeping_closed_blocks() {
         for (raw, expected, block_type) in [
             ("末尾普通正文", "末尾普通正文", None),
             (
@@ -1567,12 +1569,9 @@ mod tests {
             assert!(stable.is_empty());
             assert!(terminal.is_none(), "terminal must be consumed once: {raw}");
         }
-    }
 
-    #[test]
-    fn speech_terminal_keeps_closed_blocks_stable_and_unclosed_tail_separate() {
-        let raw = "<voice_guidance>轻声</voice_guidance>\n开头正文。\n\n<think>终态正文";
-        let (stable, terminal) = StreamBlockParser::new().finish_for_speech(raw);
+        let mixed = "<voice_guidance>轻声</voice_guidance>\n开头正文。\n\n<think>终态正文";
+        let (stable, terminal) = StreamBlockParser::new().finish_for_speech(mixed);
         assert!(
             matches!(stable.as_slice(), [StreamBlock::VoiceGuidance { .. }, StreamBlock::Markdown { content, .. }]
             if content == "开头正文。")
@@ -1608,33 +1607,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_block_bookmark_invalidates_after_block_close() {
-        let mut parser = StreamBlockParser::new();
-        let part1 = "```js\nlet a = 1;";
-        let (_, tail, tail_type) = parser.process(part1);
-        assert_eq!(tail_type, Some(BlockType::CodeFence));
-        assert_eq!(tail, part1);
-        assert!(parser.pending_block.is_some(), "未闭合块必须留下书签");
-
-        let mut text = part1.to_string();
-        text.push_str("\n```\n\n```py\nprint(1)\n```");
-        let (blocks, tail, tail_type) = parser.process(&text);
-        assert_eq!(blocks.len(), 2, "两个围栏都应在同一帧闭合沉淀");
-        assert!(tail.is_empty(), "闭合后无剩余 tail: {tail:?}");
-        assert_eq!(tail_type, None);
-        assert!(
-            parser.pending_block.is_none(),
-            "块闭合后书签必须失效，不得带入后续帧"
-        );
-
-        // 无新数据时保持安静：不重复产出块或 tail
-        let (blocks2, tail2, tail_type2) = parser.process(&text);
-        assert!(blocks2.is_empty());
-        assert!(tail2.is_empty());
-        assert_eq!(tail_type2, None);
-    }
-
-    #[test]
     fn tool_batch_streams_incrementally_and_matches_final_content_parser() {
         let batch_id = "2026-11-28T00:00:00.123+08:00";
         let raw = format!(
@@ -1643,17 +1615,6 @@ mod tests {
         let mut parser = StreamBlockParser::new();
         let mut streamed = Vec::new();
         let mut fed = String::new();
-        for chunk in raw.as_bytes().chunks(13) {
-            let s = std::str::from_utf8(chunk);
-            if let Ok(piece) = s {
-                fed.push_str(piece);
-                streamed.extend(parser.process(&fed).0);
-            }
-        }
-        // Fallback char-aligned streaming to test split UTF-8 safely
-        let mut parser = StreamBlockParser::new();
-        streamed.clear();
-        fed.clear();
         for ch in raw.chars() {
             fed.push(ch);
             if fed.len().is_multiple_of(11) {

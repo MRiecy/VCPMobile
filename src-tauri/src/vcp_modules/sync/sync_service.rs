@@ -3811,8 +3811,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wire_mismatch_stops_and_closes_the_websocket() {
-        let session_id = 42;
+    async fn version_handshake_stops_on_wire_mismatch_and_classifies_close_codes() {
+        {
+            let session_id = 42;
         let app = mock_sync_app(session_id);
         let status = app.state::<SyncState>().connection_status.clone();
         let cancel_token = CancellationToken::new();
@@ -3846,10 +3847,8 @@ mod tests {
         assert_eq!(failure, VersionHandshakeFailure::Stop);
         server_task.await.expect("join mismatch server");
         assert_eq!(status.read().await.as_str(), "error");
-    }
+        }
 
-    #[tokio::test]
-    async fn version_handshake_classifies_close_codes() {
         for code in [4001_u16, 4002, 1000] {
             let session_id = u64::from(code);
             let app = mock_sync_app(session_id);
@@ -4014,7 +4013,7 @@ mod tests {
     }
 
     #[test]
-    fn session_config_snapshot_is_validated_normalized_and_frozen() {
+    fn session_config_normalizes_freezes_and_rejects_mobile_loopbacks() {
         let mut settings = valid_sync_settings();
         settings.sync.server_url =
             "wss://192.168.1.10:5975/ws-sync?token=stale&mode=legacy".to_string();
@@ -4033,10 +4032,7 @@ mod tests {
         assert_eq!(query[0].1, "token +/?");
         assert_eq!(config.http_url, "https://192.168.1.10:5974/base");
         assert_eq!(config.sync_token, "token +/?");
-    }
 
-    #[test]
-    fn mobile_session_config_rejects_both_endpoint_loopbacks() {
         for (field, settings) in [
             (
                 "WebSocket localhost",
@@ -4095,7 +4091,7 @@ mod tests {
     }
 
     #[test]
-    fn topic_diff_staging_does_not_bypass_an_existing_pending_response() {
+    fn topic_diff_staging_and_unique_topic_key_validation() {
         let original = HashSet::from([TopicKey::new("agent", "agent-a", "topic-a")]);
         let mut pending = Some(original.clone());
         let error = stage_topic_diff_request(&mut pending, HashSet::new(), Vec::new())
@@ -4103,6 +4099,22 @@ mod tests {
 
         assert_eq!(error, "A topic hash response is already pending");
         assert_eq!(pending, Some(original));
+
+        let topic_a = TopicKey::new("agent", "agent-a", "topic-a");
+        let topic_b = TopicKey::new("group", "group-a", "topic-b");
+        assert_eq!(
+            validate_unique_topic_keys(vec![topic_a.clone(), topic_b.clone()], "changedTopics")
+                .expect("valid topic list"),
+            vec![topic_a.clone(), topic_b.clone()]
+        );
+        assert!(validate_unique_topic_keys(
+            vec![TopicKey::new("agent", "agent-a", "")],
+            "changedTopics",
+        )
+        .is_err());
+        assert!(
+            validate_unique_topic_keys(vec![topic_a.clone(), topic_a], "changedTopics").is_err()
+        );
     }
 
     #[test]
@@ -4143,25 +4155,6 @@ mod tests {
         )
         .expect("log frame")
         .is_none());
-    }
-
-    #[test]
-    fn changed_topic_list_requires_unique_compound_identities() {
-        let topic_a = TopicKey::new("agent", "agent-a", "topic-a");
-        let topic_b = TopicKey::new("group", "group-a", "topic-b");
-        assert_eq!(
-            validate_unique_topic_keys(vec![topic_a.clone(), topic_b.clone()], "changedTopics")
-                .expect("valid topic list"),
-            vec![topic_a.clone(), topic_b.clone()]
-        );
-        assert!(validate_unique_topic_keys(
-            vec![TopicKey::new("agent", "agent-a", "")],
-            "changedTopics",
-        )
-        .is_err());
-        assert!(
-            validate_unique_topic_keys(vec![topic_a.clone(), topic_a], "changedTopics").is_err()
-        );
     }
 
     #[test]
@@ -4243,8 +4236,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_task_tracker_cancels_and_joins_children() {
-        let cancel_token = CancellationToken::new();
+    async fn session_task_tracker_and_stop_wait_budget_drain_gracefully() {
+        {
+            let cancel_token = CancellationToken::new();
         let tracker = Arc::new(SyncTaskTracker::new(cancel_token.clone()));
         let started = Arc::new(tokio::sync::Notify::new());
         let late_side_effect = Arc::new(AtomicBool::new(false));
@@ -4264,11 +4258,10 @@ mod tests {
         tracker.close_and_wait().await;
 
         assert!(!late_side_effect.load(Ordering::SeqCst));
-    }
+        }
 
-    #[tokio::test]
-    async fn stop_wait_budget_keeps_the_session_owned_until_accepted_writes_finish() {
-        let cancel_token = CancellationToken::new();
+        {
+            let cancel_token = CancellationToken::new();
         let task_token = cancel_token.clone();
         let (finish_write, write_finished) = tokio::sync::oneshot::channel();
         let join_handle = tokio::spawn(async move {
@@ -4294,11 +4287,13 @@ mod tests {
             .await
             .expect("the retained session must eventually settle")
             .expect("the completed drain must not be reported as a timeout");
+        }
     }
 
     #[tokio::test]
-    async fn final_ack_deadline_fails_only_the_current_pending_attempt() {
-        let expected = FinalAckKey {
+    async fn final_ack_deadline_fails_only_current_attempt_and_ignores_stale_watchdog() {
+        {
+            let expected = FinalAckKey {
             session_id: 3,
             attempt_id: 7,
             phase: "messages".into(),
@@ -4322,11 +4317,10 @@ mod tests {
             _ => panic!("pending final acknowledgement must fail its attempt"),
         }
         assert!(pending.lock().expect("pending lock").is_none());
-    }
+        }
 
-    #[tokio::test]
-    async fn stale_watchdog_cannot_clear_a_newer_attempt() {
-        let stale = FinalAckKey {
+        {
+            let stale = FinalAckKey {
             session_id: 3,
             attempt_id: 7,
             phase: "messages".into(),
@@ -4348,6 +4342,7 @@ mod tests {
             pending.lock().expect("pending lock").as_ref(),
             Some(&current)
         );
+        }
     }
 
     #[test]

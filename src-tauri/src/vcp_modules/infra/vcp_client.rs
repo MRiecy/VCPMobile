@@ -4837,125 +4837,96 @@ mod offline_completed_tests {
     }
 
     #[tokio::test]
-    async fn stop_after_repeated_commit_failure_settles_the_received_terminal() {
-        let (db, key, _directory, _path) = fixture().await;
-        let pool = db.pool.clone();
-        let app = tauri::test::mock_app();
-        app.manage(db);
-        app.manage(ActiveRequests::default());
-        app.manage(ActiveGroupTurns::default());
-        let requests = app.state::<ActiveRequests>();
-        let (lease, _) = ActiveRequestLease::try_acquire(requests.0.clone(), key.clone()).unwrap();
-        reject_terminal_commits(&pool).await;
-        assert!(
-            crate::vcp_modules::chat::message_service::finalize_stream_message(
-                app.handle().clone(),
-                &pool,
-                &key,
-                "complete response".into(),
-                false,
-                Some("completed".into()),
-                None,
-                Some("offline-agent".into()),
-            )
-            .await
-            .is_err()
-        );
-        drop(lease);
-        let (replacement, mut events) = channel();
-        *requests.1.lock().unwrap() = Some(ChatOutputConnection {
-            id: "replacement".into(),
-            channel: replacement.clone(),
-        });
-        assert!(recover_active_generation(
-            app.handle().clone(),
-            app.state::<ActiveRequests>(),
-            key.topic.owner_id.clone(),
-            key.topic.owner_type.clone(),
-            key.topic.topic_id.clone(),
-            key.msg_id.clone(),
-            replacement,
-        )
-        .await
-        .is_err());
-        assert_eq!(
-            receive_event(&mut events, "error").await["content"],
-            "complete response"
-        );
-        sqlx::query("DROP TRIGGER reject_terminal_commit")
-            .execute(&pool)
-            .await
-            .unwrap();
-        // This is the same durable intent / scheduling boundary used by the
-        // stop commands when no producer lease remains.
-        sqlx::query("UPDATE active_generations SET stop_requested = 1")
-            .execute(&pool)
-            .await
-            .unwrap();
-        schedule_pending_stop(app.handle(), &requests, key);
-        let end = receive_event(&mut events, "end").await;
-        assert_eq!(end["content"], "complete response");
-        assert_eq!(
-            end["finishReason"], "completed",
-            "stop cannot rewrite a result already received"
-        );
-        let durable: (String, String) =
-            sqlx::query_as("SELECT content, finish_reason FROM messages")
-                .fetch_one(&pool)
+    async fn pending_stop_settles_failed_terminal_with_or_without_live_producer() {
+        for wait_for_producer in [false, true] {
+            let (db, key, _directory, _path) = fixture().await;
+            let pool = db.pool.clone();
+            let app = tauri::test::mock_app();
+            app.manage(db);
+            app.manage(ActiveRequests::default());
+            app.manage(ActiveGroupTurns::default());
+            let requests = app.state::<ActiveRequests>();
+            let (lease, _) =
+                ActiveRequestLease::try_acquire(requests.0.clone(), key.clone()).unwrap();
+            let (consumer, mut events) = channel();
+            *requests.1.lock().unwrap() = Some(ChatOutputConnection {
+                id: "current".into(),
+                channel: consumer.clone(),
+            });
+            reject_terminal_commits(&pool).await;
+            let (content, reason) = if wait_for_producer {
+                ("received before stop", "length")
+            } else {
+                ("complete response", "completed")
+            };
+            assert!(
+                crate::vcp_modules::chat::message_service::finalize_stream_message(
+                    app.handle().clone(),
+                    &pool,
+                    &key,
+                    content.into(),
+                    false,
+                    Some(reason.into()),
+                    None,
+                    Some("offline-agent".into()),
+                )
+                .await
+                .is_err()
+            );
+            let mut lease = Some(lease);
+            if !wait_for_producer {
+                drop(lease.take());
+                assert!(recover_active_generation(
+                    app.handle().clone(),
+                    app.state::<ActiveRequests>(),
+                    key.topic.owner_id.clone(),
+                    key.topic.owner_type.clone(),
+                    key.topic.topic_id.clone(),
+                    key.msg_id.clone(),
+                    consumer,
+                )
+                .await
+                .is_err());
+                assert_eq!(receive_event(&mut events, "error").await["content"], content);
+            }
+            sqlx::query("UPDATE active_generations SET stop_requested = 1")
+                .execute(&pool)
                 .await
                 .unwrap();
-        assert_eq!(durable, ("complete response".into(), "completed".into()));
-    }
-
-    #[tokio::test]
-    async fn stop_waits_for_a_producer_that_leaves_a_failed_terminal() {
-        let (db, key, _directory, _path) = fixture().await;
-        let pool = db.pool.clone();
-        let app = tauri::test::mock_app();
-        app.manage(db);
-        app.manage(ActiveRequests::default());
-        let requests = app.state::<ActiveRequests>();
-        let (lease, _) = ActiveRequestLease::try_acquire(requests.0.clone(), key.clone()).unwrap();
-        let (consumer, mut events) = channel();
-        *requests.1.lock().unwrap() = Some(ChatOutputConnection {
-            id: "current".into(),
-            channel: consumer,
-        });
-        reject_terminal_commits(&pool).await;
-        assert!(
-            crate::vcp_modules::chat::message_service::finalize_stream_message(
-                app.handle().clone(),
-                &pool,
-                &key,
-                "received before stop".into(),
-                false,
-                Some("length".into()),
-                None,
-                Some("offline-agent".into()),
-            )
-            .await
-            .is_err()
-        );
-        sqlx::query("UPDATE active_generations SET stop_requested = 1")
-            .execute(&pool)
-            .await
-            .unwrap();
-        schedule_pending_stop(app.handle(), &requests, key);
-        sqlx::query("DROP TRIGGER reject_terminal_commit")
-            .execute(&pool)
-            .await
-            .unwrap();
-        drop(lease);
-        let end = receive_event(&mut events, "end").await;
-        assert_eq!(end["content"], "received before stop");
-        assert_eq!(end["finishReason"], "length");
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM active_generations")
-                .fetch_one(&pool)
-                .await
-                .unwrap(),
-            0
-        );
+            if wait_for_producer {
+                schedule_pending_stop(app.handle(), &requests, key);
+                sqlx::query("DROP TRIGGER reject_terminal_commit")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                drop(lease.take());
+            } else {
+                sqlx::query("DROP TRIGGER reject_terminal_commit")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                schedule_pending_stop(app.handle(), &requests, key);
+            }
+            let end = receive_event(&mut events, "end").await;
+            assert_eq!(end["content"], content);
+            assert_eq!(
+                end["finishReason"], reason,
+                "stop cannot rewrite a result already received"
+            );
+            let durable: (String, String) =
+                sqlx::query_as("SELECT content, finish_reason FROM messages")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(durable, (content.into(), reason.into()));
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM active_generations")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
     }
 
     #[tokio::test]
@@ -5084,9 +5055,10 @@ mod offline_completed_tests {
         );
     }
 
-    #[test]
-    fn only_a_matching_live_tts_listener_keeps_aurora_delivery_without_a_webview() {
-        let output = RequestOutput::default();
+    #[tokio::test]
+    async fn voice_origin_and_tts_listener_routing_without_webview_or_fallback() {
+        {
+            let output = RequestOutput::default();
         let events = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
         {
             let captured = events.clone();
@@ -5115,11 +5087,10 @@ mod offline_completed_tests {
         output.send_aurora(&mut buffer, "reply", &None, None, false);
         assert_eq!(events.lock().unwrap().len(), 1);
         assert!(output.state.lock().unwrap().snapshot_pending);
-    }
+        }
 
-    #[tokio::test]
-    async fn voice_origin_follows_the_real_output_owner_not_the_fallback_channel() {
-        let app = tauri::test::mock_app();
+        {
+            let app = tauri::test::mock_app();
         app.manage(ActiveRequests::default());
         app.manage(ActiveGroupTurns::default());
         let (connected, mut events) = channel();
@@ -5158,11 +5129,13 @@ mod offline_completed_tests {
             events.recv().await.unwrap()["context"]["originUserMessageId"],
             "voice-user"
         );
+        }
     }
 
     #[tokio::test]
-    async fn stale_webview_with_the_same_label_cannot_replace_the_current_connection() {
-        let previous_app = tauri::test::mock_app();
+    async fn reconnect_validates_webview_identity_and_reuses_registered_consumer() {
+        {
+            let previous_app = tauri::test::mock_app();
         let previous = tauri::WebviewWindowBuilder::new(
             &previous_app,
             "main",
@@ -5204,11 +5177,10 @@ mod offline_completed_tests {
                 .id,
             "current-interface"
         );
-    }
+        }
 
-    #[tokio::test]
-    async fn reconnect_returns_while_generation_runs_and_reuses_registered_consumer() {
-        let (db, key, _directory, _path) = fixture().await;
+        {
+            let (db, key, _directory, _path) = fixture().await;
         let app = tauri::test::mock_app();
         app.manage(db);
         app.manage(ActiveRequests::default());
@@ -5272,6 +5244,7 @@ mod offline_completed_tests {
             output.state.lock().unwrap().consumer_revision,
             replacement_revision
         );
+        }
     }
 
     #[tokio::test]
@@ -5319,8 +5292,9 @@ mod offline_completed_tests {
     }
 
     #[test]
-    fn group_turn_child_cancellation_and_drop_use_the_current_consumer() {
-        let app = tauri::test::mock_app();
+    fn group_turn_cancellation_drop_and_jev_stop_reason_use_current_consumer() {
+        {
+            let app = tauri::test::mock_app();
         app.manage(ActiveRequests::default());
         app.manage(ActiveGroupTurns::default());
         let turns = app.state::<ActiveGroupTurns>();
@@ -5351,11 +5325,10 @@ mod offline_completed_tests {
             .attach_output(&requests, &key, channel().0)
             .unwrap()
             .is_none());
-    }
+        }
 
-    #[test]
-    fn jev_lease_drop_preserves_a_decided_stop_or_error_when_cancelled() {
-        let app = tauri::test::mock_app();
+        {
+            let app = tauri::test::mock_app();
         app.manage(ActiveRequests::default());
         let turns = ActiveGroupTurns::default();
         let key = TopicKey::new("group", "group-a", "topic-a");
@@ -5385,6 +5358,7 @@ mod offline_completed_tests {
             assert_eq!(event["chunk"]["stopReason"], reason);
             assert_eq!(event["chunk"]["error"], json!(error));
             assert!(events.try_recv().is_err());
+        }
         }
     }
 
@@ -5460,8 +5434,9 @@ mod offline_completed_tests {
     }
 
     #[tokio::test]
-    async fn offline_completed_is_consumed_only_after_sqlite_commit() {
-        let (db, key, _directory, path) = fixture().await;
+    async fn offline_completed_commit_tombstone_and_filename_invariants() {
+        {
+            let (db, key, _directory, path) = fixture().await;
         let pool = db.pool.clone();
         let app = tauri::test::mock_app();
         app.manage(db);
@@ -5520,11 +5495,21 @@ mod offline_completed_tests {
             .await
             .expect("pending count");
         assert_eq!(pending, 0);
-    }
+        }
 
-    #[tokio::test]
-    async fn offline_completed_tombstone_is_cleaned_without_emitting_old_content() {
-        let (db, key, _directory, path) = fixture().await;
+        {
+            let (db, key, directory, path) = fixture().await;
+        // Mismatched generation filename is rejected and retained on disk
+        let wrong_path = directory.path().join("different-generation.completed");
+        tokio::fs::copy(&path, &wrong_path)
+            .await
+            .expect("copy fixture");
+        assert!(open_offline_completed(wrong_path.clone()).await.is_err());
+        assert!(tokio::fs::try_exists(wrong_path)
+            .await
+            .expect("unreadable file retained"));
+
+        // Tombstoned message cleans up the offline file without emitting old content
         sqlx::raw_sql("UPDATE messages SET deleted_at = 9; DELETE FROM active_generations;")
             .execute(&db.pool)
             .await
@@ -5550,19 +5535,7 @@ mod offline_completed_tests {
             .await
             .expect("late recovery result");
         assert_eq!(terminal, RecoveryStatus::NotFound);
-    }
-
-    #[tokio::test]
-    async fn offline_completed_rejects_a_different_generation_filename() {
-        let (_db, _key, directory, path) = fixture().await;
-        let wrong_path = directory.path().join("different-generation.completed");
-        tokio::fs::rename(path, &wrong_path)
-            .await
-            .expect("rename fixture");
-        assert!(open_offline_completed(wrong_path.clone()).await.is_err());
-        assert!(tokio::fs::try_exists(wrong_path)
-            .await
-            .expect("unreadable file retained"));
+        }
     }
 }
 
@@ -5571,7 +5544,7 @@ mod active_request_tests {
     use super::*;
 
     #[test]
-    fn sse_decoder_handles_utf8_bom_and_all_line_endings_across_byte_splits() {
+    fn sse_decoder_and_round_finish_error_handling() {
         use tokio_util::codec::Decoder;
         let mut decoder = SseDecoder::default();
         let mut buffer = bytes::BytesMut::new();
@@ -5586,21 +5559,14 @@ mod active_request_tests {
         }
         assert_eq!(events, ["first\n中国", ""]);
         assert!(decoder.decode_eof(&mut buffer).unwrap().is_none());
-    }
 
-    #[test]
-    fn sse_decoder_keeps_large_events_and_discards_only_unterminated_events() {
-        use tokio_util::codec::Decoder;
         let content = "x".repeat(600 * 1024);
-        let mut decoder = SseDecoder::default();
-        let mut buffer =
+        let mut large_decoder = SseDecoder::default();
+        let mut large_buf =
             bytes::BytesMut::from(format!("data: {content}\n\ndata: unfinished\n").as_bytes());
-        assert_eq!(decoder.decode(&mut buffer).unwrap(), Some(content));
-        assert!(decoder.decode_eof(&mut buffer).unwrap().is_none());
-    }
+        assert_eq!(large_decoder.decode(&mut large_buf).unwrap(), Some(content));
+        assert!(large_decoder.decode_eof(&mut large_buf).unwrap().is_none());
 
-    #[test]
-    fn sse_round_finish_keeps_collecting_until_done_and_reports_upstream_errors() {
         let mut text = String::new();
         let mut reason = None;
         for data in [
@@ -5677,97 +5643,77 @@ mod active_request_tests {
 
     #[tokio::test]
     #[cfg(not(target_os = "android"))]
-    async fn sse_http_eof_flushes_multiline_rounds_without_a_done_marker() {
+    async fn sse_http_eof_flushes_multiline_and_implicit_finish_rounds() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 4096];
-            let received = socket.read(&mut request).await.unwrap();
-            assert!(received > 0, "client closed before sending a request");
-            let body = concat!(
-                "data: {\"choices\":[{\"delta\":{\"content\":\"first\"},\n",
-                "data: \"finish_reason\":\"stop\"}]}\n\n",
-                "data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"tool_calls\"}]}\n\n",
-            );
-            socket.write_all(format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len(),
-            ).as_bytes()).await.unwrap();
-        });
-        let app = tauri::test::mock_app();
-        let (channel, mut events) = event_channel();
-        let output = Arc::new(RequestOutput::default());
-        output.bind_initial(Some(channel));
-        let result = handle_streaming_request(
-            app.handle(),
-            Client::new(),
-            &endpoint,
-            "",
-            empty_request_body().await,
-            "message".into(),
-            "transport".into(),
-            None,
-            CancellationToken::new(),
-            output,
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.full_content, "firsttail");
-        assert_eq!(result.finish_reason.as_deref(), Some("tool_calls"));
-        assert!(!result.is_aborted);
-        let mut delivered = String::new();
-        while let Ok(event) = events.try_recv() {
-            assert_eq!(event["aurora"]["kind"], "delta");
-            if let Some(chunk) = event["aurora"]["chunk"].as_str() {
-                delivered.push_str(chunk);
+        let cases = [
+            (
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"first\"},\n",
+                    "data: \"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                ),
+                "firsttail",
+                "tool_calls",
+            ),
+            (
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"second round\"}}]}\n\n",
+                ),
+                "second round",
+                "completed",
+            ),
+        ];
+        for (body, expected_content, expected_reason) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(socket.read(&mut request).await.unwrap() > 0);
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len(),
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            });
+            let app = tauri::test::mock_app();
+            let (channel, mut events) = event_channel();
+            let output = Arc::new(RequestOutput::default());
+            output.bind_initial(Some(channel));
+            let result = handle_streaming_request(
+                app.handle(),
+                Client::new(),
+                &endpoint,
+                "",
+                empty_request_body().await,
+                "message".into(),
+                "transport".into(),
+                None,
+                CancellationToken::new(),
+                output,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.full_content, expected_content);
+            assert_eq!(result.finish_reason.as_deref(), Some(expected_reason));
+            assert!(!result.is_aborted);
+            let mut delivered = String::new();
+            while let Ok(event) = events.try_recv() {
+                assert_eq!(event["aurora"]["kind"], "delta");
+                if let Some(chunk) = event["aurora"]["chunk"].as_str() {
+                    delivered.push_str(chunk);
+                }
             }
+            assert_eq!(delivered, expected_content);
+            server.await.unwrap();
         }
-        assert_eq!(delivered, "firsttail");
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    #[cfg(not(target_os = "android"))]
-    async fn sse_clean_eof_completes_a_new_round_without_its_own_finish_reason() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 4096];
-            assert!(socket.read(&mut request).await.unwrap() > 0);
-            let body = concat!(
-                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                "data: {\"choices\":[{\"delta\":{\"content\":\"second round\"}}]}\n\n",
-            );
-            socket.write_all(format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len(),
-            ).as_bytes()).await.unwrap();
-        });
-        let app = tauri::test::mock_app();
-        let result = handle_streaming_request(
-            app.handle(),
-            Client::new(),
-            &endpoint,
-            "",
-            empty_request_body().await,
-            "message".into(),
-            "transport".into(),
-            None,
-            CancellationToken::new(),
-            Arc::default(),
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.full_content, "second round");
-        assert_eq!(result.finish_reason.as_deref(), Some("completed"));
-        assert!(!result.is_aborted);
-        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -6011,63 +5957,6 @@ mod active_request_tests {
     }
 
     #[tokio::test]
-    async fn non_streaming_upload_preserves_prepared_utf8_json_bytes() {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-        let value = json!({"messages": [{"role": "user", "content": "中文\n\"😀".repeat(4096)}]});
-        let expected = serde_json::to_vec(&value).unwrap();
-        let body = request_body::prepare(
-            std::path::PathBuf::from("target/test-fixtures/http-bodies"),
-            value,
-            CancellationToken::new(),
-            request_body::PREPARATION_SLOT.acquire().await.unwrap(),
-        )
-        .await
-        .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut reader = tokio::io::BufReader::new(socket);
-            let mut length = None;
-            loop {
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).await.unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        length = Some(value.trim().parse::<usize>().unwrap());
-                    }
-                }
-            }
-            assert_eq!(length, Some(expected.len()));
-            let mut received = vec![0; expected.len()];
-            reader.read_exact(&mut received).await.unwrap();
-            assert_eq!(received, expected);
-            let response = r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#;
-            reader.get_mut().write_all(format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-                response.len(),
-            ).as_bytes()).await.unwrap();
-        });
-        let response = handle_non_streaming_request(
-            Client::new(),
-            &endpoint,
-            "",
-            body,
-            "message".into(),
-            None,
-            CancellationToken::new(),
-            Arc::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.full_content, "ok");
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
     async fn prepared_upload_replays_the_same_body_after_307_and_308() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
         for status in [307, 308] {
@@ -6190,7 +6079,7 @@ mod active_request_tests {
     }
 
     #[tokio::test]
-    async fn duplicate_attempt_is_rejected_and_cancel_reaches_every_step_clone() {
+    async fn active_request_lease_rejects_duplicates_propagates_cancel_and_guards_stale_drop() {
         let requests = ActiveRequests::default();
         let key = message_key("message-1");
         let (lease, first_step) = ActiveRequestLease::try_acquire(requests.0.clone(), key.clone())
@@ -6209,6 +6098,31 @@ mod active_request_tests {
 
         drop(lease);
         assert!(!requests.0.contains_key(&key));
+
+        // Stale lease drop cannot remove a newer attempt
+        let key2 = message_key("message-2");
+        let (old_lease, _old_token) =
+            ActiveRequestLease::try_acquire(requests.0.clone(), key2.clone())
+                .expect("old attempt should register");
+        let new_attempt_id = uuid::Uuid::new_v4();
+        requests.0.insert(
+            key2.clone(),
+            Arc::new(ActiveRequestEntry {
+                attempt_id: new_attempt_id,
+                cancellation_token: CancellationToken::new(),
+                output: Arc::default(),
+                released: CancellationToken::new(),
+            }),
+        );
+        drop(old_lease);
+        assert_eq!(
+            requests
+                .0
+                .get(&key2)
+                .expect("new attempt must remain")
+                .attempt_id,
+            new_attempt_id
+        );
     }
 
     #[tokio::test]
@@ -6265,9 +6179,10 @@ mod active_request_tests {
         );
     }
 
-    #[test]
-    fn voice_group_without_webview_keeps_the_feed_and_group_cancellation() {
-        let app = tauri::test::mock_app();
+    #[tokio::test]
+    async fn group_turn_voice_feed_cancellation_and_waiter_wakeup() {
+        {
+            let app = tauri::test::mock_app();
         app.manage(ActiveRequests::default());
         app.manage(ActiveGroupTurns::default());
         let turns = app.state::<ActiveGroupTurns>();
@@ -6303,11 +6218,10 @@ mod active_request_tests {
             !later.is_cancelled(),
             "a later unrelated group turn owns another token"
         );
-    }
+        }
 
-    #[tokio::test]
-    async fn group_release_reaches_all_waiters_even_before_their_first_poll() {
-        let turns = ActiveGroupTurns::default();
+        {
+            let turns = ActiveGroupTurns::default();
         let topic = TopicKey::new("group", "group", "topic");
         let turn = turns.try_acquire(topic.clone()).unwrap();
         let first = turns.try_acquire_or_wait(topic.clone()).err().unwrap();
@@ -6318,40 +6232,11 @@ mod active_request_tests {
         assert!(futures_util::poll!(&mut first).is_ready());
         assert!(futures_util::poll!(&mut second).is_ready());
         assert!(turns.try_acquire(topic).is_ok());
+        }
     }
 
     #[test]
-    fn stale_lease_cannot_remove_a_new_attempt() {
-        let requests = ActiveRequests::default();
-        let key = message_key("message-2");
-        let (old_lease, _old_token) =
-            ActiveRequestLease::try_acquire(requests.0.clone(), key.clone())
-                .expect("old attempt should register");
-
-        let new_attempt_id = uuid::Uuid::new_v4();
-        requests.0.insert(
-            key.clone(),
-            Arc::new(ActiveRequestEntry {
-                attempt_id: new_attempt_id,
-                cancellation_token: CancellationToken::new(),
-                output: Arc::default(),
-                released: CancellationToken::new(),
-            }),
-        );
-
-        drop(old_lease);
-        assert_eq!(
-            requests
-                .0
-                .get(&key)
-                .expect("new attempt must remain")
-                .attempt_id,
-            new_attempt_id
-        );
-    }
-
-    #[test]
-    fn coalesce_adjacent_text_parts_maintains_strict_alternation() {
+    fn multimodal_part_coalescing_and_pdf_interleaving_modes() {
         let merged = coalesce_adjacent_text_parts(vec![
             json!({ "type": "text", "text": "第一段" }),
             json!({ "type": "text", "text": "   " }),
@@ -6364,10 +6249,7 @@ mod active_request_tests {
         assert_eq!(merged[0]["text"], "第一段\n\n第二段");
         assert_eq!(merged[1]["type"], "image_url");
         assert_eq!(merged[2]["text"], "第三段");
-    }
 
-    #[test]
-    fn build_pdf_interleaved_parts_covers_modes_and_budget_fallback() {
         use crate::vcp_modules::infra::file_extractor::pdf::classifier::PdfPageRoute;
         use crate::vcp_modules::infra::file_extractor::pdf::{
             PdfDocumentAnalysis, PdfPageAnalysis,

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
+import { extractMentionedMemberIds, splitMentionSegments } from "@/core/utils/mention";
 import { useChatHistoryStore } from "@/core/stores/chatHistoryStore";
 import { useChatSessionStore } from "@/core/stores/chatSessionStore";
 import { useSettingsStore } from "@/core/stores/settings";
@@ -98,5 +99,26 @@ describe("invite_only 提及即邀约", () => {
     await sending;
     expect(invokeMock.mock.calls.filter(([command]) => command === "invite_group_member_to_speak")).toHaveLength(1);
     expect(stream.isConversationPreparing("g1", "group", "t1")).toBe(false);
+  });
+});
+
+describe("mention extraction utilities", () => {
+  it("prefers the longest name when names overlap at the same position", () => {
+    const overlapping = [
+      { id: "a1", name: "小诺" },
+      { id: "a2", name: "小诺亚" },
+    ];
+    expect(extractMentionedMemberIds("@小诺亚 你好", overlapping)).toEqual(["a2"]);
+  });
+
+  it("splits text into mention/plain segments that rejoin losslessly", () => {
+    const segments = splitMentionSegments("你好 @Nova 看＠小诺 的消息", ["Nova", "小诺"]);
+    expect(segments).toEqual([
+      { text: "你好 ", mention: false },
+      { text: "@Nova", mention: true },
+      { text: " 看", mention: false },
+      { text: "＠小诺", mention: true },
+      { text: " 的消息", mention: false },
+    ]);
   });
 });

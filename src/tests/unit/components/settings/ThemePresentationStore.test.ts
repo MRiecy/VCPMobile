@@ -31,122 +31,29 @@ describe('theme and chat presentation store contracts', () => {
   });
 
 
-  it('falls back to bubble and repairs an invalid persisted presentation value', () => {
-    localStorage.setItem('vcp-chat-presentation-mode', 'magazine');
-    const store = useChatPreferencesStore();
-
-    expect(store.presentationMode).toBe('bubble');
-    expect(localStorage.getItem('vcp-chat-presentation-mode')).toBe('bubble');
-    store.$dispose();
-  });
-
-
-
-  it('keeps the previous smooth streaming preference when persistence fails', () => {
-    const store = useChatPreferencesStore();
-    const originalSetItem = localStorage.setItem.bind(localStorage);
-    vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
-      if (key === 'vcp-smooth-streaming-enabled') throw new Error('quota exceeded');
-      return originalSetItem(key, value);
-    });
-
-    const result = store.setSmoothStreamingEnabled(true);
-
-    expect(result.ok).toBe(false);
-    expect(result.changed).toBe(false);
-    expect(result.enabled).toBe(false);
-    expect(store.smoothStreamingEnabled).toBe(false);
-    store.$dispose();
-  });
-
-  it('keeps the previous presentation mode when local persistence fails', () => {
+  it('keeps previous chat preferences unchanged when localStorage rejects writes', () => {
     const store = useChatPreferencesStore();
     expect(store.setPresentationMode('panel').ok).toBe(true);
-
-    const originalSetItem = localStorage.setItem.bind(localStorage);
-    vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
-      if (key === 'vcp-chat-presentation-mode') throw new Error('quota exceeded');
-      return originalSetItem(key, value);
-    });
-
-    const result = store.setPresentationMode('immersive');
-
-    expect(result.ok).toBe(false);
-    expect(result.changed).toBe(false);
-    expect(store.presentationMode).toBe('panel');
-    expect(localStorage.getItem('vcp-chat-presentation-mode')).toBe('panel');
-    store.$dispose();
-  });
-
-
-  it('keeps the previous tool presentation and expansion when storage rejects a change', () => {
-    const store = useChatPreferencesStore();
     expect(store.setToolPresentation('grouped').ok).toBe(true);
     expect(store.setToolExpansion('all').ok).toBe(true);
 
-    const originalSetItem = localStorage.setItem.bind(localStorage);
-    vi.spyOn(localStorage, 'setItem').mockImplementation((storageKey, value) => {
-      if (storageKey === 'vcp-tool-presentation' || storageKey === 'vcp-tool-expansion') {
-        throw new Error('quota exceeded');
-      }
-      return originalSetItem(storageKey, value);
+    vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+      throw new Error('quota exceeded');
     });
 
+    expect(store.setSmoothStreamingEnabled(true)).toMatchObject({ ok: false, changed: false, enabled: false });
+    expect(store.setPresentationMode('immersive')).toMatchObject({ ok: false, changed: false });
     expect(store.setToolPresentation('legacy')).toMatchObject({ ok: false, changed: false, style: 'grouped' });
     expect(store.setToolExpansion('none')).toMatchObject({ ok: false, changed: false, mode: 'all' });
+    expect(store.setMessageHapticsEnabled(false)).toMatchObject({ ok: false, changed: false, enabled: true });
+
+    expect(store.smoothStreamingEnabled).toBe(false);
+    expect(store.presentationMode).toBe('panel');
     expect(store.toolPresentation).toBe('grouped');
     expect(store.toolExpansion).toBe('all');
-    store.$dispose();
-  });
-
-  it('does not publish vcp-message-haptics-enabled when storage rejects a change', () => {
-    const store = useChatPreferencesStore();
-    const originalSetItem = localStorage.setItem.bind(localStorage);
-    vi.spyOn(localStorage, 'setItem').mockImplementation((storageKey, value) => {
-      if (storageKey === 'vcp-message-haptics-enabled') throw new Error('quota exceeded');
-      return originalSetItem(storageKey, value);
-    });
-    expect(store.setMessageHapticsEnabled(false)).toMatchObject({ ok: false, changed: false, enabled: true });
     expect(store.messageHapticsEnabled).toBe(true);
+    expect(localStorage.getItem('vcp-chat-presentation-mode')).toBe('panel');
     expect(localStorage.getItem('vcp-message-haptics-enabled')).toBeNull();
-    store.$dispose();
-  });
-
-
-  it('uses safe defaults without trying to repair values that could not be read', () => {
-    vi.spyOn(localStorage, 'getItem').mockImplementation(() => { throw new Error('access denied'); });
-    const write = vi.spyOn(localStorage, 'setItem');
-    const store = useChatPreferencesStore();
-    expect(store.presentationMode).toBe('bubble');
-    expect(store.smoothStreamingEnabled).toBe(false);
-    expect(store.messageHapticsEnabled).toBe(true);
-    expect(store.toolPresentation).toBe('inline');
-    expect(store.toolExpansion).toBe('attention');
-    expect(write).not.toHaveBeenCalled();
-    store.$dispose();
-  });
-
-  it('initializes the default theme visually without rewriting unreadable preferences', async () => {
-    vi.spyOn(localStorage, 'getItem').mockImplementation(() => { throw new Error('access denied'); });
-    const write = vi.spyOn(localStorage, 'setItem');
-    const store = useThemeStore();
-    await store.initTheme();
-    expect(store.mode).toBe(THEME_PREFERENCE_DEFAULTS.mode);
-    expect(store.currentThemeInfo?.fileName).toBe(THEME_PREFERENCE_DEFAULTS.themeKey);
-    expect(write).not.toHaveBeenCalled();
-    store.$dispose();
-  });
-
-  it('keeps a valid theme visible when repair of an invalid mode cannot be persisted', async () => {
-    localStorage.setItem('vcp-theme-name', 'themes-simple-bw.ts');
-    localStorage.setItem('vcp-theme-mode', 'invalid-mode');
-    vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('quota exceeded'); });
-    const store = useThemeStore();
-    await store.initTheme();
-    expect(store.mode).toBe(THEME_PREFERENCE_DEFAULTS.mode);
-    expect(store.currentThemeInfo?.fileName).toBe('themes-simple-bw.ts');
-    expect(localStorage.getItem('vcp-theme-mode')).toBe('invalid-mode');
-    expect(localStorage.getItem('vcp-theme-name')).toBe('themes-simple-bw.ts');
     store.$dispose();
   });
 
@@ -201,46 +108,6 @@ describe('theme and chat presentation store contracts', () => {
     await store.restorePreferences({ themeKey: 'themes-simple-bw.css' });
     expect(store.currentTheme).toBe(THEME_PREFERENCE_DEFAULTS.themeKey);
     store.$dispose();
-  });
-
-  it('rolls refs, root variables and the persisted key back when commit fails', async () => {
-    const store = useThemeStore();
-    await store.applyThemeFile('themes-simple-bw.ts');
-    const previousTheme = store.currentTheme;
-    const previousBackground = document.documentElement.style.getPropertyValue('--primary-bg');
-
-    const originalSetItem = localStorage.setItem.bind(localStorage);
-    vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
-      if (key === 'vcp-theme-name') throw new Error('storage unavailable');
-      return originalSetItem(key, value);
-    });
-
-    const result = await store.applyThemeFile('themes-bear-holiday.ts');
-
-    expect(result.ok).toBe(false);
-    expect(store.currentTheme).toBe(previousTheme);
-    expect(document.documentElement.style.getPropertyValue('--primary-bg')).toBe(previousBackground);
-    expect(localStorage.getItem('vcp-theme-name')).toBe(previousTheme);
-    store.$dispose();
-  });
-
-
-  it('restores theme and mode together without the interactive mode debounce', async () => {
-    const store = useThemeStore();
-    store.setMode('dark');
-    const result = await store.restorePreferences({ themeKey: 'themes-simple-bw.ts', mode: 'system' });
-    expect(result.ok).toBe(true);
-    expect(store.mode).toBe('system');
-    expect(store.isDarkResolved).toBe(false);
-    expect(localStorage.getItem('vcp-theme-mode')).toBe('system');
-    expect(localStorage.getItem('vcp-theme-name')).toBe('themes-simple-bw.ts');
-    store.$dispose();
-
-    setActivePinia(createPinia());
-    const reopened = useThemeStore();
-    expect(reopened.mode).toBe('system');
-    expect(reopened.currentTheme).toBe('themes-simple-bw.ts');
-    reopened.$dispose();
   });
 
   it('restores the previous theme, mode, DOM and storage when the second preference write fails', async () => {

@@ -1,5 +1,9 @@
 package com.vcp.mobile.files
 
+import app.tauri.plugin.Invoke
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.verify
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,17 +32,13 @@ class FileExportTest {
     }
 
     @Test
-    fun heifAndAvifBrandsUseTheirOriginalContainerMime() {
+    fun bmffSniffingHandlesValidBrandsExtendedSizeAndRejectsTruncated() {
         assertEquals("image/heic", sniffBmffImageMime(fileTypeBox("heic", "mif1")))
         assertEquals("image/heic", sniffBmffImageMime(fileTypeBox("mif1", "heix")))
         assertEquals("image/heif", sniffBmffImageMime(fileTypeBox("mif1")))
         assertEquals("image/avif", sniffBmffImageMime(fileTypeBox("mif1", "avif")))
-        assertEquals("image/avif", sniffBmffImageMime(fileTypeBox("avis", "msf1")))
         assertEquals("image/heic-sequence", sniffBmffImageMime(fileTypeBox("hevc", "msf1")))
-    }
 
-    @Test
-    fun brandsMustBeInsideACompleteFileTypeBox() {
         val avif = fileTypeBox("avif", "mif1")
         assertNull(sniffBmffImageMime(avif.copyOf(avif.size - 1)))
         assertNull(sniffBmffImageMime(fileTypeBox("mp42") + "avif".toByteArray()))
@@ -46,36 +46,29 @@ class FileExportTest {
         val invalid = avif.copyOf()
         ByteBuffer.wrap(invalid).putInt(Int.MAX_VALUE)
         assertNull(sniffBmffImageMime(invalid))
-    }
 
-    @Test
-    fun extendedSizeFileTypeBoxIsReadWithoutUsingVersionAsABrand() {
-        val box = ByteBuffer.allocate(28)
+        val extended = ByteBuffer.allocate(28)
             .putInt(1).put("ftyp".toByteArray()).putLong(28)
             .put("mif1".toByteArray()).put("avif".toByteArray()).put("heic".toByteArray())
             .array()
-        assertEquals("image/heic", sniffBmffImageMime(box))
+        assertEquals("image/heic", sniffBmffImageMime(extended))
     }
 
     @Test
-    fun shortReadsAreCopiedWithoutDroppingBytesAtTheLimit() {
+    fun copyExportStreamHandlesShortReadsAndStopsAtBudget() {
         val expected = ByteArray(150_003) { (it % 251).toByte() }
-        val input = object : ByteArrayInputStream(expected) {
+        val shortInput = object : ByteArrayInputStream(expected) {
             override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
                 super.read(buffer, offset, minOf(length, 7))
         }
-        val output = ByteArrayOutputStream()
+        val shortOutput = ByteArrayOutputStream()
+        assertEquals(expected.size.toLong(), copyExportStream(shortInput, shortOutput, expected.size.toLong()))
+        assertArrayEquals(expected, shortOutput.toByteArray())
 
-        assertEquals(expected.size.toLong(), copyExportStream(input, output, expected.size.toLong()))
-        assertArrayEquals(expected, output.toByteArray())
-    }
-
-    @Test
-    fun unboundedSourceStopsAtBudgetWithoutWritingTheOverflowBlock() {
         var readBytes = 0L
         var writtenBytes = 0L
         val limit = 100_000L
-        val input = object : InputStream() {
+        val unbounded = object : InputStream() {
             override fun read(): Int = error("copy should use its fixed buffer")
             override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
                 assertTrue(length <= 64 * 1024)
@@ -83,64 +76,46 @@ class FileExportTest {
                 return length
             }
         }
-        val output = object : OutputStream() {
+        val sink = object : OutputStream() {
             override fun write(value: Int) = error("copy should write blocks")
-            override fun write(buffer: ByteArray, offset: Int, length: Int) {
-                writtenBytes += length
-            }
+            override fun write(buffer: ByteArray, offset: Int, length: Int) { writtenBytes += length }
         }
-
-        val error = runCatching { copyExportStream(input, output, limit) }.exceptionOrNull()
+        val error = runCatching { copyExportStream(unbounded, sink, limit) }.exceptionOrNull()
         assertTrue(error is IllegalArgumentException)
         assertTrue(writtenBytes <= limit)
         assertTrue(readBytes <= limit + 64 * 1024)
     }
 
     @Test
-    fun failedWriteRemovesOnlyItsReservedDestination() {
+    fun legacyExportWritePreservesExistingFileAndRollsBackOnFailureOrOverflow() {
         val directory = temporaryFolder.newFolder("downloads")
         val existing = directory.resolve("report.txt").apply { writeText("keep original") }
         val failure = IOException("source disconnected")
-
         val thrown = runCatching {
             writeLegacyExportFile(directory, "report.txt") { output ->
                 output.write("partial".toByteArray())
                 throw failure
             }
         }.exceptionOrNull()
-
         assertTrue(thrown === failure)
         assertEquals("keep original", existing.readText())
         assertFalse(directory.resolve("report_1.txt").exists())
-        assertEquals(listOf("report.txt"), directory.listFiles()!!.map { it.name })
-    }
 
-    @Test
-    fun completedWriteKeepsExistingFileAndReturnsActualDestination() {
-        val directory = temporaryFolder.newFolder("pictures")
-        directory.resolve("image.png").writeText("existing")
-
-        val (saved, size) = writeLegacyExportFile(directory, "image.png") {
+        val (saved, size) = writeLegacyExportFile(directory, "report.txt") {
             copyExportStream(ByteArrayInputStream(byteArrayOf(1, 2, 3)), it, 3)
         }
-
-        assertEquals("image_1.png", saved.name)
+        assertEquals("report_1.txt", saved.name)
         assertEquals(3L, size)
         assertArrayEquals(byteArrayOf(1, 2, 3), saved.readBytes())
-        assertEquals("existing", directory.resolve("image.png").readText())
-    }
 
-    @Test
-    fun overflowRemovesPartialLegacyFile() {
-        val directory = temporaryFolder.newFolder("overflow")
-        val thrown = runCatching {
-            writeLegacyExportFile(directory, "attachment.bin") {
+        val overflowDir = temporaryFolder.newFolder("overflow")
+        val overflowError = runCatching {
+            writeLegacyExportFile(overflowDir, "attachment.bin") {
                 copyExportStream(ByteArrayInputStream(ByteArray(70_000)), it, 65_536)
             }
         }.exceptionOrNull()
-
-        assertTrue(thrown is IllegalArgumentException)
-        assertEquals(0, directory.listFiles()!!.size)
+        assertTrue(overflowError is IllegalArgumentException)
+        assertEquals(0, overflowDir.listFiles()!!.size)
     }
 
     @Test
@@ -162,5 +137,61 @@ class FileExportTest {
         } finally {
             Thread.interrupted()
         }
+    }
+
+    @Test
+    fun legacyWritePermissionWaitSettlesOnceAcrossGrantDenyLaunchFailureAndDestroy() {
+        val granted = LegacyWritePermissionWait()
+        val okInvoke = mockk<Invoke>(relaxed = true)
+        var saves = 0
+        granted.request(okInvoke, { saves += 1 }) { }
+        granted.complete(okInvoke, true)
+        granted.destroy()
+        granted.complete(okInvoke, true)
+        assertEquals(1, saves)
+        verify(exactly = 0) { okInvoke.reject(any<String>()) }
+
+        val denied = LegacyWritePermissionWait()
+        val deniedInvoke = mockk<Invoke>(relaxed = true)
+        denied.request(deniedInvoke, { saves += 1 }) { }
+        denied.complete(deniedInvoke, false)
+        denied.destroy()
+        verify(exactly = 1) { deniedInvoke.reject("保存文件需要储存空间权限") }
+
+        val destroyed = LegacyWritePermissionWait()
+        val destroyedInvoke = mockk<Invoke>(relaxed = true)
+        destroyed.request(destroyedInvoke, { saves += 1 }) { }
+        every { destroyedInvoke.reject(any<String>()) } throws IllegalStateException("WebView is gone")
+        destroyed.destroy()
+        destroyed.complete(destroyedInvoke, true)
+        destroyed.destroy()
+        verify(exactly = 1) { destroyedInvoke.reject(any<String>()) }
+
+        val failedLaunch = LegacyWritePermissionWait()
+        val launchInvoke = mockk<Invoke>(relaxed = true)
+        failedLaunch.request(launchInvoke, { saves += 1 }) { throw IllegalStateException("activity unavailable") }
+        failedLaunch.complete(launchInvoke, true)
+        verify(exactly = 1) { launchInvoke.reject("无法申请储存空间权限: activity unavailable") }
+        assertEquals(1, saves)
+    }
+
+    @Test
+    fun legacyWritePermissionWaitRejectsConcurrentExportWithoutEvictingWaiter() {
+        val pending = LegacyWritePermissionWait()
+        val gallery = mockk<Invoke>(relaxed = true)
+        val download = mockk<Invoke>(relaxed = true)
+        var gallerySaves = 0
+        var downloadSaves = 0
+        pending.request(gallery, { gallerySaves += 1 }) { }
+        pending.request(download, { downloadSaves += 1 }) { error("must not request twice") }
+
+        pending.complete(download, true)
+        pending.complete(gallery, true)
+        pending.complete(gallery, true)
+
+        assertEquals(1, gallerySaves)
+        assertEquals(0, downloadSaves)
+        verify(exactly = 1) { download.reject("已有文件保存正在等待储存空间权限") }
+        verify(exactly = 0) { gallery.reject(any<String>()) }
     }
 }

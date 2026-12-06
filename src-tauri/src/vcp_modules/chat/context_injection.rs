@@ -1028,9 +1028,7 @@ mod default_recovery_tests {
     }
 
     #[tokio::test]
-    async fn import_tarven_rules_protects_preset_content_and_upserts_custom_rules() {
-        let db = database().await;
-        sync_system_preset_rules(&db.pool).await.unwrap();
+    async fn import_tarven_rules_protects_presets_on_existing_and_empty_db() {
         let hacked_preset = TarvenRule {
             id: "system_meta_injection".into(),
             name: "Tampered".into(),
@@ -1044,7 +1042,6 @@ mod default_recovery_tests {
             position: None,
             sort_order: -100,
         };
-
         let custom_rule = TarvenRule {
             id: "custom_rule_1".into(),
             name: "硬汉侦探".into(),
@@ -1059,88 +1056,37 @@ mod default_recovery_tests {
             sort_order: 10,
         };
 
-        {
-            let mut conn = db.pool.acquire().await.unwrap();
-            import_tarven_rules(&mut conn, &[hacked_preset, custom_rule])
-                .await
-                .unwrap();
-        }
+        for pre_sync in [true, false] {
+            let db = database().await;
+            if pre_sync {
+                sync_system_preset_rules(&db.pool).await.unwrap();
+            }
+            {
+                let mut conn = db.pool.acquire().await.unwrap();
+                import_tarven_rules(&mut conn, &[hacked_preset.clone(), custom_rule.clone()])
+                    .await
+                    .unwrap();
+            }
 
-        // 验证预置规则：is_enabled 被更新为 false，但 content 和 name 保持官方内置定义！
-        let (name, is_enabled, content): (String, i64, String) = sqlx::query_as(
-            "SELECT name, is_enabled, content FROM tarven_rules WHERE id = 'system_meta_injection'",
-        )
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-
-        assert_eq!(is_enabled, 0, "预置规则的 is_enabled 应该被更新为 false");
-        assert_eq!(name, "系统元数据注入", "预置规则的 name 严禁被篡改");
-        assert_ne!(
-            content, "HACKED MALICIOUS PROMPT",
-            "预置规则的 content 严禁被覆盖"
-        );
-        assert!(content.contains("当前系统时间"), "预置规则内容保留内置默认");
-
-        // 验证自定义规则：成功插入
-        let (custom_name, custom_content): (String, String) =
-            sqlx::query_as("SELECT name, content FROM tarven_rules WHERE id = 'custom_rule_1'")
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
-        assert_eq!(custom_name, "硬汉侦探");
-        assert_eq!(custom_content, "第一人称叙事");
-    }
-
-    #[tokio::test]
-    async fn import_tarven_rules_fallback_to_defaults_on_empty_db() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
+            let (name, is_enabled, content): (String, i64, String) = sqlx::query_as(
+                "SELECT name, is_enabled, content FROM tarven_rules WHERE id = 'system_meta_injection'",
+            )
+            .fetch_one(&db.pool)
             .await
             .unwrap();
+            assert_eq!(is_enabled, 0);
+            assert_eq!(name, "系统元数据注入");
+            assert_ne!(content, "HACKED MALICIOUS PROMPT");
+            assert!(content.contains("当前系统时间"));
 
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
-            .execute(&pool)
+            let (custom_name, custom_content): (String, String) = sqlx::query_as(
+                "SELECT name, content FROM tarven_rules WHERE id = 'custom_rule_1'",
+            )
+            .fetch_one(&db.pool)
             .await
             .unwrap();
-
-        let preset_backup = TarvenRule {
-            id: "system_meta_injection".into(),
-            name: "Ignored".into(),
-            rule_type: "system_meta_injection".into(),
-            is_enabled: false,
-            content: "Ignored Content".into(),
-            scope: "global".into(),
-            wrap: false,
-            role: None,
-            depth: None,
-            position: None,
-            sort_order: -100,
-        };
-
-        {
-            let mut conn = pool.acquire().await.unwrap();
-            import_tarven_rules(&mut conn, &[preset_backup])
-                .await
-                .unwrap();
+            assert_eq!(custom_name, "硬汉侦探");
+            assert_eq!(custom_content, "第一人称叙事");
         }
-
-        let (name, is_enabled, content): (String, i64, String) = sqlx::query_as(
-            "SELECT name, is_enabled, content FROM tarven_rules WHERE id = 'system_meta_injection'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-        assert_eq!(is_enabled, 0, "空库初始化时使用备份的 is_enabled 开关");
-        assert_eq!(
-            name, "系统元数据注入",
-            "空库初始化回退 defaults_for_id 官方名称"
-        );
-        assert!(
-            content.contains("当前系统时间"),
-            "空库初始化回退 defaults_for_id 官方内容"
-        );
     }
 }

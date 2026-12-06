@@ -492,7 +492,8 @@ mod tests {
     }
 
     #[test]
-    fn follows_primary_associations_instead_of_first_or_largest_ispe() {
+    fn parses_primary_associations_wide_ids_rotation_and_extended_sizes() {
+        // Follows primary item associations rather than first/largest ispe
         let props = [
             spatial(32, 24),
             boxed(b"av1C", &[0; 4]),
@@ -515,24 +516,35 @@ mod tests {
                 height: 480
             }
         );
-    }
 
-    #[test]
-    fn supports_wide_item_ids_and_property_indices_and_primary_rotation() {
-        let mut props = boxed(b"irot", &[2]);
+        // Wide item IDs, wide property indices, and 90-degree primary rotation
+        let mut wide_props = boxed(b"irot", &[2]);
         for _ in 1..128 {
-            props.extend(boxed(b"free", &[]));
+            wide_props.extend(boxed(b"free", &[]));
         }
-        props.extend(spatial(640, 480));
-        props.extend(boxed(b"irot", &[1]));
-        let meta = metadata(
+        wide_props.extend(spatial(640, 480));
+        wide_props.extend(boxed(b"irot", &[1]));
+        let wide_meta = metadata(
             70_000,
             1,
-            &props,
+            &wide_props,
             &associations(1, true, &[(2, &[1]), (70_000, &[0x8000 | 129, 130])]),
         );
-        let result = parse(&fixture(&meta), 640 * 480).expect("wide properties");
-        assert_eq!((result.width, result.height), (480, 640));
+        let rotated = parse(&fixture(&wide_meta), 640 * 480).expect("wide properties");
+        assert_eq!((rotated.width, rotated.height), (480, 640));
+
+        // 64-bit extended box size and size=0 to parent end
+        let sp = spatial(12, 9);
+        let mut extended = 1u32.to_be_bytes().to_vec();
+        extended.extend_from_slice(b"ispe");
+        extended.extend_from_slice(&(sp.len() as u64 + 8).to_be_bytes());
+        extended.extend_from_slice(&sp[8..]);
+        let mut ext_meta = metadata(1, 0, &extended, &associations(0, false, &[(1, &[1])]));
+        ext_meta[..4].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            parse(&fixture(&ext_meta), 108).expect("extended size").width,
+            12
+        );
     }
 
     #[test]
@@ -557,38 +569,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_sequence_brands_and_movie_boxes_even_after_valid_metadata() {
-        let meta = metadata(1, 0, &spatial(2, 3), &associations(0, false, &[(1, &[1])]));
+    fn rejects_sequence_brands_truncation_and_malformed_box_structure() {
+        let meta = metadata(1, 0, &spatial(12, 9), &associations(0, false, &[(1, &[1])]));
         for brands in [
             b"avis\0\0\0\0avif".as_slice(),
             b"avif\0\0\0\0avis".as_slice(),
             b"mif1avifmif1".as_slice(),
         ] {
-            assert!(parse(&[boxed(b"ftyp", brands), meta.clone()].concat(), 100).is_err());
+            assert!(parse(&[boxed(b"ftyp", brands), meta.clone()].concat(), 1000).is_err());
         }
-        let bytes = [fixture(&meta), boxed(b"moov", &[])].concat();
-        assert!(parse(&bytes, 100).is_err());
-    }
-
-    #[test]
-    fn supports_extended_sizes_and_size_zero_to_parent_end() {
-        let spatial = spatial(12, 9);
-        let mut extended = 1u32.to_be_bytes().to_vec();
-        extended.extend_from_slice(b"ispe");
-        extended.extend_from_slice(&(spatial.len() as u64 + 8).to_be_bytes());
-        extended.extend_from_slice(&spatial[8..]);
-        let mut meta = metadata(1, 0, &extended, &associations(0, false, &[(1, &[1])]));
-        meta[..4].copy_from_slice(&0u32.to_be_bytes());
-        assert_eq!(
-            parse(&fixture(&meta), 108).expect("extended size").width,
-            12
-        );
-    }
-
-    #[test]
-    fn rejects_truncation_parent_crossing_and_duplicate_primary_metadata() {
-        let meta = metadata(1, 0, &spatial(12, 9), &associations(0, false, &[(1, &[1])]));
         let bytes = fixture(&meta);
+        assert!(parse(&[bytes.clone(), boxed(b"moov", &[])].concat(), 1000).is_err());
         for cut in 0..bytes.len() {
             assert!(parse(&bytes[..cut], 1000).is_err(), "cut {cut}");
         }
@@ -613,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_or_invalid_primary_associations_and_transform_data() {
+    fn rejects_invalid_associations_transforms_versions_and_zero_dimensions() {
         for links in [vec![], vec![0], vec![0x80], vec![2], vec![1, 1]] {
             let meta = metadata(
                 1,
@@ -643,10 +634,6 @@ mod tests {
             )
             .is_err());
         }
-    }
-
-    #[test]
-    fn rejects_unknown_required_versions_and_zero_dimensions() {
         for bad_ispe in [full(b"ispe", 1, 0, &[0; 8]), spatial(0, 1)] {
             assert!(parse(
                 &fixture(&metadata(

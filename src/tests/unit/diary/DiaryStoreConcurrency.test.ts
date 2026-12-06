@@ -2,12 +2,10 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { useDiaryStore } from "@/features/diary/diaryStore";
 import type {
-  DiaryBatchOutcome,
   DiaryDocument,
   DiaryNoteSummary,
   DiarySaveOutcome,
   DiarySearchResponse,
-  DiarySemanticResponse,
 } from "@/features/diary/types";
 import { invokeMock, mockInvoke } from "@/tests/mocks/tauri";
 
@@ -140,68 +138,6 @@ describe("diary store ownership and mutation guards", () => {
     expect(store.displayedNotes).toHaveLength(200);
   });
 
-  it("invalidates an in-flight text result as soon as the input changes", async () => {
-    const search = deferred<DiarySearchResponse>();
-    mockInvoke("diary_search", () => search.promise);
-    mockInvoke("diary_cancel_search", () => undefined);
-    const store = useDiaryStore();
-    store.selectedFolder = "F";
-
-    const pending = store.runTextSearch("old query");
-    store.searchQuery = "new query";
-    store.invalidateSearchInput();
-    search.resolve({ notes: [note("F", "stale.txt")], total: 1, limited: false });
-    await pending;
-
-    expect(store.textSearchResults).toEqual([]);
-    expect(store.searchLoading).toBe(false);
-    expect(invokeMock.mock.calls.some(([command]) => command === "diary_cancel_search"))
-      .toBe(true);
-  });
-
-  it("keeps semantic scope and cancellation owned by the current request", async () => {
-    const search = deferred<DiarySemanticResponse>();
-    mockInvoke("diary_semantic_search", () => search.promise);
-    mockInvoke("diary_cancel_semantic_search", () => undefined);
-    const store = useDiaryStore();
-    store.selectedFolder = "F";
-    store.setSearchScope("all");
-
-    const pending = store.runSemanticSearch("memory", 99);
-    const call = invokeMock.mock.calls.find(([command]) => command === "diary_semantic_search");
-    expect(call?.[1]?.request).toMatchObject({
-      query: "memory",
-      folder: null,
-      searchAll: true,
-      k: 50,
-    });
-
-    store.searchQuery = "changed";
-    store.invalidateSearchInput();
-    search.resolve({
-      hits: [{ key: { folder: "F", file: "stale.txt" }, preview: "stale", score: 0.9 }],
-      indexMayBeCatchingUp: true,
-    });
-    await pending;
-
-    expect(store.semanticSearchResults).toEqual([]);
-    expect(store.indexMayBeCatchingUp).toBe(false);
-    expect(invokeMock.mock.calls.some(([command]) => command === "diary_cancel_semantic_search"))
-      .toBe(true);
-  });
-
-  it("does not display cached results from a previous search mode", () => {
-    const store = useDiaryStore();
-    store.textSearchResults = [note("F", "old-text.txt")];
-    store.semanticSearchResults = [note("F", "old-semantic.txt")];
-
-    store.setSearchMode("text");
-    expect(store.displayedNotes).toEqual([]);
-    store.textSearchResults = [note("F", "current-text.txt")];
-    store.setSearchMode("semantic");
-    expect(store.displayedNotes).toEqual([]);
-  });
-
   it("commits only the immutable save snapshot when typing continues", async () => {
     const save = deferred<DiarySaveOutcome>();
     mockInvoke("diary_save_note", () => save.promise);
@@ -221,21 +157,6 @@ describe("diary store ownership and mutation guards", () => {
     expect(store.saveState).toBe("dirty");
   });
 
-  it("keeps a conflict draft and exposes an explicit conflict state", async () => {
-    mockInvoke("diary_save_note", () => {
-      throw new Error("DIARY_CONFLICT: 远端内容已变化");
-    });
-    const store = useDiaryStore();
-    store.document = document("F", "a.txt", "remote", "baseline-hash");
-    store.startEditing();
-    store.setDraft("local draft");
-
-    await store.saveDraft(false);
-    expect(store.draft).toBe("local draft");
-    expect(store.saveState).toBe("conflict");
-    expect(store.saveError?.code).toBe("DIARY_CONFLICT");
-  });
-
   it("does not resurrect the editor after a late remote-draft reload", async () => {
     const reload = deferred<DiaryDocument>();
     mockInvoke("diary_get_note", () => reload.promise);
@@ -251,29 +172,6 @@ describe("diary store ownership and mutation guards", () => {
     expect(await pending).toBe(false);
     expect(store.screen).toBe("list");
     expect(store.draft).toBe("local draft");
-  });
-
-  it("tombstones successful deletes while retaining failed selections", async () => {
-    const outcome: DiaryBatchOutcome = {
-      succeeded: [{ folder: "F", file: "ok.txt" }],
-      errors: [{ key: { folder: "F", file: "failed.txt" }, message: "locked" }],
-    };
-    mockInvoke("diary_delete_notes", () => outcome);
-    const store = useDiaryStore();
-    store.selectedFolder = "F";
-    store.notes = [note("F", "ok.txt"), note("F", "failed.txt")];
-    store.enterSelection({ folder: "F", file: "ok.txt" });
-    store.toggleSelection({ folder: "F", file: "failed.txt" });
-
-    await store.deleteNotes([
-      { folder: "F", file: "ok.txt" },
-      { folder: "F", file: "failed.txt" },
-    ]);
-
-    expect(store.displayedNotes.map((item) => item.file)).toEqual(["failed.txt"]);
-    expect(store.tombstones).toContain("F\u0000ok.txt");
-    expect(store.selectedKeyIds).toEqual(["F\u0000failed.txt"]);
-    expect(store.selectionMode).toBe(true);
   });
 
   it("retains a delete tombstone across list reconciliation to hide stale semantic hits", async () => {

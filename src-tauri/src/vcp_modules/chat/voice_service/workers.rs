@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn both_upload_formats_preserve_the_empty_final_marker() {
+    async fn empty_cancelled_and_malformed_uploads_behave_consistently() {
         for encoding in [VoiceInputEncoding::Wav, VoiceInputEncoding::Mp3] {
             let audio = prepare_audio(Vec::new(), 0, encoding, &CancellationToken::new())
                 .await
@@ -359,10 +359,7 @@ mod tests {
             assert!(audio.bytes.is_empty());
             assert_eq!(audio.encoding, encoding);
         }
-    }
 
-    #[tokio::test]
-    async fn cancelled_upload_is_not_prepared_or_silently_changed_to_wav() {
         let cancellation = CancellationToken::new();
         cancellation.cancel();
         for encoding in [VoiceInputEncoding::Wav, VoiceInputEncoding::Mp3] {

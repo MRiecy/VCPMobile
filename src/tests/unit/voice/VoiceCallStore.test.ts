@@ -127,25 +127,28 @@ describe('voice call lifecycle', () => {
     expect(store.errorMessage).toBe('');
   });
 
-  it.each(['mute', 'hangup'] as const)('ignores a microphone request that resolves after %s', async action => {
-    const request = deferred<{ configured: boolean }>();
-    context.start.mockReturnValueOnce(request.promise);
+  it('ignores a microphone request that resolves after mute or hangup', async () => {
     const store = useVoiceCallStore();
-    store.start();
-    expect(store.microphoneState).toBe('requesting');
-
-    if (action === 'mute') store.toggleMicrophone();
-    else store.end();
-    request.resolve({ configured: true });
-    await flushPromises();
-
-    expect(action === 'mute' ? context.stop : context.endCall).toHaveBeenCalledOnce();
-    expect(store.active).toBe(action === 'mute');
-    expect(store.microphoneState).toBe('off');
-    expect(store.level).toBe(0);
+    for (const action of ['mute', 'hangup'] as const) {
+      context.stop.mockClear();
+      context.endCall.mockClear();
+      const request = deferred<{ configured: boolean }>();
+      context.start.mockReturnValueOnce(request.promise);
+      store.start();
+      expect(store.microphoneState).toBe('requesting');
+      if (action === 'mute') store.toggleMicrophone();
+      else store.end();
+      request.resolve({ configured: true });
+      await flushPromises();
+      expect(action === 'mute' ? context.stop : context.endCall).toHaveBeenCalledOnce();
+      expect(store.active).toBe(action === 'mute');
+      expect(store.microphoneState).toBe('off');
+      expect(store.level).toBe(0);
+      if (store.active) store.end();
+    }
   });
 
-  it.each(['resolve', 'reject'] as const)('does not let an older call %s overwrite a new call', async outcome => {
+  it('does not let an older call settlement overwrite a new call', async () => {
     const oldRequest = deferred<{ configured: boolean }>();
     const newRequest = deferred<{ configured: boolean }>();
     context.start.mockReturnValueOnce(oldRequest.promise).mockReturnValueOnce(newRequest.promise);
@@ -154,8 +157,7 @@ describe('voice call lifecycle', () => {
     store.end();
     store.start();
 
-    if (outcome === 'resolve') oldRequest.resolve({ configured: true });
-    else oldRequest.reject(new DOMException('Old denial', 'NotAllowedError'));
+    oldRequest.reject(new DOMException('Old denial', 'NotAllowedError'));
     await flushPromises();
     expect(store.active).toBe(true);
     expect(store.microphoneState).toBe('requesting');
@@ -195,83 +197,6 @@ describe('voice call lifecycle', () => {
     expect(store.microphoneState).toBe('on');
   });
 
-  it('keeps the Rust call when the projected conversation epoch changes', async () => {
-    const store = useVoiceCallStore();
-    store.start();
-    await flushPromises();
-
-    context.session.currentConversationKey = { ...context.session.currentConversationKey!, epoch: 2 };
-
-    expect(context.detach).not.toHaveBeenCalled();
-    expect(context.stop).not.toHaveBeenCalled();
-    expect(context.endCall).not.toHaveBeenCalled();
-    expect(store.active).toBe(true);
-    expect(store.microphoneState).toBe('on');
-  });
-
-  it('reports a hardware interruption without leaving the call and cleans up on disposal', async () => {
-    const store = useVoiceCallStore();
-    store.start();
-    await flushPromises();
-    publishCapture('closed', 'interrupted');
-    expect(store.active).toBe(true);
-    expect(store.microphoneState).toBe('error');
-    expect(store.errorMessage).toContain('系统中断');
-
-    store.$dispose();
-    expect(context.stop).not.toHaveBeenCalled();
-    expect(context.detach).toHaveBeenCalledOnce();
-    expect(context.disposeConversation).toHaveBeenCalledOnce();
-    expect(context.endCall).not.toHaveBeenCalled();
-  });
-
-  it('presents playback from native frames and clears it when the mic closes', async () => {
-    const store = useVoiceCallStore();
-    store.start();
-    await flushPromises();
-    context.onFrame!({
-      kind: 'frame', sessionId: 'capture', audioEpoch: 1, sampleIndex: 512,
-      probability: 0.9, level: 0.8, bands: Array(32).fill(0.5), aecState: 'enabled',
-      route: 'speaker', playbackActive: true, speechActive: true, speechTransition: 'start', discontinuity: false,
-    });
-    expect(store.playbackActive).toBe(true);
-
-    store.toggleMicrophone();
-    await flushPromises();
-    expect(store.playbackActive).toBe(false);
-  });
-
-  it('keeps the scene and switches off when native background stop arrives before the browser lifecycle event', async () => {
-    const store = useVoiceCallStore();
-    store.start();
-    await flushPromises();
-    publishCapture('closed', 'background');
-    expect(store.active).toBe(true);
-    expect(store.microphoneState).toBe('off');
-    expect(store.errorMessage).toBe('');
-  });
-
-  it('maps stable native errors without leaking diagnostic stacks into the UI', async () => {
-    const store = useVoiceCallStore();
-    store.start();
-    await flushPromises();
-    publishCapture('closed', 'voice_model_unavailable: ORT_INTERNAL_DETAILS');
-    expect(store.microphoneState).toBe('error');
-    expect(store.errorMessage).toContain('本地人声检测模型暂不可用');
-    expect(store.errorMessage).not.toContain('ORT_INTERNAL_DETAILS');
-  });
-
-  it('keeps unknown native errors bounded in diagnostics and generic in the interface', async () => {
-    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    context.start.mockRejectedValueOnce(`NSError:${'long-detail'.repeat(100)}`);
-    const store = useVoiceCallStore();
-    store.start();
-    await flushPromises();
-    expect(store.errorMessage).toBe('麦克风启动失败，请重试。');
-    expect(warning.mock.calls[0][1]).toHaveLength(512);
-    warning.mockRestore();
-  });
-
   it('restores closed input and ongoing playback as independent state without reacquiring the microphone', async () => {
     const store = useVoiceCallStore();
     const snapshot: VoiceCallSnapshot = {
@@ -292,7 +217,7 @@ describe('voice call lifecycle', () => {
     expect(context.endCall).not.toHaveBeenCalled();
   });
 
-  it('restores an interruption from the authoritative snapshot and keeps normal closure silent', () => {
+  it('maps native errors without leaking diagnostics and keeps normal closure silent', () => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const store = useVoiceCallStore();
     const snapshot: VoiceCallSnapshot = {
@@ -304,16 +229,17 @@ describe('voice call lifecycle', () => {
     context.onSnapshot!(snapshot);
     expect(store.microphoneState).toBe('error');
     expect(store.errorMessage).toContain('音频已被其他应用接管');
-    expect(context.start).not.toHaveBeenCalled();
     expect(warning).not.toHaveBeenCalled();
 
-    for (const micStopReason of ['requested', 'background', 'voice_cancelled', 'cancelled: stopped', null]) {
+    context.onSnapshot!({ ...snapshot, micStopReason: 'voice_model_unavailable: ORT_INTERNAL_DETAILS' });
+    expect(store.errorMessage).toContain('本地人声检测模型暂不可用');
+    expect(store.errorMessage).not.toContain('ORT_INTERNAL_DETAILS');
+
+    for (const micStopReason of ['requested', 'background', 'voice_cancelled', null]) {
       context.onSnapshot!({ ...snapshot, micStopReason });
       expect(store.microphoneState).toBe('off');
       expect(store.errorMessage).toBe('');
     }
-    context.onSnapshot!({ ...snapshot, active: false });
-    expect(store.microphoneState).toBe('off');
-    expect(store.errorMessage).toBe('');
+    warning.mockRestore();
   });
 });

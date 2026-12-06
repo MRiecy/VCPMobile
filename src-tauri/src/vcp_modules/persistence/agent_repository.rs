@@ -359,9 +359,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repairing_voice_persists_valid_siblings_without_touching_sync_metadata() {
+    async fn repairing_voice_preserves_siblings_repairs_malformed_json_and_errors_without_schema() {
         let db = database().await;
-        seed(&db).await;
+        let baseline = seed(&db).await;
         let before: (String, i64) =
             sqlx::query_as("SELECT config_hash,updated_at FROM agents WHERE agent_id='a'")
                 .fetch_one(&db.pool)
@@ -390,14 +390,8 @@ mod tests {
         assert_eq!(voice.voice, "苏打");
         assert_eq!(row.get::<String, _>("config_hash"), before.0);
         assert_eq!(row.get::<i64, _>("updated_at"), before.1);
-    }
 
-    #[tokio::test]
-    async fn malformed_stored_json_is_repaired_but_missing_database_schema_is_an_error() {
-        let db = database().await;
-        let baseline = seed(&db).await;
-        // Simulate a damaged persisted value; normal writers retain the JSON
-        // CHECK constraint and cannot introduce this malformed representation.
+        // Simulate a damaged persisted value; normal writers retain the JSON CHECK constraint.
         sqlx::query("PRAGMA ignore_check_constraints=ON")
             .execute(&db.pool)
             .await

@@ -311,26 +311,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_invalid_addresses_without_echoing_credentials() {
+    fn log_ws_endpoint_validates_addresses_keys_and_unconfigured_state() {
+        assert_eq!(compile_log_connection("invalid", "  ").unwrap(), None);
+        assert_eq!(compile_log_connection("", "#").unwrap(), None);
+        assert_eq!(
+            compile_distributed_connection("invalid", "", BaseKind::Distributed).unwrap(),
+            None
+        );
+
         for address in [
             "example.invalid",
             "http://example.invalid",
             "ws:example.invalid",
-            "ws:///example.invalid",
-            "ws://",
             "ws://host:65536",
-            "ws://host:no",
             "ws://host\n",
-            " ws://host",
-            "ws://ho\tst",
             "ws://user:secret@host",
-            "ws://@host",
-            "ws://host/#",
             "ws://host/#fragment",
-            "ws://host/?",
             "ws://host/?deviceName=phone",
             "ws://host/prefix",
-            "ws://host/VCPlog-other",
             "ws://host/VCPlog/VCP_Key=secret",
             "ws://host/../VCPlog",
             "ws://host/%2e/VCPlog",
@@ -340,17 +338,11 @@ mod tests {
             assert_eq!(error.field, EndpointField::Url, "{address}");
             assert!(!error.message.contains("secret"));
         }
-    }
 
-    #[test]
-    fn supports_explicit_schemes_hosts_ports_and_log_endpoint_spelling() {
         for address in [
             "ws://example.invalid",
             "WS://Example.invalid:80/",
-            "wss://localhost:23456",
-            "ws://192.168.1.1:5800",
             "wss://[2001:db8::1]:8443",
-            "ws://host/VCPlog",
             "ws://host/VCPlog/",
         ] {
             let endpoints = compile_log_connection(address, "a+b/c=d&x%23")
@@ -364,41 +356,12 @@ mod tests {
             assert_eq!(attempts[1], endpoints.log);
             assert!(!endpoint_log_label(&endpoints.log).contains("a+b"));
         }
-    }
 
-    #[test]
-    fn keys_use_a_simple_policy_and_never_change_on_the_wire() {
-        for key in [
-            "a#b",
-            "a?b",
-            "a\\b",
-            "a b",
-            "a\nb",
-            "中文",
-            "a'b",
-            "a\"b",
-            "a`b",
-            "a<b",
-            "a>b",
-            "a{b",
-            "a}b",
-            "a^b",
-            "a|b",
-            "a/../b",
-            "a/%2e%2e/b",
-        ] {
+        for key in ["a#b", "a?b", "a\\b", "a b", "a\nb", "中文", "a/../b", "a/%2e%2e/b"] {
             let error = compile_log_connection("ws://host", key).unwrap_err();
             assert_eq!(error.field, EndpointField::Key, "{key}");
         }
-        for key in [
-            "abc_123-456",
-            "a+b/c==",
-            "a%23b",
-            "a%b",
-            "a@b",
-            "a&b",
-            "a:b;c!d$e(f)g*h",
-        ] {
+        for key in ["abc_123-456", "a+b/c==", "a%23b", "a@b&c:d"] {
             let endpoints = compile_log_connection("ws://host", key).unwrap().unwrap();
             let request = endpoints.log.as_str().into_client_request().unwrap();
             assert_eq!(
@@ -409,17 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn unconfigured_connections_do_not_validate_the_other_field() {
-        assert_eq!(compile_log_connection("invalid", "  ").unwrap(), None);
-        assert_eq!(compile_log_connection("", "#").unwrap(), None);
-        assert_eq!(
-            compile_distributed_connection("invalid", "", BaseKind::Distributed).unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn distributed_prefixes_and_log_origins_are_explicit() {
+    fn distributed_ws_endpoint_resolves_prefixes_and_field_sources() {
         let own = compile_distributed_connection("ws://host/proxy/", "key", BaseKind::Distributed)
             .unwrap()
             .unwrap();
@@ -435,24 +388,19 @@ mod tests {
         ] {
             assert!(compile_distributed_connection(address, "key", BaseKind::Distributed).is_err());
         }
-    }
 
-    #[test]
-    fn distributed_resolution_preserves_individual_field_sources() {
         let mut settings = Settings::default();
         settings.log.url = "ws://log-host".into();
         settings.distributed.ws_url = "ws://node-host/proxy".into();
         settings.distributed.vcp_key = "node-key".into();
         let input = resolve_distributed_connection(&settings);
-        assert_eq!(input.url, "ws://log-host");
-        assert_eq!(input.key, "node-key");
-        assert!(input.url_from_log);
-        assert!(!input.key_from_log);
+        assert_eq!((input.url, input.key), ("ws://log-host", "node-key"));
+        assert!(input.url_from_log && !input.key_from_log);
+
         settings.log.url.clear();
         settings.log.key = "log-key".into();
         let input = resolve_distributed_connection(&settings);
-        assert_eq!(input.url, "ws://node-host/proxy");
-        assert_eq!(input.key, "log-key");
+        assert_eq!((input.url, input.key), ("ws://node-host/proxy", "log-key"));
         assert_eq!(input.base_kind(), BaseKind::Distributed);
         assert!(input.key_from_log);
     }

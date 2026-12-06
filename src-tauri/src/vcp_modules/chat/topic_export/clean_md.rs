@@ -172,13 +172,11 @@ mod tests {
         assert!(!only_body.contains("DailyNoteStart"));
         assert!(only_body.contains("## 结论"));
         assert!(only_body.contains("**100%**"));
-    }
 
-    #[test]
-    fn clean_md_preserves_html_code_fence_while_cleaning_html_preview_card() {
-        let raw = "```rust\nfn demo() { println!(\"<div>ok</div>\"); }\n```\n\n\
+        // Non-HTML code fences stay verbatim while HTML preview fences become placeholder.
+        let fenced = "```rust\nfn demo() { println!(\"<div>ok</div>\"); }\n```\n\n\
             ```html\n<div><canvas id=\"c3d\"></canvas></div>\n```";
-        let cleaned = sanitize_message_for_export(raw, &ExportContentOptions::default());
+        let cleaned = sanitize_message_for_export(fenced, &ExportContentOptions::default());
         assert!(cleaned.contains("```rust"));
         assert!(cleaned.contains("*[HTML / 3D 交互预览块]*"));
     }

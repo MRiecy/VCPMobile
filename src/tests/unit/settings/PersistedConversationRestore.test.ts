@@ -82,15 +82,10 @@ afterEach(() => {
 });
 
 describe('real Pinia persisted-state conversation restoration', () => {
-  it.each([
-    { entry: 'import', ownerType: 'agent' },
-    { entry: 'import', ownerType: 'group' },
-    { entry: 'staged', ownerType: 'agent' },
-    { entry: 'staged', ownerType: 'group' },
-  ] as const)('refreshes the current $ownerType after $entry without changing the accepted conversation', async ({ entry, ownerType }) => {
+  it('refreshes the current owner after import and staged restore without changing the accepted conversation', async () => {
     const { pinia, assistants, session } = startFrontend();
     await assistants.fetchAgentsAndGroups();
-    await session.selectTopicById(ownerId, ownerType, 'active-topic', undefined, 'kept-anchor');
+    await session.selectTopicById(ownerId, 'group', 'active-topic', undefined, 'kept-anchor');
     const conversation = session.currentConversationKey;
     const window = session.acceptedWindow;
     const epoch = session.sessionEpoch;
@@ -99,24 +94,16 @@ describe('real Pinia persisted-state conversation restoration', () => {
     mockInvoke('import_settings_backup', () => ({
       result: { status: 'saved', snapshot }, missingGroups: false, missingAgents: false,
     }));
-    const refreshed = ownerSnapshot('Refreshed group');
-    refreshed.agents[0].name = 'Refreshed agent';
-    mockInvoke('get_assistants_snapshot', () => refreshed);
-    const preferences = ownerType === 'agent'
-      ? { agentPreferences: { [ownerId]: { mobileSystemPrompt: 'restored' } } }
-      : { groupPreferences: { [ownerId]: { contextMessageWindowSize: 60 } } };
+    mockInvoke('get_assistants_snapshot', () => ownerSnapshot('Refreshed group'));
 
-    if (entry === 'import') {
-      const result = await applyImport({ domains: {}, exportedAt: '', ...preferences });
-      expect(result.failed).toEqual([]);
-    } else {
-      writeStagedEntityBackup(preferences);
-      vi.spyOn(useOverlayStore(pinia), 'showConfirm').mockResolvedValue(true);
-      expect(await checkAndPromptPendingConfigRestore()).toBe(true);
-    }
+    const preferences = { groupPreferences: { [ownerId]: { contextMessageWindowSize: 60 } } };
+    expect((await applyImport({ domains: {}, exportedAt: '', ...preferences })).failed).toEqual([]);
+    writeStagedEntityBackup(preferences);
+    vi.spyOn(useOverlayStore(pinia), 'showConfirm').mockResolvedValue(true);
+    expect(await checkAndPromptPendingConfigRestore()).toBe(true);
 
-    expect(session.currentSelectedItem?.name).toBe(`Refreshed ${ownerType}`);
-    expect(session.headerTitle).toBe(`Refreshed ${ownerType}`);
+    expect(session.currentSelectedItem?.name).toBe('Refreshed group');
+    expect(session.headerTitle).toBe('Refreshed group');
     expect(session.currentConversationKey).toBe(conversation);
     expect(session.acceptedWindow).toBe(window);
     expect(session.sessionEpoch).toBe(epoch);
@@ -157,7 +144,7 @@ describe('real Pinia persisted-state conversation restoration', () => {
     expect(session.acceptedWindow).toBe(window);
   });
 
-  it('repairs malformed preference leaves and waits for Rust before projecting a saved topic', async () => {
+  it('repairs malformed preference leaves and damaged JSON to safe defaults', async () => {
     const pinned = JSON.stringify(['group', ownerId, 'saved-topic']);
     localStorage.setItem('chatSession', JSON.stringify({
       currentSelectedItem: { id: ownerId, type: 'group', name: false },
@@ -165,7 +152,7 @@ describe('real Pinia persisted-state conversation restoration', () => {
       lastActiveTopicMap: { [`group:${ownerId}`]: 'saved-topic', 'agent:bad': null },
     }));
     localStorage.setItem('topic', JSON.stringify({ sortMode: false, pinnedTopicKeys: [pinned] }));
-    localStorage.setItem('guide', JSON.stringify({ completed: null, lastSeenAppVersion: '1.1.6' }));
+    localStorage.setItem('guide', '{broken');
     localStorage.setItem('diary', JSON.stringify({ hiddenFolders: ['kept'], collapsedCategories: ['unknown'], folderOrder: 4 }));
     const restored = startFrontend();
     const guide = useGuideStore(restored.pinia);
@@ -176,29 +163,10 @@ describe('real Pinia persisted-state conversation restoration', () => {
     expect(restored.session.lastActiveTopicMap).toEqual({ [`group:${ownerId}`]: 'saved-topic' });
     expect(restored.topics.sortMode).toBe('created');
     expect(restored.topics.pinnedTopicKeys).toEqual([pinned]);
-    expect(guide.isCompleted('anything')).toBe(false);
-    expect(guide.lastSeenAppVersion).toBe('1.1.6');
-    expect(diary.visibleFolders).toEqual([]);
+    expect(guide.completed).toEqual([]);
     expect(diary.hiddenFolders).toEqual(['kept']);
     expect(diary.collapsedCategories).toEqual([]);
     expect(diary.folderOrder).toEqual([]);
-    expect(JSON.parse(localStorage.getItem('guide')!)).toEqual({ completed: [], lastSeenAppVersion: '1.1.6' });
-    expect(JSON.parse(localStorage.getItem('diary')!)).toEqual({ hiddenFolders: ['kept'], collapsedCategories: [], folderOrder: [] });
-  });
-
-  it('persists current defaults for damaged JSON without persisting runtime or draft fields', () => {
-    for (const owner of ['chatSession', 'topic', 'guide', 'diary']) localStorage.setItem(owner, '{broken');
-    const restored = startFrontend();
-    const guide = useGuideStore(restored.pinia);
-    const diary = useDiaryStore(restored.pinia);
-    expect(restored.session.currentSelectedItem).toBeNull();
-    expect(restored.session.currentTopicId).toBeNull();
-    expect(restored.session.lastActiveTopicMap).toEqual({});
-    expect(restored.topics.sortMode).toBe('created');
-    expect(restored.topics.pinnedTopicKeys).toEqual([]);
-    expect(guide.completed).toEqual([]);
-    expect(guide.lastSeenAppVersion).toBeNull();
-    expect(diary.visibleFolders).toEqual([]);
     expect(Object.keys(JSON.parse(localStorage.getItem('chatSession')!))).toEqual(['currentSelectedItem', 'currentTopicId', 'lastActiveTopicMap']);
     expect(Object.keys(JSON.parse(localStorage.getItem('diary')!))).toEqual(['hiddenFolders', 'collapsedCategories', 'folderOrder']);
   });

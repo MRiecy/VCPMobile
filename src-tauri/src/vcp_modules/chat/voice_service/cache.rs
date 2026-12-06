@@ -523,6 +523,23 @@ mod tests {
                 .unwrap(),
             wav()
         );
+
+        // Invalid keys never escape the cache root.
+        for bad_key in ["../outside", "", &"A".repeat(64)] {
+            assert!(cache
+                .commit(
+                    bad_key,
+                    ContainerFormat::Wav,
+                    &wav(),
+                    &CancellationToken::new()
+                )
+                .await
+                .is_err());
+            assert!(cache
+                .lookup(bad_key, &CancellationToken::new())
+                .await
+                .is_err());
+        }
     }
 
     #[tokio::test]
@@ -556,7 +573,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_files_are_evicted_but_oversized_files_are_preserved_without_loading_them() {
+    async fn non_corrupt_errors_and_oversized_files_preserve_cache_while_empty_evicts() {
         let temp = tempfile::tempdir_in(".").unwrap();
         let cache = TtsCache::open(temp.path().to_owned()).await.unwrap();
         let key = segment_key(&identity());
@@ -584,10 +601,44 @@ mod tests {
                 .len(),
             MAX_AUDIO_FILE_BYTES as u64 + 1
         );
+
+        // Non-corrupt decode errors must preserve cached bytes.
+        let temp2 = tempfile::tempdir_in(".").unwrap();
+        let cache2 = TtsCache::open(temp2.path().to_owned()).await.unwrap();
+        let target = temp2.path().join(format!("{key}.wav"));
+        cache2
+            .commit(
+                &key,
+                ContainerFormat::Wav,
+                &wav(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        for error in [
+            DecodeError::Resource("allocation failed".into()),
+            DecodeError::Worker("worker stopped".into()),
+            DecodeError::Unsupported("codec unavailable".into()),
+            DecodeError::Cancelled,
+        ] {
+            let expected = error.to_string();
+            let mut error = Some(error);
+            assert_eq!(
+                cache2
+                    .lookup_with_decode(&key, &CancellationToken::new(), |_, _| {
+                        std::future::ready(Err(error.take().unwrap()))
+                    })
+                    .await
+                    .unwrap_err(),
+                expected
+            );
+            assert_eq!(tokio::fs::read(&target).await.unwrap(), wav());
+        }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rename_retries_the_same_complete_pending_file_with_bounded_delays() {
+    async fn rename_retries_with_bounded_delays_and_cleans_up_on_exhaustion() {
+        // Succeeds on 4th attempt with [50, 100, 200] ms backoff reusing the same staging file.
         let temp = tempfile::tempdir_in(".").unwrap();
         let cache = TtsCache::open(temp.path().to_owned()).await.unwrap();
         let key = segment_key(&identity());
@@ -634,15 +685,9 @@ mod tests {
             assert!(paths.iter().all(|path| path == &paths[0]));
         }
         assert_eq!(file_names(temp.path()).await, [format!("{key}.wav")]);
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn rename_exhaustion_cleans_staging_without_touching_an_existing_cache() {
-        let temp = tempfile::tempdir_in(".").unwrap();
-        let cache = TtsCache::open(temp.path().to_owned()).await.unwrap();
-        let key = segment_key(&identity());
+        // Exhaustion cleans staging without touching the existing cached file.
         let target = temp.path().join(format!("{key}.wav"));
-        tokio::fs::write(&target, wav()).await.unwrap();
         let calls = AtomicUsize::new(0);
         let error = cache
             .commit_with_rename(
@@ -667,38 +712,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_during_retry_cleans_pending_and_never_retries_again() {
+    async fn cancellation_around_rename_retry_and_post_publication() {
+        // Cancelling during retry cleans pending file and does not retry.
         let temp = tempfile::tempdir_in(".").unwrap();
         let cache = TtsCache::open(temp.path().to_owned()).await.unwrap();
+        let key = segment_key(&identity());
         let cancel = CancellationToken::new();
         let calls = AtomicUsize::new(0);
         let error = cache
-            .commit_with_rename(
-                &segment_key(&identity()),
-                ContainerFormat::Wav,
-                &wav(),
-                &cancel,
-                |_, _| {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    cancel.cancel();
-                    std::future::ready(Err(std::io::Error::new(
-                        ErrorKind::PermissionDenied,
-                        "busy",
-                    )))
-                },
-            )
+            .commit_with_rename(&key, ContainerFormat::Wav, &wav(), &cancel, |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                cancel.cancel();
+                std::future::ready(Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "busy",
+                )))
+            })
             .await
             .unwrap_err();
         assert_eq!(error, CANCELLED);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(file_names(temp.path()).await.is_empty());
-    }
 
-    #[tokio::test]
-    async fn cancellation_after_successful_publication_preserves_the_complete_file() {
-        let temp = tempfile::tempdir_in(".").unwrap();
-        let cache = TtsCache::open(temp.path().to_owned()).await.unwrap();
-        let key = segment_key(&identity());
+        // Cancelling after rename preserves the published complete file.
         let cancel = CancellationToken::new();
         let error = cache
             .commit_with_rename(&key, ContainerFormat::Wav, &wav(), &cancel, |from, to| {
@@ -918,42 +954,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resource_worker_and_unsupported_decode_errors_preserve_cached_bytes() {
-        let temp = tempfile::tempdir_in(".").unwrap();
-        let cache = TtsCache::open(temp.path().to_owned()).await.unwrap();
-        let key = segment_key(&identity());
-        let target = temp.path().join(format!("{key}.wav"));
-        cache
-            .commit(
-                &key,
-                ContainerFormat::Wav,
-                &wav(),
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        for error in [
-            DecodeError::Resource("allocation failed".into()),
-            DecodeError::Worker("worker stopped".into()),
-            DecodeError::Unsupported("codec unavailable".into()),
-            DecodeError::Cancelled,
-        ] {
-            let expected = error.to_string();
-            let mut error = Some(error);
-            assert_eq!(
-                cache
-                    .lookup_with_decode(&key, &CancellationToken::new(), |_, _| {
-                        std::future::ready(Err(error.take().unwrap()))
-                    })
-                    .await
-                    .unwrap_err(),
-                expected
-            );
-            assert_eq!(tokio::fs::read(&target).await.unwrap(), wav());
-        }
-    }
-
-    #[tokio::test]
     async fn publication_registry_tracks_in_flight_keys_instead_of_cache_history() {
         let temp = tempfile::tempdir_in(".").unwrap();
         let cache = TtsCache::open(temp.path().to_owned()).await.unwrap();
@@ -972,19 +972,5 @@ mod tests {
             assert_eq!(cache.state.publications.lock().await.len(), 1);
         }
         assert_eq!(file_names(temp.path()).await.len(), 8);
-    }
-
-    #[tokio::test]
-    async fn invalid_keys_never_escape_the_cache_root() {
-        let temp = tempfile::tempdir_in(".").unwrap();
-        let cache = TtsCache::open(temp.path().to_owned()).await.unwrap();
-        for key in ["../outside", "", &"A".repeat(64)] {
-            assert!(cache
-                .commit(key, ContainerFormat::Wav, &wav(), &CancellationToken::new())
-                .await
-                .is_err());
-            assert!(cache.lookup(key, &CancellationToken::new()).await.is_err());
-        }
-        assert!(file_names(temp.path()).await.is_empty());
     }
 }

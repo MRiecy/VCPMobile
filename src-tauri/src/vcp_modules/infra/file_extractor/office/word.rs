@@ -493,52 +493,37 @@ mod tests {
     }
 
     #[test]
-    fn wrappers_keep_body_text_without_reading_extension_subtrees() {
-        let text = read(
-            r#"<w:sdt><w:sdtPr><w:p><w:r><w:t>Properties</w:t></w:r></w:p></w:sdtPr><w:sdtContent><w:p><w:hyperlink><w:r><w:t>Link</w:t></w:r></w:hyperlink><w:ins><w:r><w:t> inserted</w:t></w:r></w:ins><x:r><w:r><w:t>Hidden</w:t></w:r></x:r></w:p></w:sdtContent></w:sdt>"#,
+    fn word_extracts_wrappers_nested_tables_math_and_compatibility_branches() {
+        assert_eq!(
+            read(r#"<w:sdt><w:sdtPr><w:p><w:r><w:t>Properties</w:t></w:r></w:p></w:sdtPr><w:sdtContent><w:p><w:hyperlink><w:r><w:t>Link</w:t></w:r></w:hyperlink><w:ins><w:r><w:t> inserted</w:t></w:r></w:ins><x:r><w:r><w:t>Hidden</w:t></w:r></x:r></w:p></w:sdtContent></w:sdt>"#),
+            "Link inserted\n"
         );
-        assert_eq!(text, "Link inserted\n");
-    }
-
-    #[test]
-    fn nested_table_finishes_inside_its_parent_cell() {
-        let text = read(
+        let nested = read(
             r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Before</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Nested</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>After</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Sibling</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
         );
         assert!(
-            text.contains("Before\n| Nested |\n| --- |\n\nAfter | Sibling"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn math_text_and_one_compatibility_branch_remain_in_body_order() {
-        let text = read(
-            r#"<mc:AlternateContent><mc:Choice Requires="m"><w:p><m:oMathPara><m:oMath><m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f></m:oMath></m:oMathPara></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Duplicate fallback</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent><mc:AlternateContent><mc:Choice Requires="x"><w:p><w:r><w:t>Unsupported choice</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Fallback</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent>"#,
-        );
-        assert_eq!(text, "ab\nFallback\n");
-    }
-
-    #[test]
-    fn vml_text_box_keeps_inner_paragraphs_and_surrounding_run_state() {
-        let text = read(
-            r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Outer before </w:t><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t>Textbox first</w:t></w:r></w:p><w:p><w:r><w:t>Textbox second</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict><w:t>Outer after</w:t></w:r></w:p>"#,
+            nested.contains("Before\n| Nested |\n| --- |\n\nAfter | Sibling"),
+            "{nested}"
         );
         assert_eq!(
-            text,
-            "**Outer before **\nTextbox first\nTextbox second\n**Outer after**\n"
+            read(r#"<mc:AlternateContent><mc:Choice Requires="m"><w:p><m:oMathPara><m:oMath><m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f></m:oMath></m:oMathPara></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Duplicate fallback</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent><mc:AlternateContent><mc:Choice Requires="x"><w:p><w:r><w:t>Unsupported choice</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Fallback</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent>"#),
+            "ab\nFallback\n"
         );
     }
 
     #[test]
-    fn drawing_text_box_stays_in_its_table_cell_and_chooses_one_representation() {
-        let text = read(
+    fn word_text_boxes_preserve_paragraphs_run_state_and_table_cells() {
+        assert_eq!(
+            read(r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Outer before </w:t><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t>Textbox first</w:t></w:r></w:p><w:p><w:r><w:t>Textbox second</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict><w:t>Outer after</w:t></w:r></w:p>"#),
+            "**Outer before **\nTextbox first\nTextbox second\n**Outer after**\n"
+        );
+        let drawing = read(
             r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Before</w:t><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:inline><a:graphic><a:graphicData><wpg:wgp><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>Box first</w:t></w:r></w:p><w:p><w:r><w:t>Box second</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wpg:wgp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice><mc:Fallback><w:t>Duplicate fallback</w:t></mc:Fallback></mc:AlternateContent><w:t>After</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Sibling</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
         );
         assert!(
-            text.contains("Before\nBox first\nBox second\nAfter | Sibling"),
-            "{text}"
+            drawing.contains("Before\nBox first\nBox second\nAfter | Sibling"),
+            "{drawing}"
         );
-        assert!(!text.contains("Duplicate"));
+        assert!(!drawing.contains("Duplicate"));
     }
 }

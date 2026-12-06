@@ -487,14 +487,12 @@ mod tests {
         );
         cancel.cancel();
         assert_eq!(segment.wav(&cancel).await.unwrap_err(), CANCELLED);
-    }
 
-    #[tokio::test]
-    async fn cancellation_wakes_empty_segment() {
-        let segment = SegmentBuffer::default();
+        // Cancellation wakes an empty segment waiter.
+        let empty = SegmentBuffer::default();
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
-        let waiter = tokio::spawn(async move { segment.next(&cancel).await });
+        let waiter = tokio::spawn(async move { empty.next(&cancel).await });
         stop.cancel();
         assert_eq!(waiter.await.unwrap().unwrap_err(), CANCELLED);
     }

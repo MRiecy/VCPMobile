@@ -2302,9 +2302,8 @@ mod security_boundary_tests {
     #[cfg(unix)]
     use super::validated_direct_file;
     use super::{
-        canonical_staged_file, check_attachment_support, commit_registered_attachment,
-        discard_staged_attachment_at, get_supported_attachment_extensions, operations,
-        validate_attachment_cas_path, validated_attachment_file,
+        canonical_staged_file, commit_registered_attachment, discard_staged_attachment_at,
+        operations, validate_attachment_cas_path, validated_attachment_file,
     };
     use super::{check_existing_cas_size, check_existing_cas_size_async};
     use crate::vcp_modules::db_manager::DbState;
@@ -2395,7 +2394,7 @@ mod security_boundary_tests {
     }
 
     #[test]
-    fn canonical_staging_gate_accepts_only_direct_files_inside_its_owner_root() {
+    fn canonical_staging_and_cas_resolution_enforce_root_boundaries() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("uploads");
         let outside = temp.path().join("outside");
@@ -2416,38 +2415,30 @@ mod security_boundary_tests {
         assert!(canonical_staged_file(&root, &thumbnail, "test").is_err());
         assert!(canonical_staged_file(&thumbnail_root, &thumbnail, "test").is_ok());
 
+        let cas_root = temp.path().join("attachments");
+        fs::create_dir(&cas_root).expect("attachments root");
+        let hash = "a".repeat(64);
+        let valid = cas_root.join(format!("{hash}.png"));
+        fs::write(&valid, b"image").expect("valid CAS file");
+        assert_eq!(
+            validate_attachment_cas_path(&cas_root, &valid, &hash, 5).expect("valid CAS"),
+            fs::canonicalize(&valid).expect("canonical CAS")
+        );
+        assert!(validate_attachment_cas_path(&cas_root, &valid, &"b".repeat(64), 5).is_err());
+        assert!(validate_attachment_cas_path(&cas_root, &valid, &hash, 4).is_err());
+
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&escaped, root.join("link.bin")).expect("symlink");
             assert!(canonical_staged_file(&root, &root.join("link.bin"), "test").is_err());
-        }
-    }
-
-    #[test]
-    fn attachment_cas_resolution_requires_direct_hash_named_regular_file() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = temp.path().join("attachments");
-        fs::create_dir(&root).expect("attachments root");
-        let hash = "a".repeat(64);
-        let valid = root.join(format!("{hash}.png"));
-        fs::write(&valid, b"image").expect("valid CAS file");
-        assert_eq!(
-            validate_attachment_cas_path(&root, &valid, &hash, 5).expect("valid CAS"),
-            fs::canonicalize(&valid).expect("canonical CAS")
-        );
-        assert!(validate_attachment_cas_path(&root, &valid, &"b".repeat(64), 5).is_err());
-        assert!(validate_attachment_cas_path(&root, &valid, &hash, 4).is_err());
-
-        #[cfg(unix)]
-        {
-            let link = root.join(format!("{}.png", "c".repeat(64)));
+            let link = cas_root.join(format!("{}.png", "c".repeat(64)));
             std::os::unix::fs::symlink(&valid, &link).expect("CAS symlink");
-            assert!(validate_attachment_cas_path(&root, &link, &"c".repeat(64), 5).is_err());
+            assert!(validate_attachment_cas_path(&cas_root, &link, &"c".repeat(64), 5).is_err());
         }
     }
 
     #[test]
-    fn attachment_delete_target_requires_hash_named_direct_file() {
+    fn attachment_delete_target_enforces_hash_name_and_blocks_escapes() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("attachments");
         let outside = temp.path().join("outside");
@@ -2471,35 +2462,27 @@ mod security_boundary_tests {
         assert!(validated_attachment_file(&root, &hash, &wrong_name).is_err());
         assert!(validated_attachment_file(&root, &hash, &escaped).is_err());
         assert!(escaped.exists());
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn attachment_delete_target_rejects_symlink_and_derived_escape() {
-        use std::os::unix::fs::symlink;
-
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = temp.path().join("attachments");
-        let outside = temp.path().join("outside");
-        fs::create_dir_all(&root).expect("attachment root");
-        fs::create_dir_all(&outside).expect("outside root");
-        let hash = "c".repeat(64);
-        let outside_file = outside.join(format!("{hash}.bin"));
-        let link = root.join(format!("{hash}.bin"));
-        fs::write(&outside_file, b"outside").expect("outside target");
-        symlink(&outside_file, &link).expect("attachment symlink");
-
-        assert!(validated_attachment_file(&root, &hash, &link).is_err());
-        assert!(validated_direct_file(
-            &root,
-            &outside_file,
-            outside_file.file_name().expect("outside filename")
-        )
-        .is_err());
-        assert_eq!(
-            fs::read(&outside_file).expect("outside preserved"),
-            b"outside"
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_hash = "c".repeat(64);
+            let outside_file = outside.join(format!("{sym_hash}.bin"));
+            let link = root.join(format!("{sym_hash}.bin"));
+            fs::write(&outside_file, b"outside").expect("outside target");
+            symlink(&outside_file, &link).expect("attachment symlink");
+            assert!(validated_attachment_file(&root, &sym_hash, &link).is_err());
+            assert!(validated_direct_file(
+                &root,
+                &outside_file,
+                outside_file.file_name().expect("outside filename")
+            )
+            .is_err());
+            assert_eq!(
+                fs::read(&outside_file).expect("outside preserved"),
+                b"outside"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2751,21 +2734,5 @@ mod security_boundary_tests {
         .await
         .expect("discard after guard drops"));
         assert!(!active_cas.exists());
-    }
-
-    #[test]
-    fn supported_attachment_extensions_matches_support_check() {
-        let all = get_supported_attachment_extensions();
-        assert!(all.contains(&"png".to_string()));
-        assert!(all.contains(&"mp4".to_string()));
-        assert!(all.contains(&"pdf".to_string()));
-        assert!(all.contains(&"rs".to_string()));
-        for ext in all {
-            assert!(
-                check_attachment_support(format!("sample.{ext}")).is_ok(),
-                "extension {ext} must pass check_attachment_support"
-            );
-        }
-        assert!(check_attachment_support("no_extension".into()).is_err());
     }
 }

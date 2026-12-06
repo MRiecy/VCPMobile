@@ -532,6 +532,12 @@ mod tests {
             cleaned.contains("前后，示例："),
             "inline media not stripped:\n{cleaned}"
         );
+        assert_eq!(
+            clean_markdown_html(
+                "普通文本 <span style=\"color:red\">高亮</span> 与 <b>加粗</b> 换行<br>第二行"
+            ),
+            "普通文本 高亮 与 **加粗** 换行\n第二行"
+        );
     }
 
     #[test]
@@ -566,12 +572,5 @@ mod tests {
         assert!(!md.contains("report-card"), "css leaked: {md}");
         assert!(!md.contains("webgl-scene"), "canvas leaked: {md}");
         assert!(!md.contains("隐藏内容"), "display:none leaked: {md}");
-    }
-
-    #[test]
-    fn strips_inline_style_spans_and_converts_semantic_inline_tags() {
-        let src = "普通文本 <span style=\"color:red\">高亮</span> 与 <b>加粗</b> 换行<br>第二行";
-        let md = clean_markdown_html(src);
-        assert_eq!(md, "普通文本 高亮 与 **加粗** 换行\n第二行");
     }
 }

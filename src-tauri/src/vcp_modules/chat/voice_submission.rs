@@ -267,10 +267,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn cancelled_group_admission_does_not_acquire_after_release() {
+    async fn cancelled_group_admission_preserves_owner_and_never_acquires() {
         let turns = ActiveGroupTurns::default();
         let target = TopicKey::new("group", "group", "topic");
         let old = turns.try_acquire(target.clone()).unwrap();
+
+        // Already-cancelled admission leaves the current group untouched.
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        assert!(acquire_voice_group_turn(&turns, &target, &pre_cancelled)
+            .await
+            .is_err());
+        assert!(!old.is_cancelled());
+
+        // Cancelling while waiting prevents acquiring after the predecessor releases.
         let cancellation = CancellationToken::new();
         let mut admission = Box::pin(acquire_voice_group_turn(&turns, &target, &cancellation));
         assert!(futures_util::poll!(&mut admission).is_pending());
@@ -297,19 +307,6 @@ mod tests {
         let next_session = next.start_session("user_message", false).unwrap();
         assert_ne!(next_session.turn_id, old_session.turn_id);
         assert!(next_session.reserve().is_ok());
-    }
-
-    #[tokio::test]
-    async fn already_cancelled_voice_admission_leaves_the_current_group_alone() {
-        let turns = ActiveGroupTurns::default();
-        let target = TopicKey::new("group", "group", "topic");
-        let old = turns.try_acquire(target.clone()).unwrap();
-        let cancellation = CancellationToken::new();
-        cancellation.cancel();
-        assert!(acquire_voice_group_turn(&turns, &target, &cancellation)
-            .await
-            .is_err());
-        assert!(!old.is_cancelled());
     }
 
     async fn fixture() -> (tauri::App<tauri::test::MockRuntime>, TopicKey, ChatMessage) {
@@ -423,7 +420,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_before_persistence_writes_nothing() {
+    async fn persist_voice_message_cancellation_before_write_and_after_callback() {
+        // Cancellation before persistence writes nothing.
         let (app, target, mut message) = fixture().await;
         let cancellation = CancellationToken::new();
         cancellation.cancel();
@@ -442,6 +440,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+
+        // Cancellation inside commit callback still persists the row and blocks generation.
+        let cancellation = CancellationToken::new();
+        let may_generate = persist_voice_message(
+            app.handle(),
+            &target,
+            &mut message,
+            &cancellation,
+            |_, _| cancellation.cancel(),
+        )
+        .await
+        .unwrap();
+        assert!(!may_generate);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE role = 'user'")
+            .fetch_one(&app.state::<DbState>().pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]
@@ -486,24 +502,4 @@ mod tests {
         assert_eq!(activity.msg_count, 1);
     }
 
-    #[tokio::test]
-    async fn cancellation_after_commit_callback_still_prevents_generation() {
-        let (app, target, mut message) = fixture().await;
-        let cancellation = CancellationToken::new();
-        let may_generate = persist_voice_message(
-            app.handle(),
-            &target,
-            &mut message,
-            &cancellation,
-            |_, _| cancellation.cancel(),
-        )
-        .await
-        .unwrap();
-        assert!(!may_generate);
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE role = 'user'")
-            .fetch_one(&app.state::<DbState>().pool)
-            .await
-            .unwrap();
-        assert_eq!(count, 1);
-    }
 }

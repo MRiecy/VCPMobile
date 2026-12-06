@@ -428,7 +428,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn selecting_an_owner_honors_the_remembered_live_topic_and_existing_sort_order() {
+    async fn resolve_target_honors_sort_remembered_topic_and_cold_start_fallback() {
         let db = pool().await;
         let owner = DeleteScope::Owner(OwnerKey::new("agent", "a"));
         let mut selected = Selection {
@@ -450,23 +450,20 @@ mod tests {
             resolve_target(&db, Some(&owner), &selected).await.unwrap(),
             Some(topic("second"))
         );
-    }
 
-    #[tokio::test]
-    async fn cold_start_drops_only_the_missing_part_of_the_device_preference() {
-        let db = pool().await;
+        // Cold start drops only the missing part of the device preference.
         let cold = Selection {
             restoring: true,
             ..Selection::default()
         };
         let scope = topic("missing").scope().unwrap();
-        let owner = FocusTarget::Owner {
+        let owner_target = FocusTarget::Owner {
             owner_type: "agent".into(),
             owner_id: "a".into(),
         };
         assert_eq!(
             resolve_target(&db, Some(&scope), &cold).await.unwrap(),
-            Some(owner)
+            Some(owner_target)
         );
         sqlx::query("UPDATE agents SET deleted_at=7")
             .execute(&db)

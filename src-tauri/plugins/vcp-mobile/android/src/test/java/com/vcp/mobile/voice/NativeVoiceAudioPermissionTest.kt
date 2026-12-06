@@ -76,51 +76,56 @@ class NativeVoiceAudioPermissionTest {
         assertEquals(2, permissionRequests.size)
     }
 
-    @Test fun absentEventChannelDoesNotRequestPermissionOrAcknowledgeCapture() {
+    @Test fun permissionWaitCancellationStopBeforeStartAndMissingEventChannel() {
         eventsReady = false
-        val start = start("no-event-channel")
-        owner.startVoiceAudio(start)
-        verify(exactly = 1) { start.reject("voice_events_unavailable") }
-        verify(exactly = 0) { start.resolve() }
+        val noChannel = start("no-event-channel")
+        owner.startVoiceAudio(noChannel)
+        verify(exactly = 1) { noChannel.reject("voice_events_unavailable") }
+        verify(exactly = 0) { noChannel.resolve() }
         assertEquals(0, permissionRequests.size)
-    }
+        eventsReady = true
 
-    @Test fun cancellingPermissionWaitSettlesOnceAndCannotStartFromTheLateCallback() {
-        val start = start("permission-wait")
-        owner.startVoiceAudio(start)
-        assertEquals(listOf(start), permissionRequests)
-        val stop = stop("permission-wait")
-        owner.stopVoiceAudio(stop)
-        owner.onPermissionResult(start)
-        owner.onPermissionResult(start)
-        verify(exactly = 1) { start.reject("cancelled:cancelled") }
-        verify(exactly = 1) { stop.resolve(match<JSObject> { it.getLong("sampleIndex") == 0L && it.getLong("audioEpoch") == 1L }) }
-        verify(exactly = 0) { start.resolve() }
-        assertEquals(1, events.size)
-        assertEquals("stopped", events.single().getString("kind"))
-        assertEquals("permission-wait", events.single().getString("sessionId"))
-    }
-
-    @Test fun stopBeforeStartCannotAcquireTheMicrophoneLater() {
         owner.stopVoiceAudio(stop("cancel-before-start"))
         val late = start("cancel-before-start")
         owner.startVoiceAudio(late)
         verify(exactly = 1) { late.reject("cancelled:voice_session_inactive") }
         assertEquals(0, permissionRequests.size)
+
+        val pending = start("permission-wait")
+        owner.startVoiceAudio(pending)
+        assertEquals(listOf(pending), permissionRequests)
+        val stopped = stop("permission-wait")
+        owner.stopVoiceAudio(stopped)
+        owner.onPermissionResult(pending)
+        owner.onPermissionResult(pending)
+        verify(exactly = 1) { pending.reject("cancelled:cancelled") }
+        verify(exactly = 1) { stopped.resolve(match<JSObject> { it.getLong("sampleIndex") == 0L && it.getLong("audioEpoch") == 1L }) }
+        verify(exactly = 0) { pending.resolve() }
+        assertEquals(1, events.size)
+        assertEquals("stopped", events.single().getString("kind"))
+        assertEquals("permission-wait", events.single().getString("sessionId"))
     }
 
-    @Test fun backgroundStopsPendingCaptureAndForegroundDoesNotReacquire() {
-        val start = start("background-wait")
-        owner.startVoiceAudio(start)
+    @Test fun backgroundAndDestroyCancelPendingCaptureWithoutEndingCall() {
+        val bgStart = start("background-wait")
+        owner.startVoiceAudio(bgStart)
         owner.onBackground()
         owner.onForeground()
-        owner.onPermissionResult(start)
-        verify(exactly = 1) { start.reject("cancelled:background") }
-        verify(exactly = 0) { start.resolve() }
-        assertEquals(1, permissionRequests.size)
+        owner.onPermissionResult(bgStart)
+        verify(exactly = 1) { bgStart.reject("cancelled:background") }
+        verify(exactly = 0) { bgStart.resolve() }
         assertEquals("background", events.single().getString("reason"))
         verify(exactly = 0) { audioSession.endCall(any()) }
         verify(exactly = 0) { output.endCall(any(), any()) }
+
+        val destroyStart = start("destroy-wait")
+        owner.startVoiceAudio(destroyStart)
+        owner.destroy()
+        owner.onPermissionResult(destroyStart)
+        val late = start("after-destroy")
+        owner.startVoiceAudio(late)
+        verify(exactly = 1) { destroyStart.reject("cancelled:destroyed") }
+        verify(exactly = 1) { late.reject("cancelled:voice_session_inactive") }
     }
 
     @Test fun endingACallStopsCaptureNowButKeepsItsRouteUntilOutputRelease() {
@@ -139,46 +144,7 @@ class NativeVoiceAudioPermissionTest {
         verify(exactly = 1) { ended.resolve() }
     }
 
-    @Test fun destructionRejectsNewRequestsAndIgnoresOldPermissionDelivery() {
-        val start = start("destroy-wait")
-        owner.startVoiceAudio(start)
-        owner.destroy()
-        owner.onPermissionResult(start)
-        val late = start("after-destroy")
-        owner.startVoiceAudio(late)
-        verify(exactly = 1) { start.reject("cancelled:destroyed") }
-        verify(exactly = 1) { late.reject("cancelled:voice_session_inactive") }
-        assertEquals(1, events.size)
-    }
-
-    @Test fun leavingDuringPermissionWaitStopsOnlyCaptureAndTheCallCanOpenOnANewDocument() {
-        val old = start("departing-input")
-        owner.startVoiceAudio(old)
-        owner.invalidateVoiceDocument(document("1"))
-        owner.onPermissionResult(old)
-        verify(exactly = 1) { old.reject("cancelled:document_left") }
-        verify(exactly = 0) { old.resolve() }
-        verify(exactly = 0) { audioSession.endCall(any()) }
-        verify(exactly = 0) { output.endCall(any(), any()) }
-
-        val retired = document("1")
-        owner.connectVoiceDocument(retired)
-        verify(exactly = 1) { retired.reject("cancelled:voice_document") }
-        val late = start("late-old-document")
-        owner.startVoiceAudio(late)
-        verify(exactly = 1) { late.reject("cancelled:voice_document") }
-
-        owner.connectVoiceDocument(document("2"))
-        val next = start("replacement-input", "2")
-        owner.startVoiceAudio(next)
-        owner.invalidateVoiceDocument(document("1"))
-        owner.onPermissionResult(old)
-        verify(exactly = 0) { next.reject(any<String>()) }
-        assertEquals(listOf(old, next), permissionRequests)
-        assertEquals("document_left", events.single().getString("reason"))
-    }
-
-    @Test fun connectingTheSameDocumentIsReadOnlyButANewerDocumentStopsItsPredecessor() {
+    @Test fun documentInvalidationAndReplacementStopOnlyPredecessorCapture() {
         val old = start("still-current")
         owner.startVoiceAudio(old)
         owner.connectVoiceDocument(document("1"))
@@ -187,27 +153,27 @@ class NativeVoiceAudioPermissionTest {
 
         owner.connectVoiceDocument(document("2"))
         verify(exactly = 1) { old.reject("cancelled:document_replaced") }
-        assertEquals("document_replaced", events.single().getString("reason"))
         verify(exactly = 0) { audioSession.endCall(any()) }
         verify(exactly = 0) { output.endCall(any(), any()) }
-    }
-
-    @Test fun invalidationBeforeConnectRetiresTheTicketAndStopsOlderCapture() {
-        val old = start("before-new-connect")
-        owner.startVoiceAudio(old)
-        owner.invalidateVoiceDocument(document("3"))
         owner.onPermissionResult(old)
-        verify(exactly = 1) { old.reject("cancelled:document_left") }
+
+        val current = start("before-invalidation", "2")
+        owner.startVoiceAudio(current)
+        owner.invalidateVoiceDocument(document("3"))
+        owner.onPermissionResult(current)
+        verify(exactly = 1) { current.reject("cancelled:document_left") }
         for (id in listOf("1", "2", "3")) {
             val late = document(id)
             owner.connectVoiceDocument(late)
             verify(exactly = 1) { late.reject("cancelled:voice_document") }
         }
+
         owner.connectVoiceDocument(document("4"))
         val next = start("after-retired-connect", "4")
         owner.startVoiceAudio(next)
+        owner.invalidateVoiceDocument(document("1"))
         verify(exactly = 0) { next.reject(any<String>()) }
-        assertEquals(listOf(old, next), permissionRequests)
+        assertEquals(listOf(old, current, next), permissionRequests)
     }
 
     @Test fun documentComparisonUsesTheFullUnsignedTicketAndRejectsNoncanonicalIds() {

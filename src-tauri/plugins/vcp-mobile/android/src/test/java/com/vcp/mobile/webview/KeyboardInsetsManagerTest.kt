@@ -123,7 +123,7 @@ class KeyboardInsetsManagerTest {
     }
 
     @Test
-    fun rejectedPageInjectionIsNotRememberedAsDelivered() {
+    fun rejectedInjectionAndLateOldAckCannotConsumeNewDocumentInsets() {
         val fixture = Fixture()
         try {
             fixture.connect("first").complete(false)
@@ -133,26 +133,8 @@ class KeyboardInsetsManagerTest {
             fixture.connect("first").complete(true)
             drainFrames()
             val abandoned = fixture.webView.insets.single()
-            // Navigation can start after marker verification but before the
-            // Insets script executes. Its document guard then returns false.
             abandoned.complete(false)
 
-            fixture.connect("first").complete(true)
-            drainFrames()
-            assertEquals(2, fixture.webView.insets.size)
-            fixture.webView.insets.last().complete(true)
-        } finally {
-            fixture.close()
-        }
-    }
-
-    @Test
-    fun lateOldValidationAndAcknowledgementCannotConsumeNewDocumentInsets() {
-        val fixture = Fixture()
-        try {
-            fixture.connect("first").complete(true)
-            drainFrames()
-            val oldDelivery = fixture.webView.insets.single()
             val oldValidation = fixture.connect("first")
             fixture.connect("reloaded").complete(true)
             oldValidation.complete(true)
@@ -162,7 +144,6 @@ class KeyboardInsetsManagerTest {
             val currentDelivery = fixture.webView.insets.last()
             assertTrue(currentDelivery.script.contains("m.documentId!==\"reloaded\""))
             currentDelivery.complete(true)
-            oldDelivery.complete(true)
 
             fixture.connect("reloaded").complete(true)
             drainFrames()

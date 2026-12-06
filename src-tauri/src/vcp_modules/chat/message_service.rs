@@ -2654,7 +2654,8 @@ mod stream_lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn finalization_failure_rolls_back_and_keeps_recovery_record() {
+    async fn stream_commit_errors_preserve_state_and_reject_unowned_rows() {
+        // Missing render_cache rolls back commit and keeps active_generations row.
         let pool = test_pool().await;
         let db_state = DbState::new(pool.clone(), std::path::PathBuf::new());
         let key = message_key("message-2");
@@ -2667,7 +2668,7 @@ mod stream_lifecycle_tests {
             .expect("remove cache fixture");
 
         assert!(
-            commit_stream_message(&db_state, &key, "must roll back", 2, "completed",)
+            commit_stream_message(&db_state, &key, "must roll back", 2, "completed")
                 .await
                 .is_err()
         );
@@ -2685,6 +2686,21 @@ mod stream_lifecycle_tests {
         .await
         .expect("active count");
         assert_eq!(active, 1);
+
+        // Live unfinished message without an active_generations row remains an error.
+        let unowned = message_key("message-unowned");
+        begin_stream_message(&db_state, &unowned, Some("agent-1"), Some("Agent"))
+            .await
+            .expect("begin generation");
+        sqlx::query("DELETE FROM active_generations WHERE msg_id = 'message-unowned'")
+            .execute(&pool)
+            .await
+            .expect("simulate inconsistent pending state");
+        assert!(
+            commit_stream_message(&db_state, &unowned, "unowned body", 999, "completed")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2781,80 +2797,11 @@ mod stream_lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn live_unfinished_message_without_generation_remains_an_error() {
+    async fn render_cache_cas_validates_hash_schema_and_recompiles_jev() {
         let pool = test_pool().await;
         let db_state = DbState::new(pool.clone(), std::path::PathBuf::new());
-        let key = message_key("message-unowned");
-        begin_stream_message(&db_state, &key, Some("agent-1"), Some("Agent"))
-            .await
-            .expect("begin generation");
-        sqlx::query("DELETE FROM active_generations WHERE msg_id = 'message-unowned'")
-            .execute(&pool)
-            .await
-            .expect("simulate inconsistent pending state");
-        assert!(
-            commit_stream_message(&db_state, &key, "unowned body", 999, "completed",)
-                .await
-                .is_err()
-        );
-    }
 
-    #[tokio::test]
-    async fn jev_cache_recompilation_replaces_old_tool_projection_without_editing_message() {
-        let pool = test_pool().await;
-        let db_state = DbState::new(pool.clone(), std::path::PathBuf::new());
-        let key = message_key("jev-cache");
-        begin_stream_message(&db_state, &key, Some("agent-1"), Some("Agent"))
-            .await
-            .expect("begin generation");
-        let raw = "<<<[TOOL_REQUEST]>>>\nJEV:「始」使用 'B站获取'「末」\n<<<[END_TOOL_REQUEST]>>>";
-        let hash = crate::vcp_modules::sync_hash::HashAggregator::compute_content_hash(raw);
-        sqlx::query("UPDATE messages SET content = ?, content_hash = ? WHERE msg_id = 'jev-cache'")
-            .bind(raw)
-            .bind(&hash)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let old_blocks = vec![ContentBlock::tool_use(
-            "Processing...".to_string(),
-            "\nJEV:「始」使用 'B站获取'「末」\n".to_string(),
-            true,
-        )];
-        let old_cache = serialize_render_async(old_blocks).await.unwrap();
-        assert!(
-            decode_valid_render_cache(Some(old_cache), Some(hash.clone()), Some(2), &hash)
-                .await
-                .is_none()
-        );
-
-        let (_, new_cache) = compile_and_serialize_render_async(raw.to_string())
-            .await
-            .unwrap();
-        assert!(write_render_cache_cas(&db_state, &key, &hash, &new_cache)
-            .await
-            .unwrap());
-        let row = sqlx::query("SELECT m.content, m.content_hash, r.render_content, r.renderer_schema_version \
-            FROM messages m JOIN render_cache r USING (owner_type, owner_id, topic_id, msg_id) WHERE m.msg_id = 'jev-cache'")
-            .fetch_one(&pool).await.unwrap();
-        assert_eq!(row.get::<String, _>("content"), raw);
-        assert_eq!(row.get::<String, _>("content_hash"), hash);
-        let decoded = decode_valid_render_cache(
-            Some(row.get("render_content")),
-            Some(hash.clone()),
-            Some(row.get("renderer_schema_version")),
-            &hash,
-        )
-        .await
-        .unwrap();
-        assert_eq!(decoded[0]["type"], "jev-tool-use");
-        assert_eq!(decoded[0]["tool_name"], "B站获取");
-        assert_eq!(decoded[0]["content"], "JEV:「始」使用 'B站获取'「末」");
-    }
-
-    #[tokio::test]
-    async fn render_cache_rejects_stale_hash_and_invalid_identity() {
-        let pool = test_pool().await;
-        let db_state = DbState::new(pool.clone(), std::path::PathBuf::new());
+        // Stale hash CAS rejection and schema/corrupt payload decode rejection
         let key = message_key("message-cache");
         begin_stream_message(&db_state, &key, Some("agent-1"), Some("Agent"))
             .await
@@ -2882,7 +2829,7 @@ mod stream_lifecycle_tests {
             .await
             .expect("compile stale");
         assert!(
-            !write_render_cache_cas(&db_state, &key, &old_hash, &stale_bytes,)
+            !write_render_cache_cas(&db_state, &key, &old_hash, &stale_bytes)
                 .await
                 .expect("cache CAS")
         );
@@ -2903,7 +2850,7 @@ mod stream_lifecycle_tests {
         .await
         .is_some());
         assert!(decode_valid_render_cache(
-            Some(old_bytes.clone()),
+            Some(old_bytes),
             Some(old_hash.clone()),
             Some(RENDERER_SCHEMA_VERSION + 1),
             &old_hash,
@@ -2918,6 +2865,54 @@ mod stream_lifecycle_tests {
         )
         .await
         .is_none());
+
+        // JEV recompilation replaces old schema cache without editing message content.
+        let jev_key = message_key("jev-cache");
+        begin_stream_message(&db_state, &jev_key, Some("agent-1"), Some("Agent"))
+            .await
+            .expect("begin generation");
+        let raw = "<<<[TOOL_REQUEST]>>>\nJEV:「始」使用 'B站获取'「末」\n<<<[END_TOOL_REQUEST]>>>";
+        let hash = crate::vcp_modules::sync_hash::HashAggregator::compute_content_hash(raw);
+        sqlx::query("UPDATE messages SET content = ?, content_hash = ? WHERE msg_id = 'jev-cache'")
+            .bind(raw)
+            .bind(&hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let old_blocks = vec![ContentBlock::tool_use(
+            "Processing...".to_string(),
+            "\nJEV:「始」使用 'B站获取'「末」\n".to_string(),
+            true,
+        )];
+        let old_cache = serialize_render_async(old_blocks).await.unwrap();
+        assert!(
+            decode_valid_render_cache(Some(old_cache), Some(hash.clone()), Some(2), &hash)
+                .await
+                .is_none()
+        );
+
+        let (_, new_cache) = compile_and_serialize_render_async(raw.to_string())
+            .await
+            .unwrap();
+        assert!(write_render_cache_cas(&db_state, &jev_key, &hash, &new_cache)
+            .await
+            .unwrap());
+        let row = sqlx::query("SELECT m.content, m.content_hash, r.render_content, r.renderer_schema_version \
+            FROM messages m JOIN render_cache r USING (owner_type, owner_id, topic_id, msg_id) WHERE m.msg_id = 'jev-cache'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(row.get::<String, _>("content"), raw);
+        assert_eq!(row.get::<String, _>("content_hash"), hash);
+        let decoded = decode_valid_render_cache(
+            Some(row.get("render_content")),
+            Some(hash.clone()),
+            Some(row.get("renderer_schema_version")),
+            &hash,
+        )
+        .await
+        .unwrap();
+        assert_eq!(decoded[0]["type"], "jev-tool-use");
+        assert_eq!(decoded[0]["tool_name"], "B站获取");
+        assert_eq!(decoded[0]["content"], "JEV:「始」使用 'B站获取'「末」");
     }
 
     #[tokio::test]

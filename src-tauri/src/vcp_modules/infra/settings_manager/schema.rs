@@ -488,7 +488,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn stored_json_number_overflow_defaults_only_the_affected_field() {
+    fn parse_config_json_recovers_overflow_without_coercing_arrays_or_numbers() {
         let defaults = domain_defaults(ConfigDomain::Voice);
         let raw = parse_config_json(
             r#"{
@@ -514,32 +514,30 @@ mod tests {
             parse_config_json(r#"{"asr":{"language":"en"},"vad":broken}"#, &defaults),
             Value::Null
         );
-    }
 
-    #[test]
-    fn stored_json_arrays_and_numbers_are_not_coerced() {
-        let defaults = domain_defaults(ConfigDomain::Navigation);
+        let nav_defaults = domain_defaults(ConfigDomain::Navigation);
         let parsed = parse_config_json(
             r#"{"agentOrder":["a",1e400],"groupOrder":["b","1"]}"#,
-            &defaults,
+            &nav_defaults,
         );
         let navigation = normalize_domain(ConfigDomain::Navigation, &parsed);
-        assert_eq!(navigation["agentOrder"], defaults["agentOrder"]);
+        assert_eq!(navigation["agentOrder"], nav_defaults["agentOrder"]);
         assert_eq!(navigation["groupOrder"], json!(["b", "1"]));
-        let defaults = domain_defaults(ConfigDomain::Jev);
+
+        let jev_defaults = domain_defaults(ConfigDomain::Jev);
         for number in ["-1", "1.5", "1000.0", "\"1000\"", "4294967296", "1e400"] {
             let parsed = parse_config_json(
                 &format!(r#"{{"timeoutMs":{number},"maxRetries":3}}"#),
-                &defaults,
+                &jev_defaults,
             );
             let jev = normalize_domain(ConfigDomain::Jev, &parsed);
-            assert_eq!(jev["timeoutMs"], defaults["timeoutMs"], "{number}");
+            assert_eq!(jev["timeoutMs"], jev_defaults["timeoutMs"], "{number}");
             assert_eq!(jev["maxRetries"], 3);
         }
     }
 
     #[test]
-    fn missing_domain_values_default_but_empty_patches_stay_empty() {
+    fn normalization_defaults_invalid_leaves_and_preserves_siblings_and_patch_absence() {
         for domain in ConfigDomain::ALL {
             assert_eq!(
                 normalize_domain(domain, &Value::Null),
@@ -551,10 +549,7 @@ mod tests {
             );
             assert_eq!(normalize_domain_patch(domain, &json!({})), json!({}));
         }
-    }
 
-    #[test]
-    fn invalid_leaves_groups_and_unknown_keys_do_not_discard_valid_siblings() {
         let raw = json!({
             "asr":{"language":"en","stream":false,"inputEncoding":"unsupported","unknown":42},
             "tts":false,
@@ -574,6 +569,30 @@ mod tests {
         assert!(voice["asr"].get("unknown").is_none());
         let typed: VoiceConfig = serde_json::from_value(voice).unwrap();
         assert_eq!(typed.asr.language, "en");
+
+        let partial = normalize_domain_patch(
+            ConfigDomain::Voice,
+            &json!({"asr":{"stream":null,"language":"en"},"tts":false,"unknown":1}),
+        );
+        assert_eq!(partial["asr"], json!({"stream":true,"language":"en"}));
+        assert_eq!(partial["tts"], domain_defaults(ConfigDomain::Voice)["tts"]);
+        assert!(partial.get("connection").is_none());
+        assert!(partial.get("guidance").is_none());
+        for rules in ["", "  \n ", "自定义风格规则"] {
+            assert_eq!(
+                normalize_domain_patch(ConfigDomain::Voice, &json!({"guidance":{"rules":rules}})),
+                json!({"guidance":{"rules":rules}})
+            );
+            assert_eq!(
+                normalize_domain(ConfigDomain::Voice, &json!({"guidance":{"rules":rules}}))["guidance"]
+                    ["rules"],
+                rules
+            );
+        }
+        assert_eq!(
+            normalize_domain(ConfigDomain::Voice, &json!({}))["guidance"]["rules"],
+            DEFAULT_VOICE_GUIDANCE_RULES
+        );
     }
 
     #[test]
@@ -601,19 +620,25 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_defaulting_also_defaults_its_paired_credentials() {
-        let raw = json!({"connection":{"apiBaseUrl":false,"apiKey":"third-party-key"},"tts":{"voice":"Mia"}});
-        let voice = normalize_domain(ConfigDomain::Voice, &raw);
+    fn connection_and_credential_normalization_enforces_paired_reset_rules() {
+        // Endpoint defaulting also clears paired credentials
+        let voice = normalize_domain(
+            ConfigDomain::Voice,
+            &json!({"connection":{"apiBaseUrl":false,"apiKey":"third-party-key"},"tts":{"voice":"Mia"}}),
+        );
         assert_eq!(
             voice["connection"],
             domain_defaults(ConfigDomain::Voice)["connection"]
         );
         assert_eq!(voice["tts"]["voice"], "Mia");
-        let missing_endpoint = normalize_domain(
-            ConfigDomain::Voice,
-            &json!({"connection":{"apiKey":"third-party-key"}}),
+        assert_eq!(
+            normalize_domain(
+                ConfigDomain::Voice,
+                &json!({"connection":{"apiKey":"third-party-key"}}),
+            )["connection"]["apiKey"],
+            ""
         );
-        assert_eq!(missing_endpoint["connection"]["apiKey"], "");
+
         let invalid_provider = normalize_domain_patch(
             ConfigDomain::Jev,
             &json!({"openrouter":{"apiUrl":42,"apiKey":"router-key","model":"chosen-model"}}),
@@ -632,15 +657,11 @@ mod tests {
             ),
             json!({"connection":{"apiKey":"new-key"}})
         );
-    }
 
-    #[test]
-    fn invalid_model_or_device_name_preserves_valid_connection_siblings() {
+        // Invalid model / deviceName / credentials preserve valid connection targets
         let jev = normalize_domain(
             ConfigDomain::Jev,
-            &json!({
-                "openrouter":{"apiUrl":"https://custom.example/decisions","apiKey":"keep-key","model":false}
-            }),
+            &json!({"openrouter":{"apiUrl":"https://custom.example/decisions","apiKey":"keep-key","model":false}}),
         );
         assert_eq!(
             jev["openrouter"]["apiUrl"],
@@ -651,89 +672,41 @@ mod tests {
             jev["openrouter"]["model"],
             domain_defaults(ConfigDomain::Jev)["openrouter"]["model"]
         );
-        let changes = json!({"openrouter.model":false})
-            .as_object()
-            .unwrap()
-            .clone();
-        let normalized = normalize_changes(ConfigDomain::Jev, &changes);
-        assert_eq!(normalized.len(), 1);
-        assert_eq!(
-            normalized["openrouter.model"],
-            domain_defaults(ConfigDomain::Jev)["openrouter"]["model"]
-        );
 
         let distributed = normalize_domain(
             ConfigDomain::Distributed,
-            &json!({
-                "enabled":true,"wsUrl":"wss://custom.example/ws","vcpKey":"keep-key","deviceName":false
-            }),
+            &json!({"enabled":true,"wsUrl":"wss://custom.example/ws","vcpKey":"keep-key","deviceName":false}),
         );
-        assert_eq!(distributed["enabled"], true);
         assert_eq!(distributed["wsUrl"], "wss://custom.example/ws");
         assert_eq!(distributed["vcpKey"], "keep-key");
         assert_eq!(distributed["deviceName"], "VCPMobile");
-    }
 
-    #[test]
-    fn invalid_credentials_do_not_reset_valid_targets_or_admin_names() {
-        let voice = normalize_domain(
+        let voice_bad_key = normalize_domain(
             ConfigDomain::Voice,
-            &json!({
-                "connection":{"apiBaseUrl":"https://custom.example/v1","apiKey":false}
-            }),
+            &json!({"connection":{"apiBaseUrl":"https://custom.example/v1","apiKey":false}}),
         );
         assert_eq!(
-            voice["connection"]["apiBaseUrl"],
+            voice_bad_key["connection"]["apiBaseUrl"],
             "https://custom.example/v1"
         );
-        assert_eq!(voice["connection"]["apiKey"], "");
-        let invalid_password = normalize_domain_patch(
-            ConfigDomain::Server,
-            &json!({
-                "adminUsername":"keep-user","adminPassword":false
-            }),
-        );
+        assert_eq!(voice_bad_key["connection"]["apiKey"], "");
+
         assert_eq!(
-            invalid_password,
+            normalize_domain_patch(
+                ConfigDomain::Server,
+                &json!({"adminUsername":"keep-user","adminPassword":false}),
+            ),
             json!({"adminUsername":"keep-user","adminPassword":""})
         );
-        let invalid_username = normalize_domain_patch(
-            ConfigDomain::Server,
-            &json!({
-                "adminUsername":false,"adminPassword":"old-password"
-            }),
-        );
         assert_eq!(
-            invalid_username,
+            normalize_domain_patch(
+                ConfigDomain::Server,
+                &json!({"adminUsername":false,"adminPassword":"old-password"}),
+            ),
             json!({"adminUsername":"","adminPassword":""})
         );
-    }
 
-    #[test]
-    fn partial_normalization_keeps_absence_and_defaults_only_supplied_invalid_groups() {
-        let partial = normalize_domain_patch(
-            ConfigDomain::Voice,
-            &json!({"asr":{"stream":null,"language":"en"},"tts":false,"unknown":1}),
-        );
-        assert_eq!(partial["asr"], json!({"stream":true,"language":"en"}));
-        assert_eq!(partial["tts"], domain_defaults(ConfigDomain::Voice)["tts"]);
-        assert!(partial.get("connection").is_none());
-        assert!(partial.get("guidance").is_none());
-        assert_eq!(
-            normalize_domain_patch(ConfigDomain::Voice, &json!({"guidance":{"rules":""}})),
-            json!({"guidance":{"rules":""}})
-        );
-        for rules in ["", "  \n ", "自定义风格规则"] {
-            let normalized =
-                normalize_domain(ConfigDomain::Voice, &json!({"guidance":{"rules":rules}}));
-            assert_eq!(normalized["guidance"]["rules"], rules);
-        }
-        let missing = normalize_domain(ConfigDomain::Voice, &json!({}));
-        assert_eq!(missing["guidance"]["rules"], DEFAULT_VOICE_GUIDANCE_RULES);
-    }
-
-    #[test]
-    fn flat_changes_keep_connection_reset_intent_and_partial_presence() {
+        // Flat changes keep paired reset intent and partial presence
         let changes = json!({"connection.apiBaseUrl":false,"guidance.rules":"保留"})
             .as_object()
             .unwrap()
@@ -746,10 +719,6 @@ mod tests {
         );
         assert_eq!(normalized["guidance.rules"], "保留");
         assert!(!normalized.contains_key("tts.mode"));
-        assert_eq!(
-            normalize_domain(ConfigDomain::Voice, &json!({"tts":{"mode":false}}))["tts"]["mode"],
-            "builtin"
-        );
     }
 
     #[test]

@@ -362,7 +362,7 @@ mod voice_policy_tests {
     }
 
     #[tokio::test]
-    async fn voice_rules_are_the_exact_request_only_node_after_tavern_and_group_invite() {
+    async fn voice_rules_injected_verbatim_after_tavern_including_blank_rules() {
         let pool = pool_with_tail_rule().await;
         let history = vec![ChatMessage {
             id: "origin".into(),
@@ -392,8 +392,7 @@ mod voice_policy_tests {
             .unwrap();
             let last = messages.last().unwrap();
             assert_eq!(last["role"], "user");
-            let content = last["content"].as_str().unwrap();
-            assert_eq!(content, rules);
+            assert_eq!(last["content"].as_str().unwrap(), rules);
             assert_eq!(messages[messages.len() - 2]["content"], "Tavern tail");
             assert!(last.get("__vcpchatTimestampMeta").is_none());
 
@@ -410,11 +409,8 @@ mod voice_policy_tests {
             .unwrap();
             assert_eq!(&messages[..messages.len() - 1], ordinary.as_slice());
         }
-    }
 
-    #[tokio::test]
-    async fn blank_voice_rules_are_injected_without_defaults_or_protocol_instructions() {
-        let pool = pool_with_tail_rule().await;
+        // Blank or whitespace rules are injected verbatim without defaults.
         let topic = TopicKey::new("agent", "owner", "topic");
         let ordinary =
             orchestrate_chat_context(&pool, &[], &topic, "成员", String::new(), None, None)
@@ -483,8 +479,8 @@ mod desktop_only_tests {
     }
 
     #[test]
-    fn desktop_only_attachment_keeps_text_without_creating_local_file() {
-        let message = message_with_attachment(Attachment {
+    fn attachment_assembly_isolates_desktop_only_and_ready_media_paths() {
+        let desktop = message_with_attachment(Attachment {
             r#type: "image/png".into(),
             name: "desktop.png".into(),
             hash: Some("a".repeat(64)),
@@ -492,17 +488,14 @@ mod desktop_only_tests {
             extracted_text: Some("可信提取文本".into()),
             ..Default::default()
         });
+        let desktop_json =
+            serde_json::to_string(&assemble_history_for_vcp(&[desktop], false, false))
+                .expect("serialize context");
+        assert!(desktop_json.contains("桌面附件文本"));
+        assert!(desktop_json.contains("可信提取文本"));
+        assert!(!desktop_json.contains("local_file"));
+        assert!(!desktop_json.contains("file://"));
 
-        let assembled = assemble_history_for_vcp(&[message], false, false);
-        let serialized = serde_json::to_string(&assembled).expect("serialize context");
-        assert!(serialized.contains("桌面附件文本"));
-        assert!(serialized.contains("可信提取文本"));
-        assert!(!serialized.contains("local_file"));
-        assert!(!serialized.contains("file://"));
-    }
-
-    #[test]
-    fn ready_media_uses_hash_metadata_without_exposing_a_host_path() {
         let empty = message_with_attachment(Attachment {
             r#type: "image/png".into(),
             name: "missing.png".into(),

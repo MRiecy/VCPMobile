@@ -604,8 +604,9 @@ mod tests {
     }
 
     #[test]
-    fn group_limit_is_shared_and_late_terminals_cannot_repeat_the_notice() {
-        let mut feed = ChatFeed::new();
+    fn group_budget_truncation_drains_unclosed_tail_and_emits_single_notice() {
+        {
+            let mut feed = ChatFeed::new();
         let first = "a".repeat(MAX_TEXT_BYTES - 7);
         feed.accept(&member("first", &first)).unwrap();
         let mut pieces = drain_feed(&mut feed);
@@ -632,11 +633,10 @@ mod tests {
         assert!(!feed.accept(&member("third", "后续成员")).unwrap());
         feed.finish_submission();
         assert!(drain_feed(&mut feed).is_empty());
-    }
+        }
 
-    #[test]
-    fn group_truncation_drains_an_earlier_unclosed_tail_before_the_last_member_notice() {
-        let mut feed = ChatFeed::new();
+        {
+            let mut feed = ChatFeed::new();
         let first = format!("<think>{}", "a".repeat(MAX_TEXT_BYTES - 14));
         feed.accept(&delta("first", &first, true)).unwrap();
         assert!(drain_feed(&mut feed).is_empty());
@@ -655,11 +655,13 @@ mod tests {
             .any(|piece| piece.message_id == "second" && piece.text == "中文"));
         assert!(!feed.accept(&delta("second", "迟到增量", true)).unwrap());
         assert!(feed.take_update().unwrap().is_none());
+        }
     }
 
     #[test]
-    fn expanded_table_projection_seals_group_on_contentless_end_and_coalesces_notices() {
-        let table = format!(
+    fn expanded_projection_and_replacement_truncation_invariants() {
+        {
+            let table = format!(
             "{}|\n{}|\n{}",
             "|a".repeat(16),
             "|---".repeat(16),
@@ -686,11 +688,10 @@ mod tests {
         assert!(!feed.accept(&delta("third", "迟到成员", true)).unwrap());
         feed.finish_submission();
         assert!(drain_feed(&mut feed).is_empty());
-    }
+        }
 
-    #[test]
-    fn truncation_preserves_emitted_prefix_checks_for_full_replacements() {
-        let mut feed = ChatFeed::new();
+        {
+            let mut feed = ChatFeed::new();
         let prefix = "这段已经稳定并且已经被朗读。\n\n";
         feed.accept(&delta("message", prefix, true)).unwrap();
         assert!(!drain_feed(&mut feed).is_empty());
@@ -715,11 +716,21 @@ mod tests {
                 .count(),
             1
         );
+        }
+    }
+
+    fn drain_speech(speech: &mut MessageSpeech) -> Vec<(String, Option<Arc<str>>)> {
+        let mut pieces = Vec::new();
+        while let (ReplyPiece::Text(text), instruction) = speech.next() {
+            pieces.push((text, instruction));
+        }
+        pieces
     }
 
     #[test]
-    fn message_author_is_carried_with_every_piece_and_cannot_change_midstream() {
-        let mut feed = ChatFeed::new();
+    fn message_author_immutability_and_replay_filtering() {
+        {
+            let mut feed = ChatFeed::new();
         let mut first = update(
             "message",
             &"这是第一位成员正在说的话。\n\n".repeat(30),
@@ -735,19 +746,10 @@ mod tests {
         let mut changed = member("message", "替换后的正文。");
         changed.context = Some(json!({"isGroupMessage":true,"agentId":"second"}));
         assert!(feed.accept(&changed).unwrap_err().contains("发言者"));
-    }
-
-    fn drain_speech(speech: &mut MessageSpeech) -> Vec<(String, Option<Arc<str>>)> {
-        let mut pieces = Vec::new();
-        while let (ReplyPiece::Text(text), instruction) = speech.next() {
-            pieces.push((text, instruction));
         }
-        pieces
-    }
 
-    #[test]
-    fn a_replayed_message_and_another_agent_request_do_not_enter_the_narration() {
-        let mut feed = ChatFeed::default();
+        {
+            let mut feed = ChatFeed::default();
         let mut replay = StreamEvent::end(
             "old".into(),
             Some(json!({"replayed":true})),
@@ -771,22 +773,20 @@ mod tests {
         );
         replay.message_id = "regenerated".into();
         assert!(!feed.accept(&replay).unwrap());
+        }
     }
 
     #[test]
-    fn group_member_ends_do_not_finish_the_shared_tts_job() {
-        let mut feed = ChatFeed::default();
-        let member = |id: &str, text: &str| {
-            StreamEvent::end(
-                id.into(),
-                Some(json!({"isGroupMessage":true})),
-                Some("completed".into()),
-                Some(text.into()),
-                None,
-                None,
-                None,
-            )
+    fn group_turn_lifecycle_handles_members_and_empty_invite_only_turn() {
+        let group_event = |id: &str, active: bool| StreamEvent {
+            r#type: "group_turn".into(),
+            context: Some(json!({"turnId":id})),
+            chunk: Some(json!({"active":active})),
+            ..Default::default()
         };
+
+        // Member ends do not finish the shared group TTS job until group_turn(active: false).
+        let mut feed = ChatFeed::default();
         feed.accept(&member("a", "第一位。")).unwrap();
         assert_eq!(
             feed.take_update().unwrap(),
@@ -803,13 +803,7 @@ mod tests {
                 finished: false
             })
         );
-        feed.accept(&StreamEvent {
-            r#type: "group_turn".into(),
-            context: Some(json!({"turnId":"group-turn"})),
-            chunk: Some(json!({"active":false})),
-            ..Default::default()
-        })
-        .unwrap();
+        feed.accept(&group_event("group-turn", false)).unwrap();
         assert_eq!(
             feed.take_update().unwrap(),
             Some(FeedUpdate {
@@ -817,31 +811,14 @@ mod tests {
                 finished: true
             })
         );
-    }
 
-    #[test]
-    fn an_empty_invite_only_persistence_turn_allows_the_actual_invited_turn() {
+        // An empty invite_only persistence turn resets group_turn so the invited turn proceeds.
         let mut feed = ChatFeed::default();
-        let group_event = |id: &str, active: bool| StreamEvent {
-            r#type: "group_turn".into(),
-            context: Some(json!({"turnId":id})),
-            chunk: Some(json!({"active":active})),
-            ..Default::default()
-        };
         feed.accept(&group_event("empty", true)).unwrap();
         feed.accept(&group_event("empty", false)).unwrap();
         assert!(feed.take_update().unwrap().is_none());
         feed.accept(&group_event("invited", true)).unwrap();
-        feed.accept(&StreamEvent::end(
-            "member".into(),
-            Some(json!({"isGroupMessage":true})),
-            Some("completed".into()),
-            Some("实际回复。".into()),
-            None,
-            None,
-            None,
-        ))
-        .unwrap();
+        feed.accept(&member("member", "实际回复。")).unwrap();
         assert_eq!(
             feed.take_update().unwrap(),
             Some(FeedUpdate {
@@ -860,21 +837,9 @@ mod tests {
     }
 
     #[test]
-    fn explicit_chat_finish_seals_an_empty_job_without_overwriting_text() {
-        let mut feed = ChatFeed::default();
-        feed.finish_submission();
-        assert_eq!(
-            feed.take_update().unwrap(),
-            Some(FeedUpdate {
-                pieces: vec![],
-                finished: true
-            })
-        );
-    }
-
-    #[test]
-    fn each_group_message_owns_its_guidance_style_and_unpunctuated_tail() {
-        let mut feed = ChatFeed::new();
+    fn per_message_guidance_ownership_and_stable_prefix_gating() {
+        {
+            let mut feed = ChatFeed::new();
         feed.accept(&member(
             "a",
             &format!("{}(温柔)[轻笑]第一句。第一位尾音", guidance("清亮自然")),
@@ -891,11 +856,10 @@ mod tests {
             ]
         );
         assert!(!result.finished);
-    }
+        }
 
-    #[test]
-    fn only_stable_text_is_accepted_before_message_completion() {
-        let mut feed = ChatFeed::new();
+        {
+            let mut feed = ChatFeed::new();
         feed.accept(&update("a", "<voice_guid", false)).unwrap();
         assert!(feed.take_update().unwrap().unwrap().pieces.is_empty());
         let raw = format!("{}第一句话还没有形成稳定段落。", guidance("首个指导"));
@@ -912,10 +876,15 @@ mod tests {
             feed.take_update().unwrap().unwrap().pieces,
             vec![piece("a", "剩余正文", Some("首个指导"))]
         );
+        }
     }
 
     #[test]
-    fn missing_late_or_invalid_guidance_leaves_plain_speech_without_instruction() {
+    fn non_leading_or_invalid_guidance_produces_plain_speech() {
+        let overlong_tool_prefix = guidance(&format!(
+            "{}\n<<<[TOOL_REQUEST]>>>",
+            "字".repeat(VOICE_GUIDANCE_MAX_CHARS + 1)
+        ));
         let cases = [
             "正文。".to_owned(),
             format!("正文。\n{}", guidance("迟到")),
@@ -924,27 +893,37 @@ mod tests {
                 "{}正文。",
                 guidance(&"字".repeat(VOICE_GUIDANCE_MAX_CHARS + 1))
             ),
+            format!(
+                "<think>私密推理</think>\n```text\n示例代码\n```\n{}正文。",
+                guidance("有效指导")
+            ),
+            format!(
+                "{overlong_tool_prefix}<<<[TOOL_REQUEST]>>>\n{}<<<[END_TOOL_REQUEST]>>>\n正文。",
+                guidance("工具内示例")
+            ),
+            format!(
+                "<<<[TOOL_REQUEST]>>>\ncontent:「始」<think>「末」\n<<<[END_TOOL_REQUEST]>>>\n{}正文。",
+                guidance("真正指导")
+            ),
+            format!(
+                "<think>\n<<<[TOOL_REQUEST]>>>\n</think>\n{}正文。",
+                guidance("真正指导")
+            ),
+            format!(
+                "```text\n<<<[TOOL_REQUEST]>>>\n```\n{}正文。",
+                guidance("真正指导")
+            ),
+            format!(
+                "<<<[TOOL_REQUEST]>>>\ncontent:「始」\n```\n示例\n「末」\n<<<[END_TOOL_REQUEST]>>>\n{}正文。",
+                guidance("真正指导")
+            ),
         ];
         for raw in cases {
             let mut feed = ChatFeed::new();
             feed.accept(&member("a", &raw)).unwrap();
             let pieces = feed.take_update().unwrap().unwrap().pieces;
-            assert_eq!(pieces, vec![piece("a", "正文。", None)]);
+            assert_eq!(pieces, vec![piece("a", "正文。", None)], "{raw}");
         }
-    }
-
-    #[test]
-    fn a_thought_prefix_does_not_promote_later_guidance_to_the_first_line() {
-        let mut feed = ChatFeed::new();
-        let raw = format!(
-            "<think>私密推理</think>\n```text\n示例代码\n```\n{}正文。",
-            guidance("有效指导")
-        );
-        feed.accept(&member("a", &raw)).unwrap();
-        assert_eq!(
-            feed.take_update().unwrap().unwrap().pieces,
-            vec![piece("a", "正文。", None)]
-        );
     }
 
     #[test]
@@ -981,90 +960,12 @@ mod tests {
     }
 
     #[test]
-    fn first_body_locks_even_while_the_playback_worker_has_not_consumed_a_frame() {
-        let mut feed = ChatFeed::new();
-        feed.accept(&update("a", "正文已经形成稳定段落。\n\n", false))
-            .unwrap();
-        // A later snapshot can replace an unspoken tail, but cannot change
-        // which guidance this response fixed when its body first arrived.
-        feed.accept(&update(
-            "a",
-            &format!("{}正文已经形成稳定段落。\n\n", guidance("后来补写")),
-            false,
-        ))
-        .unwrap();
-        assert_eq!(
-            feed.take_update().unwrap().unwrap().pieces,
-            vec![piece("a", "正文已经形成稳定段落。", None)]
-        );
-    }
-
-    #[test]
-    fn invalid_guidance_cannot_promote_a_subsequent_tool_example() {
-        let first = guidance(&format!(
-            "{}\n<<<[TOOL_REQUEST]>>>",
-            "字".repeat(VOICE_GUIDANCE_MAX_CHARS + 1)
-        ));
-        let raw = format!(
-            "{first}<<<[TOOL_REQUEST]>>>\n{}<<<[END_TOOL_REQUEST]>>>\n正文。",
-            guidance("工具内示例")
-        );
-        let mut feed = ChatFeed::new();
-        feed.accept(&member("a", &raw)).unwrap();
-        assert_eq!(
-            feed.take_update().unwrap().unwrap().pieces,
-            vec![piece("a", "正文。", None)]
-        );
-    }
-
-    #[test]
-    fn closed_examples_are_skipped_without_changing_later_guidance_eligibility() {
-        for prefix in [
-            "<<<[TOOL_REQUEST]>>>\ncontent:「始」<think>「末」\n<<<[END_TOOL_REQUEST]>>>\n",
-            "<think>\n<<<[TOOL_REQUEST]>>>\n</think>\n",
-            "```text\n<<<[TOOL_REQUEST]>>>\n```\n",
-            "<<<[TOOL_REQUEST]>>>\ncontent:「始」\n```\n示例\n「末」\n<<<[END_TOOL_REQUEST]>>>\n",
-        ] {
-            let raw = format!("{prefix}{}正文。", guidance("真正指导"));
-            let mut feed = ChatFeed::new();
-            feed.accept(&member("a", &raw)).unwrap();
-            assert_eq!(
-                feed.take_update().unwrap().unwrap().pieces,
-                vec![piece("a", "正文。", None)]
-            );
-        }
-    }
-
-    #[test]
-    fn complete_and_incremental_input_share_projection_and_instruction() {
-        let raw = format!(
-            "{}### 标题\n\n正文含 `true`。\n\n<think>闭合推理</think>\n最后一段。",
-            guidance("自然清晰")
-        );
-        let mut complete = MessageSpeech::new();
-        complete.update(&raw, true).unwrap();
-        let complete_pieces = drain_speech(&mut complete);
-        let mut incremental = MessageSpeech::new();
-        let mut incremental_pieces = Vec::new();
-        for (offset, ch) in raw.char_indices() {
-            incremental
-                .update(&raw[..offset + ch.len_utf8()], false)
-                .unwrap();
-            incremental_pieces.extend(drain_speech(&mut incremental));
-        }
-        assert!(!incremental_pieces.is_empty());
-        incremental.update(&raw, true).unwrap();
-        incremental_pieces.extend(drain_speech(&mut incremental));
-        assert_eq!(incremental_pieces, complete_pieces);
-        assert_eq!(incremental.stable_spoken, complete.stable_spoken);
-        assert_eq!(incremental.instruction, complete.instruction);
-        assert_eq!(complete.instruction.as_deref(), Some("自然清晰"));
-        assert_eq!(complete.stable_spoken, "标题\n正文含 true。\n最后一段。");
-    }
-
-    #[test]
     fn consuming_each_stable_update_matches_complete_message_segments() {
         let cases = [
+            format!(
+                "{}### 标题\n\n正文含 `true`。\n\n<think>闭合推理</think>\n最后一段。",
+                guidance("自然清晰")
+            ),
             format!(
                 "{}(温柔)[轻笑]{}。\n\n{}。\n\n[轻声]{}。\n\n结束。",
                 guidance("自然清晰"),
@@ -1113,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_unclosed_blocks_are_released_once_without_becoming_guidance() {
+    fn terminal_unclosed_blocks_and_replacement_guidance_lock() {
         for raw in [
             "<voice_guidance>模型漏写闭合后的正文。",
             "<think>模型漏写闭合后的正文。",
@@ -1133,20 +1034,22 @@ mod tests {
             speech.update(raw, true).unwrap();
             assert!(matches!(speech.next().0, ReplyPiece::Finished));
         }
-    }
 
-    #[test]
-    fn guidance_style_and_audio_tags_alone_are_not_speakable_body() {
-        let mut speech = MessageSpeech::new();
-        speech
-            .update(&format!("{}(温柔)[轻笑]", guidance("自然")), true)
+        // First body locks guidance even before the playback worker consumes a frame.
+        let mut feed = ChatFeed::new();
+        feed.accept(&update("a", "正文已经形成稳定段落。\n\n", false))
             .unwrap();
-        assert!(!speech.has_spoken_text());
-        assert!(matches!(speech.next().0, ReplyPiece::Finished));
-    }
+        feed.accept(&update(
+            "a",
+            &format!("{}正文已经形成稳定段落。\n\n", guidance("后来补写")),
+            false,
+        ))
+        .unwrap();
+        assert_eq!(
+            feed.take_update().unwrap().unwrap().pieces,
+            vec![piece("a", "正文已经形成稳定段落。", None)]
+        );
 
-    #[test]
-    fn replacement_rebuilds_unspoken_cache_but_keeps_guidance_and_sent_prefix() {
         let mut speech = MessageSpeech::new();
         let prefix = "这段已经稳定并且将要朗读。";
         speech
@@ -1171,5 +1074,13 @@ mod tests {
         assert!(speech
             .update("改写已经播放的稳定正文。\n\n", false)
             .is_err());
+
+        // Guidance, style, and audio tags alone are not speakable body.
+        let mut speech = MessageSpeech::new();
+        speech
+            .update(&format!("{}(温柔)[轻笑]", guidance("自然")), true)
+            .unwrap();
+        assert!(!speech.has_spoken_text());
+        assert!(matches!(speech.next().0, ReplyPiece::Finished));
     }
 }

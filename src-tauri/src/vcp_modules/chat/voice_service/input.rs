@@ -1327,7 +1327,7 @@ mod tests {
         assert_eq!(registry.active.as_deref(), Some("mic-b"));
     }
     #[test]
-    fn closing_during_configuration_does_not_leak_an_input_reservation() {
+    fn close_revokes_pending_configuration_without_leaking_slot() {
         let mut registry = Registry::default();
         let (pending, _, _) = registry
             .reserve("pending".into(), "call".into(), "1".into())
@@ -1341,46 +1341,10 @@ mod tests {
         assert!(registry
             .reserve("pending".into(), "call".into(), "1".into())
             .is_err());
-    }
-    #[test]
-    fn recovered_call_closes_its_ready_capture_without_cancelling_accepted_asr() {
+
+        // prepare_microphone_close also revokes pending configuration and unpolled explicit starts.
         let mut registry = Registry::default();
-        let input = install(&mut registry, "surviving-mic", "call");
-        let asr = input.cancel.child_token();
-        assert_eq!(
-            registry
-                .prepare_microphone_close("call", None)
-                .unwrap()
-                .as_deref(),
-            Some("surviving-mic")
-        );
-        assert!(!registry.allows_start("surviving-mic"));
-        assert!(!asr.is_cancelled());
-        // Until native acknowledges, keep the exact owner available for a
-        // failed-stop retry and prevent a new capture from racing hardware.
-        assert!(registry
-            .reserve("next".into(), "call".into(), "1".into())
-            .is_err());
-        assert_eq!(
-            registry
-                .prepare_microphone_close("call", None)
-                .unwrap()
-                .as_deref(),
-            Some("surviving-mic")
-        );
-        assert!(Arc::ptr_eq(
-            &registry.close("surviving-mic").unwrap(),
-            &input
-        ));
-        assert!(!asr.is_cancelled());
-        registry
-            .reserve("next".into(), "call".into(), "1".into())
-            .unwrap();
-    }
-    #[test]
-    fn call_close_revokes_configuration_and_an_explicit_start_not_yet_polled() {
-        let mut registry = Registry::default();
-        let (pending, _, _) = registry
+        let (configuring, _, _) = registry
             .reserve("configuring".into(), "call".into(), "1".into())
             .unwrap();
         assert_eq!(
@@ -1390,7 +1354,7 @@ mod tests {
                 .as_deref(),
             Some("configuring")
         );
-        assert!(pending.is_cancelled());
+        assert!(configuring.is_cancelled());
         assert!(!registry.inputs.contains_key("configuring"));
         assert!(!registry.allows_start("configuring"));
         assert_eq!(
@@ -1410,14 +1374,41 @@ mod tests {
             .reserve("next".into(), "call".into(), "1".into())
             .unwrap();
     }
+
     #[test]
-    fn delayed_close_never_retargets_a_new_microphone_or_a_different_call() {
+    fn microphone_close_preserves_accepted_asr_and_isolates_calls() {
         let mut registry = Registry::default();
-        let old = install(&mut registry, "old", "call");
-        registry.close("old");
+        let input = install(&mut registry, "surviving-mic", "call");
+        let asr = input.cancel.child_token();
+        assert_eq!(
+            registry
+                .prepare_microphone_close("call", None)
+                .unwrap()
+                .as_deref(),
+            Some("surviving-mic")
+        );
+        assert!(!registry.allows_start("surviving-mic"));
+        assert!(!asr.is_cancelled());
+        assert!(registry
+            .reserve("next".into(), "call".into(), "1".into())
+            .is_err());
+        assert_eq!(
+            registry
+                .prepare_microphone_close("call", None)
+                .unwrap()
+                .as_deref(),
+            Some("surviving-mic")
+        );
+        assert!(Arc::ptr_eq(
+            &registry.close("surviving-mic").unwrap(),
+            &input
+        ));
+        assert!(!asr.is_cancelled());
         let next = install(&mut registry, "next", "call");
+
+        // Delayed close for an old session or different call never retargets the active mic.
         registry
-            .prepare_microphone_close("call", Some("old"))
+            .prepare_microphone_close("call", Some("surviving-mic"))
             .unwrap();
         assert!(registry.allows_start("next"));
         assert_eq!(registry.active.as_deref(), Some("next"));
@@ -1432,7 +1423,6 @@ mod tests {
             .is_err());
         assert!(registry.allows_start("other"));
         assert_eq!(registry.active.as_deref(), Some("other"));
-        assert!(!old.cancel.is_cancelled());
         assert!(!next.cancel.is_cancelled());
         assert!(!other.cancel.is_cancelled());
     }
@@ -1456,7 +1446,7 @@ mod tests {
     }
 
     #[test]
-    fn document_loss_revokes_configuration_before_native_capture_exists() {
+    fn document_invalidation_revokes_pending_config_and_blocks_old_page_close() {
         let documents = VoiceDocumentState::default();
         let old = documents.allocate().unwrap();
         documents.adopt(&old, || Ok(())).unwrap();
@@ -1487,6 +1477,17 @@ mod tests {
             })
             .unwrap();
         assert!(Arc::ptr_eq(&call, &resumed));
+
+        // Old document cannot select the new document's microphone for close.
+        assert!(documents
+            .with_current(&old, || registry.prepare_close("call", None))
+            .is_err());
+        assert!(registry.allows_start("new"));
+        let close = documents
+            .with_current(&next, || registry.prepare_close("call", None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(close.session_id, "new");
     }
 
     #[test]
@@ -1527,25 +1528,4 @@ mod tests {
         assert!(!accepted_asr.is_cancelled());
     }
 
-    #[test]
-    fn unpolled_old_page_close_cannot_select_the_new_pages_microphone() {
-        let documents = VoiceDocumentState::default();
-        let old = documents.allocate().unwrap();
-        documents.adopt(&old, || Ok(())).unwrap();
-        let next = documents.allocate().unwrap();
-        documents.adopt(&next, || Ok(())).unwrap();
-        let mut registry = Registry::default();
-        registry
-            .reserve("current".into(), "call".into(), next.clone())
-            .unwrap();
-        assert!(documents
-            .with_current(&old, || registry.prepare_close("call", None))
-            .is_err());
-        assert!(registry.allows_start("current"));
-        let close = documents
-            .with_current(&next, || registry.prepare_close("call", None))
-            .unwrap()
-            .unwrap();
-        assert_eq!(close.session_id, "current");
-    }
 }

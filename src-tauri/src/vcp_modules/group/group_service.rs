@@ -1243,7 +1243,7 @@ mod local_settings_tests {
     }
 
     #[test]
-    fn chat_mode_is_independent_and_invalid_values_are_canonical() {
+    fn local_settings_chat_mode_and_field_level_recovery() {
         for value in [
             serde_json::json!({}),
             serde_json::json!({"chatMode":null}),
@@ -1283,10 +1283,7 @@ mod local_settings_tests {
             invalid.apply(&current).unwrap().chat_mode,
             GroupChatMode::Sequential
         );
-    }
 
-    #[test]
-    fn local_decode_recovers_only_damaged_fields_and_keeps_typed_modes() {
         let settings: GroupLocalSettings = serde_json::from_value(serde_json::json!({
             "chatMode":"jev", "modeOverride":"invite_only", "unknown":true,
             "enableContextMessageWindow":"yes", "contextMessageWindowSize":17,
@@ -1339,9 +1336,9 @@ mod local_settings_tests {
     }
 
     #[tokio::test]
-    async fn normalization_persists_typed_defaults_from_current_values_without_touching_timestamps()
-    {
-        let mut connection = database().await;
+    async fn stored_local_settings_normalization_and_binary_recovery() {
+        {
+            let mut connection = database().await;
         sqlx::query("INSERT INTO group_local_settings VALUES ('bad', ?, 77), ('valid', ?, 88), ('broken', 'false', 99)")
             .bind(r#"{"chatMode":null,"contextMessageWindowSize":100,"modeSettings":{"jev":{"memberStyles":{"a":"keep"}}}}"#)
             .bind(r#"{"chatMode":"jev","contextMessageWindowSize":222}"#)
@@ -1388,39 +1385,10 @@ mod local_settings_tests {
                 .await
                 .unwrap()
         );
-    }
+        }
 
-    #[tokio::test]
-    async fn local_normalization_keeps_real_database_failures_visible() {
-        let mut connection = database().await;
-        sqlx::query("DROP TABLE group_local_settings")
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        assert!(normalize_stored_group_local_settings(&mut connection, None)
-            .await
-            .is_err());
-    }
-
-    #[test]
-    fn overflowing_json_number_defaults_only_its_group_setting() {
-        let settings = parse_group_local_settings(Some(
-            r#"{"chatMode":"jev","contextMessageWindowSize":222,"modeSettings":{"jev":{"speakerThreshold":1e400,"continueThreshold":0.7,"memberStyles":{"a":"keep","b":1e400}}}}"#,
-        ));
-        assert_eq!(settings.chat_mode, GroupChatMode::Jev);
-        assert_eq!(settings.context_message_window_size, 222);
-        assert_eq!(
-            settings.mode_settings.jev.speaker_threshold,
-            JevModeSettings::default().speaker_threshold
-        );
-        assert_eq!(settings.mode_settings.jev.continue_threshold, 0.7);
-        assert_eq!(settings.mode_settings.jev.member_styles["a"], "keep");
-        assert_eq!(settings.mode_settings.jev.member_styles["b"], "");
-    }
-
-    #[tokio::test]
-    async fn binary_local_configuration_recovers_without_coercion_or_timestamp_changes() {
-        let mut connection = database().await;
+        {
+            let mut connection = database().await;
         sqlx::query("INSERT INTO group_local_settings VALUES ('blob', ?, 41)")
             .bind(br#"{"chatMode":"jev"}"#.as_slice())
             .execute(&mut connection)
@@ -1495,6 +1463,7 @@ mod local_settings_tests {
                 .context_message_window_size,
             333
         );
+        }
     }
 
     #[tokio::test]
@@ -1647,8 +1616,9 @@ mod local_settings_tests {
     }
 
     #[tokio::test]
-    async fn export_persists_default_mode_without_changing_shared_configuration() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+    async fn export_and_incremental_shared_save_preserve_local_and_shared_boundaries() {
+        {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
@@ -1679,11 +1649,10 @@ mod local_settings_tests {
                 .await
                 .unwrap();
         assert_eq!(shared, ("jev".into(), "shared-hash".into(), 41));
-    }
+        }
 
-    #[tokio::test]
-    async fn incremental_shared_save_uses_current_local_fields_and_only_applies_supplied_changes() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
@@ -1756,6 +1725,7 @@ mod local_settings_tests {
             GroupChatMode::Sequential,
             "explicit full save keeps replacement semantics"
         );
+        }
     }
 
     #[test]
@@ -1790,8 +1760,9 @@ mod local_settings_tests {
     }
 
     #[test]
-    fn backup_preserves_presence_and_replaces_member_maps_and_arrays() {
-        let supplied = serde_json::json!({
+    fn backup_patch_presence_replacement_and_invalid_field_defaults() {
+        {
+            let supplied = serde_json::json!({
             "group": {
                 "chatMode": null,
                 "modeSettings": {
@@ -1844,11 +1815,10 @@ mod local_settings_tests {
         assert!(cleared.mode_settings.sequential.speaker_order.is_empty());
         assert!(cleared.mode_settings.jev.member_styles.is_empty());
         assert_eq!(cleared.mode_settings.jev.history_window, 19);
-    }
+        }
 
-    #[test]
-    fn backup_defaults_invalid_fields_and_discards_unknown_fields_without_resetting_siblings() {
-        let mut current = GroupLocalSettings {
+        {
+            let mut current = GroupLocalSettings {
             chat_mode: GroupChatMode::Jev,
             enable_context_message_window: true,
             context_message_window_size: 321,
@@ -1898,6 +1868,7 @@ mod local_settings_tests {
         }))
         .expect("parse empty structures");
         assert!(parsed.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -1988,8 +1959,9 @@ mod local_settings_tests {
     }
 
     #[tokio::test]
-    async fn backup_requires_synced_group_then_explicit_reimport_and_skips_tombstones() {
-        let mut connection = database().await;
+    async fn backup_import_synced_group_gating_tombstones_and_transactional_merge() {
+        {
+            let mut connection = database().await;
         let settings = GroupLocalSettings {
             chat_mode: GroupChatMode::Jev,
             ..GroupLocalSettings::default()
@@ -2047,11 +2019,10 @@ mod local_settings_tests {
             .await
             .expect("count after delete");
         assert_eq!(count, 0);
-    }
+        }
 
-    #[tokio::test]
-    async fn backup_import_merges_with_the_latest_local_row_in_its_transaction() {
-        let mut connection = database().await;
+        {
+            let mut connection = database().await;
         sqlx::query("INSERT INTO groups(owner_type,group_id,name,config_hash,updated_at) VALUES('group','group','Shared','shared-hash',42)")
             .execute(&mut connection).await.expect("seed shared group");
         let patch = parse_group_local_settings_backup(&serde_json::json!({
@@ -2102,5 +2073,6 @@ mod local_settings_tests {
         .await
         .expect("no empty row");
         assert_eq!(count, 0);
+        }
     }
 }

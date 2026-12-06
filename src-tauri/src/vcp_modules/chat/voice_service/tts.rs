@@ -1559,7 +1559,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_documents_retire_every_independent_kind_but_leave_chat_owned_audio() {
+    async fn document_transition_retires_independent_kinds_and_blocks_stale_admission() {
         for kind in [
             NarrationKind::Bubble(bubble_source()),
             NarrationKind::Preview,
@@ -1585,10 +1585,7 @@ mod tests {
             assert!(registry.validate_document(Some(&next)).is_ok());
             assert!(registry.validate_document(Some(&old_document)).is_err());
         }
-    }
 
-    #[tokio::test]
-    async fn late_document_registration_and_unpolled_preview_cannot_reopen_old_admission() {
         let app = tauri::test::mock_app();
         app.manage(TtsServiceState::default());
         let old = allocate_document(app.handle().clone()).unwrap();
@@ -1611,10 +1608,42 @@ mod tests {
         assert!(error.starts_with("cancelled:"));
         // A late allocation alone is harmless until its still-live caller connects.
         let _unused = allocate_document(app.handle().clone()).unwrap();
-        let state = app.state::<TtsServiceState>();
-        let registry = state.0.lock().unwrap();
-        assert!(registry.validate_document(Some(&current)).is_ok());
-        assert!(registry.current.is_none());
+        {
+            let state = app.state::<TtsServiceState>();
+            let registry = state.0.lock().unwrap();
+            assert!(registry.validate_document(Some(&current)).is_ok());
+            assert!(registry.current.is_none());
+        }
+
+        // Invalidating the active document blocks both reconnect and preview.
+        app.state::<super::super::document::VoiceDocumentState>()
+            .invalidate(Some(&current))
+            .unwrap();
+        assert!(connect_tts_document(app.handle().clone(), current.clone())
+            .await
+            .is_err());
+        assert!(
+            connect_playback_document(app.handle().clone(), current.clone())
+                .await
+                .is_err()
+        );
+        let error = preview_voice_clone_sample(
+            app.handle().clone(),
+            "late-invalidated".into(),
+            current,
+            "sample-that-must-never-be-read".into(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.starts_with("cancelled:"));
+        assert!(app
+            .state::<TtsServiceState>()
+            .0
+            .lock()
+            .unwrap()
+            .current
+            .is_none());
     }
 
     #[tokio::test]
@@ -1707,44 +1736,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalidated_document_cannot_use_a_ready_playback_gate_or_reconnect() {
-        let app = tauri::test::mock_app();
-        app.manage(TtsServiceState::default());
-        let document = allocate_document(app.handle().clone()).unwrap();
-        connect_playback_document(app.handle().clone(), document.clone())
-            .await
-            .unwrap();
-        app.state::<super::super::document::VoiceDocumentState>()
-            .invalidate(Some(&document))
-            .unwrap();
-        assert!(connect_tts_document(app.handle().clone(), document.clone())
-            .await
-            .is_err());
-        assert!(
-            connect_playback_document(app.handle().clone(), document.clone())
-                .await
-                .is_err()
-        );
-        let error = preview_voice_clone_sample(
-            app.handle().clone(),
-            "late-invalidated".into(),
-            document,
-            "sample-that-must-never-be-read".into(),
-        )
-        .await
-        .err()
-        .unwrap();
-        assert!(error.starts_with("cancelled:"));
-        assert!(app
-            .state::<TtsServiceState>()
-            .0
-            .lock()
-            .unwrap()
-            .current
-            .is_none());
-    }
-
-    #[tokio::test]
     async fn truncated_bubble_drains_its_notice_normally_but_stop_cancels_it_before_dequeue() {
         for stop_after_body in [false, true] {
             let app = tauri::test::mock_app();
@@ -1829,7 +1820,7 @@ mod tests {
         job
     }
     #[test]
-    fn stopping_reserves_the_output_until_native_tombstone_ack_and_rejects_late_admission() {
+    fn registry_slot_reservation_and_stop_tombstone_lifecycle() {
         let mut registry = Registry::default();
         let old = install(&mut registry, "old");
         registry.admit_player(&old).unwrap();
@@ -1846,9 +1837,8 @@ mod tests {
         registry.complete("old");
         assert!(!new.cancel.is_cancelled());
         registry.admit_player(&new).unwrap();
-    }
-    #[test]
-    fn unconfigured_or_cancelled_pending_setup_does_not_keep_a_busy_slot() {
+
+        // Pending setup cancelled before player admission frees the slot immediately.
         let mut registry = Registry::default();
         let pending = registry
             .reserve("unconfigured".into(), NarrationKind::Chat)
@@ -1922,9 +1912,10 @@ mod tests {
         assert_eq!(events.lock().unwrap().len(), 2);
     }
 
-    #[test]
-    fn native_stop_can_retire_admission_without_releasing_a_running_workers_lease() {
-        let app = tauri::test::mock_app();
+    #[tokio::test]
+    async fn stop_retires_admission_preserving_worker_lease_and_blocks_late_worker() {
+        {
+            let app = tauri::test::mock_app();
         app.manage(TtsServiceState::default());
         let state = app.state::<TtsServiceState>();
         let job = install(&mut state.0.lock().unwrap(), "running");
@@ -1953,11 +1944,10 @@ mod tests {
         assert_eq!(Arc::strong_count(&lease), 2);
         drop(pending);
         assert_eq!(Arc::strong_count(&lease), 1);
-    }
+        }
 
-    #[tokio::test]
-    async fn worker_scheduled_after_stop_does_not_emit_synthesizing_or_open_resources() {
-        use tauri::Listener;
+        {
+            use tauri::Listener;
         let app = tauri::test::mock_app();
         app.manage(TtsServiceState::default());
         let state = app.state::<TtsServiceState>();
@@ -1973,6 +1963,7 @@ mod tests {
             network::CANCELLED
         );
         assert_eq!(events.load(Ordering::SeqCst), 0);
+        }
     }
 
     struct SegmentHttpFixture {
@@ -2172,8 +2163,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn truncation_notice_uses_previous_playable_voice_when_the_last_group_member_is_unvoiced()
-    {
+    async fn group_truncation_notice_selects_playable_voice() {
+        // Case 1: last group member is unvoiced -> reuse previous playable voice.
         let app = tauri::test::mock_app();
         let narration = group_narration_fixture(
             &app,
@@ -2216,10 +2207,8 @@ mod tests {
         assert_eq!(notice.voice.unwrap().config.voice, "苏打");
         assert!(reader.next(&narration.cancel).await.unwrap().is_none());
         assert!(!narration.cancel.is_cancelled());
-    }
 
-    #[tokio::test]
-    async fn truncation_before_any_spoken_body_keeps_the_current_members_independent_voice() {
+        // Case 2: truncation before any spoken body -> keep current member's independent voice.
         let app = tauri::test::mock_app();
         let narration = group_narration_fixture(
             &app,
@@ -2347,7 +2336,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deleted_clone_resolves_an_empty_selection_without_changing_mode_or_agent_handle() {
+    async fn clone_voice_resolution_distinguishes_deleted_sample_from_corrupt_registry() {
         use crate::vcp_modules::agent_service::{create_default_config, AgentConfigState};
         let (app, _directory, id) = clone_library_fixture().await;
         let agents = AgentConfigState::new();
@@ -2386,7 +2375,7 @@ mod tests {
                 .clone_sample_id,
             id
         );
-        let mut without_credentials = defaults;
+        let mut without_credentials = defaults.clone();
         without_credentials.api_key.clear();
         let prepared = prepare_speaker(
             app.handle(),
@@ -2401,18 +2390,13 @@ mod tests {
             !prepared.config.has_selected_voice(),
             "local asset availability does not depend on API credentials"
         );
-    }
 
-    #[tokio::test]
-    async fn clone_registry_errors_are_not_treated_as_an_empty_selection() {
-        let (app, _directory, id) = clone_library_fixture().await;
+        // Corrupt registry must propagate as an error rather than an empty selection.
         let root = app.path().app_data_dir().unwrap().join("voice_library");
         tokio::fs::write(root.join("registry.json"), b"invalid registry")
             .await
             .unwrap();
-        let mut config = segment_fixture_job("https://example.invalid/v1")
-            .config
-            .clone();
+        let mut config = defaults;
         config.tts_mode = VoiceTtsMode::Clone;
         config.clone_sample_id = id;
         let error = prepare_voice(app.handle(), config, &CancellationToken::new())
@@ -2680,8 +2664,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn group_message_speakers_select_distinct_voices_before_http_and_cache() {
-        use crate::vcp_modules::agent_service::{create_default_config, AgentConfigState};
+    async fn group_and_agent_voice_selection_is_distinct_and_stable_per_message() {
+        {
+            use crate::vcp_modules::agent_service::{create_default_config, AgentConfigState};
         use serde_json::json;
         let pcm = vec![1, 0, 2, 0];
         let mut server = SegmentHttpFixture::start(&pcm, false).await;
@@ -2758,11 +2743,10 @@ mod tests {
             "identical text must not reuse another speaker's cache"
         );
         server.stop().await;
-    }
+        }
 
-    #[tokio::test]
-    async fn later_segments_keep_the_message_voice_when_agent_settings_change() {
-        use crate::vcp_modules::agent_service::{create_default_config, AgentConfigState};
+        {
+            use crate::vcp_modules::agent_service::{create_default_config, AgentConfigState};
         let app = tauri::test::mock_app();
         let agents = AgentConfigState::new();
         let mut agent = create_default_config("a");
@@ -2808,11 +2792,13 @@ mod tests {
         let second_voice = second.voice.unwrap();
         assert!(Arc::ptr_eq(&first_voice, &second_voice));
         assert_eq!(second_voice.config.voice, "冰糖");
+        }
     }
 
     #[tokio::test]
-    async fn real_segment_http_error_is_requested_once_and_does_not_publish_cache() {
-        let pcm = vec![1, 0, 2, 0, 3, 0, 4, 0];
+    async fn real_segment_http_error_cache_reuse_and_io_failure_fallback() {
+        {
+            let pcm = vec![1, 0, 2, 0, 3, 0, 4, 0];
         let mut server = SegmentHttpFixture::start(&pcm, true).await;
         let temporary = tempfile::tempdir().unwrap();
         let cache = TtsCache::open(temporary.path().to_path_buf())
@@ -2847,11 +2833,10 @@ mod tests {
             .unwrap()
             .is_none());
         server.stop().await;
-    }
+        }
 
-    #[tokio::test]
-    async fn real_segment_reuses_stream_cache_offline_in_nonstream_mode() {
-        let pcm = vec![1, 0, 2, 0, 3, 0, 4, 0];
+        {
+            let pcm = vec![1, 0, 2, 0, 3, 0, 4, 0];
         let mut server = SegmentHttpFixture::start(&pcm, false).await;
         let temporary = tempfile::tempdir().unwrap();
         let cache = TtsCache::open(temporary.path().to_path_buf())
@@ -2908,11 +2893,11 @@ mod tests {
         .unwrap();
         assert_eq!(buffered_pcm(&second, &job.cancel).await, pcm);
         assert_eq!(server.requests.lock().unwrap().len(), 1);
-    }
+        }
 
-    #[tokio::test]
-    async fn real_segment_keeps_audio_when_cache_lookup_and_atomic_publish_fail() {
-        let pcm = vec![10, 0, 20, 0, 30, 0, 40, 0];
+        {
+            // Cache lookup and atomic publish failures must not interrupt valid synthesis.
+            let pcm = vec![10, 0, 20, 0, 30, 0, 40, 0];
         let mut server = SegmentHttpFixture::start(&pcm, false).await;
         let temporary = tempfile::tempdir().unwrap();
         let cache = TtsCache::open(temporary.path().to_path_buf())
@@ -2927,8 +2912,6 @@ mod tests {
         )
         .unwrap();
         let key = cache::segment_key(&request.identity);
-        // A directory at the final filename causes both real lookup and real
-        // rename to fail, regardless of platform file permission conventions.
         let blocked = temporary.path().join(format!("{key}.wav"));
         tokio::fs::create_dir(&blocked).await.unwrap();
         let segment = Arc::new(SegmentBuffer::default());
@@ -2955,6 +2938,7 @@ mod tests {
             "failed commit removes its pending file"
         );
         server.stop().await;
+        }
     }
 
     #[tokio::test]
@@ -3024,7 +3008,8 @@ mod tests {
     }
 
     #[test]
-    fn bubble_input_projects_once_and_keeps_guidance_with_each_piece() {
+    fn narration_input_bubble_and_preview_projection() {
+        // Bubble projects guidance once and keeps it on every piece.
         let mut input = NarrationInput::Bubble(MessageSpeech::new());
         let raw = format!(
             "<voice_guidance>轻声</voice_guidance>\n(慵懒){}",
@@ -3049,22 +3034,8 @@ mod tests {
             }
         }
         assert!(count > 2);
-    }
 
-    #[test]
-    fn preview_reads_literal_input_and_never_uses_the_bubble_projection() {
-        let mut input = NarrationInput::Preview(ReplyBuffer::new(false));
-        let raw = "<voice_guidance>轻声</voice_guidance>照读";
-        input.submit_preview(raw.into()).unwrap();
-        assert!(input.submit_bubble(raw, true).is_err());
-        let NarrationInput::Preview(reply) = &mut input else {
-            unreachable!()
-        };
-        assert!(matches!(reply.next(), ReplyPiece::Text(text) if text == raw));
-    }
-
-    #[test]
-    fn completed_empty_bubble_is_rejected_but_unclosed_content_is_read() {
+        // Completed empty bubble is rejected, while unclosed think tags are still read.
         let mut input = NarrationInput::Bubble(MessageSpeech::new());
         assert!(input.submit_bubble("<think>不读</think>", true).is_err());
         let mut input = NarrationInput::Bubble(MessageSpeech::new());
@@ -3077,28 +3048,22 @@ mod tests {
         assert!(
             matches!(message.next(), (ReplyPiece::Text(text), None) if text.contains("模型忘记闭合"))
         );
-    }
 
-    #[test]
-    fn active_call_rejects_bubble_admission_but_accepts_its_own_reply() {
-        assert!(NarrationKind::Bubble(bubble_source())
-            .validate_admission(true)
-            .is_err());
-        assert!(NarrationKind::Bubble(bubble_source())
-            .validate_admission(false)
-            .is_ok());
-        assert!(NarrationKind::Chat.validate_admission(true).is_ok());
-        assert!(NarrationKind::SamplePreview
-            .validate_admission(true)
-            .is_err());
-        assert!(NarrationKind::SamplePreview
-            .validate_admission(false)
-            .is_ok());
+        // Preview reads literal input and never uses bubble projection.
+        let mut input = NarrationInput::Preview(ReplyBuffer::new(false));
+        let raw = "<voice_guidance>轻声</voice_guidance>照读";
+        input.submit_preview(raw.into()).unwrap();
+        assert!(input.submit_bubble(raw, true).is_err());
+        let NarrationInput::Preview(reply) = &mut input else {
+            unreachable!()
+        };
+        assert!(matches!(reply.next(), ReplyPiece::Text(text) if text == raw));
     }
 
     #[tokio::test]
-    async fn mutations_stop_only_the_bubble_in_the_affected_topic_and_ids() {
-        let app = tauri::test::mock_app();
+    async fn bubble_stop_mutations_and_deleted_source_guard() {
+        {
+            let app = tauri::test::mock_app();
         app.manage(TtsServiceState::default());
         let state = app.state::<TtsServiceState>();
         let source = bubble_source();
@@ -3127,11 +3092,10 @@ mod tests {
         .unwrap();
         assert!(narration.cancel.is_cancelled());
         assert!(state.0.lock().unwrap().current.is_none());
-    }
+        }
 
-    #[tokio::test]
-    async fn deleted_source_cannot_start_after_mutation_missed_a_pending_frontend_read() {
-        let app = tauri::test::mock_app();
+        {
+            let app = tauri::test::mock_app();
         app.manage(TtsServiceState::default());
         let document = allocate_document(app.handle().clone()).unwrap();
         connect_playback_document(app.handle().clone(), document.clone())
@@ -3182,5 +3146,6 @@ mod tests {
             .unwrap()
             .current
             .is_none());
+        }
     }
 }

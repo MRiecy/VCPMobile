@@ -755,7 +755,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn asr_stream_request_and_split_chinese_sse_use_the_real_http_path() {
+    async fn asr_stream_and_nonstream_requests_over_http() {
+        // Streaming SSE with split UTF-8 bytes
         let mut response = b": keepalive\r\n\r\n".to_vec();
         response.extend(sse(
             json!({"choices":[{"delta":{"content":"你好，"},"finish_reason":null}]}),
@@ -796,12 +797,15 @@ mod tests {
             "audio/wav",
             &audio.bytes,
         );
-    }
 
-    #[tokio::test]
-    async fn asr_nonstream_request_returns_message_content_without_partial_callbacks() {
-        let HttpFixture { mut config, server } = http_fixture(200, "application/json",
-            json_fragments(json!({"choices":[{"message":{"role":"assistant","content":"完整识别结果。"},"finish_reason":"stop"}]})), false).await;
+        // Non-streaming JSON without partial callbacks
+        let HttpFixture { mut config, server } = http_fixture(
+            200,
+            "application/json",
+            json_fragments(json!({"choices":[{"message":{"role":"assistant","content":"完整识别结果。"},"finish_reason":"stop"}]})),
+            false,
+        )
+        .await;
         config.asr_stream = false;
         let audio = InputAudio {
             bytes: wav_with_padding(16000, &[5, 6, 7, 8]),
@@ -932,10 +936,23 @@ mod tests {
             true,
             "按原顺序朗读。",
         );
+
+        // PcmPackets joins odd-byte payloads and splits oversized appends cleanly.
+        let mut packets = PcmPackets::default();
+        assert!(packets.push(&[1]).unwrap().is_empty());
+        assert_eq!(packets.push(&[2, 3, 4]).unwrap(), [vec![1, 2, 3, 4]]);
+        let data = vec![9; PCM_PACKET_BYTES * 2 + 2];
+        let output = packets.push(&data).unwrap();
+        assert!(output
+            .iter()
+            .all(|chunk| chunk.len() <= PCM_PACKET_BYTES && chunk.len() % 2 == 0));
+        assert_eq!(output.concat(), data);
+        packets.finish().unwrap();
     }
 
     #[tokio::test]
-    async fn tts_nonstream_decodes_24khz_riff_with_unknown_chunk_padding_into_ordered_packets() {
+    async fn tts_nonstream_decodes_and_resamples_wav_preserving_cache_bytes() {
+        // 24kHz WAV with unknown chunk padding transfers without packet copies.
         let pcm: Vec<u8> = (0..20_000)
             .flat_map(|index| (index as i16).to_le_bytes())
             .collect();
@@ -969,11 +986,7 @@ mod tests {
         .await
         .expect("TTS finishes")
         .expect("TTS succeeds");
-        assert_eq!(
-            output.len(),
-            1,
-            "complete PCM is transferred without packet copies"
-        );
+        assert_eq!(output.len(), 1);
         assert_eq!(output[0].len(), pcm.len());
         assert_eq!(output.concat(), pcm);
         assert_tts_request(
@@ -981,10 +994,8 @@ mod tests {
             false,
             "完整合成。",
         );
-    }
 
-    #[tokio::test]
-    async fn tts_nonstream_resamples_wav_and_preserves_original_file_for_cache() {
+        // 16kHz WAV is resampled to 24kHz while retaining original container bytes for cache.
         let pcm: Vec<u8> = (0..1600)
             .flat_map(|index| ((index % 100) as i16 * 100).to_le_bytes())
             .collect();
@@ -1092,7 +1103,8 @@ mod tests {
     }
 
     #[test]
-    fn invalid_builtin_and_unselected_clone_are_rejected_before_request_building() {
+    fn prepare_synthesis_validation_guidance_and_identity() {
+        // Invalid builtin and unselected clone are rejected before building a request.
         let mut config = VoiceServiceConfig::from_settings(
             &crate::vcp_modules::settings_manager::Settings::default(),
         );
@@ -1108,13 +1120,8 @@ mod tests {
             .err()
             .expect("unselected clone")
             .contains("未选择朗读音色"));
-    }
 
-    #[test]
-    fn prepared_identity_uses_the_exact_effective_request_fields() {
-        let mut config = VoiceServiceConfig::from_settings(
-            &crate::vcp_modules::settings_manager::Settings::default(),
-        );
+        // Prepared identity uses normalized endpoint, exact text/guidance, and shares clone Arc.
         config.base_url = " https://VOICE.example:443/v1/ ".into();
         config.tts_mode = VoiceTtsMode::Builtin;
         config.voice = "mimo_default".into();
@@ -1145,27 +1152,49 @@ mod tests {
             super::super::cache::segment_key(&other.identity)
         );
 
-        config.tts_mode = VoiceTtsMode::Clone;
-        config.clone_sample_id = "sample-identity".into();
         let sample = PreparedCloneSample {
             data_url: std::sync::Arc::from("data:audio/wav;base64,AQIDBA=="),
         };
+        config.tts_mode = VoiceTtsMode::Clone;
+        config.clone_sample_id = "sample-identity".into();
         let clone = prepare_synthesis(&config, text, None, Some(&sample)).unwrap();
         assert_eq!(
             clone.identity.clone_sample_id.as_deref(),
             Some("sample-identity")
         );
         assert!(clone.identity.voice.is_none());
-        assert!(
-            Arc::ptr_eq(&clone.voice, &sample.data_url),
-            "cache preparation must share reference audio"
-        );
+        assert!(Arc::ptr_eq(&clone.voice, &sample.data_url));
         assert_eq!(clone.body()["audio"]["voice"], sample.data_url.as_ref());
         assert_eq!(
             clone.identity.model.as_deref(),
             Some("mimo-v2.5-tts-voiceclone")
         );
         assert!(!clone.stream);
+
+        // Missing or whitespace-only guidance omits the user role message in both modes.
+        for mode in [VoiceTtsMode::Builtin, VoiceTtsMode::Clone] {
+            config.tts_mode = mode;
+            for guidance in [None, Some(" \n")] {
+                let request = prepare_synthesis(&config, "正文", guidance, Some(&sample)).unwrap();
+                assert_eq!(
+                    request.body()["messages"],
+                    json!([{"role":"assistant", "content":"正文"}])
+                );
+                assert_eq!(request.identity.guidance, None);
+            }
+            let request =
+                prepare_synthesis(&config, "正文", Some("本条指导"), Some(&sample)).unwrap();
+            assert_eq!(
+                request.body()["messages"],
+                json!([
+                    {"role":"user", "content":"本条指导"},
+                    {"role":"assistant", "content":"正文"}
+                ])
+            );
+            if mode == VoiceTtsMode::Clone {
+                assert!(prepare_synthesis(&config, "正文", Some("本条指导"), None).is_err());
+            }
+        }
     }
 
     #[tokio::test]
@@ -1198,9 +1227,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupted_sse_ends_without_a_complete_cache_file() {
-        let HttpFixture { config, server } = http_fixture(200, "text/event-stream",
-            vec![sse(json!({"choices":[{"delta":{"audio":{"data":STANDARD.encode([1,2,3,4])}},"finish_reason":null}]}))], false).await;
+    async fn tts_stream_errors_on_interrupted_sse_malformed_audio_and_consumer_failure() {
+        // Interrupted SSE before [DONE]
+        let HttpFixture { config, server } = http_fixture(
+            200,
+            "text/event-stream",
+            vec![sse(
+                json!({"choices":[{"delta":{"audio":{"data":STANDARD.encode([1,2,3,4])}},"finish_reason":null}]}),
+            )],
+            false,
+        )
+        .await;
         let mut output = Vec::new();
         let error = synthesize(
             &config,
@@ -1218,10 +1255,8 @@ mod tests {
         assert!(error.contains("完成响应前断开"));
         assert_eq!(output, [1, 2, 3, 4]);
         server.await.expect("no local retry");
-    }
 
-    #[tokio::test]
-    async fn malformed_audio_and_output_failures_end_the_request() {
+        // Malformed base64 / odd-byte PCM
         for encoded in ["not-base64", "AQ=="] {
             let mut response =
                 sse(json!({"choices":[{"delta":{"audio":{"data":encoded}},"finish_reason":null}]}));
@@ -1241,6 +1276,8 @@ mod tests {
             assert!(!error.is_empty());
             server.await.unwrap();
         }
+
+        // Consumer error stops synthesis
         let mut response =
             sse(json!({"choices":[{"delta":{"audio":{"data":"AQIDBA=="}},"finish_reason":null}]}));
         response.extend_from_slice(b"data: [DONE]\n\n");
@@ -1256,7 +1293,6 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(!error.is_empty());
         assert_eq!(error.as_str(), "consumer stopped");
         server.await.unwrap();
     }
@@ -1367,41 +1403,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn missing_model_guidance_sends_only_the_body_in_both_modes() {
-        let sample = PreparedCloneSample {
-            data_url: std::sync::Arc::from("data:audio/wav;base64,AQIDBA=="),
-        };
-        for mode in [VoiceTtsMode::Builtin, VoiceTtsMode::Clone] {
-            let mut config = VoiceServiceConfig::from_settings(
-                &crate::vcp_modules::settings_manager::Settings::default(),
-            );
-            config.tts_mode = mode;
-            config.voice = "mimo_default".into();
-            config.clone_sample_id = "sample-identity".into();
-            for guidance in [None, Some(" \n")] {
-                let request = prepare_synthesis(&config, "正文", guidance, Some(&sample)).unwrap();
-                assert_eq!(
-                    request.body()["messages"],
-                    json!([{"role":"assistant", "content":"正文"}])
-                );
-                assert_eq!(request.identity.guidance, None);
-            }
-            let request =
-                prepare_synthesis(&config, "正文", Some("本条指导"), Some(&sample)).unwrap();
-            assert_eq!(
-                request.body()["messages"],
-                json!([
-                    {"role":"user", "content":"本条指导"},
-                    {"role":"assistant", "content":"正文"}
-                ])
-            );
-            if mode == VoiceTtsMode::Clone {
-                assert!(prepare_synthesis(&config, "正文", Some("本条指导"), None).is_err());
-            }
-        }
-    }
-
     #[tokio::test]
     async fn http_and_provider_errors_never_echo_credentials_or_retry() {
         for (status, streaming) in [(401, false), (200, false), (200, true)] {
@@ -1497,17 +1498,4 @@ mod tests {
             .expect("response connection closed without retries");
     }
 
-    #[test]
-    fn pcm_packets_join_odd_network_payloads_without_reordering_or_oversized_appends() {
-        let mut packets = PcmPackets::default();
-        assert!(packets.push(&[1]).unwrap().is_empty());
-        assert_eq!(packets.push(&[2, 3, 4]).unwrap(), [vec![1, 2, 3, 4]]);
-        let data = vec![9; PCM_PACKET_BYTES * 2 + 2];
-        let output = packets.push(&data).unwrap();
-        assert!(output
-            .iter()
-            .all(|chunk| chunk.len() <= PCM_PACKET_BYTES && chunk.len() % 2 == 0));
-        assert_eq!(output.concat(), data);
-        packets.finish().unwrap();
-    }
 }

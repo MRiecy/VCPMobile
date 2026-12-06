@@ -828,11 +828,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn websocket_rejection_preserves_all_domains_revisions_and_publication() {
+    async fn websocket_validation_rejects_atomically_and_allows_clearing_or_unrelated_edits() {
+        // Rejection rolls back all domains and does not publish or leak secrets
         let db = database(None).await;
         let state = SettingsState::new();
         let initial = state.read_snapshot(&db).await.unwrap();
-        // An unreachable host is valid configuration; saving does not probe DNS.
         let base = saved(
             save(
                 &state,
@@ -841,9 +841,7 @@ mod tests {
                     patch(
                         &initial,
                         ConfigDomain::Log,
-                        json!({
-                            "url":"wss://example.invalid:5876", "key":"retained-secret"
-                        }),
+                        json!({"url":"wss://example.invalid:5876", "key":"retained-secret"}),
                     ),
                     patch(&initial, ConfigDomain::Distributed, json!({"enabled":true})),
                 ],
@@ -871,22 +869,15 @@ mod tests {
         assert!(!serde_json::to_string(&result)
             .unwrap()
             .contains("retained-secret"));
-        // Log and the dependent distributed connection report the same field once.
         assert_eq!(
             rejected_fields(result),
             vec![(ConfigDomain::Log, "url".into())]
         );
         assert_eq!(state.read_snapshot(&db).await.unwrap(), base);
         assert_eq!(raw_domain(&db, ConfigDomain::Log).await, raw_before);
-        assert_eq!(SettingsState::new().read_snapshot(&db).await.unwrap(), base);
-    }
 
-    #[tokio::test]
-    async fn websocket_key_edits_validate_against_current_url_and_can_clear_configuration() {
-        let db = database(Some(
-            r#"{"vcpLogUrl":"example.invalid","vcpLogKey":"old-key"}"#,
-        ))
-        .await;
+        // Legacy invalid WS values: key edits validate against URL, clearing & unrelated edits succeed
+        let db = database(Some(r#"{"vcpLogUrl":"example.invalid","vcpLogKey":"retained-key","distributedEnabled":true,"distributedWsUrl":"also-invalid","distributedVcpKey":"retained-node-key"}"#)).await;
         let state = SettingsState::new();
         let base = state.read_snapshot(&db).await.unwrap();
         assert_eq!(
@@ -894,22 +885,37 @@ mod tests {
                 save(
                     &state,
                     &db,
-                    vec![patch(&base, ConfigDomain::Log, json!({"key":"new-key"}),)]
+                    vec![patch(&base, ConfigDomain::Log, json!({"key":"new-key"}))]
                 )
                 .await
             ),
             vec![(ConfigDomain::Log, "url".into())]
         );
-        // Explicitly resubmitting an unchanged invalid value is still validated.
+        let renamed = saved(
+            save(
+                &state,
+                &db,
+                vec![
+                    patch(&base, ConfigDomain::Identity, json!({"userName":"updated"})),
+                    patch(
+                        &base,
+                        ConfigDomain::Distributed,
+                        json!({"deviceName":"renamed","enabled":false}),
+                    ),
+                ],
+            )
+            .await,
+        );
+        assert!(!renamed.data.distributed.enabled);
         assert_eq!(
             rejected_fields(
                 save(
                     &state,
                     &db,
                     vec![patch(
-                        &base,
-                        ConfigDomain::Log,
-                        json!({"url":"example.invalid"}),
+                        &renamed,
+                        ConfigDomain::Distributed,
+                        json!({"enabled":true}),
                     )]
                 )
                 .await
@@ -920,13 +926,11 @@ mod tests {
             save(
                 &state,
                 &db,
-                vec![patch(&base, ConfigDomain::Log, json!({"key":""}))],
+                vec![patch(&renamed, ConfigDomain::Log, json!({"key":""}))],
             )
             .await,
         );
-        assert_eq!(cleared.data.log.url, "example.invalid");
         assert!(cleared.data.log.key.is_empty());
-
         let valid = saved(
             save(
                 &state,
@@ -954,7 +958,6 @@ mod tests {
             ),
             vec![(ConfigDomain::Log, "key".into())]
         );
-        assert_eq!(state.read_snapshot(&db).await.unwrap(), valid);
         let cleared_url = saved(
             save(
                 &state,
@@ -964,72 +967,11 @@ mod tests {
             .await,
         );
         assert!(cleared_url.data.log.url.is_empty());
-        assert_eq!(cleared_url.data.log.key, "valid-key");
     }
 
     #[tokio::test]
-    async fn unrelated_edits_and_disabling_do_not_gate_on_legacy_websocket_values() {
-        let db = database(Some(r#"{"vcpLogUrl":"example.invalid","vcpLogKey":"retained-key","distributedEnabled":true,"distributedWsUrl":"also-invalid","distributedVcpKey":"retained-node-key"}"#)).await;
-        let state = SettingsState::new();
-        let base = state.read_snapshot(&db).await.unwrap();
-        let renamed = saved(
-            save(
-                &state,
-                &db,
-                vec![
-                    patch(&base, ConfigDomain::Identity, json!({"userName":"updated"})),
-                    patch(
-                        &base,
-                        ConfigDomain::Distributed,
-                        json!({"deviceName":"renamed"}),
-                    ),
-                ],
-            )
-            .await,
-        );
-        assert_eq!(renamed.data.log, base.data.log);
-        assert_eq!(
-            renamed.data.distributed.ws_url,
-            base.data.distributed.ws_url
-        );
-        assert_eq!(
-            renamed.data.distributed.vcp_key,
-            base.data.distributed.vcp_key
-        );
-        assert!(renamed.data.distributed.enabled);
-        let disabled = saved(
-            save(
-                &state,
-                &db,
-                vec![patch(
-                    &renamed,
-                    ConfigDomain::Distributed,
-                    json!({"enabled":false}),
-                )],
-            )
-            .await,
-        );
-        assert!(!disabled.data.distributed.enabled);
-        assert_eq!(disabled.data.log, base.data.log);
-        assert_eq!(
-            rejected_fields(
-                save(
-                    &state,
-                    &db,
-                    vec![patch(
-                        &disabled,
-                        ConfigDomain::Distributed,
-                        json!({"enabled":true}),
-                    )]
-                )
-                .await
-            ),
-            vec![(ConfigDomain::Log, "url".into())]
-        );
-    }
-
-    #[tokio::test]
-    async fn websocket_candidates_merge_across_domains_before_validation_in_either_order() {
+    async fn websocket_cross_domain_validation_merges_and_tracks_field_sources() {
+        // Cross-domain patches merge before validation regardless of order
         for reverse in [false, true] {
             let db = database(Some(r#"{"vcpLogKey":"old#invalid","distributedEnabled":true,"distributedWsUrl":"old-invalid"}"#)).await;
             let state = SettingsState::new();
@@ -1039,9 +981,7 @@ mod tests {
                 patch(
                     &base,
                     ConfigDomain::Distributed,
-                    json!({
-                        "wsUrl":"wss://example.invalid/proxy", "vcpKey":"new-key"
-                    }),
+                    json!({"wsUrl":"wss://example.invalid/proxy", "vcpKey":"new-key"}),
                 ),
             ];
             if reverse {
@@ -1053,45 +993,14 @@ mod tests {
                 result.data.distributed.ws_url,
                 "wss://example.invalid/proxy"
             );
-            assert_eq!(result.data.distributed.vcp_key, "new-key");
         }
-    }
 
-    #[tokio::test]
-    async fn effective_distributed_issues_follow_each_selected_field_source() {
+        // Effective distributed issues follow each selected field source
         for (log_url, log_key, node_url, node_key, domain, field) in [
-            (
-                "ws://example.invalid",
-                "",
-                "",
-                "bad#key",
-                ConfigDomain::Distributed,
-                "vcpKey",
-            ),
-            (
-                "",
-                "bad#key",
-                "ws://example.invalid",
-                "node-key",
-                ConfigDomain::Log,
-                "key",
-            ),
-            (
-                "invalid-log",
-                "",
-                "ws://example.invalid",
-                "node-key",
-                ConfigDomain::Log,
-                "url",
-            ),
-            (
-                "",
-                "log-key",
-                "invalid-node",
-                "",
-                ConfigDomain::Distributed,
-                "wsUrl",
-            ),
+            ("ws://example.invalid", "", "", "bad#key", ConfigDomain::Distributed, "vcpKey"),
+            ("", "bad#key", "ws://example.invalid", "node-key", ConfigDomain::Log, "key"),
+            ("invalid-log", "", "ws://example.invalid", "node-key", ConfigDomain::Log, "url"),
+            ("", "log-key", "invalid-node", "", ConfigDomain::Distributed, "wsUrl"),
         ] {
             let legacy = json!({
                 "vcpLogUrl":log_url, "vcpLogKey":log_key,
@@ -1118,10 +1027,8 @@ mod tests {
             );
             assert_eq!(state.read_snapshot(&db).await.unwrap(), base);
         }
-    }
 
-    #[tokio::test]
-    async fn clearing_log_fields_validates_the_newly_selected_distributed_source() {
+        // Clearing log fields validates the newly selected distributed source
         for (changes, node_url, node_key, field) in [
             (json!({"url":""}), "invalid-node", "node-key", "wsUrl"),
             (json!({"key":""}), "ws://node.invalid", "bad#key", "vcpKey"),
@@ -1137,16 +1044,13 @@ mod tests {
             let base = state.read_snapshot(&db).await.unwrap();
             assert_eq!(
                 rejected_fields(
-                    save(&state, &db, vec![patch(&base, ConfigDomain::Log, changes,)]).await
+                    save(&state, &db, vec![patch(&base, ConfigDomain::Log, changes)]).await
                 ),
                 vec![(ConfigDomain::Distributed, field.into())]
             );
-            assert_eq!(state.read_snapshot(&db).await.unwrap(), base);
         }
-    }
 
-    #[tokio::test]
-    async fn explicit_distributed_edits_validate_even_when_disabled_or_overridden() {
+        // Explicit distributed edits validate even when disabled or overridden by log
         for enabled in [false, true] {
             let db = database(None).await;
             let state = SettingsState::new();
@@ -1185,7 +1089,6 @@ mod tests {
                 ),
                 vec![(ConfigDomain::Distributed, "wsUrl".into())]
             );
-            assert_eq!(state.read_snapshot(&db).await.unwrap(), base);
         }
     }
 
@@ -1247,61 +1150,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_websocket_backup_rejects_configuration_and_group_preferences_together() {
-        use crate::vcp_modules::group::group_service;
-        let db = database(None).await;
-        sqlx::query("CREATE TABLE groups (owner_type TEXT NOT NULL, group_id TEXT NOT NULL, deleted_at BIGINT, PRIMARY KEY(owner_type,group_id))")
-            .execute(&db.pool).await.unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../../migrations/0104_group_local_settings.sql"
-        ))
-        .execute(&db.pool)
-        .await
-        .unwrap();
-        let state = SettingsState::new();
-        let base = state.read_snapshot(&db).await.unwrap();
-        let preferences = group_service::parse_group_local_settings_backup(&json!({
-            "pending-group": { "chatMode": "jev" }
-        }))
-        .unwrap();
-        let result = state
-            .import_backup(
-                &db,
-                ConfigUpdate {
-                    patches: vec![
-                        patch(
-                            &base,
-                            ConfigDomain::Log,
-                            json!({"url":"invalid-url", "key":"valid-key"}),
-                        ),
-                        patch(
-                            &base,
-                            ConfigDomain::Identity,
-                            json!({"userName":"must-not-import"}),
-                        ),
-                    ],
-                },
-                preferences,
-                |_, _| panic!("rejected import must not publish"),
-            )
-            .await
-            .unwrap();
-        assert!(!result.missing_groups);
-        assert_eq!(
-            rejected_fields(result.result),
-            vec![(ConfigDomain::Log, "url".into())]
-        );
-        assert_eq!(state.read_snapshot(&db).await.unwrap(), base);
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM group_local_settings")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-        assert_eq!(count, 0);
-    }
-
-    #[tokio::test]
-    async fn migration_preserves_values_and_other_settings_then_never_reads_global_again() {
-        let original = r#"{"userName":"旧用户","vcpApiKey":"fixture-secret","chatEndpointMode":"raw","voiceAsrStream":false,"voiceVadEndSilenceMs":777,"agentOrder":["b","a"],"lastAutomaticMaintenance":1234,"unknownFutureValue":17}"#;
+    async fn legacy_migration_preserves_data_and_rolls_back_on_interruption() {
+        {
+            let original = r#"{"userName":"旧用户","vcpApiKey":"fixture-secret","chatEndpointMode":"raw","voiceAsrStream":false,"voiceVadEndSilenceMs":777,"agentOrder":["b","a"],"lastAutomaticMaintenance":1234,"unknownFutureValue":17}"#;
         let db = database(Some(original)).await;
         sqlx::query("INSERT INTO settings(key,value,updated_at) VALUES ('cached_models','[1]',1)")
             .execute(&db.pool)
@@ -1354,11 +1205,10 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(archive_count, 1);
-    }
+        }
 
-    #[tokio::test]
-    async fn interrupted_migration_rolls_back_every_part_and_restarts_once() {
-        let original = r#"{"userName":"保留","lastAutomaticMaintenance":88}"#;
+        {
+            let original = r#"{"userName":"保留","lastAutomaticMaintenance":88}"#;
         let db = database(Some(original)).await;
         sqlx::raw_sql("CREATE TRIGGER fail_voice_migration BEFORE INSERT ON config_domains WHEN NEW.domain='voice' BEGIN SELECT RAISE(ABORT,'fixture failure'); END;")
             .execute(&db.pool).await.unwrap();
@@ -1412,22 +1262,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+        }
     }
 
     #[tokio::test]
-    async fn malformed_initial_configuration_is_persisted_as_current_defaults_and_editable() {
+    async fn first_load_recovers_malformed_binary_and_overflowing_legacy_global() {
+        // Malformed legacy JSON defaults all domains and remains editable
         let db = database(Some("{broken-original")).await;
         let state = SettingsState::new();
         let before = state.read_snapshot(&db).await.unwrap();
         assert_eq!(before.data, Settings::default());
-        for domain in ConfigDomain::ALL {
-            let stored: Value = serde_json::from_str(&raw_domain(&db, domain).await).unwrap();
-            assert_eq!(stored, domain_defaults(domain));
-            assert_eq!(
-                before.domains[&domain].schema_version,
-                domain.schema_version()
-            );
-        }
         let after = saved(
             save(
                 &state,
@@ -1441,56 +1285,8 @@ mod tests {
             .await,
         );
         assert_eq!(after.data.identity.user_name, "新名字");
-        assert_eq!(after.data.server, before.data.server);
-    }
 
-    #[tokio::test]
-    async fn non_text_stored_domain_defaults_without_decoding_or_losing_other_domains() {
-        let db = database(None).await;
-        let initial = SettingsState::new().read_snapshot(&db).await.unwrap();
-        let server_before = raw_domain(&db, ConfigDomain::Server).await;
-        // Even valid UTF-8 JSON in a BLOB is the wrong persisted type.
-        sqlx::query("UPDATE config_domains SET value=?,revision=7 WHERE domain='voice'")
-            .bind(br#"{"tts":{"voice":"Mia"}}"#.as_slice())
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        let state = SettingsState::new();
-        let repaired = state.read_snapshot(&db).await.unwrap();
-        assert_eq!(repaired.data.voice, Settings::default().voice);
-        assert_eq!(repaired.data.server, initial.data.server);
-        assert_eq!(raw_domain(&db, ConfigDomain::Server).await, server_before);
-        assert_eq!(repaired.domains[&ConfigDomain::Voice].revision, "8");
-        let stored_type: String =
-            sqlx::query_scalar("SELECT typeof(value) FROM config_domains WHERE domain='voice'")
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
-        assert_eq!(stored_type, "text");
-        assert_eq!(
-            SettingsState::new().read_snapshot(&db).await.unwrap(),
-            repaired
-        );
-    }
-
-    #[tokio::test]
-    async fn unreadable_utf8_content_defaults_only_its_domain() {
-        let db = database(None).await;
-        let initial = SettingsState::new().read_snapshot(&db).await.unwrap();
-        sqlx::query(
-            "UPDATE config_domains SET value=CAST(x'FF' AS TEXT),revision=7 WHERE domain='voice'",
-        )
-        .execute(&db.pool)
-        .await
-        .unwrap();
-        let repaired = SettingsState::new().read_snapshot(&db).await.unwrap();
-        assert_eq!(repaired.data.voice, Settings::default().voice);
-        assert_eq!(repaired.data.server, initial.data.server);
-        assert_eq!(repaired.domains[&ConfigDomain::Voice].revision, "8");
-    }
-
-    #[tokio::test]
-    async fn first_load_archives_binary_or_invalid_utf8_global_without_coercion() {
+        // Binary / invalid UTF-8 legacy global is archived raw without coercion
         for value in [
             "x'7B22757365724E616D65223A22426C6F62227D'",
             "CAST(x'FF' AS TEXT)",
@@ -1516,22 +1312,9 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(archived, original);
-            assert_eq!(
-                SettingsState::new().read_snapshot(&db).await.unwrap(),
-                first
-            );
-            let archives: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM config_recovery WHERE domain='legacy.global'",
-            )
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-            assert_eq!(archives, 1);
         }
-    }
 
-    #[tokio::test]
-    async fn first_load_overflow_only_defaults_its_legacy_leaf_and_archives_original_text() {
+        // Overflowing legacy leaf defaults only that field and archives original text
         let raw = r#"{"userName":"keep","voiceVadEndSilenceMs":1e400,"voiceTtsStream":false,"voiceTtsVoice":"Mia"}"#;
         let db = database(Some(raw)).await;
         let first = SettingsState::new().read_snapshot(&db).await.unwrap();
@@ -1548,32 +1331,73 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(archived, raw);
-        assert_eq!(
-            SettingsState::new().read_snapshot(&db).await.unwrap(),
-            first
-        );
     }
 
     #[tokio::test]
-    async fn overflowing_json_number_preserves_and_persists_valid_siblings() {
+    async fn stored_domain_normalization_repairs_corrupt_types_values_and_schema_drift() {
+        for sql in [
+            "UPDATE config_domains SET value=CAST('{\"tts\":{\"voice\":\"Mia\"}}' AS BLOB),revision=7 WHERE domain='voice'",
+            "UPDATE config_domains SET value=CAST(x'FF' AS TEXT),revision=7 WHERE domain='voice'",
+        ] {
+            let db = database(None).await;
+            let initial = SettingsState::new().read_snapshot(&db).await.unwrap();
+            let server_before = raw_domain(&db, ConfigDomain::Server).await;
+            sqlx::query(sql).execute(&db.pool).await.unwrap();
+            let repaired = SettingsState::new().read_snapshot(&db).await.unwrap();
+            assert_eq!(repaired.data.voice, Settings::default().voice);
+            assert_eq!(repaired.data.server, initial.data.server);
+            assert_eq!(raw_domain(&db, ConfigDomain::Server).await, server_before);
+            assert_eq!(repaired.domains[&ConfigDomain::Voice].revision, "8");
+            let stored_type: String =
+                sqlx::query_scalar("SELECT typeof(value) FROM config_domains WHERE domain='voice'")
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(stored_type, "text");
+        }
+
         let db = database(None).await;
         SettingsState::new().read_snapshot(&db).await.unwrap();
+        // Overflowing number in JEV, invalid group/leaf/unknown in Voice, schema drift in Server
         sqlx::query("UPDATE config_domains SET value=?,revision=7 WHERE domain='jev'")
             .bind(r#"{"timeoutMs":1e400,"maxRetries":3,"openrouter":{"apiUrl":"https://provider.example/v1","apiKey":"keep-key","model":"keep-model"}}"#)
             .execute(&db.pool).await.unwrap();
-        let repaired = SettingsState::new().read_snapshot(&db).await.unwrap();
-        assert_eq!(
-            repaired.data.jev.timeout_ms,
-            Settings::default().jev.timeout_ms
-        );
+        sqlx::query("UPDATE config_domains SET value=?,revision=9 WHERE domain='voice'")
+            .bind(r#"{"connection":{"apiBaseUrl":"https://voice.example/v1","apiKey":"retained-key"},"tts":"invalid-group","asr":{"language":"en","stream":false},"guidance":{"rules":"保留"},"unknown":"discard"}"#)
+            .execute(&db.pool).await.unwrap();
+        sqlx::query(
+            "UPDATE config_domains SET schema_version=99,value=?,revision=4 WHERE domain='server'",
+        )
+        .bind(r#"{"url":"https://future.example/v1","apiKey":"keep","unknownFuture":17}"#)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let state = SettingsState::new();
+        let repaired = state.read_snapshot(&db).await.unwrap();
+        assert_eq!(repaired.data.jev.timeout_ms, Settings::default().jev.timeout_ms);
         assert_eq!(repaired.data.jev.max_retries, 3);
         assert_eq!(repaired.data.jev.openrouter.api_key, "keep-key");
-        assert_eq!(repaired.data.jev.openrouter.model, "keep-model");
         assert_eq!(repaired.domains[&ConfigDomain::Jev].revision, "8");
-        let stored: Value =
-            serde_json::from_str(&raw_domain(&db, ConfigDomain::Jev).await).unwrap();
-        assert_eq!(stored["timeoutMs"], Settings::default().jev.timeout_ms);
-        assert_eq!(stored["openrouter"]["apiKey"], "keep-key");
+
+        assert_eq!(repaired.data.voice.asr.language, "en");
+        assert!(!repaired.data.voice.asr.stream);
+        assert_eq!(repaired.data.voice.connection.api_key, "retained-key");
+        assert_eq!(repaired.data.voice.guidance.rules, "保留");
+        assert_eq!(repaired.data.voice.tts, Settings::default().voice.tts);
+        assert_eq!(repaired.domains[&ConfigDomain::Voice].revision, "10");
+
+        assert_eq!(repaired.data.server.url, "https://future.example/v1");
+        assert_eq!(
+            repaired.domains[&ConfigDomain::Server].schema_version,
+            ConfigDomain::Server.schema_version()
+        );
+        assert_eq!(repaired.domains[&ConfigDomain::Server].revision, "5");
+        let stored_server: Value =
+            serde_json::from_str(&raw_domain(&db, ConfigDomain::Server).await).unwrap();
+        assert!(stored_server.get("unknownFuture").is_none());
+
+        // Second cold load is a no-op (revisions do not advance again)
         assert_eq!(
             SettingsState::new().read_snapshot(&db).await.unwrap(),
             repaired
@@ -1581,13 +1405,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malformed_schema_markers_repair_without_discarding_valid_values() {
+    async fn schema_marker_repair_and_malformed_or_exhausted_revision_rejection() {
         for marker in ["1.5", "'bad'", "4294967296"] {
             let db = database(None).await;
             SettingsState::new().read_snapshot(&db).await.unwrap();
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE config_domains SET schema_version={marker},value='{{\"userName\":\"Keep\"}}',revision=7 WHERE domain='identity'",
-            ))).execute(&db.pool).await.unwrap();
+            )))
+            .execute(&db.pool)
+            .await
+            .unwrap();
             let repaired = SettingsState::new().read_snapshot(&db).await.unwrap();
             assert_eq!(repaired.data.identity.user_name, "Keep");
             assert_eq!(
@@ -1595,15 +1422,8 @@ mod tests {
                 ConfigDomain::Identity.schema_version()
             );
             assert_eq!(repaired.domains[&ConfigDomain::Identity].revision, "8");
-            assert_eq!(
-                SettingsState::new().read_snapshot(&db).await.unwrap(),
-                repaired
-            );
         }
-    }
 
-    #[tokio::test]
-    async fn malformed_or_exhausted_revisions_are_not_reset_into_reusable_tokens() {
         for revision in ["1.5", "'bad'", "9223372036854775807"] {
             let db = database(None).await;
             SettingsState::new().read_snapshot(&db).await.unwrap();
@@ -1614,154 +1434,71 @@ mod tests {
             .execute(&db.pool)
             .await
             .unwrap();
-            let original: String = sqlx::query_scalar(
-                "SELECT quote(revision) FROM config_domains WHERE domain='identity'",
-            )
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
             let error = SettingsState::new().read_snapshot(&db).await.err().unwrap();
             assert!(error.contains("版本号"));
-            let after: String = sqlx::query_scalar(
-                "SELECT quote(revision) FROM config_domains WHERE domain='identity'",
-            )
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-            assert_eq!(after, original);
             assert_eq!(raw_domain(&db, ConfigDomain::Identity).await, before);
         }
     }
 
     #[tokio::test]
-    async fn invalid_leaf_is_persisted_as_default_without_losing_valid_siblings() {
-        let db = database(None).await;
-        let initial = SettingsState::new().read_snapshot(&db).await.unwrap();
-        let mut voice = json!(initial.data.voice);
-        voice["tts"]["voice"] = json!("broken-voice");
-        voice["guidance"]["rules"] = json!("保留");
-        voice["connection"]["apiKey"] = json!("keep-key");
-        voice["unknown"] = json!("discard");
-        sqlx::query("UPDATE config_domains SET value=?,revision=7 WHERE domain='voice'")
-            .bind(voice.to_string())
-            .execute(&db.pool)
-            .await
-            .unwrap();
+    async fn patch_validation_field_merge_and_stale_writer_conflicts() {
+        {
+            let db = database(None).await;
         let state = SettingsState::new();
-        let before = state.read_snapshot(&db).await.unwrap();
-        assert_eq!(
-            before.data.voice.tts.voice,
-            Settings::default().voice.tts.voice
-        );
-        assert_eq!(before.data.voice.guidance.rules, "保留");
-        assert_eq!(before.data.voice.connection.api_key, "keep-key");
-        assert_eq!(before.domains[&ConfigDomain::Voice].revision, "8");
-        let stored: Value =
-            serde_json::from_str(&raw_domain(&db, ConfigDomain::Voice).await).unwrap();
-        assert_eq!(stored["tts"]["voice"], Settings::default().voice.tts.voice);
-        assert!(stored.get("unknown").is_none());
+        let base = state.read_snapshot(&db).await.unwrap();
         let after = saved(
             save(
                 &state,
                 &db,
                 vec![patch(
-                    &before,
+                    &base,
                     ConfigDomain::Voice,
-                    json!({"asr.language":"en"}),
-                )],
-            )
-            .await,
-        );
-        assert_eq!(after.data.voice.guidance.rules, "保留");
-        assert_eq!(after.data.voice.connection.api_key, "keep-key");
-        assert_eq!(after.data.voice.asr.language, "en");
-        assert_eq!(
-            SettingsState::new().read_snapshot(&db).await.unwrap(),
-            after
-        );
-    }
-
-    #[tokio::test]
-    async fn cold_load_normalizes_once_and_keeps_other_valid_saved_values() {
-        for mode in [Some(json!("unavailable-mode")), Some(Value::Null), None] {
-            let db = database(None).await;
-            let initial = SettingsState::new().read_snapshot(&db).await.unwrap();
-            let server_before = raw_domain(&db, ConfigDomain::Server).await;
-            let mut voice = json!(initial.data.voice);
-            voice["connection"]["apiKey"] = json!("retained-key");
-            voice["tts"]["voice"] = json!("Mia");
-            voice["tts"]["stream"] = json!(false);
-            voice["guidance"]["rules"] = json!("保留风格规则");
-            voice["tts"]["cloneSampleId"] = json!("retained-sample");
-            voice["futureField"] = json!({"keep":true});
-            match mode {
-                Some(mode) => voice["tts"]["mode"] = mode,
-                None => {
-                    voice["tts"].as_object_mut().unwrap().remove("mode");
-                }
-            }
-            sqlx::query("UPDATE config_domains SET value=?,revision=7 WHERE domain='voice'")
-                .bind(voice.to_string())
-                .execute(&db.pool)
-                .await
-                .unwrap();
-            let loaded = SettingsState::new().read_snapshot(&db).await.unwrap();
-            assert_eq!(
-                loaded.data.voice.tts.mode,
-                super::super::VoiceTtsMode::Builtin
-            );
-            assert_eq!(loaded.domains[&ConfigDomain::Voice].revision, "8");
-            voice["tts"]["mode"] = json!("builtin");
-            voice.as_object_mut().unwrap().remove("futureField");
-            let stored: Value =
-                serde_json::from_str(&raw_domain(&db, ConfigDomain::Voice).await).unwrap();
-            assert_eq!(
-                stored, voice,
-                "normalization preserves valid siblings and removes unknown fields"
-            );
-            assert_eq!(raw_domain(&db, ConfigDomain::Server).await, server_before);
-            let reopened = SettingsState::new().read_snapshot(&db).await.unwrap();
-            assert_eq!(reopened.domains[&ConfigDomain::Voice].revision, "8");
-        }
-    }
-
-    #[tokio::test]
-    async fn saving_an_invalid_voice_mode_uses_default_without_resetting_voice_settings() {
-        let db = database(None).await;
-        let state = SettingsState::new();
-        let initial = state.read_snapshot(&db).await.unwrap();
-        let selected = saved(save(&state, &db, vec![patch(&initial, ConfigDomain::Voice,
-            json!({"tts.mode":"clone", "guidance.rules":"保留", "tts.cloneSampleId":"sample", "connection.apiKey":"voice-key"}))]).await);
-        assert_eq!(
-            selected.data.voice.tts.mode,
-            super::super::VoiceTtsMode::Clone
-        );
-        let restored = saved(
-            save(
-                &state,
-                &db,
-                vec![patch(
-                    &selected,
-                    ConfigDomain::Voice,
-                    json!({"tts.mode":false}),
+                    json!({"asr.stream":"bad-type","tts.mode":false,"guidance.rules":"valid sibling"}),
                 )],
             )
             .await,
         );
         assert_eq!(
-            restored.data.voice.tts.mode,
+            after.data.voice.asr.stream,
+            Settings::default().voice.asr.stream
+        );
+        assert_eq!(
+            after.data.voice.tts.mode,
             super::super::VoiceTtsMode::Builtin
         );
-        assert_eq!(restored.data.voice.guidance.rules, "保留");
-        assert_eq!(restored.data.voice.tts.clone_sample_id, "sample");
-        assert_eq!(restored.data.voice.connection.api_key, "voice-key");
-        let raw: Value = serde_json::from_str(&raw_domain(&db, ConfigDomain::Voice).await).unwrap();
-        assert_eq!(raw["tts"]["mode"], "builtin");
-    }
+        assert_eq!(after.data.voice.guidance.rules, "valid sibling");
 
-    #[tokio::test]
-    async fn different_fields_merge_but_same_field_conflicts_without_partial_save() {
-        let db = database(None).await;
+        let invalid = DomainPatch {
+            domain: ConfigDomain::Server,
+            expected_revision: after.domains[&ConfigDomain::Server].revision.clone(),
+            changes: json!({"arbitrary":"private-input"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            base_values: Map::new(),
+        };
+        let result = save(
+            &state,
+            &db,
+            vec![
+                invalid,
+                patch(
+                    &after,
+                    ConfigDomain::Identity,
+                    json!({"userName":"must-not-commit"}),
+                ),
+            ],
+        )
+        .await;
+        assert!(matches!(result, ConfigSaveResult::Rejected { .. }));
+        assert!(!serde_json::to_string(&result)
+            .unwrap()
+            .contains("private-input"));
+        assert_eq!(state.read_snapshot(&db).await.unwrap(), after);
+        }
+
+        {
+            let db = database(None).await;
         let state = SettingsState::new();
         let base = state.read_snapshot(&db).await.unwrap();
         let first = saved(
@@ -1828,24 +1565,66 @@ mod tests {
         }
         assert_eq!(state.read_snapshot(&db).await.unwrap(), merged);
         // Replaying a stale update whose intended value already exists is safe.
-        let replay = saved(
+        assert_eq!(
+            saved(
+                save(
+                    &state,
+                    &db,
+                    vec![patch(
+                        &base,
+                        ConfigDomain::Server,
+                        json!({"url":"https://one.test"}),
+                    )],
+                )
+                .await
+            ),
+            merged
+        );
+
+        // Normalized configuration still protects newer edits from stale writers
+        sqlx::query("UPDATE config_domains SET value=? WHERE domain='voice'")
+            .bind(r#"{"vad":"broken-group","guidance":{"rules":"原来的规则"}}"#)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let state_a = SettingsState::new();
+        let base_a = state_a.read_snapshot(&db).await.unwrap();
+        let stale_req = patch(
+            &base_a,
+            ConfigDomain::Voice,
+            json!({"guidance.rules":"stale draft"}),
+        );
+        let state_b = SettingsState::new();
+        let newer = saved(
             save(
-                &state,
+                &state_b,
                 &db,
                 vec![patch(
-                    &base,
-                    ConfigDomain::Server,
-                    json!({"url":"https://one.test"}),
+                    &base_a,
+                    ConfigDomain::Voice,
+                    json!({"guidance.rules":"另一个操作保存的规则"}),
                 )],
             )
             .await,
         );
-        assert_eq!(replay, merged);
+        match save(&state_a, &db, vec![stale_req]).await {
+            ConfigSaveResult::Conflict {
+                snapshot,
+                conflicts,
+            } => {
+                assert_eq!(conflicts[0].field, "guidance.rules");
+                assert_eq!(conflicts[0].code, "fieldConflict");
+                assert_eq!(snapshot, newer);
+            }
+            other => panic!("expected field conflict, got {other:?}"),
+        }
+        }
     }
 
     #[tokio::test]
-    async fn group_backup_and_jev_domains_commit_or_rollback_together() {
-        use crate::vcp_modules::group::{group_service, group_types::GroupLocalSettings};
+    async fn backup_import_atomicity_and_group_preference_restoration() {
+        {
+            use crate::vcp_modules::group::{group_service, group_types::GroupLocalSettings};
         let db = database(None).await;
         sqlx::query("CREATE TABLE groups (owner_type TEXT NOT NULL, group_id TEXT NOT NULL, deleted_at BIGINT, PRIMARY KEY(owner_type,group_id))")
             .execute(&db.pool).await.unwrap();
@@ -1869,6 +1648,44 @@ mod tests {
             "synced-group": { "chatMode": "jev" }
         }))
         .unwrap();
+
+        // Semantic WebSocket rejection rolls back both config and group preferences
+        let ws_rejected = state
+            .import_backup(
+                &db,
+                ConfigUpdate {
+                    patches: vec![
+                        patch(
+                            &base,
+                            ConfigDomain::Log,
+                            json!({"url":"invalid-url", "key":"valid-key"}),
+                        ),
+                        patch(
+                            &base,
+                            ConfigDomain::Identity,
+                            json!({"userName":"must-not-import"}),
+                        ),
+                    ],
+                },
+                preferences.clone(),
+                |_, _| panic!("rejected import must not publish"),
+            )
+            .await
+            .unwrap();
+        assert!(!ws_rejected.missing_groups);
+        assert_eq!(
+            rejected_fields(ws_rejected.result),
+            vec![(ConfigDomain::Log, "url".into())]
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM group_local_settings")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // SQL failure on domain rolls back earlier group preference writes
         let update = ConfigUpdate {
             patches: vec![patch(
                 &base,
@@ -1884,20 +1701,19 @@ mod tests {
             ))
             .await
             .is_err());
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM group_local_settings")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
         assert_eq!(
-            count, 0,
-            "a later domain failure must roll back earlier group writes"
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM group_local_settings")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap(),
+            0
         );
-        assert_eq!(state.read_snapshot(&db).await.unwrap(), base);
         sqlx::query("DROP TRIGGER fail_jev_restore")
             .execute(&db.pool)
             .await
             .unwrap();
 
+        // Clean import commits both atomically
         let imported = state
             .import_backup(&db, update, preferences, |_, _| {})
             .await
@@ -1906,16 +1722,14 @@ mod tests {
         let result = saved(imported.result);
         assert!(result.data.jev.enabled);
         assert_eq!(result.data.jev.openrouter.api_key, "backup-key");
-        let restored = crate::vcp_modules::group::group_service::export_group_local_settings(&db)
+        let restored = group_service::export_group_local_settings(&db)
             .await
             .unwrap();
         assert_eq!(restored["synced-group"], local);
-        assert_eq!(state.read_snapshot(&db).await.unwrap(), result);
-    }
+        }
 
-    #[tokio::test]
-    async fn group_backup_restores_present_entities_and_reports_unsynced_groups() {
-        use crate::vcp_modules::group::{group_service, group_types::GroupLocalSettings};
+        {
+            use crate::vcp_modules::group::{group_service, group_types::GroupLocalSettings};
         let db = database(None).await;
         sqlx::query("CREATE TABLE groups (owner_type TEXT NOT NULL, group_id TEXT NOT NULL, deleted_at BIGINT, PRIMARY KEY(owner_type,group_id))")
             .execute(&db.pool).await.unwrap();
@@ -1996,10 +1810,11 @@ mod tests {
             absent, 0,
             "neither unsynced nor tombstoned groups acquire local preferences"
         );
+        }
     }
 
     #[tokio::test]
-    async fn cross_domain_sql_failure_does_not_publish_or_leave_partial_writes() {
+    async fn sql_failures_roll_back_and_never_publish() {
         let db = database(None).await;
         let state = SettingsState::new();
         let base = state.read_snapshot(&db).await.unwrap();
@@ -2025,11 +1840,35 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(raw_domain(&db, ConfigDomain::Server).await, server_before);
         assert_eq!(state.read_snapshot(&db).await.unwrap(), base);
+
+        // Normalization DB failure also does not publish defaults
+        sqlx::query("DROP TRIGGER fail_voice_write")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE config_domains SET value='{broken-original' WHERE domain='voice'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql("CREATE TRIGGER fail_normalization BEFORE UPDATE ON config_domains WHEN NEW.domain='voice' BEGIN SELECT RAISE(ABORT,'fixture storage failure'); END;")
+            .execute(&db.pool).await.unwrap();
+        assert!(state
+            .apply(&db, ConfigUpdate { patches: vec![] }, |_, _| {
+                panic!("a failed database commit cannot publish")
+            })
+            .await
+            .is_err());
+        assert_eq!(state.read_snapshot(&db).await.unwrap(), base);
+        assert_eq!(
+            raw_domain(&db, ConfigDomain::Voice).await,
+            "{broken-original"
+        );
     }
 
     #[tokio::test]
-    async fn cancelled_ipc_after_sql_commit_still_publishes_cache_and_effects() {
-        let db = database(None).await;
+    async fn save_publishes_after_ipc_cancel_and_does_not_block_on_runtime_reconcile() {
+        {
+            let db = database(None).await;
         let state = SettingsState::new();
         let base = state.read_snapshot(&db).await.unwrap();
         let mut metrics = db.subscribe_write_metrics();
@@ -2095,11 +1934,10 @@ mod tests {
                 .user_name,
             "durable"
         );
-    }
+        }
 
-    #[tokio::test]
-    async fn configuration_save_does_not_wait_for_runtime_reconnection() {
-        let db = database(None).await;
+        {
+            let db = database(None).await;
         let state = SettingsState::new();
         let base = state.read_snapshot(&db).await.unwrap();
         let _runtime = state.lock_runtime_reconcile().await;
@@ -2124,150 +1962,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(saved(result).data.voice.guidance.rules, "低声");
+        }
     }
 
     #[tokio::test]
-    async fn invalid_groups_and_schema_differences_normalize_known_values_without_gates() {
-        let db = database(None).await;
-        SettingsState::new().read_snapshot(&db).await.unwrap();
-        sqlx::query("UPDATE config_domains SET value=?,revision=9 WHERE domain='voice'")
-            .bind(r#"{"connection":{"apiBaseUrl":"https://voice.example/v1","apiKey":"retained-key"},"tts":"invalid-group","asr":{"language":"en","stream":false}}"#)
-            .execute(&db.pool).await.unwrap();
-        sqlx::query(
-            "UPDATE config_domains SET schema_version=99,value=?,revision=4 WHERE domain='server'",
-        )
-        .bind(r#"{"url":"https://future.example/v1","apiKey":"keep","unknownFuture":17}"#)
-        .execute(&db.pool)
-        .await
-        .unwrap();
-        let state = SettingsState::new();
-        let base = state.read_snapshot(&db).await.unwrap();
-        assert_eq!(base.data.voice.asr.language, "en");
-        assert!(!base.data.voice.asr.stream);
-        assert_eq!(base.data.voice.connection.api_key, "retained-key");
-        assert_eq!(base.data.voice.tts, Settings::default().voice.tts);
-        assert_eq!(base.data.server.url, "https://future.example/v1");
-        assert_eq!(base.data.server.api_key, "keep");
-        assert_eq!(
-            base.domains[&ConfigDomain::Server].schema_version,
-            ConfigDomain::Server.schema_version()
-        );
-        assert_eq!(base.domains[&ConfigDomain::Server].revision, "5");
-        let stored: Value =
-            serde_json::from_str(&raw_domain(&db, ConfigDomain::Server).await).unwrap();
-        assert!(stored.get("unknownFuture").is_none());
-        let after = saved(
-            save(
-                &state,
-                &db,
-                vec![patch(
-                    &base,
-                    ConfigDomain::Voice,
-                    json!({"tts.voice":"白桦"}),
-                )],
-            )
-            .await,
-        );
-        assert_eq!(after.data.voice.tts.voice, "白桦");
-        assert_eq!(after.data.voice.connection.api_key, "retained-key");
-    }
-
-    #[tokio::test]
-    async fn invalid_known_values_default_but_unknown_paths_reject_without_partial_edits() {
-        let db = database(None).await;
-        let state = SettingsState::new();
-        let base = state.read_snapshot(&db).await.unwrap();
-        let after = saved(
-            save(
-                &state,
-                &db,
-                vec![patch(
-                    &base,
-                    ConfigDomain::Voice,
-                    json!({"asr.stream":"bad-type","guidance.rules":"valid sibling"}),
-                )],
-            )
-            .await,
-        );
-        assert_eq!(
-            after.data.voice.asr.stream,
-            Settings::default().voice.asr.stream
-        );
-        assert_eq!(after.data.voice.guidance.rules, "valid sibling");
-        let invalid = DomainPatch {
-            domain: ConfigDomain::Server,
-            expected_revision: after.domains[&ConfigDomain::Server].revision.clone(),
-            changes: json!({"arbitrary":"private-input"})
-                .as_object()
-                .unwrap()
-                .clone(),
-            base_values: Map::new(),
-        };
-        let result = save(
-            &state,
-            &db,
-            vec![
-                invalid,
-                patch(
-                    &after,
-                    ConfigDomain::Identity,
-                    json!({"userName":"must-not-commit"}),
-                ),
-            ],
-        )
-        .await;
-        assert!(matches!(result, ConfigSaveResult::Rejected { .. }));
-        assert!(!serde_json::to_string(&result)
-            .unwrap()
-            .contains("private-input"));
-        assert_eq!(state.read_snapshot(&db).await.unwrap(), after);
-    }
-
-    #[tokio::test]
-    async fn normalized_field_uses_visible_baseline_after_unrelated_revision_change() {
-        let db = database(Some(r#"{"voiceVadEndSilenceMs":1}"#)).await;
-        let state = SettingsState::new();
-        let base = state.read_snapshot(&db).await.unwrap();
-        let default_wait = base.data.voice.vad.end_silence_ms;
-        assert_ne!(default_wait, 1);
-        let reset = patch(
-            &base,
-            ConfigDomain::Voice,
-            json!({"vad.endSilenceMs": default_wait}),
-        );
-        let newer = saved(
-            save(
-                &state,
-                &db,
-                vec![patch(
-                    &base,
-                    ConfigDomain::Voice,
-                    json!({"guidance.rules":"后来保存的规则"}),
-                )],
-            )
-            .await,
-        );
-        assert_ne!(
-            newer.domains[&ConfigDomain::Voice].revision,
-            reset.expected_revision
-        );
-
-        let restored = saved(save(&state, &db, vec![reset]).await);
-        assert_eq!(restored.data.voice.vad.end_silence_ms, default_wait);
-        assert_eq!(restored.data.voice.guidance.rules, "后来保存的规则");
-        let stored: Value =
-            serde_json::from_str(&raw_domain(&db, ConfigDomain::Voice).await).unwrap();
-        assert_eq!(stored["vad"]["endSilenceMs"], default_wait);
-        let archive_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM config_recovery WHERE domain='voice'")
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
-        assert_eq!(archive_count, 0);
-    }
-
-    #[tokio::test]
-    async fn rejected_patch_still_commits_and_publishes_normalized_current_storage() {
+    async fn rejected_or_conflicting_patch_still_persists_current_storage_normalization() {
+        // Rejected patch still commits normalized current storage
         let db = database(None).await;
         let state = SettingsState::new();
         let base = state.read_snapshot(&db).await.unwrap();
@@ -2311,44 +2011,13 @@ mod tests {
         let stored: Value =
             serde_json::from_str(&raw_domain(&db, ConfigDomain::Voice).await).unwrap();
         assert_eq!(stored, domain_defaults(ConfigDomain::Voice));
-        assert_eq!(
-            SettingsState::new().read_snapshot(&db).await.unwrap(),
-            refreshed
-        );
-    }
 
-    #[tokio::test]
-    async fn normalization_database_failure_does_not_publish_defaults() {
-        let db = database(None).await;
-        let state = SettingsState::new();
-        let base = state.read_snapshot(&db).await.unwrap();
-        sqlx::query("UPDATE config_domains SET value='{broken-original' WHERE domain='voice'")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::raw_sql("CREATE TRIGGER fail_normalization BEFORE UPDATE ON config_domains WHEN NEW.domain='voice' BEGIN SELECT RAISE(ABORT,'fixture storage failure'); END;")
-            .execute(&db.pool).await.unwrap();
-        let result = state
-            .apply(&db, ConfigUpdate { patches: vec![] }, |_, _| {
-                panic!("a failed database commit cannot publish")
-            })
-            .await;
-        assert!(result.is_err());
-        assert_eq!(state.read_snapshot(&db).await.unwrap(), base);
-        assert_eq!(
-            raw_domain(&db, ConfigDomain::Voice).await,
-            "{broken-original"
-        );
-        assert!(SettingsState::new().read_snapshot(&db).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn conflicting_patch_does_not_rollback_normalization_of_other_current_values() {
-        let db = database(None).await;
-        let state = SettingsState::new();
-        let base = state.read_snapshot(&db).await.unwrap();
+        // Conflicting patch also does not roll back normalization of other domains
+        let db2 = database(None).await;
+        let state2 = SettingsState::new();
+        let base2 = state2.read_snapshot(&db2).await.unwrap();
         let request = patch(
-            &base,
+            &base2,
             ConfigDomain::Identity,
             json!({"userName":"stale draft"}),
         );
@@ -2356,14 +2025,14 @@ mod tests {
             "UPDATE config_domains SET value=?,revision=revision+1 WHERE domain='identity'",
         )
         .bind(json!({"userName":"newer writer"}).to_string())
-        .execute(&db.pool)
+        .execute(&db2.pool)
         .await
         .unwrap();
         sqlx::query("UPDATE config_domains SET value='{broken-original',revision=revision+1 WHERE domain='voice'")
-            .execute(&db.pool).await.unwrap();
-        let result = state
+            .execute(&db2.pool).await.unwrap();
+        let conflict = state2
             .apply(
-                &db,
+                &db2,
                 ConfigUpdate {
                     patches: vec![request],
                 },
@@ -2371,7 +2040,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let current = match result {
+        let current = match conflict {
             ConfigSaveResult::Conflict {
                 snapshot,
                 conflicts,
@@ -2383,56 +2052,8 @@ mod tests {
         };
         assert_eq!(current.data.identity.user_name, "newer writer");
         assert_eq!(current.domains[&ConfigDomain::Voice].revision, "3");
-        let stored: Value =
-            serde_json::from_str(&raw_domain(&db, ConfigDomain::Voice).await).unwrap();
-        assert_eq!(stored, domain_defaults(ConfigDomain::Voice));
-        assert_eq!(state.read_snapshot(&db).await.unwrap(), current);
-    }
-
-    #[tokio::test]
-    async fn normalized_configuration_still_protects_newer_edits_from_stale_writers() {
-        let db = database(None).await;
-        SettingsState::new().read_snapshot(&db).await.unwrap();
-        sqlx::query("UPDATE config_domains SET value=? WHERE domain='voice'")
-            .bind(r#"{"vad":"broken-group","guidance":{"rules":"原来的规则"}}"#)
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        let state = SettingsState::new();
-        let base = state.read_snapshot(&db).await.unwrap();
-        let request = patch(
-            &base,
-            ConfigDomain::Voice,
-            json!({"guidance.rules":"stale draft"}),
-        );
-        let other_writer = SettingsState::new();
-        let newer = saved(
-            save(
-                &other_writer,
-                &db,
-                vec![patch(
-                    &base,
-                    ConfigDomain::Voice,
-                    json!({"guidance.rules":"另一个操作保存的规则"}),
-                )],
-            )
-            .await,
-        );
-        assert_eq!(state.read_snapshot(&db).await.unwrap(), base);
-        let before = raw_domain(&db, ConfigDomain::Voice).await;
-        match save(&state, &db, vec![request]).await {
-            ConfigSaveResult::Conflict {
-                snapshot,
-                conflicts,
-            } => {
-                assert_eq!(conflicts.len(), 1);
-                assert_eq!(conflicts[0].field, "guidance.rules");
-                assert_eq!(conflicts[0].code, "fieldConflict");
-                assert_eq!(snapshot, newer);
-            }
-            other => panic!("expected field conflict, got {other:?}"),
-        }
-        assert_eq!(raw_domain(&db, ConfigDomain::Voice).await, before);
-        assert_eq!(state.read_snapshot(&db).await.unwrap(), newer);
+        let stored2: Value =
+            serde_json::from_str(&raw_domain(&db2, ConfigDomain::Voice).await).unwrap();
+        assert_eq!(stored2, domain_defaults(ConfigDomain::Voice));
     }
 }

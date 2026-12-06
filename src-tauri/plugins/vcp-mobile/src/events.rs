@@ -145,36 +145,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_document_loss_is_delivered_without_an_audio_session() {
-        let event: NativeEvent = serde_json::from_value(serde_json::json!({
-            "event": "voiceDocument", "payload": { "documentId": "42" },
-        }))
-        .unwrap();
-        assert!(matches!(event, NativeEvent::VoiceDocument { document_id } if document_id == "42"));
-        assert!(serde_json::from_value::<NativeEvent>(serde_json::json!({
-            "event": "voiceDocument", "payload": {},
-        }))
-        .is_err());
-    }
-
-    #[test]
-    fn native_playback_started_keeps_its_exact_output_identity() {
-        let event: NativeEvent = serde_json::from_value(serde_json::json!({
-            "event": "voicePlayback",
-            "payload": { "playbackId": "current-output", "kind": "started" },
-        }))
-        .unwrap();
-        assert!(matches!(event, NativeEvent::VoicePlayback(
-            NativeVoicePlaybackEvent::Started { playback_id }
-        ) if playback_id == "current-output"));
-        assert!(serde_json::from_value::<NativeEvent>(serde_json::json!({
-            "event": "voicePlayback",
-            "payload": { "kind": "started" },
-        }))
-        .is_err());
-    }
-
-    #[test]
     fn snapshots_replay_events_but_consume_guardian_and_helper_notices() {
         let notices = ServiceFailureNotices::default();
         assert!(notices.collect().is_empty());

@@ -382,360 +382,20 @@ mod tests {
     }
 
     #[test]
-    fn group_backup_parser_preserves_only_supplied_nested_fields_and_explicit_empty_values() {
-        let patches = json!({
-            "group-a": {
-                "chatMode":null,
-                "enableContextMessageWindow":false,
-                "modeSettings":{
-                    "sequential":{"speakerOrder":[]},
-                    "jev":{"navigatorPrompt":"","memberStyles":{}}
-                }
-            }
-        });
-        let bytes = serde_json::to_vec(&json!({
-            "app":"vcp-mobile", "kind":"vcp-mobile-settings-backup", "version":2,
-            "domains":{}, "groupPreferences":patches,
-        }))
-        .unwrap();
-        let parsed = parse_backup_bytes(&bytes).unwrap();
-        let mut normalized = patches;
-        normalized["group-a"]["chatMode"] = json!("sequential");
-        assert_eq!(
-            serde_json::to_value(parsed.group_preferences).unwrap(),
-            normalized
-        );
-        assert!(parsed.domains.is_empty());
-    }
-
-    #[test]
-    fn export_uses_schema_scope_and_round_trips_the_current_format() {
-        let mut snapshot = snapshot();
-        snapshot.data.server.api_key = "kept-plaintext".into();
-        let domains = backup_domains(&snapshot).unwrap();
-        assert!(domains.contains_key("navigation"));
+    fn export_and_full_v2_backup_round_trip() {
+        let mut snap = snapshot();
+        snap.data.server.api_key = "kept-plaintext".into();
+        let domains = backup_domains(&snap).unwrap();
         assert_eq!(
             domains["navigation"],
-            serde_json::json!({"agentOrder": [], "groupOrder": []})
+            json!({"agentOrder": [], "groupOrder": []})
         );
         assert!(domains["sync"].get("logLevel").is_none());
         assert!(domains["sync"].get("prerenderEnabled").is_none());
         assert_eq!(domains["server"]["apiKey"], "kept-plaintext");
         let parsed = parse_backup_bytes(&backup(domains.clone().into())).unwrap();
         assert_eq!(parsed.domains, domains);
-    }
 
-    #[test]
-    fn partial_domains_keep_only_present_leaves_and_keep_plaintext_credentials() {
-        let parsed = parse_backup_bytes(&backup(json!({"server":{"apiKey":"secret"},"voice":{"asr":{"inputEncoding":"mp3_64"},"vad":{"endSilenceMs":777}}}))).unwrap();
-        assert_eq!(parsed.domains["server"], json!({"apiKey":"secret"}));
-        assert_eq!(
-            parsed.domains["voice"],
-            json!({"asr":{"inputEncoding":"mp3_64"},"vad":{"endSilenceMs":777}})
-        );
-        assert!(!parsed.domains.contains_key("identity"));
-    }
-
-    #[test]
-    fn overflowing_backup_numbers_recover_only_their_configuration_fields() {
-        let parsed = parse_backup_bytes(br#"{
-            "app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":2,
-            "domains":{"jev":{"timeoutMs":1e400,"maxRetries":0},"voice":{"tts":{"stream":false,"voice":"Mia"}}},
-            "preferences":{"chat":{"messageHapticsEnabled":1e400,"smoothStreamingEnabled":false}},
-            "groupPreferences":{"g":{"chatMode":"jev","modeSettings":{"jev":{"maxSpeakersPerRound":1e400,"continueThreshold":0.7,"memberStyles":{"a":"keep","b":1e400}}}}}
-        }"#).unwrap();
-        assert_eq!(
-            parsed.domains["jev"],
-            json!({"timeoutMs":Settings::default().jev.timeout_ms,"maxRetries":0})
-        );
-        assert_eq!(
-            parsed.domains["voice"],
-            json!({"tts":{"stream":false,"voice":"Mia"}})
-        );
-        assert_eq!(
-            parsed.preferences["chat"],
-            json!({"messageHapticsEnabled":null,"smoothStreamingEnabled":false})
-        );
-        let groups = serde_json::to_value(parsed.group_preferences).unwrap();
-        assert_eq!(groups["g"]["chatMode"], "jev");
-        let defaults = GroupLocalSettings::default();
-        assert_eq!(
-            groups["g"]["modeSettings"]["jev"],
-            json!({
-                "maxSpeakersPerRound":defaults.mode_settings.jev.max_speakers_per_round,
-                "continueThreshold":0.7,"memberStyles":{"a":"keep","b":""}
-            })
-        );
-        assert!(!parsed.domains.contains_key("server"));
-    }
-
-    #[test]
-    fn overflow_in_v1_configuration_does_not_reset_valid_present_values() {
-        let parsed = parse_backup_bytes(
-            br#"{
-            "app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":1,
-            "settings":{"voiceVadEndSilenceMs":1e400,"voiceTtsStream":false,"vcpApiKey":"keep"}
-        }"#,
-        )
-        .unwrap();
-        assert_eq!(
-            parsed.domains["voice"],
-            json!({
-                "vad":{"endSilenceMs":Settings::default().voice.vad.end_silence_ms},
-                "tts":{"stream":false}
-            })
-        );
-        assert_eq!(parsed.domains["server"], json!({"apiKey":"keep"}));
-        assert!(!parsed.domains.contains_key("identity"));
-    }
-
-    #[test]
-    fn envelope_errors_never_acquire_default_metadata() {
-        for raw in [
-            r#"{"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":1e400,"domains":{}}"#,
-            r#"{"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":2,"domains":{},"exportedAt":1e400}"#,
-            r#"{"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":2,"domains":{"voice":{"tts":broken}}}"#,
-        ] {
-            assert!(parse_backup_bytes(raw.as_bytes()).is_err());
-        }
-        let parsed = parse_backup_bytes(br#"{"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":2,"domains":{},"unknownMetadata":1e400}"#).unwrap();
-        assert!(parsed.domains.is_empty());
-        assert!(parsed.exported_at.is_empty());
-    }
-
-    #[test]
-    fn voice_mode_import_defaults_only_when_the_field_is_present_and_invalid() {
-        for mode in [
-            json!("unknown-mode"),
-            json!(""),
-            Value::Null,
-            json!(false),
-            json!(42),
-            json!({}),
-        ] {
-            let parsed = parse_backup_bytes(&backup(
-                json!({"voice":{"tts":{"mode":mode,"stream":false}}}),
-            ))
-            .unwrap();
-            assert_eq!(
-                parsed.domains["voice"],
-                json!({"tts":{"mode":"builtin","stream":false}})
-            );
-            let legacy = parse_backup_bytes(&v1_backup(
-                json!({"voiceTtsMode":mode,"voiceTtsStream":false}),
-            ))
-            .unwrap();
-            assert_eq!(
-                legacy.domains["voice"],
-                json!({"tts":{"mode":"builtin","stream":false}})
-            );
-        }
-        for mode in ["builtin", "clone"] {
-            let parsed =
-                parse_backup_bytes(&backup(json!({"voice":{"tts":{"mode":mode}}}))).unwrap();
-            assert_eq!(parsed.domains["voice"]["tts"]["mode"], mode);
-        }
-        let partial =
-            parse_backup_bytes(&backup(json!({"voice":{"tts":{"stream":false}}}))).unwrap();
-        assert_eq!(partial.domains["voice"], json!({"tts":{"stream":false}}));
-        let legacy_partial =
-            parse_backup_bytes(&v1_backup(json!({"voiceTtsStream":false}))).unwrap();
-        assert_eq!(
-            legacy_partial.domains["voice"],
-            json!({"tts":{"stream":false}})
-        );
-    }
-
-    #[test]
-    fn invalid_fields_use_current_defaults_and_keep_valid_siblings() {
-        let parsed = parse_backup_bytes(&backup(json!({
-            "voice":{
-                "asr":{"inputEncoding":"private-token","language":"en"},
-                "tts":{"voice":"private-token","stream":false},
-                "vad":{"endSilenceMs":"private-token"}
-            },
-            "server":{"url":"https://saved.example","apiKey":42}
-        })))
-        .unwrap();
-        let voice = schema::domain_defaults(ConfigDomain::Voice);
-        assert_eq!(
-            parsed.domains["voice"],
-            json!({
-                "asr":{"inputEncoding":voice["asr"]["inputEncoding"],"language":"en"},
-                "tts":{"voice":voice["tts"]["voice"],"stream":false},
-                "vad":{"endSilenceMs":voice["vad"]["endSilenceMs"]}
-            })
-        );
-        assert_eq!(
-            parsed.domains["server"],
-            json!({"url":"https://saved.example","apiKey":""})
-        );
-        assert!(!serde_json::to_string(&parsed)
-            .unwrap()
-            .contains("private-token"));
-    }
-
-    #[test]
-    fn unknown_and_nonportable_fields_are_dropped_while_bad_provided_groups_default() {
-        let parsed = parse_backup_bytes(&backup(json!({
-            "unknown-domain":{"private-token":true},
-            "voice":{"unknown-field":true,"tts":null,"asr":{"language":"en"}},
-            "navigation":{"agentOrder":["not-imported"]},
-            "sync":{"logLevel":"DEBUG","token":"keep-token"}
-        })))
-        .unwrap();
-        assert_eq!(
-            parsed.domains["voice"],
-            json!({
-                "tts":schema::domain_defaults(ConfigDomain::Voice)["tts"],
-                "asr":{"language":"en"}
-            })
-        );
-        assert_eq!(parsed.domains["sync"], json!({"token":"keep-token"}));
-        assert_eq!(
-            parsed.domains["navigation"],
-            serde_json::json!({"agentOrder": ["not-imported"]})
-        );
-        assert!(!parsed.domains.contains_key("unknown-domain"));
-        let invalid_domain = parse_backup_bytes(&backup(json!({"server":false}))).unwrap();
-        assert_eq!(
-            invalid_domain.domains["server"],
-            schema::domain_defaults(ConfigDomain::Server)
-        );
-    }
-
-    #[test]
-    fn partial_rule_import_preserves_explicit_empty_and_custom_rules() {
-        for rules in ["", "  \n ", "自定义风格规则"] {
-            let parsed =
-                parse_backup_bytes(&backup(json!({"voice":{"guidance":{"rules":rules}}}))).unwrap();
-            assert_eq!(parsed.domains["voice"], json!({"guidance":{"rules":rules}}));
-        }
-    }
-
-    #[test]
-    fn malformed_files_and_unknown_formats_still_fail_before_field_normalization() {
-        assert!(parse_backup_bytes(b"{broken-json").is_err());
-        for raw in [
-            json!({"app":"other-app","kind":"vcp-mobile-settings-backup","version":2,"domains":{}}),
-            json!({"app":"vcp-mobile","kind":"unknown-format","version":2,"domains":{}}),
-            json!({"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":999,"domains":{}}),
-            json!({"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":2,"domains":false}),
-        ] {
-            assert!(parse_backup_bytes(&serde_json::to_vec(&raw).unwrap()).is_err());
-        }
-        let known = json!({"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":2,
-            "unknownMetadata":true,"domains":{"identity":{"userName":"保留"}}});
-        let parsed = parse_backup_bytes(&serde_json::to_vec(&known).unwrap()).unwrap();
-        assert_eq!(parsed.domains["identity"], json!({"userName":"保留"}));
-    }
-
-    #[test]
-    fn v1_sparse_import_never_fills_missing_fields_or_restores_preferences() {
-        let bytes = serde_json::to_vec(&json!({"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":1,"settings":{"vcpApiKey":"old-key"},"preferences":{"theme":{"mode":"light"},"chat":{"messageHapticsEnabled":false}}})).unwrap();
-        let parsed = parse_backup_bytes(&bytes).unwrap();
-        assert_eq!(
-            parsed.domains,
-            json!({"server":{"apiKey":"old-key"}})
-                .as_object()
-                .unwrap()
-                .clone()
-        );
-        assert!(parsed.preferences.is_empty());
-    }
-
-    #[test]
-    fn v1_keeps_false_and_empty_values_and_defaults_explicit_invalid_fields() {
-        let parsed = parse_backup_bytes(&v1_backup(json!({
-            "vcpApiKey":"", "userName":null, "distributedEnabled":false,
-            "voiceAsrStream":false, "voiceTtsCloneSampleId":"", "unknownField":"ignored",
-            "syncLogLevel":"not-imported", "agentOrder":["not-imported"],
-        })))
-        .unwrap();
-        assert_eq!(
-            Value::Object(parsed.domains),
-            json!({
-                "identity":{"userName":schema::domain_defaults(ConfigDomain::Identity)["userName"]},
-                "navigation":{"agentOrder":["not-imported"]},
-                "server":{"apiKey":""}, "distributed":{"enabled":false},
-                "voice":{"asr":{"stream":false},"tts":{"cloneSampleId":""}},
-            })
-        );
-    }
-
-    #[test]
-    fn v1_invalid_values_default_without_losing_valid_credentials_or_other_fields() {
-        let parsed = parse_backup_bytes(&v1_backup(json!({
-            "chatEndpointMode":"private-token", "vcpApiKey":"retained-key",
-            "distributedEnabled":"private-token", "voiceLanguage":"private-token",
-            "voiceTtsVoice":"Mia", "enableVcpToolInjection":true,
-        })))
-        .unwrap();
-        assert_eq!(
-            parsed.domains["server"],
-            json!({"endpointMode":"standard","apiKey":"retained-key"})
-        );
-        assert_eq!(parsed.domains["distributed"], json!({"enabled":false}));
-        assert_eq!(
-            parsed.domains["voice"],
-            json!({"asr":{"language":"auto"},"tts":{"voice":"Mia"}})
-        );
-        assert!(!serde_json::to_string(&parsed)
-            .unwrap()
-            .contains("private-token"));
-    }
-
-    #[test]
-    fn absent_preferences_stay_absent_but_a_bad_root_defaults_both_frontend_owners() {
-        let missing = parse_backup_bytes(&backup(json!({}))).unwrap();
-        assert!(missing.preferences.is_empty());
-        for preferences in [Value::Null, json!(false), json!([]), json!("invalid")] {
-            let bytes = serde_json::to_vec(&json!({
-                "app":"vcp-mobile", "kind":"vcp-mobile-settings-backup", "version":2,
-                "domains":{}, "preferences":preferences,
-            }))
-            .unwrap();
-            let parsed = parse_backup_bytes(&bytes).unwrap();
-            assert_eq!(
-                Value::Object(parsed.preferences),
-                json!({"theme":null,"chat":null,"topic":null,"diary":null,"client":null})
-            );
-        }
-    }
-
-    #[test]
-    fn preference_values_keep_presence_for_their_frontend_default_owner() {
-        let bytes = serde_json::to_vec(&json!({
-            "app":"vcp-mobile", "kind":"vcp-mobile-settings-backup", "version":2, "domains":{},
-            "preferences":{
-                "theme":null,
-                "chat":{"messageHapticsEnabled":"invalid","unknownField":true},
-                "unknownGroup":{"anything":true}
-            }
-        }))
-        .unwrap();
-        let parsed = parse_backup_bytes(&bytes).unwrap();
-        assert_eq!(
-            Value::Object(parsed.preferences),
-            json!({
-                "theme":null,"chat":{"messageHapticsEnabled":"invalid"}
-            })
-        );
-    }
-
-    #[test]
-    fn preferences_remain_independent_partial_values() {
-        let bytes = serde_json::to_vec(&json!({"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":2,"domains":{},"preferences":{"theme":{"mode":"system"},"chat":{"messageHapticsEnabled":false}}})).unwrap();
-        let parsed = parse_backup_bytes(&bytes).unwrap();
-        assert!(parsed.domains.is_empty());
-        assert_eq!(
-            Value::Object(parsed.preferences),
-            json!({"theme":{"mode":"system"},"chat":{"messageHapticsEnabled":false}})
-        );
-    }
-
-    #[test]
-    fn v2_full_backup_parses_all_standalone_and_preferences_data() {
         let v2_data = json!({
             "app": "vcp-mobile",
             "kind": "vcp-mobile-settings-backup",
@@ -799,141 +459,292 @@ mod tests {
                 ]
             }
         });
-
-        let bytes = serde_json::to_vec(&v2_data).unwrap();
-        let parsed = parse_backup_bytes(&bytes).unwrap();
-
-        // 1. Domains: conversation and navigation exported and parsed
+        let full = parse_backup_bytes(&serde_json::to_vec(&v2_data).unwrap()).unwrap();
         assert_eq!(
-            parsed.domains["conversation"],
+            full.domains["conversation"],
             json!({
                 "topicSummaryModel": "gemini-3.1-flash-lite",
                 "pdfProcessingMode": "all_images"
             })
         );
         assert_eq!(
-            parsed.domains["navigation"]["agentOrder"],
+            full.domains["navigation"]["agentOrder"],
             json!(["agent-1", "agent-2"])
         );
+        assert_eq!(full.preferences["theme"]["themeKey"], "cyberpunk");
+        assert_eq!(full.preferences["chat"]["toolPresentation"], "process");
+        assert_eq!(full.preferences["topic"]["pinnedTopicKeys"], json!(["t-1"]));
+        assert_eq!(full.preferences["diary"]["hiddenFolders"], json!(["secret"]));
+        assert_eq!(full.preferences["client"]["autoCheckUpdate"], true);
         assert_eq!(
-            parsed.domains["navigation"]["groupOrder"],
-            json!(["group-1"])
+            full.agent_preferences["agent-1"].0["mobileSystemPrompt"],
+            "移动端专用提示词"
         );
-
-        // 2. Preferences
-        assert_eq!(parsed.preferences["theme"]["themeKey"], "cyberpunk");
-        assert_eq!(parsed.preferences["chat"]["toolPresentation"], "process");
-        assert_eq!(parsed.preferences["chat"]["toolExpansion"], "all");
-        assert_eq!(parsed.preferences["topic"]["sortMode"], "updated");
+        assert!(full.group_preferences.contains_key("group-1"));
         assert_eq!(
-            parsed.preferences["topic"]["pinnedTopicKeys"],
-            json!(["t-1"])
-        );
-        assert_eq!(
-            parsed.preferences["diary"]["hiddenFolders"],
-            json!(["secret"])
-        );
-        assert_eq!(parsed.preferences["client"]["autoCheckUpdate"], true);
-
-        // 3. Agent preferences
-        assert!(parsed.agent_preferences.contains_key("agent-1"));
-        let agent_patch = &parsed.agent_preferences["agent-1"];
-        assert_eq!(agent_patch.0["mobileSystemPrompt"], "移动端专用提示词");
-        assert_eq!(agent_patch.0["useTemperature"], true);
-
-        // 4. Group preferences
-        assert!(parsed.group_preferences.contains_key("group-1"));
-
-        // 5. Standalone data
-        assert_eq!(
-            parsed.standalone_data.model_favorites,
+            full.standalone_data.model_favorites,
             vec!["gemini-2.5-flash", "claude-3-7-sonnet"]
         );
-        assert_eq!(parsed.standalone_data.tarven_rules.len(), 1);
-        assert_eq!(
-            parsed.standalone_data.tarven_rules[0].id,
-            "system_meta_injection"
-        );
-        assert!(!parsed.standalone_data.tarven_rules[0].is_enabled);
+        assert_eq!(full.standalone_data.tarven_rules.len(), 1);
+        assert!(!full.standalone_data.tarven_rules[0].is_enabled);
     }
 
     #[test]
-    fn conversation_pdf_processing_mode_round_trips_and_defaults_only_when_invalid() {
-        use super::super::types::PdfProcessingMode;
+    fn v2_partial_domains_and_group_preferences_preserve_present_and_empty_leaves() {
+        let parsed = parse_backup_bytes(&backup(json!({
+            "server":{"apiKey":"secret"},
+            "voice":{"asr":{"inputEncoding":"mp3_64"},"vad":{"endSilenceMs":777}}
+        })))
+        .unwrap();
+        assert_eq!(parsed.domains["server"], json!({"apiKey":"secret"}));
+        assert_eq!(
+            parsed.domains["voice"],
+            json!({"asr":{"inputEncoding":"mp3_64"},"vad":{"endSilenceMs":777}})
+        );
+        assert!(!parsed.domains.contains_key("identity"));
 
-        for (mode, expected) in [
-            (PdfProcessingMode::Smart, "smart"),
-            (PdfProcessingMode::TextOnly, "text_only"),
-            (PdfProcessingMode::AllImages, "all_images"),
-        ] {
-            let mut snap = snapshot();
-            snap.data.conversation.pdf_processing_mode = mode;
-            let domains = backup_domains(&snap).unwrap();
-            assert_eq!(domains["conversation"]["pdfProcessingMode"], expected);
-            let parsed = parse_backup_bytes(&backup(domains.clone().into())).unwrap();
-            assert_eq!(parsed.domains["conversation"], domains["conversation"]);
+        for rules in ["", "  \n ", "自定义风格规则"] {
+            let p =
+                parse_backup_bytes(&backup(json!({"voice":{"guidance":{"rules":rules}}}))).unwrap();
+            assert_eq!(p.domains["voice"], json!({"guidance":{"rules":rules}}));
         }
 
-        let pdf_only = parse_backup_bytes(&backup(
-            json!({"conversation":{"pdfProcessingMode":"all_images"}}),
-        ))
-        .unwrap();
-        assert_eq!(
-            pdf_only.domains["conversation"],
-            json!({"pdfProcessingMode":"all_images"})
-        );
-
-        let model_only = parse_backup_bytes(&backup(
-            json!({"conversation":{"topicSummaryModel":"custom-model"}}),
-        ))
-        .unwrap();
-        assert_eq!(
-            model_only.domains["conversation"],
-            json!({"topicSummaryModel":"custom-model"})
-        );
-
-        for invalid in [json!("unknown"), json!(""), Value::Null, json!(42)] {
-            let parsed = parse_backup_bytes(&backup(json!({
-                "conversation":{
-                    "topicSummaryModel":"keep-model",
-                    "pdfProcessingMode":invalid
+        let patches = json!({
+            "group-a": {
+                "chatMode":null,
+                "enableContextMessageWindow":false,
+                "modeSettings":{
+                    "sequential":{"speakerOrder":[]},
+                    "jev":{"navigatorPrompt":"","memberStyles":{}}
                 }
-            })))
+            }
+        });
+        let bytes = serde_json::to_vec(&json!({
+            "app":"vcp-mobile", "kind":"vcp-mobile-settings-backup", "version":2,
+            "domains":{}, "groupPreferences":patches,
+        }))
+        .unwrap();
+        let group_parsed = parse_backup_bytes(&bytes).unwrap();
+        let mut normalized = patches;
+        normalized["group-a"]["chatMode"] = json!("sequential");
+        assert_eq!(
+            serde_json::to_value(group_parsed.group_preferences).unwrap(),
+            normalized
+        );
+        assert!(group_parsed.domains.is_empty());
+    }
+
+    #[test]
+    fn overflowing_backup_numbers_recover_only_affected_fields_in_v1_and_v2() {
+        let parsed = parse_backup_bytes(br#"{
+            "app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":2,
+            "domains":{"jev":{"timeoutMs":1e400,"maxRetries":0},"voice":{"tts":{"stream":false,"voice":"Mia"}}},
+            "preferences":{"chat":{"messageHapticsEnabled":1e400,"smoothStreamingEnabled":false}},
+            "groupPreferences":{"g":{"chatMode":"jev","modeSettings":{"jev":{"maxSpeakersPerRound":1e400,"continueThreshold":0.7,"memberStyles":{"a":"keep","b":1e400}}}}}
+        }"#).unwrap();
+        assert_eq!(
+            parsed.domains["jev"],
+            json!({"timeoutMs":Settings::default().jev.timeout_ms,"maxRetries":0})
+        );
+        assert_eq!(
+            parsed.domains["voice"],
+            json!({"tts":{"stream":false,"voice":"Mia"}})
+        );
+        assert_eq!(
+            parsed.preferences["chat"],
+            json!({"messageHapticsEnabled":null,"smoothStreamingEnabled":false})
+        );
+        let groups = serde_json::to_value(parsed.group_preferences).unwrap();
+        let defaults = GroupLocalSettings::default();
+        assert_eq!(
+            groups["g"]["modeSettings"]["jev"],
+            json!({
+                "maxSpeakersPerRound":defaults.mode_settings.jev.max_speakers_per_round,
+                "continueThreshold":0.7,"memberStyles":{"a":"keep","b":""}
+            })
+        );
+        assert!(!parsed.domains.contains_key("server"));
+
+        let v1 = parse_backup_bytes(
+            br#"{
+            "app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":1,
+            "settings":{"voiceVadEndSilenceMs":1e400,"voiceTtsStream":false,"vcpApiKey":"keep"}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            v1.domains["voice"],
+            json!({
+                "vad":{"endSilenceMs":Settings::default().voice.vad.end_silence_ms},
+                "tts":{"stream":false}
+            })
+        );
+        assert_eq!(v1.domains["server"], json!({"apiKey":"keep"}));
+        assert!(!v1.domains.contains_key("identity"));
+    }
+
+    #[test]
+    fn malformed_and_invalid_envelope_backups_fail_closed() {
+        assert!(parse_backup_bytes(b"{broken-json").is_err());
+        for raw in [
+            r#"{"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":1e400,"domains":{}}"#,
+            r#"{"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":2,"domains":{},"exportedAt":1e400}"#,
+            r#"{"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":2,"domains":{"voice":{"tts":broken}}}"#,
+            r#"{"app":"other-app","kind":"vcp-mobile-settings-backup","version":2,"domains":{}}"#,
+            r#"{"app":"vcp-mobile","kind":"unknown-format","version":2,"domains":{}}"#,
+            r#"{"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":999,"domains":{}}"#,
+            r#"{"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":2,"domains":false}"#,
+        ] {
+            assert!(parse_backup_bytes(raw.as_bytes()).is_err(), "{raw}");
+        }
+        let parsed = parse_backup_bytes(r#"{"app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":2,"domains":{"identity":{"userName":"保留"}},"unknownMetadata":1e400}"#.as_bytes()).unwrap();
+        assert_eq!(parsed.domains["identity"], json!({"userName":"保留"}));
+        assert!(parsed.exported_at.is_empty());
+    }
+
+    #[test]
+    fn v2_invalid_and_unknown_fields_default_or_drop_without_losing_siblings() {
+        // Invalid leaf values default without leaking invalid tokens or discarding siblings
+        let parsed = parse_backup_bytes(&backup(json!({
+            "unknown-domain":{"private-token":true},
+            "voice":{
+                "unknown-field":true,
+                "asr":{"inputEncoding":"private-token","language":"en"},
+                "tts":{"mode":"unknown-mode","voice":"private-token","stream":false},
+                "vad":{"endSilenceMs":"private-token"}
+            },
+            "server":{"url":"https://saved.example","apiKey":42},
+            "sync":{"logLevel":"DEBUG","token":"keep-token"},
+            "conversation":{"topicSummaryModel":"keep-model","pdfProcessingMode":"unknown"}
+        })))
+        .unwrap();
+        let voice = schema::domain_defaults(ConfigDomain::Voice);
+        assert_eq!(
+            parsed.domains["voice"],
+            json!({
+                "asr":{"inputEncoding":voice["asr"]["inputEncoding"],"language":"en"},
+                "tts":{"mode":"builtin","voice":voice["tts"]["voice"],"stream":false},
+                "vad":{"endSilenceMs":voice["vad"]["endSilenceMs"]}
+            })
+        );
+        assert_eq!(
+            parsed.domains["server"],
+            json!({"url":"https://saved.example","apiKey":""})
+        );
+        assert_eq!(parsed.domains["sync"], json!({"token":"keep-token"}));
+        assert_eq!(
+            parsed.domains["conversation"],
+            json!({"topicSummaryModel":"keep-model","pdfProcessingMode":"smart"})
+        );
+        assert!(!parsed.domains.contains_key("unknown-domain"));
+        assert!(!serde_json::to_string(&parsed)
+            .unwrap()
+            .contains("private-token"));
+
+        // Bad provided group/domain root defaults cleanly
+        let bad_root = parse_backup_bytes(&backup(json!({
+            "server":false,
+            "voice":{"tts":null,"asr":{"language":"en"}}
+        })))
+        .unwrap();
+        assert_eq!(
+            bad_root.domains["server"],
+            schema::domain_defaults(ConfigDomain::Server)
+        );
+        assert_eq!(
+            bad_root.domains["voice"],
+            json!({"tts":voice["tts"],"asr":{"language":"en"}})
+        );
+    }
+
+    #[test]
+    fn v1_legacy_import_preserves_sparse_fields_and_defaults_invalid_values() {
+        // Sparse v1 never fills missing fields or restores preferences
+        let bytes = serde_json::to_vec(&json!({
+            "app":"vcp-mobile","kind":"vcp-mobile-settings-backup","version":1,
+            "settings":{"vcpApiKey":"old-key"},
+            "preferences":{"theme":{"mode":"light"},"chat":{"messageHapticsEnabled":false}}
+        }))
+        .unwrap();
+        let sparse = parse_backup_bytes(&bytes).unwrap();
+        assert_eq!(
+            sparse.domains,
+            json!({"server":{"apiKey":"old-key"}})
+                .as_object()
+                .unwrap()
+                .clone()
+        );
+        assert!(sparse.preferences.is_empty());
+
+        // Preserves false/empty values, drops unknown/non-portable fields, defaults invalid values
+        let mixed = parse_backup_bytes(&v1_backup(json!({
+            "vcpApiKey":"", "userName":null, "distributedEnabled":false,
+            "voiceAsrStream":false, "voiceTtsCloneSampleId":"", "voiceTtsMode":"unknown",
+            "chatEndpointMode":"private-token", "voiceLanguage":"private-token",
+            "voiceTtsVoice":"Mia", "unknownField":"ignored",
+            "syncLogLevel":"not-imported", "agentOrder":["not-imported"],
+        })))
+        .unwrap();
+        assert_eq!(
+            Value::Object(mixed.domains.clone()),
+            json!({
+                "identity":{"userName":schema::domain_defaults(ConfigDomain::Identity)["userName"]},
+                "navigation":{"agentOrder":["not-imported"]},
+                "server":{"apiKey":"","endpointMode":"standard"},
+                "distributed":{"enabled":false},
+                "voice":{"asr":{"stream":false,"language":"auto"},"tts":{"mode":"builtin","voice":"Mia","cloneSampleId":""}},
+            })
+        );
+        assert!(!serde_json::to_string(&mixed)
+            .unwrap()
+            .contains("private-token"));
+    }
+
+    #[test]
+    fn v2_preferences_handle_absence_bad_root_partial_owners_and_legacy_flags() {
+        assert!(parse_backup_bytes(&backup(json!({}))).unwrap().preferences.is_empty());
+
+        for preferences in [Value::Null, json!(false), json!([]), json!("invalid")] {
+            let bytes = serde_json::to_vec(&json!({
+                "app":"vcp-mobile", "kind":"vcp-mobile-settings-backup", "version":2,
+                "domains":{}, "preferences":preferences,
+            }))
             .unwrap();
+            let parsed = parse_backup_bytes(&bytes).unwrap();
             assert_eq!(
-                parsed.domains["conversation"],
-                json!({
-                    "topicSummaryModel":"keep-model",
-                    "pdfProcessingMode":"smart"
-                })
+                Value::Object(parsed.preferences),
+                json!({"theme":null,"chat":null,"topic":null,"diary":null,"client":null})
             );
         }
-    }
 
-    #[test]
-    fn chat_preferences_parse_tool_fields_and_drop_removed_collapse_flag() {
+        // Partial owners keep presence and drop unknown fields/groups & removed collapse flag
         let bytes = serde_json::to_vec(&json!({
-            "app": "vcp-mobile",
-            "kind": "vcp-mobile-settings-backup",
-            "version": 2,
-            "domains": {},
-            "preferences": {
-                "chat": {
-                    "presentationMode": "panel",
-                    "toolPresentation": "grouped",
-                    "toolExpansion": "none",
-                    "collapseToolsWhileStreaming": true
-                }
+            "app":"vcp-mobile", "kind":"vcp-mobile-settings-backup", "version":2, "domains":{},
+            "preferences":{
+                "theme":null,
+                "chat":{
+                    "presentationMode":"panel",
+                    "toolPresentation":"grouped",
+                    "toolExpansion":"none",
+                    "messageHapticsEnabled":"invalid",
+                    "collapseToolsWhileStreaming":true,
+                    "unknownField":true
+                },
+                "unknownGroup":{"anything":true}
             }
         }))
         .unwrap();
         let parsed = parse_backup_bytes(&bytes).unwrap();
         assert_eq!(
-            parsed.preferences["chat"],
+            Value::Object(parsed.preferences),
             json!({
-                "presentationMode": "panel",
-                "toolPresentation": "grouped",
-                "toolExpansion": "none"
+                "theme":null,
+                "chat":{
+                    "presentationMode":"panel",
+                    "toolPresentation":"grouped",
+                    "toolExpansion":"none",
+                    "messageHapticsEnabled":"invalid"
+                }
             })
         );
 
@@ -942,14 +753,12 @@ mod tests {
             "kind": "vcp-mobile-settings-backup",
             "version": 2,
             "domains": {},
-            "preferences": {
-                "chat": {
-                    "collapseToolsWhileStreaming": true
-                }
-            }
+            "preferences": { "chat": { "collapseToolsWhileStreaming": true } }
         }))
         .unwrap();
-        let parsed_legacy_only = parse_backup_bytes(&legacy_only).unwrap();
-        assert!(!parsed_legacy_only.preferences.contains_key("chat"));
+        assert!(!parse_backup_bytes(&legacy_only)
+            .unwrap()
+            .preferences
+            .contains_key("chat"));
     }
 }

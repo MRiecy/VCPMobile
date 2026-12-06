@@ -18,6 +18,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -63,7 +64,64 @@ class ShareIntentLifecycleTest {
 
     private fun drain() { executor.submit { }.get(5, TimeUnit.SECONDS) }
 
-    @Test fun webViewReattachmentDoesNotCreateANewOwnerForTheInitialIntent() {
+    @Test fun displayNameSanitizationCopyBudgetAndStagingPathIsolation() {
+        assertEquals("报告 2026.pdf", sanitizeSharedFileName("../../报告 2026.pdf"))
+        assertEquals("photo.jpg", sanitizeSharedFileName("folder\\photo.jpg"))
+        assertEquals("shared_file", sanitizeSharedFileName(".."))
+        assertFalse(sanitizeSharedFileName("bad\u0000name.txt").contains('\u0000'))
+
+        val budget = ShareCopyBudget(maxFileBytes = 4, maxTotalBytes = 8, globalDeadlineNanos = 100, perFileNanos = 50)
+        budget.startFile(4, nowNanos = 0)
+        budget.consume(4, nowNanos = 40)
+        assertTrue(runCatching { budget.consume(1, nowNanos = 41) }.isFailure)
+        assertTrue(runCatching { budget.startFile(5, nowNanos = 42) }.isFailure)
+        val deadline = ShareCopyBudget(maxFileBytes = 8, maxTotalBytes = 8, globalDeadlineNanos = 100, perFileNanos = 50)
+        deadline.startFile(-1, nowNanos = 0)
+        assertTrue(runCatching { deadline.consume(1, nowNanos = 51) }.isFailure)
+
+        val owner = UUID.randomUUID().toString()
+        val firstTicket = UUID.randomUUID().toString()
+        val secondTicket = UUID.randomUUID().toString()
+        val hash = "a".repeat(64)
+        val displayName = "汉".repeat(60) + ".pdf"
+        val source = shareSourceStagingName(owner, firstTicket)
+        val firstUpload = shareUploadStagingName(owner, firstTicket, hash)
+        val secondUpload = shareUploadStagingName(owner, secondTicket, hash)
+        assertTrue(source.toByteArray(Charsets.UTF_8).size < 255 && source.all { it.code < 128 })
+        assertTrue(firstUpload.toByteArray(Charsets.UTF_8).size < 255 && !firstUpload.contains(displayName))
+        assertNotEquals(firstUpload, secondUpload)
+        assertNotEquals(
+            shareUploadStagingStem(owner, firstTicket, hash),
+            shareUploadStagingStem(owner, secondTicket, hash),
+        )
+    }
+
+    @Test fun latestSharePayloadOwnershipClearAndAcknowledge() {
+        val payload = LatestSharePayload<String>()
+        val first = payload.begin()
+        assertTrue(payload.publish(first, "receiving"))
+        val receiving = requireNotNull(payload.peek())
+        assertTrue(payload.publish(first, "ready"))
+        val ready = requireNotNull(payload.peek())
+        assertFalse(payload.acknowledge(first, receiving.revision))
+        assertEquals(ready, payload.peek())
+        assertTrue(payload.acknowledge(first, ready.revision))
+        assertNull(payload.peek())
+        assertTrue(payload.isCurrent(first))
+
+        val second = payload.begin()
+        assertFalse(payload.publish(first, "late-first"))
+        assertTrue(payload.publish(second, "second"))
+        assertFalse(payload.acknowledge(first, ready.revision))
+        assertEquals("second", payload.peek()?.value)
+
+        payload.clear()
+        assertFalse(payload.isCurrent(second))
+        assertFalse(payload.publish(second, "late-second"))
+        assertNull(payload.peek())
+    }
+
+    @Test fun initialIntentReattachmentAndNewIntentPrecedence() {
         val intent = textIntent("same initial contents")
         handler.handleInitialIntent(intent)
         val owner = handler.currentOwnerId()
@@ -77,22 +135,18 @@ class ShareIntentLifecycleTest {
         assertEquals(owner, handler.currentOwnerId())
         assertEquals(delivered, scripts.size)
 
-        // A real second share of the same content remains a distinct user action.
-        handler.handleShareIntent(textIntent("same initial contents"))
-        assertNotEquals(owner, handler.currentOwnerId())
-    }
-
-    @Test fun newIntentBeforeFirstLoadPreventsReplayOfTheOlderActivityIntent() {
+        // A real second share of the same content remains a distinct user action and blocks older initial replay.
         handler.handleShareIntent(textIntent("new contents"))
-        val owner = handler.currentOwnerId()
+        val newOwner = handler.currentOwnerId()
+        assertNotEquals(owner, newOwner)
         handler.handleInitialIntent(textIntent("old contents"))
         drain()
         shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(owner, handler.currentOwnerId())
+        assertEquals(newOwner, handler.currentOwnerId())
         assertEquals("new contents", handler.readPendingPayload()?.getString("text"))
     }
 
-    @Test fun destroyInvalidatesAnExtractionAlreadyQueuedForUiPublication() {
+    @Test fun destroyAndRejectedExtractionSettleWithoutStrandingState() {
         handler.handleShareIntent(textIntent("late contents"))
         val owner = requireNotNull(handler.currentOwnerId())
         drain()
@@ -104,13 +158,19 @@ class ShareIntentLifecycleTest {
         assertEquals(delivered, scripts.size)
         handler.handleShareIntent(textIntent("after destruction"))
         assertNull(handler.currentOwnerId())
-    }
 
-    @Test fun rejectedExtractionPublishesFailureInsteadOfLeavingReceivingForever() {
-        executor.shutdownNow()
-        handler.handleShareIntent(textIntent("cannot queue"))
-        assertEquals(2, scripts.size)
-        assertEquals("failed", handler.readPendingPayload()?.getString("state"))
+        val closedExecutor = Executors.newSingleThreadExecutor().apply { shutdownNow() }
+        val rejectedScripts = mutableListOf<String>()
+        val webView = mockk<WebView>(relaxed = true)
+        every { webView.evaluateJavascript(capture(rejectedScripts), any()) } just Runs
+        val failingHandler = ShareIntentHandler(activity, closedExecutor) { webView }
+        try {
+            failingHandler.handleShareIntent(textIntent("cannot queue"))
+            assertEquals(2, rejectedScripts.size)
+            assertEquals("failed", failingHandler.readPendingPayload()?.getString("state"))
+        } finally {
+            failingHandler.destroy()
+        }
     }
 
     @Test fun ignoredColdStartNotificationsDoNotConsumeTheReadyPayload() {
@@ -133,20 +193,6 @@ class ShareIntentLifecycleTest {
         })
         assertNull(handler.readPendingPayload())
         assertTrue(handler.isCurrentOwner(ready.getString("intentId")))
-    }
-
-    @Test fun replacementHandlerDoesNotDeleteAFileAlreadyClaimedByAnEarlierWorker() {
-        val shared = File(activity.cacheDir, "shared").apply { mkdirs() }
-        val claimedSource = File(shared, "claimed-source").apply { writeText("still being ingested") }
-        val replacementExecutor = Executors.newSingleThreadExecutor()
-        val replacement = ShareIntentHandler(activity, replacementExecutor) { null }
-        try {
-            replacementExecutor.submit { }.get(5, TimeUnit.SECONDS)
-            assertEquals("still being ingested", claimedSource.readText())
-        } finally {
-            replacement.destroy()
-            replacementExecutor.shutdownNow()
-        }
     }
 
     @Test fun delayedOlderInitializationCannotEraseTheReplacementHandlersStaging() {

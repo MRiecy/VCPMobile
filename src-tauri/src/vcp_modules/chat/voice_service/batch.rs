@@ -325,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_text_limit_preserves_trim_empty_parts_and_separator_accounting() {
+    fn completed_text_limit_accounting_with_empty_and_pending_parts() {
         let call = CallInput::new("call".into());
         let first = call.begin().unwrap();
         let empty = call.begin().unwrap();
@@ -350,10 +350,8 @@ mod tests {
         );
         assert_eq!(offer.text.len(), MAX_TEXT_BYTES);
         assert!(offer.text.ends_with("a b"));
-    }
 
-    #[test]
-    fn completion_enforces_text_limit_even_while_another_part_is_pending() {
+        // Text limit is also enforced while another part is still pending.
         let call = CallInput::new("call".into());
         let first = call.begin().unwrap();
         let pending = call.begin().unwrap();

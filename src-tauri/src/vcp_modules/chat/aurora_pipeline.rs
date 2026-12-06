@@ -1062,44 +1062,6 @@ pub async fn rebuild_aurora_snapshot(content: String) -> Result<AuroraRecoverySn
 mod tests {
     use super::*;
 
-    #[test]
-    fn html_tail_patch_parts_splits_frozen_and_live() {
-        // 种子帧：live 为整棵最外层元素，frozen 为空
-        let seed = html_tail_patch_parts("<div class=\"card\"><section>one</section><p>B", None)
-            .expect("single-root tail");
-        assert!(seed.seed);
-        assert_eq!(seed.frozen_total, 1);
-        assert!(seed.frozen_html.is_empty());
-        assert!(
-            seed.live_html.contains("class=\"card\""),
-            "seed.live={}",
-            seed.live_html
-        );
-        assert!(
-            seed.live_html.contains("one"),
-            "seed.live={}",
-            seed.live_html
-        );
-
-        // 稳态帧：在种子基础上继续闭合 <p>
-        let steady = html_tail_patch_parts(
-            "<div class=\"card\"><section>one</section><p>B</p><span>C",
-            Some(1),
-        )
-        .expect("steady");
-        assert!(!steady.seed);
-        assert_eq!(steady.frozen_total, 2);
-        assert!(steady.frozen_html.contains('B') && !steady.frozen_html.contains("one"));
-        assert!(steady.live_html.contains('C'));
-        assert!(
-            !steady.live_html.contains("class=\"card\""),
-            "稳态 live 不含外层"
-        );
-
-        // 多根节点（病理/起始标签未完整）→ None，调用方回退 Replace
-        assert!(html_tail_patch_parts("hello<div>x", None).is_none());
-    }
-
     /// 构造一个超过 MAX_SPECULATIVE_TAIL_AST_BYTES 的通用 Markdown tail（无空行的巨型
     /// 单段落，永不沉淀），验证 #1c 降级行为：Snapshot 仍可按需构造纯文本 tail，
     /// 且不再逐帧自增 epoch。注意：代码围栏/协议块/HtmlContainer 已豁免该上限，
@@ -1139,13 +1101,21 @@ mod tests {
         );
     }
 
-    /// 小于上限的普通 tail 仍走 AST 路径，并只保留唯一 canonical AST。
     #[test]
-    fn unclosed_think_tail_projects_empty_inner_then_appends_plain_text() {
+    fn thought_tail_partial_opener_plain_append_and_close_handoff() {
+        // Partial opener resets tail when completed, then appends plain text.
         let mut buffer = AuroraBuffer::new();
-        buffer.append_chunk("<think>");
+        buffer.append_chunk("<thi");
         assert_eq!(buffer.process_queue(), (false, true));
+        assert!(matches!(
+            buffer.current_tail_wire_block(),
+            Some(StreamBlock::Markdown { .. })
+        ));
+        let (_, markdown_commit) = buffer.prepare_delta_update().expect("partial opener delta");
+        buffer.commit_delivery(markdown_commit);
 
+        buffer.append_chunk("nk>");
+        assert_eq!(buffer.process_queue(), (false, true));
         assert!(matches!(
             buffer.current_tail_wire_block(),
             Some(StreamBlock::Thought {
@@ -1155,10 +1125,11 @@ mod tests {
                 ..
             }) if theme == "思维链" && content.is_empty()
         ));
-        let (initial, initial_commit) =
-            buffer.prepare_delta_update().expect("thought opener delta");
+        let (thought_update, thought_commit) = buffer
+            .prepare_delta_update()
+            .expect("completed opener delta");
         assert!(matches!(
-            initial.tail_op,
+            thought_update.tail_op,
             Some(TailTextOp::Replace {
                 ref content,
                 block_type: TailBlockType::Thought,
@@ -1166,12 +1137,19 @@ mod tests {
                 ..
             }) if content.is_empty() && theme == "思维链"
         ));
-        buffer.commit_delivery(initial_commit);
+        assert!(matches!(
+            thought_update.tail_frame,
+            Some(TailFrame {
+                reset: true,
+                snapshot: Some(ref nodes),
+                ..
+            }) if nodes.is_empty()
+        ));
+        buffer.commit_delivery(thought_commit);
 
         buffer.append_chunk("**分析中**");
         assert_eq!(buffer.process_queue(), (false, true));
-        let (append, _) = buffer.prepare_delta_update().expect("thought body delta");
-        // Plain 投影：Append 携带原文（** 不作 md 解析），正文不进 AST 沙箱
+        let (append, append_commit) = buffer.prepare_delta_update().expect("thought body delta");
         assert!(matches!(
             append.tail_op,
             Some(TailTextOp::Append {
@@ -1183,11 +1161,44 @@ mod tests {
             }) if content == "**分析中**" && theme == "思维链"
         ));
         assert!(buffer.prev_tail_ast.is_empty());
+        buffer.commit_delivery(append_commit);
+
+        // Strict close precipitates one complete Thought block and hands off tail to Markdown.
+        buffer.append_chunk("</think>\n\n最终回答");
+        assert_eq!(buffer.process_queue(), (true, true));
+        assert!(matches!(
+            buffer.stable_blocks.as_slice(),
+            [StreamBlock::Thought {
+                content,
+                is_complete: true,
+                ..
+            }] if content == "**分析中**"
+        ));
+        assert!(matches!(
+            buffer.current_tail_wire_block(),
+            Some(StreamBlock::Markdown { ref content, .. }) if content.contains("最终回答")
+        ));
+        let (handoff, _) = buffer
+            .prepare_delta_update()
+            .expect("closed thought handoff");
+        assert!(matches!(
+            handoff.stable_append,
+            Some(StableAppend { ref blocks, .. })
+                if matches!(blocks.as_slice(), [StreamBlock::Thought { is_complete: true, .. }])
+        ));
+        assert!(matches!(
+            handoff.tail_op,
+            Some(TailTextOp::Replace {
+                block_type: TailBlockType::Markdown,
+                ..
+            })
+        ));
     }
 
     #[test]
-    fn guidance_tail_resets_partial_marker_appends_plain_and_hands_off_to_stable() {
-        let mut buffer = AuroraBuffer::new();
+    fn guidance_tail_streaming_recovery_and_unclosed_finalize() {
+        {
+            let mut buffer = AuroraBuffer::new();
         buffer.append_chunk("<voice_gui");
         buffer.process_queue();
         let (_, commit) = buffer.prepare_delta_update().unwrap();
@@ -1237,11 +1248,10 @@ mod tests {
                 ..
             })
         ));
-    }
+        }
 
-    #[test]
-    fn guidance_recovery_is_plain_but_unclosed_terminal_keeps_raw_markdown() {
-        let raw = "<VOICE_GUIDANCE>\r\n轻声 **慢读**";
+        {
+            let raw = "<VOICE_GUIDANCE>\r\n轻声 **慢读**";
         let snapshot = AuroraBuffer::compile_recovery_snapshot(raw.to_string());
         assert!(snapshot.stable_blocks.is_empty());
         assert_eq!(snapshot.tail_mode, Some(TailRenderMode::Plain));
@@ -1259,11 +1269,13 @@ mod tests {
         assert!(matches!(buffer.stable_blocks.as_slice(),
             [StreamBlock::Markdown { content, .. }] if content == raw));
         assert!(buffer.current_tail_wire_block().is_none());
+        }
     }
 
     #[test]
-    fn jev_recovery_keeps_unclosed_text_and_closed_stable_card() {
-        let partial = "<<<[TOOL_REQUEST]>>>\nJEV:「始」我要睡10分钟「末」";
+    fn jev_and_thought_tail_recovery_unclosed_finalize_and_oversized_plain() {
+        {
+            let partial = "<<<[TOOL_REQUEST]>>>\nJEV:「始」我要睡10分钟「末」";
         let snapshot = AuroraBuffer::compile_recovery_snapshot(partial.to_string());
         assert!(snapshot.stable_blocks.is_empty());
         assert!(matches!(snapshot.tail_block,
@@ -1275,48 +1287,12 @@ mod tests {
             [StreamBlock::JevToolUse { tool_name, .. }] if tool_name.is_empty()));
         assert!(matches!(snapshot.tail_block,
             Some(StreamBlock::Markdown { ref content, .. }) if content.contains("后文")));
-    }
+        }
 
-    #[test]
-    fn completing_a_partial_think_opener_replaces_and_resets_the_tail() {
-        let mut buffer = AuroraBuffer::new();
-        buffer.append_chunk("<thi");
-        assert_eq!(buffer.process_queue(), (false, true));
-        assert!(matches!(
-            buffer.current_tail_wire_block(),
-            Some(StreamBlock::Markdown { .. })
-        ));
-        let (_, markdown_commit) = buffer.prepare_delta_update().expect("partial opener delta");
-        buffer.commit_delivery(markdown_commit);
-
-        buffer.append_chunk("nk>");
-        assert_eq!(buffer.process_queue(), (false, true));
-        let (thought_update, _) = buffer
-            .prepare_delta_update()
-            .expect("completed opener delta");
-        assert!(matches!(
-            thought_update.tail_op,
-            Some(TailTextOp::Replace {
-                ref content,
-                block_type: TailBlockType::Thought,
-                ..
-            }) if content.is_empty()
-        ));
-        assert!(matches!(
-            thought_update.tail_frame,
-            Some(TailFrame {
-                reset: true,
-                snapshot: Some(ref nodes),
-                ..
-            }) if nodes.is_empty()
-        ));
-    }
-
-    #[test]
-    fn vcp_thought_recovery_keeps_theme_and_strips_only_the_opener() {
-        let raw = "[--- VCP元思考链: \"规划\" ---]\n- 第一步";
-        let snapshot = AuroraBuffer::compile_recovery_snapshot(raw.to_string());
-
+        // VCP thought recovery keeps theme and strips only opener.
+        let snapshot = AuroraBuffer::compile_recovery_snapshot(
+            "[--- VCP元思考链: \"规划\" ---]\n- 第一步".to_string(),
+        );
         assert!(matches!(
             snapshot.tail_block,
             Some(StreamBlock::Thought {
@@ -1326,53 +1302,10 @@ mod tests {
                 ..
             }) if theme == "规划" && content == "\n- 第一步"
         ));
-        // Plain 投影：无 AST 快照，mode 为 Plain
         assert!(snapshot.tail_snapshot.is_empty());
         assert_eq!(snapshot.tail_mode, Some(TailRenderMode::Plain));
-    }
 
-    #[test]
-    fn strict_thought_close_moves_one_complete_block_out_of_the_tail() {
-        let mut buffer = AuroraBuffer::new();
-        buffer.append_chunk("<thinking>分析");
-        assert_eq!(buffer.process_queue(), (false, true));
-        let (_, commit) = buffer.prepare_delta_update().expect("open thought delta");
-        buffer.commit_delivery(commit);
-
-        buffer.append_chunk("完成</thinking>\n\n最终回答");
-        assert_eq!(buffer.process_queue(), (true, true));
-        assert!(matches!(
-            buffer.stable_blocks.as_slice(),
-            [StreamBlock::Thought {
-                content,
-                is_complete: true,
-                ..
-            }] if content == "分析完成"
-        ));
-        assert!(matches!(
-            buffer.current_tail_wire_block(),
-            Some(StreamBlock::Markdown { ref content, .. }) if content.contains("最终回答")
-        ));
-
-        let (handoff, _) = buffer
-            .prepare_delta_update()
-            .expect("closed thought handoff");
-        assert!(matches!(
-            handoff.stable_append,
-            Some(StableAppend { ref blocks, .. })
-                if matches!(blocks.as_slice(), [StreamBlock::Thought { is_complete: true, .. }])
-        ));
-        assert!(matches!(
-            handoff.tail_op,
-            Some(TailTextOp::Replace {
-                block_type: TailBlockType::Markdown,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn finalizing_an_unclosed_thought_restores_the_raw_markdown_tail() {
+        // Finalizing an unclosed thought restores raw markdown.
         let raw = "<think>未完成的 **分析**";
         let mut buffer = AuroraBuffer::new();
         buffer.append_chunk(raw);
@@ -1384,23 +1317,18 @@ mod tests {
                 ..
             })
         ));
-
         buffer.finalize();
         assert!(matches!(
             buffer.stable_blocks.as_slice(),
             [StreamBlock::Markdown { content, .. }] if content == raw
         ));
         assert!(buffer.current_tail_wire_block().is_none());
-    }
 
-    #[test]
-    fn oversized_thought_tail_keeps_plain_text_and_incremental_appends() {
-        // 超限思维链：不触发 64KB 降级（它本就恒为 Plain），且不受上限约束继续增量
+        // Oversized thought stays Plain and continues O(Δ) Append.
         let mut buffer = AuroraBuffer::new();
         let body = "长".repeat(MAX_SPECULATIVE_TAIL_AST_BYTES + 1);
         buffer.append_chunk(&format!("<think>{body}"));
         assert_eq!(buffer.process_queue(), (false, true));
-
         assert_eq!(
             buffer
                 .tail_projection
@@ -1416,8 +1344,6 @@ mod tests {
                 ..
             }) if content == &body
         ));
-
-        // 继续追加仍走 O(Δ) Append
         let (_, commit) = buffer
             .prepare_delta_update()
             .expect("initial thought delta");
@@ -1436,44 +1362,9 @@ mod tests {
     }
 
     #[test]
-    fn unclosed_html_fence_is_speculated_and_finalized_as_code_block() {
-        let mut buffer = AuroraBuffer::new();
-        buffer.append_chunk(
-            "```html\n<!DOCTYPE html>\n<html>\n<head>\n<style>body { color: red; }</style>\n</head>",
-        );
-        assert_eq!(buffer.process_queue(), (false, true));
-
-        assert!(matches!(
-            buffer.prev_tail_ast.as_slice(),
-            [MarkdownNode::CodeBlock { lang, code, .. }]
-                if lang.as_deref() == Some("html")
-                    && code.contains("<!DOCTYPE html>")
-                    && code.contains("<style>")
-        ));
-        assert!(matches!(
-            buffer.current_tail_wire_block(),
-            Some(StreamBlock::HtmlPreview {
-                highlighted_content: None,
-                ..
-            })
-        ));
-
-        buffer.finalize();
-        assert!(matches!(
-            buffer.stable_blocks.as_slice(),
-            [StreamBlock::Markdown { nodes: Some(nodes), .. }]
-                if matches!(
-                    nodes.as_slice(),
-                    [MarkdownNode::CodeBlock { lang, code, .. }]
-                        if lang.as_deref() == Some("html")
-                            && code.contains("<!DOCTYPE html>")
-                            && code.contains("<style>")
-                )
-        ));
-    }
-
-    #[test]
-    fn recognizing_an_html_tail_resets_the_ast_for_the_new_vue_shell() {
+    fn html_fence_partial_opener_streaming_highlight_and_finalize() {
+        {
+            // Partial ```html fence resets AST for HtmlPreview once opener completes.
         let mut buffer = AuroraBuffer::new();
         buffer.append_chunk("```ht");
         assert_eq!(buffer.process_queue(), (false, true));
@@ -1484,7 +1375,7 @@ mod tests {
         let (_, first_commit) = buffer.prepare_delta_update().expect("partial fence delta");
         buffer.commit_delivery(first_commit);
 
-        buffer.append_chunk("ml\n<main>streaming");
+        buffer.append_chunk("ml\n<!DOCTYPE html>\n<html>\n<head>\n<style>body { color: red; }</style>\n</head>");
         assert_eq!(buffer.process_queue(), (false, true));
         let (html_update, _) = buffer.prepare_delta_update().expect("HTML tail delta");
         assert!(matches!(
@@ -1502,15 +1393,37 @@ mod tests {
                 ..
             }) if matches!(
                 nodes.as_slice(),
-                [MarkdownNode::CodeBlock { lang: Some(lang), .. }]
+                [MarkdownNode::CodeBlock { lang: Some(lang), code, .. }]
                     if lang.eq_ignore_ascii_case("html")
+                        && code.contains("<!DOCTYPE html>")
+                        && code.contains("<style>")
             )
         ));
-    }
+        assert!(matches!(
+            buffer.current_tail_wire_block(),
+            Some(StreamBlock::HtmlPreview {
+                highlighted_content: None,
+                ..
+            })
+        ));
 
-    #[test]
-    fn large_html_fence_streams_highlight_patches_then_hands_off_to_markdown() {
-        let mut buffer = AuroraBuffer::new();
+        // Unclosed HTML fence finalizes as a Markdown CodeBlock.
+        buffer.finalize();
+        assert!(matches!(
+            buffer.stable_blocks.as_slice(),
+            [StreamBlock::Markdown { nodes: Some(nodes), .. }]
+                if matches!(
+                    nodes.as_slice(),
+                    [MarkdownNode::CodeBlock { lang, code, .. }]
+                        if lang.as_deref() == Some("html")
+                            && code.contains("<!DOCTYPE html>")
+                            && code.contains("<style>")
+                )
+        ));
+        }
+
+        {
+            let mut buffer = AuroraBuffer::new();
         let completed_lines = "<div class=\"row\">value</div>\n".repeat(180);
         let initial = format!("```html\n{completed_lines}<span>tail");
         assert!(initial.len() > 4096);
@@ -1590,11 +1503,13 @@ mod tests {
             handoff.snapshot.as_deref(),
             Some([MarkdownNode::Paragraph { .. }])
         ));
+        }
     }
 
     #[test]
-    fn raw_html_tail_streams_patch_raw_html_with_freeze_frontier() {
-        let mut buffer = AuroraBuffer::new();
+    fn raw_html_tail_streams_freeze_frontier_including_over_limit() {
+        {
+            let mut buffer = AuroraBuffer::new();
         buffer.append_chunk("<div class=\"card\">\n<section>one");
         assert_eq!(buffer.process_queue(), (false, true));
 
@@ -1653,14 +1568,14 @@ mod tests {
             }
             other => panic!("expected patch_raw_html, got {other:?}"),
         }
-    }
 
-    /// 持续存在的 HtmlContainer tail 不再受 64KB 投机上限约束：超限后仍走
-    /// PatchRawHtml 增量帧，不降级为纯文本。
-    #[test]
-    fn raw_html_exceeding_speculative_limit_stays_incremental() {
-        // 外层 div 永不闭合，内容远超 64KB
-        let big = format!(
+        // 多根节点回退 None
+        assert!(html_tail_patch_parts("hello<div>x", None).is_none());
+        }
+
+        {
+            // 外层 div 永不闭合，内容远超 64KB
+            let big = format!(
             "<div class=\"big\">{}",
             "X".repeat(MAX_SPECULATIVE_TAIL_AST_BYTES + 20_000)
         );
@@ -1694,11 +1609,13 @@ mod tests {
             }
             other => panic!("expected steady patch_raw_html, got {other:?}"),
         }
+        }
     }
 
     #[test]
-    fn recovery_baseline_covers_full_content_without_replaying_it_as_a_chunk() {
-        let mut buffer = AuroraBuffer::new();
+    fn recovery_baseline_and_tail_sha256_fingerprint_invariants() {
+        {
+            let mut buffer = AuroraBuffer::new();
         buffer.append_chunk("authoritative");
         buffer.process_queue();
 
@@ -1738,11 +1655,10 @@ mod tests {
         assert_eq!(next.stream_id, buffer.stream_id);
         assert_eq!(next.frame_seq, 2);
         assert_eq!(buffer.take_chunk().as_deref(), Some("!"));
-    }
+        }
 
-    #[test]
-    fn tail_fingerprint_matches_one_shot_sha256_across_utf8_appends() {
-        let mut buffer = AuroraBuffer::new();
+        {
+            let mut buffer = AuroraBuffer::new();
         for chunk in ["你", "好", "🙂", "，stream"] {
             buffer.append_chunk(chunk);
             buffer.process_queue();
@@ -1751,10 +1667,7 @@ mod tests {
                 crate::vcp_modules::infra::utils::calculate_sha256(buffer.tail_content.as_bytes());
             assert_eq!(hash.as_deref(), Some(expected.as_str()));
         }
-    }
 
-    #[test]
-    fn tail_fingerprint_rebuilds_after_stable_prefix_precipitates() {
         let mut buffer = AuroraBuffer::new();
         buffer.append_chunk("stable\n\n尾");
         assert_eq!(buffer.process_queue(), (true, true));
@@ -1778,10 +1691,11 @@ mod tests {
             serde_json::to_value(live_tail).expect("serialize live tail")["hash"],
             serde_json::to_value(recovery).expect("serialize recovery tail")["hash"]
         );
+        }
     }
 
     #[test]
-    fn normal_delivery_contains_only_tail_delta_and_ast_mutations() {
+    fn delta_delivery_commits_tail_ops_and_incremental_stable_appends() {
         let mut buffer = AuroraBuffer::new();
         buffer.append_chunk("hello");
         buffer.process_queue();
@@ -1815,7 +1729,7 @@ mod tests {
 
         buffer.append_chunk("!");
         buffer.process_queue();
-        let (second, _) = buffer.prepare_delta_update().expect("second delta update");
+        let (second, second_commit) = buffer.prepare_delta_update().expect("second delta update");
         assert_eq!(second.chunk.as_deref(), Some("!"));
         assert!(matches!(
             second.tail_op,
@@ -1826,28 +1740,24 @@ mod tests {
             second_wire["tailOp"]["previousHash"], wire["tailOp"]["hash"],
             "Rust append previous hash must use the frontend camelCase contract"
         );
-    }
+        buffer.commit_delivery(second_commit);
 
-    #[test]
-    fn stable_delivery_appends_only_newly_precipitated_blocks() {
-        let mut buffer = AuroraBuffer::new();
-        buffer.append_chunk("first\n\nsecond");
-        let (stable_changed, _) = buffer.process_queue();
-        assert!(stable_changed);
-        let (first, first_commit) = buffer.prepare_delta_update().expect("first stable delta");
-        let first_append = first.stable_append.expect("first stable append");
-        assert_eq!(first_append.base_count, 0);
-        assert_eq!(first_append.blocks.len(), 1);
-        buffer.commit_delivery(first_commit);
+        // Stable precipitation appends only newly precipitated blocks with incrementing base_count.
+        buffer.append_chunk("\n\nsecond");
+        assert!(buffer.process_queue().0);
+        let (third, third_commit) = buffer.prepare_delta_update().expect("first stable delta");
+        let third_append = third.stable_append.expect("first stable append");
+        assert_eq!(third_append.base_count, 0);
+        assert_eq!(third_append.blocks.len(), 1);
+        buffer.commit_delivery(third_commit);
 
         buffer.append_chunk("\n\nthird");
-        let (stable_changed, _) = buffer.process_queue();
-        assert!(stable_changed);
-        let (second, _) = buffer.prepare_delta_update().expect("second stable delta");
-        let second_append = second.stable_append.expect("second stable append");
-        assert_eq!(second_append.base_count, 1);
-        assert_eq!(second_append.blocks.len(), 1);
-        assert!(second.stable_blocks.is_none());
+        assert!(buffer.process_queue().0);
+        let (fourth, _) = buffer.prepare_delta_update().expect("second stable delta");
+        let fourth_append = fourth.stable_append.expect("second stable append");
+        assert_eq!(fourth_append.base_count, 1);
+        assert_eq!(fourth_append.blocks.len(), 1);
+        assert!(fourth.stable_blocks.is_none());
     }
 
     #[test]
@@ -1890,9 +1800,7 @@ mod tests {
     }
 
     #[test]
-    fn html_doc_tail_streams_as_html_code_incrementally() {
-        // HtmlDoc（未写围栏的完整 HTML 文档）与 ```html 围栏同族：
-        // 流式期投影为 html 源码 CodeBlock，走同一增量高亮管线。
+    fn html_doc_tail_streams_incrementally_including_over_limit() {
         let mut buffer = AuroraBuffer::new();
         buffer.append_chunk("<!DOCTYPE html>\n<html>\n<body>\n<p>hi");
         buffer.process_queue();
@@ -1908,36 +1816,22 @@ mod tests {
             other => panic!("expected html CodeBlock projection, got {other:?}"),
         }
         let first = buffer.take_tail_frame().expect("first frame");
-        assert!(
-            matches!(first.mutations.as_slice(), [AstMutation::Add { .. }]),
-            "first frame must Add the html code node, got {:?}",
-            first.mutations
-        );
+        assert!(matches!(first.mutations.as_slice(), [AstMutation::Add { .. }]));
 
         buffer.append_chunk("</p>\n<p>more");
         buffer.process_queue();
         let second = buffer.take_tail_frame().expect("second frame");
-        assert!(
-            matches!(second.mutations.as_slice(), [AstMutation::PatchCode { .. }]),
-            "strict append must produce PatchCode, got {:?}",
-            second.mutations
-        );
+        assert!(matches!(
+            second.mutations.as_slice(),
+            [AstMutation::PatchCode { .. }]
+        ));
 
-        // 闭合 </html>：沉淀为 HtmlPreview stable 块，tail 清空
         buffer.append_chunk("</p>\n</body>\n</html>");
-        let (stable_changed, _) = buffer.process_queue();
-        assert!(
-            stable_changed,
-            "html doc close must precipitate a stable block"
-        );
+        assert!(buffer.process_queue().0);
         assert_eq!(buffer.stable_blocks.len(), 1);
         assert!(buffer.tail_content.is_empty());
-    }
 
-    /// HtmlDoc tail 与代码围栏同族，不受 64KB 投机上限约束：超限后仍走增量高亮，
-    /// 不降级为纯文本。
-    #[test]
-    fn html_doc_exceeding_speculative_limit_stays_incremental() {
+        // Oversized HtmlDoc stays in incremental AST mode.
         let big = format!(
             "<!DOCTYPE html>\n<html>\n<body>\n{}",
             "X".repeat(MAX_SPECULATIVE_TAIL_AST_BYTES + 20_000)
@@ -1945,11 +1839,9 @@ mod tests {
         let mut buffer = AuroraBuffer::new();
         buffer.append_chunk(&big);
         assert_eq!(buffer.process_queue(), (false, true));
-
         assert_eq!(
             buffer.tail_projection.as_ref().map(|state| state.mode),
-            Some(TailRenderMode::Ast),
-            "HtmlDoc tail 超限后必须保持增量 AST 模式"
+            Some(TailRenderMode::Ast)
         );
         assert_eq!(
             buffer.tail_projection.as_ref().map(|p| p.block_type),

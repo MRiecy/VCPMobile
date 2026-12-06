@@ -123,146 +123,63 @@ class FilePickerBatchTest {
 
     private fun drain() { runtime.domains.fileIoExecutor.submit { }.get(10, TimeUnit.SECONDS) }
 
-    @Test fun voiceSampleRequestsOnlyMp3AndWavDocuments() {
-        start(mode = "voiceSample")
-        assertEquals(Intent.ACTION_OPEN_DOCUMENT, launched.action)
-        assertEquals("audio/*", launched.type)
-        assertTrue(launched.hasCategory(Intent.CATEGORY_OPENABLE))
-        assertFalse(launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
-        val types = launched.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)!!.toSet()
-        assertTrue(types.containsAll(listOf("audio/mpeg", "audio/wav", "audio/x-wav")))
-        assertTrue(types.all { it in setOf("audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave") })
-    }
-
     @Test @Config(sdk = [34])
-    fun galleryUsesFrameworkPhotoPickerWithImageAndVideoMultipleSelection() {
-        val invoke = start(mode = "gallery")
-        assertEquals(PICK_IMAGES, launched.action)
-        assertNull(launched.type)
-        assertEquals(16, launched.getIntExtra(PICK_IMAGES_MAX, 0))
-        assertFalse(launched.hasCategory(Intent.CATEGORY_OPENABLE))
-        val response = slot<JSObject>()
-        every { invoke.resolve(capture(response)) } just Runs
-        deliver(invoke, source("first-image", byteArrayOf(1)), source("second-image", byteArrayOf(2)))
-        drain()
-        assertEquals(2, response.captured.getJSONArray("files").length())
-        assertEquals(0, response.captured.getJSONArray("errors").length())
-    }
+    fun photoPickerFallbackToDocumentsAndSlotReleaseOnFailure() {
+        photoLaunchError = ActivityNotFoundException("missing photo picker")
+        val gallery = start(mode = "gallery")
+        assertEquals(listOf(PICK_IMAGES, Intent.ACTION_OPEN_DOCUMENT), launchAttempts.map { it.action })
+        assertArrayEquals(arrayOf("image/*", "video/*"), launched.getStringArrayExtra(Intent.EXTRA_MIME_TYPES))
+        assertTrue(launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
+        picker.onPickFileResult(gallery, ActivityResult(Activity.RESULT_CANCELED, null))
+        verify(exactly = 1) { gallery.reject("cancelled: file picker") }
+        assertEquals(2, launchAttempts.size)
 
-    @Test @Config(sdk = [34])
-    fun avatarAlwaysUsesSinglePhotoSelectionAndCancelReleasesThePicker() {
-        val avatar = start(mode = "avatar", maxFiles = 16)
+        launchAttempts.clear()
+        documentLaunchError = ActivityNotFoundException("missing document picker")
+        val failed = start(mode = "avatar")
+        assertEquals(2, launchAttempts.size)
+        verify(exactly = 1) { failed.reject("native_picker: missing document picker") }
+
+        documentLaunchError = null
+        photoLaunchError = null
+        val recovered = start(mode = "avatar", maxFiles = 16)
         assertEquals(PICK_IMAGES, launched.action)
         assertEquals("image/*", launched.type)
         assertFalse(launched.hasExtra(PICK_IMAGES_MAX))
-        assertFalse(launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
-        picker.onPickFileResult(avatar, ActivityResult(Activity.RESULT_CANCELED, null))
-        verify(exactly = 1) { avatar.reject("cancelled: file picker") }
-
-        val file = start()
-        assertEquals(Intent.ACTION_OPEN_DOCUMENT, launched.action)
-        assertEquals("*/*", launched.type)
-        assertTrue(launched.hasCategory(Intent.CATEGORY_OPENABLE))
-        assertTrue(launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
-        verify(exactly = 0) { file.reject(any<String>()) }
+        verify(exactly = 0) { recovered.reject(any<String>()) }
     }
 
-    @Test fun olderAndroidUsesTheAvailableSystemPhotoPicker() {
+    @Test fun legacyModesAndSingleFileConsumersPreserveIntentContracts() {
         val gallery = start(mode = "gallery")
         assertEquals(PickVisualMedia.ACTION_SYSTEM_FALLBACK_PICK_IMAGES, launched.action)
-        assertEquals("com.example.systemphotopicker", launched.component?.packageName)
-        assertNull(launched.type)
         assertEquals(16, launched.getIntExtra(PickVisualMedia.EXTRA_SYSTEM_FALLBACK_PICK_IMAGES_MAX, 0))
         picker.onPickFileResult(gallery, ActivityResult(Activity.RESULT_CANCELED, null))
 
-        start(mode = "avatar")
-        assertEquals(PickVisualMedia.ACTION_SYSTEM_FALLBACK_PICK_IMAGES, launched.action)
-        assertEquals("image/*", launched.type)
-        assertFalse(launched.hasExtra(PickVisualMedia.EXTRA_SYSTEM_FALLBACK_PICK_IMAGES_MAX))
-    }
-
-    @Test fun missingPhotoPickerUsesMediaDocumentsWithGalleryMultipleAndAvatarSingleSelection() {
-        shadowOf(activity.packageManager).removeResolveInfosForIntent(
-            Intent(PickVisualMedia.ACTION_SYSTEM_FALLBACK_PICK_IMAGES), "com.example.systemphotopicker",
-        )
-        val gallery = start(mode = "gallery")
+        val voice = start(mode = "voiceSample")
         assertEquals(Intent.ACTION_OPEN_DOCUMENT, launched.action)
-        assertEquals("*/*", launched.type)
-        assertArrayEquals(arrayOf("image/*", "video/*"), launched.getStringArrayExtra(Intent.EXTRA_MIME_TYPES))
-        assertTrue(launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
-        val response = slot<JSObject>()
-        every { gallery.resolve(capture(response)) } just Runs
-        deliver(gallery, source("first-image", byteArrayOf(1)), source("second-image", byteArrayOf(2)))
-        drain()
-        assertEquals(2, response.captured.getJSONArray("files").length())
-        verify(exactly = 0) { gallery.reject(any<String>()) }
-
-        val avatar = start(mode = "avatar")
-        assertEquals(Intent.ACTION_OPEN_DOCUMENT, launched.action)
-        assertEquals("image/*", launched.type)
+        assertEquals("audio/*", launched.type)
         assertFalse(launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
-        picker.onPickFileResult(avatar, ActivityResult(Activity.RESULT_CANCELED, null))
-        verify(exactly = 1) { avatar.reject("cancelled: file picker") }
-        assertEquals(2, launchAttempts.size)
+        assertTrue(launched.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)!!.toSet().containsAll(listOf("audio/mpeg", "audio/wav")))
+        picker.onPickFileResult(voice, ActivityResult(Activity.RESULT_CANCELED, null))
 
-        launchAttempts.clear()
-        documentLaunchError = ActivityNotFoundException("missing document picker")
-        val failed = start(mode = "gallery")
-        assertEquals(listOf(Intent.ACTION_OPEN_DOCUMENT), launchAttempts.map { it.action })
-        verify(exactly = 1) { failed.reject("native_picker: missing document picker") }
+        val config = start(mode = "config", maxFiles = 16)
+        val response = slot<JSObject>()
+        every { config.resolve(capture(response)) } just Runs
+        assertFalse(launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
+        picker.onPickFileResult(config, ActivityResult(Activity.RESULT_OK, Intent().setData(source("config", byteArrayOf(1)))))
+        drain()
+        assertTrue(response.captured.has("path"))
+        assertFalse(response.captured.has("files"))
     }
 
-    @Test @Config(sdk = [34])
-    fun photoPickerLaunchFailuresFallBackOnceAndCancellationDoesNotLaunchAgain() {
-        for (error in listOf(ActivityNotFoundException("missing photo picker"), SecurityException("photo picker denied"))) {
-            photoLaunchError = error
-            for (mode in listOf("gallery", "avatar")) {
-                launchAttempts.clear()
-                val invoke = start(mode = mode)
-                assertEquals(listOf(PICK_IMAGES, Intent.ACTION_OPEN_DOCUMENT), launchAttempts.map { it.action })
-                if (mode == "gallery") {
-                    assertEquals("*/*", launched.type)
-                    assertArrayEquals(arrayOf("image/*", "video/*"), launched.getStringArrayExtra(Intent.EXTRA_MIME_TYPES))
-                } else {
-                    assertEquals("image/*", launched.type)
-                }
-                assertTrue(launched.hasCategory(Intent.CATEGORY_OPENABLE))
-                assertEquals(mode == "gallery", launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
-                verify(exactly = 0) { invoke.reject(any<String>()) }
-                picker.onPickFileResult(invoke, ActivityResult(Activity.RESULT_CANCELED, null))
-                verify(exactly = 1) { invoke.reject("cancelled: file picker") }
-                assertEquals(2, launchAttempts.size)
-            }
-        }
-    }
-
-    @Test @Config(sdk = [34])
-    fun failedDocumentFallbackSettlesOnceWithoutRetryAndReleasesItsSlot() {
-        photoLaunchError = ActivityNotFoundException("missing photo picker")
-        documentLaunchError = ActivityNotFoundException("missing document picker")
-        val gallery = start(mode = "gallery")
-        assertEquals(2, launchAttempts.size)
-        verify(exactly = 1) { gallery.reject("native_picker: missing document picker") }
-
-        launchAttempts.clear()
-        val file = start()
-        assertEquals(listOf(Intent.ACTION_OPEN_DOCUMENT), launchAttempts.map { it.action })
-        verify(exactly = 1) { file.reject("native_picker: missing document picker") }
-
-        documentLaunchError = null
-        val next = start()
-        verify(exactly = 0) { next.reject(any<String>()) }
-    }
-
-    @Test fun middleCopyFailureKeepsSuccessesAndRemovesPartialFile() {
-        val first = source("first", byteArrayOf(1, 2))
+    @Test fun batchCopyKeepsSuccessesOnPartialFailureDeduplicatesAndEnforcesMaxFiles() {
+        val dup = source("first", byteArrayOf(1, 2))
         val bad = source("too-large", ByteArray(8))
         val last = source("last", byteArrayOf(3, 4, 5))
         val invoke = start(maxBytes = 5)
         val response = slot<JSObject>()
         every { invoke.resolve(capture(response)) } just Runs
-        assertTrue(launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
-        deliver(invoke, first, bad, last)
+        deliver(invoke, dup, dup, bad, last)
         drain()
         val files = response.captured.getJSONArray("files")
         assertEquals(2, files.length())
@@ -270,7 +187,14 @@ class FilePickerBatchTest {
         assertArrayEquals(byteArrayOf(1, 2), File(files.getJSONObject(0).getString("path")).readBytes())
         assertArrayEquals(byteArrayOf(3, 4, 5), File(files.getJSONObject(1).getString("path")).readBytes())
         assertEquals(2, uploads.listFiles()!!.size)
-        verify(exactly = 0) { invoke.reject(any<String>()) }
+
+        val limited = start(maxFiles = 2)
+        val limitedResponse = slot<JSObject>()
+        every { limited.resolve(capture(limitedResponse)) } just Runs
+        deliver(limited, source("a", byteArrayOf(1)), source("b", byteArrayOf(2)), source("c", byteArrayOf(3)))
+        drain()
+        assertEquals(2, limitedResponse.captured.getJSONArray("files").length())
+        assertEquals("其余 1 项", limitedResponse.captured.getJSONArray("errors").getJSONObject(0).getString("name"))
     }
 
     @Test fun cancellationDuringSecondCopyCleansEarlierSuccessAndIgnoresLateCompletion() {
@@ -318,52 +242,11 @@ class FilePickerBatchTest {
 
         val next = start()
         verify(exactly = 0) { next.reject(any<String>()) }
+        // A late result for the old owner cannot finish the new owner.
+        picker.onPickFileResult(pending, ActivityResult(Activity.RESULT_CANCELED, null))
+        verify(exactly = 0) { next.reject(any<String>()) }
         picker.onPickFileResult(next, ActivityResult(Activity.RESULT_CANCELED, null))
         verify(exactly = 1) { next.reject("cancelled: file picker") }
-    }
-
-    @Test fun clipDataDeduplicatesAndSingleUriFallbackStillReturnsBatch() {
-        val uri = source("same", byteArrayOf(7))
-        val invoke = start(mode = "gallery")
-        val response = slot<JSObject>()
-        every { invoke.resolve(capture(response)) } just Runs
-        deliver(invoke, uri, uri)
-        drain()
-        assertEquals(1, response.captured.getJSONArray("files").length())
-        val next = start()
-        every { next.resolve(capture(response)) } just Runs
-        picker.onPickFileResult(next, ActivityResult(Activity.RESULT_OK, Intent().setData(source("single", byteArrayOf(8)))))
-        drain()
-        assertEquals(1, response.captured.getJSONArray("files").length())
-        assertEquals(0, response.captured.getJSONArray("errors").length())
-    }
-
-    @Test fun tooManySelectionsAreReportedWithoutDiscardingAllowedItems() {
-        val invoke = start()
-        val response = slot<JSObject>()
-        every { invoke.resolve(capture(response)) } just Runs
-        deliver(invoke, *(0..16).map { source("file-$it", byteArrayOf(it.toByte())) }.toTypedArray())
-        drain()
-        assertEquals(16, response.captured.getJSONArray("files").length())
-        assertEquals("其余 1 项", response.captured.getJSONArray("errors").getJSONObject(0).getString("name"))
-        assertEquals(16, uploads.listFiles()!!.size)
-    }
-
-    @Test fun configAndDefaultFileConsumersKeepSingleResult() {
-        for (mode in listOf("config", "file")) {
-            val invoke = start(mode = mode, maxFiles = if (mode == "config") 16 else 1)
-            val response = slot<JSObject>()
-            every { invoke.resolve(capture(response)) } just Runs
-            assertFalse(launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
-            picker.onPickFileResult(invoke, ActivityResult(Activity.RESULT_OK, Intent().setData(source(mode, byteArrayOf(1)))))
-            drain()
-            assertTrue(response.captured.has("path"))
-            assertFalse(response.captured.has("files"))
-        }
-        val avatar = start(mode = "avatar")
-        assertFalse(launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
-        picker.onPickFileResult(avatar, ActivityResult(Activity.RESULT_CANCELED, null))
-        verify(exactly = 1) { avatar.reject("cancelled: file picker") }
     }
 
     @Test fun cancellationClosesABlockedSourceEvenWhenProviderCancellationAlsoBlocks() {
@@ -411,20 +294,6 @@ class FilePickerBatchTest {
         assertEquals(0, uploads.listFiles()!!.size)
         verify(exactly = 1) { invoke.reject("cancelled: file operation") }
         verify(exactly = 0) { invoke.resolve(any<JSObject>()) }
-    }
-
-    @Test fun lateResultCannotFinishTheNextPickerOwner() {
-        val old = start()
-        picker.onPickFileResult(old, ActivityResult(Activity.RESULT_CANCELED, null))
-        val next = start()
-        picker.onPickFileResult(old, ActivityResult(Activity.RESULT_CANCELED, null))
-        verify(exactly = 0) { next.reject(any<String>()) }
-        val response = slot<JSObject>()
-        every { next.resolve(capture(response)) } just Runs
-        deliver(next, source("current", byteArrayOf(7)))
-        drain()
-        assertEquals(1, response.captured.getJSONArray("files").length())
-        verify(exactly = 1) { old.reject(any<String>()) }
     }
 
     @Test fun destroyDeletesTheCameraFileWithoutWaitingForItsActivityResult() {

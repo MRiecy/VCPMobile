@@ -525,7 +525,8 @@ mod tests {
     const BOOK: &str = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets/></workbook>"#;
 
     #[test]
-    fn package_part_lookup_uses_opc_equivalence_and_content_type_overrides() {
+    fn package_lookup_handles_opc_equivalence_content_types_duplicates_and_escaping() {
+        // OPC case-insensitive lookup + main part read + wrong type rejection
         let file = archive(&[
             ("[Content_Types].xml", TYPES),
             ("_rels/.rels", ROOT_RELS),
@@ -551,28 +552,24 @@ mod tests {
             .main_part("docx")
             .unwrap_err()
             .contains("内容类型不匹配"));
-    }
 
-    #[test]
-    fn package_index_rejects_equivalent_duplicates() {
-        let file = archive(&[
+        // Equivalent duplicate entries are rejected
+        let dup = archive(&[
             ("[Content_Types].xml", TYPES),
             ("xl/book.xml", BOOK),
             ("XL/BOOK.XML", BOOK),
         ]);
-        assert!(matches!(Package::open(file.path()), Err(error) if error.contains("重复")));
-    }
+        assert!(matches!(Package::open(dup.path()), Err(error) if error.contains("重复")));
 
-    #[test]
-    fn content_types_default_is_used_only_without_an_override() {
+        // Default content type applies only when no override exists
         let defaults = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="RELS" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="XML" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#;
-        let file = archive(&[
+        let def_file = archive(&[
             ("[Content_Types].xml", defaults),
             ("_rels/.rels", ROOT_RELS),
             ("xl/book.xml", BOOK),
         ]);
         assert_eq!(
-            Package::open(file.path())
+            Package::open(def_file.path())
                 .unwrap()
                 .main_part("xlsx")
                 .unwrap(),
@@ -582,20 +579,45 @@ mod tests {
             "</Types>",
             "<Override PartName=\"/xl/book.xml\" ContentType=\"application/xml\"/></Types>",
         );
-        let file = archive(&[
+        let conflict_file = archive(&[
             ("[Content_Types].xml", &conflicting),
             ("_rels/.rels", ROOT_RELS),
             ("xl/book.xml", BOOK),
         ]);
-        assert!(Package::open(file.path())
+        assert!(Package::open(conflict_file.path())
             .unwrap()
             .main_part("xlsx")
             .unwrap_err()
             .contains("内容类型不匹配"));
+
+        // Escaped part names match OPC ZIP names strictly
+        let esc_types = TYPES.replace("/xl/book.xml", "/xl/%E4%B8%AD%20book.xml");
+        let esc_rels = ROOT_RELS.replace("xl/book.xml", "xl/中 book.xml");
+        let escaped = archive(&[
+            ("[Content_Types].xml", &esc_types),
+            ("_rels/.rels", &esc_rels),
+            ("xl/%E4%B8%AD%20book.xml", BOOK),
+        ]);
+        assert_eq!(
+            Package::open(escaped.path())
+                .unwrap()
+                .main_part("xlsx")
+                .unwrap(),
+            "xl/%E4%B8%AD%20book.xml"
+        );
+        let unescaped = archive(&[
+            ("[Content_Types].xml", &esc_types),
+            ("_rels/.rels", &esc_rels),
+            ("xl/中 book.xml", BOOK),
+        ]);
+        assert!(Package::open(unescaped.path())
+            .unwrap()
+            .main_part("xlsx")
+            .is_err());
     }
 
     #[test]
-    fn unconsumed_external_relationships_do_not_become_io() {
+    fn relationships_handle_external_targets_lookups_and_metadata_budget() {
         let relationships = ROOT_RELS.replace("</Relationships>", "<Relationship Id=\"link\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com/\" TargetMode=\"External\"/></Relationships>");
         let file = archive(&[
             ("[Content_Types].xml", TYPES),
@@ -612,38 +634,32 @@ mod tests {
             .target("")
             .unwrap_err()
             .contains("外部目标"));
+
+        let relationship = |kind: &str| Relationship {
+            kind: format!("{}{kind}", RELATIONSHIP_NAMESPACES[0]),
+            target: "part.xml".into(),
+            external: false,
+        };
+        let mut entries = HashMap::new();
+        entries.insert("s1".into(), relationship("worksheet"));
+        let mut rels = Relationships { entries };
+        assert!(rels.optional_unique("sharedStrings").unwrap().is_none());
+        assert!(rels.by_id("s1", "worksheet").is_ok());
+        assert!(rels.by_id("s1", "slide").is_err());
+        rels.entries
+            .insert("strings".into(), relationship("sharedStrings"));
+        assert!(rels.optional_unique("sharedStrings").unwrap().is_some());
+        rels.entries
+            .insert("other".into(), relationship("sharedStrings"));
+        assert!(rels.optional_unique("sharedStrings").is_err());
+
+        let mut bytes = MAX_BUFFER_BYTES - METADATA_ENTRY_BYTES;
+        reserve(&mut bytes, METADATA_ENTRY_BYTES).unwrap();
+        assert!(reserve(&mut bytes, 1).is_err());
     }
 
     #[test]
-    fn escaped_part_names_keep_the_zip_mapping() {
-        let types = TYPES.replace("/xl/book.xml", "/xl/%E4%B8%AD%20book.xml");
-        let rels = ROOT_RELS.replace("xl/book.xml", "xl/中 book.xml");
-        let file = archive(&[
-            ("[Content_Types].xml", &types),
-            ("_rels/.rels", &rels),
-            ("xl/%E4%B8%AD%20book.xml", BOOK),
-        ]);
-        assert_eq!(
-            Package::open(file.path())
-                .unwrap()
-                .main_part("xlsx")
-                .unwrap(),
-            "xl/%E4%B8%AD%20book.xml"
-        );
-        // A non-OPC ZIP name is not an implicit alternative for that URI.
-        let file = archive(&[
-            ("[Content_Types].xml", &types),
-            ("_rels/.rels", &rels),
-            ("xl/中 book.xml", BOOK),
-        ]);
-        assert!(Package::open(file.path())
-            .unwrap()
-            .main_part("xlsx")
-            .is_err());
-    }
-
-    #[test]
-    fn target_resolution_is_relative_to_the_owning_part() {
+    fn target_resolution_handles_relative_paths_uri_escaping_and_rejects_traversal() {
         assert_eq!(
             resolve_target("xl/books/main.xml", "../strings/table.xml").unwrap(),
             "xl/strings/table.xml"
@@ -669,10 +685,6 @@ mod tests {
             relationship_part("xl/main.xml").unwrap(),
             "xl/_rels/main.xml.rels"
         );
-    }
-
-    #[test]
-    fn uri_escaping_preserves_zip_names_and_never_creates_separators() {
         assert_eq!(
             resolve_target("xl/book.xml", "../strings/中 文.xml").unwrap(),
             "strings/%E4%B8%AD%20%E6%96%87.xml"
@@ -701,41 +713,5 @@ mod tests {
         ] {
             assert!(resolve_target("xl/book.xml", target).is_err(), "{target}");
         }
-    }
-
-    #[test]
-    fn relationship_lookup_distinguishes_optional_unique_and_explicit_ids() {
-        let relationship = |kind: &str| Relationship {
-            kind: format!("{}{kind}", RELATIONSHIP_NAMESPACES[0]),
-            target: "part.xml".into(),
-            external: false,
-        };
-        let mut entries = HashMap::new();
-        entries.insert("s1".into(), relationship("worksheet"));
-        let mut relationships = Relationships { entries };
-        assert!(relationships
-            .optional_unique("sharedStrings")
-            .unwrap()
-            .is_none());
-        assert!(relationships.by_id("s1", "worksheet").is_ok());
-        assert!(relationships.by_id("s1", "slide").is_err());
-        relationships
-            .entries
-            .insert("strings".into(), relationship("sharedStrings"));
-        assert!(relationships
-            .optional_unique("sharedStrings")
-            .unwrap()
-            .is_some());
-        relationships
-            .entries
-            .insert("other".into(), relationship("sharedStrings"));
-        assert!(relationships.optional_unique("sharedStrings").is_err());
-    }
-
-    #[test]
-    fn metadata_budget_includes_record_overhead() {
-        let mut bytes = MAX_BUFFER_BYTES - METADATA_ENTRY_BYTES;
-        reserve(&mut bytes, METADATA_ENTRY_BYTES).unwrap();
-        assert!(reserve(&mut bytes, 1).is_err());
     }
 }

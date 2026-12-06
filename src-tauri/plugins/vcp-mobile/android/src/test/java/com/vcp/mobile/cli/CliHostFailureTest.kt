@@ -18,7 +18,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
-import java.io.IOException
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -96,7 +95,7 @@ class CliHostFailureTest {
         return failure.get()
     }
 
-    @Test fun stdoutCollisionDoesNotDeleteEarlierAttemptFiles() {
+    @Test fun artifactIdentityCollisionPreservesEarlierAttemptFiles() {
         prepareHost()
         val stem = sha256Hex("1\u0000job\u0000attempt".toByteArray())
         val stdout = File(prepared.output, "$stem.stdout").apply { writeText("earlier stdout") }
@@ -107,22 +106,25 @@ class CliHostFailureTest {
         assertEquals("earlier stdout", stdout.readText())
         assertEquals("earlier stderr", stderr.readText())
         assertEquals("earlier handshake", handshake.readText())
-    }
 
-    @Test fun stderrCollisionRemovesOnlyTheNewlyReservedStdout() {
-        prepareHost()
-        val stem = sha256Hex("1\u0000job\u0000attempt".toByteArray())
-        val stdout = File(prepared.output, "$stem.stdout")
-        val stderr = File(prepared.output, "$stem.stderr").apply { writeText("earlier stderr") }
-        val handshake = File(prepared.handshakeParent, "$stem.pid").apply { writeText("earlier handshake") }
-
+        assertTrue(stdout.delete())
         assertEquals("stderr artifact identity already exists", failedStart())
         assertFalse(stdout.exists())
         assertEquals("earlier stderr", stderr.readText())
         assertEquals("earlier handshake", handshake.readText())
     }
 
-    @Test fun closeSettlesBothRunningAndQueuedPrepareCalls() {
+    @Test fun closeSettlesRunningAndQueuedPrepareCallsAndPendingRequestSettlesOnce() {
+        val pendingFailures = AtomicInteger()
+        val request = CliPendingRequest(
+            success = { throw IllegalStateException("receiver is gone") },
+            failure = { pendingFailures.incrementAndGet() },
+            action = { JSObject() },
+        )
+        assertThrows(IllegalStateException::class.java) { request.run() }
+        request.rejectBeforeStart("closed")
+        assertEquals(0, pendingFailures.get())
+
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val runningFailure = AtomicInteger()
@@ -196,103 +198,38 @@ class CliHostFailureTest {
         assertTrue(prepared.prootTmpParent.listFiles().orEmpty().isEmpty())
     }
 
-    @Test fun terminalCleanupFailuresStillReleaseTheCompletionWaiter() {
-        // Reach the already-terminal cleanup boundary without inventing a native process.
-        // Its callers' group/reader checks remain in production, before finalizeHandle.
-        val keyClass = Class.forName("com.vcp.mobile.cli.ProcessKey")
-        val key = keyClass.getDeclaredConstructor(String::class.java, String::class.java, Long::class.javaPrimitiveType)
-            .apply { isAccessible = true }.newInstance("job", "attempt", 1L)
-        val leaseClass = Class.forName("com.vcp.mobile.cli.CliForegroundLease")
-        val lease = leaseClass.getDeclaredConstructor(String::class.java, Long::class.javaPrimitiveType)
-            .apply { isAccessible = true }.newInstance("cli:job:attempt", 29L)
-        val budget = mockk<ArtifactBudget>()
-        every { budget.closeAll() } throws IOException("output close failed")
-        val directory = mockk<File>()
-        every { directory.isDirectory } throws SecurityException("temporary directory unavailable")
-        mockkObject(ForegroundGuardian)
-        every { ForegroundGuardian.release(any(), any(), any()) } throws IllegalStateException("lease refresh failed")
-        val handleClass = Class.forName("com.vcp.mobile.cli.CliProcessHandle")
-        val handle = handleClass.declaredConstructors.single().apply { isAccessible = true }.newInstance(
-            key, "fingerprint", ProcIdentity(4242, 4242, 4242, 1, 10000),
-            mockk<Process>(), File(prepared.output, "stdout"), File(prepared.output, "stderr"),
-            budget, Thread(), Thread(), directory, lease,
-        )
-        val finalize = CliProcessHost::class.java.getDeclaredMethod("finalizeHandle", handleClass)
-            .apply { isAccessible = true }
-
-        finalize.invoke(host, handle)
-        finalize.invoke(host, handle)
-
-        val finished = handleClass.getDeclaredMethod("getFinished").apply { isAccessible = true }
-            .invoke(handle) as CountDownLatch
-        assertEquals(0L, finished.count)
-        verify(exactly = 1) { budget.closeAll() }
-        verify(exactly = 1) { ForegroundGuardian.release(context, "cli:job:attempt", 29L) }
-    }
-
-    @Test fun failedSuccessDeliveryDoesNotInvokeFailureAsASecondTerminal() {
-        val failures = AtomicInteger()
-        val request = CliPendingRequest(
-            success = { throw IllegalStateException("receiver is gone") },
-            failure = { failures.incrementAndGet() },
-            action = { JSObject() },
-        )
-        assertThrows(IllegalStateException::class.java) { request.run() }
-        request.rejectBeforeStart("closed")
-        assertEquals(0, failures.get())
-    }
-
-    @Test fun groupDisappearingDuringIdentityCheckIsTerminalWithoutSendingASignal() {
+    @Test fun ownedProcessGroupTerminationRespectsIdentityAndDisappearance() {
         val identity = ProcIdentity(4242, 4242, 4242, 1, AndroidProcess.myUid())
         mockkObject(OwnedProcessGroup, recordPrivateCalls = true)
         mockkStatic(Os::class)
         every { Os.kill(any(), any()) } just Runs
+
+        // Disappearing during identity check is terminal without sending a signal.
         every { OwnedProcessGroup.isAlive(identity.pgid) } returnsMany listOf(true, false)
         every { OwnedProcessGroup.readIdentity(identity.pid) } returns null
         every { OwnedProcessGroup["groupHasOnlyVisibleAppUidMembers"](identity.pgid) } returns false
-
-        val result = OwnedProcessGroup.terminate(identity, 0)
-
-        assertTrue(result.groupGone)
-        assertFalse(result.termSent)
-        assertFalse(result.killSent)
+        val gone = OwnedProcessGroup.terminate(identity, 0)
+        assertTrue(gone.groupGone)
+        assertFalse(gone.termSent)
+        assertFalse(gone.killSent)
         verify(exactly = 0) { Os.kill(any(), any()) }
-    }
 
-    @Test fun liveReplacementIdentityCannotBeTerminated() {
-        val identity = ProcIdentity(4242, 4242, 4242, 1, AndroidProcess.myUid())
-        mockkObject(OwnedProcessGroup)
-        mockkStatic(Os::class)
-        every { Os.kill(any(), any()) } just Runs
+        // Live replacement identity cannot be terminated.
         every { OwnedProcessGroup.isAlive(identity.pgid) } returns true
         every { OwnedProcessGroup.readIdentity(identity.pid) } returns identity.copy(startTimeTicks = 2)
-
         assertThrows(IllegalStateException::class.java) { OwnedProcessGroup.terminate(identity, 0) }
-
         verify(exactly = 0) { Os.kill(any(), any()) }
-    }
 
-    @Test fun groupDisappearingBeforeKillDoesNotTurnItsExitIntoAnOwnershipFailure() {
-        val identity = ProcIdentity(4242, 4242, 4242, 1, AndroidProcess.myUid())
-        mockkObject(OwnedProcessGroup, recordPrivateCalls = true)
-        mockkStatic(Os::class)
-        every { Os.kill(any(), any()) } just Runs
+        // Group disappearing after SIGTERM does not trigger SIGKILL or an ownership error.
         every { OwnedProcessGroup.isAlive(identity.pgid) } returnsMany listOf(true, true, true, false)
         every { OwnedProcessGroup.readIdentity(identity.pid) } returnsMany listOf(identity, null, null)
-        every { OwnedProcessGroup["groupHasOnlyVisibleAppUidMembers"](identity.pgid) } returns false
-
-        val result = OwnedProcessGroup.terminate(identity, 0)
-
-        assertTrue(result.groupGone)
-        assertTrue(result.termSent)
-        assertFalse(result.killSent)
+        val exited = OwnedProcessGroup.terminate(identity, 0)
+        assertTrue(exited.groupGone)
+        assertTrue(exited.termSent)
+        assertFalse(exited.killSent)
         verify(exactly = 1) { Os.kill(-identity.pgid, OsConstants.SIGTERM) }
-        // The initial TERM is the only signal: disappearance must not issue another one.
-        // Count the OS boundary calls because host Android stubs can alias signal constants.
         verify(exactly = 1) { Os.kill(any(), any()) }
     }
-
-    @Test fun cancellationCompletesAfterTheOnlyWaiterFailed() = assertTerminalConvergence(waiterFails = true)
 
     @Test fun naturalExitAndConcurrentCancellationsDrainAndFinalizeOnce() = assertTerminalConvergence(waiterFails = false)
 

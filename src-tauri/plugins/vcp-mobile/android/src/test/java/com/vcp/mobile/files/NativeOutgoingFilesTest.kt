@@ -77,14 +77,23 @@ class NativeOutgoingFilesTest {
     private fun retainedFiles(): List<File> = File(activity.cacheDir, "native-outgoing")
         .walkTopDown().filter { it.isFile }.toList()
 
-    @Test fun failedDispatchDeletesOnlyItsUndeliveredCopy() {
+    @Test fun dispatchKeepsCopyOnSuccessAndDeletesUndeliveredCopyOnFailure() {
         activity.rejectActivity = true
-        val invoke = prepare()
+        val failed = prepare()
         shadowOf(Looper.getMainLooper()).idle()
         assertTrue(retainedFiles().isEmpty())
         assertEquals("receiver-owned contents", source.readText())
-        verify(exactly = 1) { invoke.reject(any<String>()) }
-        verify(exactly = 0) { invoke.resolve() }
+        verify(exactly = 1) { failed.reject(any<String>()) }
+        verify(exactly = 0) { failed.resolve() }
+
+        activity.rejectActivity = false
+        val succeeded = prepare()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, activity.starts)
+        assertTrue(source.delete())
+        assertEquals("receiver-owned contents", retainedFiles().single().readText())
+        verify(exactly = 1) { succeeded.resolve() }
+        verify(exactly = 0) { succeeded.reject(any<String>()) }
     }
 
     @Test fun destructionBeforeUiDispatchCannotLaunchTheOldActivity() {
@@ -95,15 +104,5 @@ class NativeOutgoingFilesTest {
         assertEquals(0, activity.starts)
         assertTrue(retainedFiles().isEmpty())
         verify(exactly = 1) { invoke.reject(any<String>()) }
-    }
-
-    @Test fun successfulDispatchKeepsItsCopyAfterTheCallerReleasesTheSource() {
-        val invoke = prepare()
-        shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(1, activity.starts)
-        assertTrue(source.delete())
-        assertEquals("receiver-owned contents", retainedFiles().single().readText())
-        verify(exactly = 1) { invoke.resolve() }
-        verify(exactly = 0) { invoke.reject(any<String>()) }
     }
 }

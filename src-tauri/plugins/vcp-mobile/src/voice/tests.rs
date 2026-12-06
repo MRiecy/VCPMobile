@@ -91,8 +91,9 @@ fn sensitivity_presets_change_entry_thresholds_without_changing_exit_hysteresis(
 }
 
 #[test]
-fn custom_durations_wait_for_the_first_complete_frame_at_or_after_the_requested_time() {
-    let mut detector = VadDetector::new(VoiceVadConfig {
+fn custom_vad_durations_and_playback_confirmation_restart() {
+    {
+        let mut detector = VadDetector::new(VoiceVadConfig {
         end_silence_ms: 301,
         playback_onset_ms: 33,
         ..VoiceVadConfig::default()
@@ -111,11 +112,10 @@ fn custom_durations_wait_for_the_first_complete_frame_at_or_after_the_requested_
     }
     let end = detector.process(frame(12 * 512, 0.1, true)).unwrap();
     assert_eq!(end.speech_transition, Some(SpeechTransition::End)); // 320 ms.
-}
+    }
 
-#[test]
-fn custom_playback_confirmation_restarts_when_playback_state_changes() {
-    let mut detector = VadDetector::new(VoiceVadConfig {
+    {
+        let mut detector = VadDetector::new(VoiceVadConfig {
         playback_onset_ms: 320,
         ..VoiceVadConfig::default()
     });
@@ -150,10 +150,11 @@ fn custom_playback_confirmation_restarts_when_playback_state_changes() {
             .speech_transition,
         Some(SpeechTransition::Start)
     );
+    }
 }
 
 #[test]
-fn epoch_reset_preserves_custom_policy_but_discards_old_confirmation_evidence() {
+fn epoch_reset_and_discontinuity_end_invariants() {
     let mut detector = VadDetector::new(VoiceVadConfig {
         sensitivity: VoiceVadSensitivity::High,
         end_silence_ms: 64,
@@ -184,10 +185,7 @@ fn epoch_reset_preserves_custom_policy_but_discards_old_confirmation_evidence() 
         detector.process(next).unwrap().speech_transition,
         Some(SpeechTransition::End)
     );
-}
 
-#[test]
-fn one_frame_onset_cannot_overwrite_discontinuity_end() {
     for epoch_change in [false, true] {
         let mut detector = VadDetector::new(VoiceVadConfig {
             playback_onset_ms: 32,
@@ -213,7 +211,7 @@ fn one_frame_onset_cannot_overwrite_discontinuity_end() {
 }
 
 #[test]
-fn invalid_vad_duration_never_claims_the_capture_slot() {
+fn vad_config_validation_and_per_capture_snapshot() {
     for config in [
         VoiceVadConfig {
             end_silence_ms: 31,
@@ -249,10 +247,7 @@ fn invalid_vad_duration_never_claims_the_capture_slot() {
         .validate()
         .is_ok());
     }
-}
 
-#[test]
-fn a_new_capture_uses_its_own_configuration_snapshot() {
     let mut sessions = Sessions::default();
     let mut config = VoiceVadConfig {
         sensitivity: VoiceVadSensitivity::High,
@@ -317,8 +312,9 @@ fn short_silence_and_hysteresis_do_not_end_an_active_utterance() {
 }
 
 #[test]
-fn missing_frames_reset_evidence_instead_of_counting_the_gap_as_speech() {
-    let mut detector = VadDetector::default();
+fn discontinuity_gaps_epoch_reset_and_invalid_measurements_reset_evidence() {
+    {
+        let mut detector = VadDetector::default();
     detector.process(frame(512, 0.9, false));
     detector.process(frame(1024, 0.9, false));
     let after_gap = detector.process(frame(8192, 0.9, false)).unwrap();
@@ -336,11 +332,10 @@ fn missing_frames_reset_evidence_instead_of_counting_the_gap_as_speech() {
             .unwrap()
             .speech_active
     );
-}
+    }
 
-#[test]
-fn route_epoch_reset_ends_old_speech_and_rejects_delayed_old_frames() {
-    let mut detector = VadDetector::default();
+    {
+        let mut detector = VadDetector::default();
     for step in 1..=3 {
         detector.process(frame(step * 512, 0.9, false));
     }
@@ -356,11 +351,10 @@ fn route_epoch_reset_ends_old_speech_and_rejects_delayed_old_frames() {
     assert!(!detector.process(replacement.clone()).unwrap().speech_active);
     replacement.sample_index = 1536;
     assert!(detector.process(replacement).unwrap().speech_active);
-}
+    }
 
-#[test]
-fn invalid_measurements_and_repeated_samples_cannot_supply_onset_evidence() {
-    let mut detector = VadDetector::default();
+    {
+        let mut detector = VadDetector::default();
     detector.process(frame(512, 0.9, false));
     assert!(detector.process(frame(512, 0.9, false)).is_none());
     assert!(detector.process(frame(1024, f32::NAN, false)).is_none());
@@ -370,11 +364,13 @@ fn invalid_measurements_and_repeated_samples_cannot_supply_onset_evidence() {
     let result = detector.process(frame(1536, 0.9, false)).unwrap();
     assert!(result.discontinuity);
     assert!(!result.speech_active);
+    }
 }
 
 #[test]
-fn cancel_during_start_and_old_completion_cannot_revoke_new_session() {
-    let mut sessions = Sessions::default();
+fn session_cancellation_and_stop_before_start_tombstone_isolation() {
+    {
+        let mut sessions = Sessions::default();
     let old = sessions
         .begin("call-a".into(), VoiceVadConfig::default())
         .unwrap();
@@ -389,11 +385,10 @@ fn cancel_during_start_and_old_completion_cannot_revoke_new_session() {
         .consume_terminal(notice("call-a", 8), true)
         .is_none());
     assert!(sessions.owns("call-b", current));
-}
+    }
 
-#[test]
-fn stop_before_start_tombstone_keeps_a_later_active_capture_intact() {
-    let mut sessions = Sessions::default();
+    {
+        let mut sessions = Sessions::default();
     assert_eq!(sessions.cancel("call-a", None), None);
     let current = sessions
         .begin("call-b".into(), VoiceVadConfig::default())
@@ -424,6 +419,7 @@ fn stop_before_start_tombstone_keeps_a_later_active_capture_intact() {
     assert!(sessions
         .consume_terminal(notice("call-b", 1), false)
         .is_some());
+    }
 }
 
 #[test]

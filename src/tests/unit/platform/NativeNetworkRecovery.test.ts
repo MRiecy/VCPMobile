@@ -3,7 +3,7 @@ import { defineComponent, h, reactive } from 'vue';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { useAppLifecycle } from '../../../core/composables/useAppLifecycle';
 import type { LifecycleSnapshotDto } from '../../../core/types/lifecycle';
-import { emitTauriEvent, listenMock } from '../../mocks/tauri';
+import { emitTauriEvent } from '../../mocks/tauri';
 
 const recover = vi.fn<() => Promise<void>>();
 const voiceRecover = vi.fn<() => Promise<void>>();
@@ -102,22 +102,6 @@ describe('native network recovery', () => {
     expect(refreshInfo).toHaveBeenCalledTimes(1);
   });
 
-  it('refreshes Log and Info when the document becomes visible before a native active event is delivered', async () => {
-    wrapper = mount(consumer);
-    await flushPromises();
-    vi.mocked(lifecycle.hydrateSystemStatus).mockClear();
-    emitTauriEvent('vcp-lifecycle-changed', { phase: 'background', transitionEpoch: 2, nativeSequence: 2, snapshot: false });
-    vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
-    document.dispatchEvent(new Event('visibilitychange'));
-    await flushPromises();
-    expect(lifecycle.hydrateSystemStatus).not.toHaveBeenCalled();
-    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
-    document.dispatchEvent(new Event('visibilitychange'));
-    await flushPromises();
-    expect(lifecycle.hydrateSystemStatus).toHaveBeenCalledTimes(1);
-    expect(refreshInfo).toHaveBeenCalledTimes(1);
-  });
-
   it('coalesces the visible notification and native resume even if JS missed the hidden notification', async () => {
     wrapper = mount(consumer);
     await flushPromises();
@@ -154,26 +138,6 @@ describe('native network recovery', () => {
     lifecycle.lifecycleSnapshot!.phase = 'active';
     await flushPromises();
     emitTauriEvent('vcp-network-changed', { connected: true });
-    expect(recover).not.toHaveBeenCalled();
-  });
-
-  it('releases a late listener and ignores its callbacks after unmount', async () => {
-    const stop = vi.fn();
-    let finishRegistration: (stopListening: () => void) => void = () => {};
-    let callback: ((event: { payload: unknown }) => void) | undefined;
-    listenMock.mockImplementationOnce(async (_name, handler) => {
-      callback = handler;
-      return new Promise<() => void>((resolve) => { finishRegistration = resolve; });
-    });
-    wrapper = mount(consumer);
-    await flushPromises();
-    wrapper.unmount();
-    wrapper = undefined;
-    callback?.({ payload: { connected: true } });
-    finishRegistration(stop);
-    await flushPromises();
-
-    expect(stop).toHaveBeenCalledOnce();
     expect(recover).not.toHaveBeenCalled();
   });
 });

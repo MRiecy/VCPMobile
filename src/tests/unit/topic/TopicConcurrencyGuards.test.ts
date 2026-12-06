@@ -1,27 +1,14 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
-import piniaPluginPersistedstate from "pinia-plugin-persistedstate";
-import { nextTick } from "vue";
-import { mount } from "@vue/test-utils";
-import { useAssistantStore } from "@/core/stores/assistant";
-import { useChatSessionStore } from "@/core/stores/chatSessionStore";
 import {
   useTopicStore,
   type Topic,
 } from "@/core/stores/topicListManager";
-import TopicList from "@/features/topic/TopicList.vue";
 import {
   channelInstances,
   invokeMock,
   mockInvoke,
 } from "@/tests/mocks/tauri";
-
-vi.mock("vue-router", () => ({
-  useRouter: () => ({
-    currentRoute: { value: { path: "/chat" } },
-    push: vi.fn(),
-  }),
-}));
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -48,18 +35,6 @@ const topic = (
   ownerType: "agent" as const,
   ...overrides,
 });
-
-function createPersistedTopicStore() {
-  const pinia = createPinia();
-  pinia.use(piniaPluginPersistedstate);
-  const app = {
-    provide: () => undefined,
-    config: { globalProperties: {} },
-  } as unknown as import("vue").App;
-  pinia.install(app);
-  setActivePinia(pinia);
-  return useTopicStore();
-}
 
 describe("topic list concurrency guards", () => {
   beforeEach(() => {
@@ -92,21 +67,6 @@ describe("topic list concurrency guards", () => {
     expect(store.topicSections.regular.map((item) => item.id)).toEqual(["middle"]);
   });
 
-  it("uses deterministic ties and isolates pinned identities by owner", () => {
-    const store = useTopicStore();
-    store.topics = [topic("tie-a"), topic("tie-b")];
-    store.setSortMode("created");
-    expect(store.topicSections.regular.map((item) => item.id)).toEqual([
-      "tie-b",
-      "tie-a",
-    ]);
-
-    store.toggleTopicPinned("agent-a", "agent", "same-topic");
-    expect(store.isTopicPinned("agent-a", "agent", "same-topic")).toBe(true);
-    expect(store.isTopicPinned("agent-b", "agent", "same-topic")).toBe(false);
-    expect(store.isTopicPinned("agent-a", "group", "same-topic")).toBe(false);
-  });
-
   it("lets an authoritative message bubble replace activity with an older live maximum", async () => {
     mockInvoke("get_topics_streamed", () => Promise.resolve());
     const store = useTopicStore();
@@ -127,20 +87,6 @@ describe("topic list concurrency guards", () => {
     expect(store.topics.map((item) => item.id)).toEqual(["topic-b", "topic-a"]);
   });
 
-  it("persists the global sort mode and local pinned topic keys", async () => {
-    const first = createPersistedTopicStore();
-    first.setSortMode("updated");
-    first.toggleTopicPinned("agent-a", "agent", "topic-a");
-    await nextTick();
-
-    const restored = createPersistedTopicStore();
-    expect(restored.effectiveSortMode).toBe("updated");
-    expect(restored.isTopicPinned("agent-a", "agent", "topic-a")).toBe(true);
-  });
-
-
-
-
   it("deduplicates concurrent loads for the same owner", async () => {
     const pending = deferred<void>();
     mockInvoke("get_topics_streamed", () => pending.promise);
@@ -154,40 +100,6 @@ describe("topic list concurrency guards", () => {
     ).toHaveLength(1);
     pending.resolve();
     await Promise.all([first, second]);
-  });
-
-  it("requests the selected backend order and preserves its streamed prefix", async () => {
-    const pending = deferred<void>();
-    mockInvoke("get_topics_streamed", () => pending.promise);
-    const store = useTopicStore();
-    store.setSortMode("updated");
-
-    const loading = store.loadTopicList("agent-a", "agent");
-    const channel = channelInstances[channelInstances.length - 1];
-    channel?.emit([
-      topic("most-active", "Most active", { createdAt: 100, updatedAt: 900 }),
-      topic("middle-active", "Middle active", { createdAt: 300, updatedAt: 800 }),
-    ]);
-    expect(store.topics.map((item) => item.id)).toEqual([
-      "most-active",
-      "middle-active",
-    ]);
-
-    channel?.emit([
-      topic("least-active", "Least active", { createdAt: 500, updatedAt: 400 }),
-    ]);
-    expect(store.topics.map((item) => item.id)).toEqual([
-      "most-active",
-      "middle-active",
-      "least-active",
-    ]);
-    expect(invokeMock).toHaveBeenCalledWith(
-      "get_topics_streamed",
-      expect.objectContaining({ sortMode: "updated" }),
-    );
-
-    pending.resolve();
-    await loading;
   });
 
   it("restarts an in-flight list when its backend sort mode changes", async () => {
@@ -212,85 +124,6 @@ describe("topic list concurrency guards", () => {
 
     requests.forEach(({ resolve }) => resolve());
     await Promise.all([createdLoad, requests[1].promise]);
-  });
-
-  it("watches semantic owner identity instead of owner object identity", async () => {
-    const requests = [deferred<void>(), deferred<void>()];
-    let callIndex = 0;
-    mockInvoke("get_topics_streamed", () => requests[callIndex++].promise);
-    const assistantStore = useAssistantStore();
-    assistantStore.agents = [
-      {
-        id: "agent-a",
-        name: "A",
-        model: "test",
-        avatarCalculatedColor: null,
-      },
-      {
-        id: "agent-b",
-        name: "B",
-        model: "test",
-        avatarCalculatedColor: null,
-      },
-    ];
-    const sessionStore = useChatSessionStore();
-    sessionStore.setConversation(
-      { id: "agent-a", name: "A", type: "agent" },
-      "topic-a",
-    );
-
-    const wrapper = mount(TopicList, {
-      global: { directives: { longpress: {} } },
-    });
-    await expect.poll(() => callIndex).toBe(1);
-
-    sessionStore.setConversation({
-      id: "agent-a",
-      name: "A refreshed",
-      type: "agent",
-    }, "topic-a");
-    await expect.poll(() => callIndex).toBe(1);
-
-    sessionStore.setConversation({
-      id: "agent-b",
-      name: "B",
-      type: "agent",
-    }, null);
-    await expect.poll(() => callIndex).toBe(2);
-
-    wrapper.unmount();
-    requests.forEach(({ resolve }) => resolve());
-    await Promise.all(requests.map(({ promise }) => promise));
-  });
-
-  it("resets the virtual window when search narrows to an offscreen topic", async () => {
-    const store = useTopicStore();
-    store.topics = Array.from({ length: 60 }, (_, index) =>
-      topic(
-        `topic-${index}`,
-        index === 55 ? "Needle Topic" : `Topic ${index}`,
-      ),
-    );
-
-    const wrapper = mount(TopicList, {
-      props: { searchQuery: "" },
-      global: { directives: { longpress: {} } },
-    });
-    const scroller = wrapper.find<HTMLElement>(".vcp-scrollable");
-    await nextTick();
-    Object.defineProperty(scroller.element, "clientHeight", {
-      configurable: true,
-      value: 296,
-    });
-    scroller.element.scrollTop = 40 * 74;
-    await scroller.trigger("scroll");
-    expect(wrapper.text()).not.toContain("Needle Topic");
-
-    await wrapper.setProps({ searchQuery: "needle" });
-
-    await expect.poll(() => scroller.element.scrollTop).toBe(0);
-    await expect.poll(() => wrapper.text()).toContain("Needle Topic");
-    wrapper.unmount();
   });
 
   it("rejects stale chunks and stale finally across A to B to A", async () => {

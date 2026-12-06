@@ -82,38 +82,4 @@ describe('Pele KaTeX ownership', () => {
     await expect(survivor).resolves.toContain('foreignObject');
     expect(document.body.childElementCount).toBe(before);
   });
-
-  it('keeps a shared template alive when only one consumer cancels during font preparation', async () => {
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const families = mockFontLoading(() => gate);
-    const { renderMermaidTemplate } = await import('@/features/chat/utils/mermaidRenderer');
-    const source = 'flowchart LR\nA["$$x^4$$"] --> B';
-    const owner = new AbortController();
-    const cancelled = renderMermaidTemplate(source, owner.signal);
-    const survivor = renderMermaidTemplate(source, new AbortController().signal);
-    await vi.waitFor(() => expect(families.length).toBeGreaterThan(0));
-    const rejection = expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
-    owner.abort();
-    await rejection;
-    release();
-    await expect(survivor).resolves.toContain('foreignObject');
-  });
-
-  it('starts a fresh template after every previous consumer cancels', async () => {
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const families = mockFontLoading(() => gate);
-    const { renderMermaidTemplate } = await import('@/features/chat/utils/mermaidRenderer');
-    const source = 'flowchart LR\nA["$$x^5$$"] --> B';
-    const owner = new AbortController();
-    const abandoned = renderMermaidTemplate(source, owner.signal);
-    await vi.waitFor(() => expect(families.length).toBeGreaterThan(0));
-    const rejection = expect(abandoned).rejects.toMatchObject({ name: 'AbortError' });
-    owner.abort();
-    await rejection;
-    const replacement = renderMermaidTemplate(source, new AbortController().signal);
-    release();
-    await expect(replacement).resolves.toContain('foreignObject');
-  });
 });

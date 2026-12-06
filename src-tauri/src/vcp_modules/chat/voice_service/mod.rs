@@ -199,40 +199,29 @@ mod tests {
     }
 
     #[test]
-    fn narration_misconfiguration_cannot_block_asr() {
+    fn voice_config_validation_isolates_asr_tts_and_clone_selection() {
+        assert!(serde_json::from_str::<VoiceTtsMode>("\"none\"").is_err());
+
         let mut settings = Settings::default();
         settings.voice.connection.api_key = "fixture-key".into();
-        settings.voice.tts.mode = VoiceTtsMode::Builtin;
-        settings.voice.tts.voice = "invalid-voice".into();
         let mut config = VoiceServiceConfig::from_settings(&settings);
-        assert!(config.validate_asr().is_ok());
-        assert!(config.validate_tts().is_err());
-        config.voice = "none".into();
-        assert!(config.validate_asr().is_ok());
-        assert!(config.has_selected_voice());
-        assert!(config.validate_tts().unwrap_err().contains("音色配置无效"));
-        config.tts_mode = VoiceTtsMode::Clone;
-        assert!(config.validate_asr().is_ok());
-        assert!(config.validate_tts().is_err());
-        config.tts_mode = VoiceTtsMode::Builtin;
-        config.voice = "mimo_default".into();
-        config.language = "invalid-language".into();
-        assert!(config.validate_asr().is_err());
-        assert!(config.validate_tts().is_ok());
-    }
-
-    #[test]
-    fn only_clone_can_have_an_empty_selection() {
-        assert!(serde_json::from_str::<VoiceTtsMode>("\"none\"").is_err());
-        let mut config = VoiceServiceConfig::from_settings(&Settings::default());
         assert_eq!(config.tts_mode, VoiceTtsMode::Builtin);
         assert_eq!(config.voice, "冰糖");
         assert!(config.has_selected_voice());
         assert!(config.validate_tts().is_ok());
+
+        // Builtin TTS misconfiguration does not block ASR.
+        config.voice = "invalid-voice".into();
+        assert!(config.validate_asr().is_ok());
+        assert!(config.validate_tts().is_err());
         config.voice = "none".into();
+        assert!(config.validate_asr().is_ok());
         assert!(config.has_selected_voice());
         assert!(config.validate_tts().unwrap_err().contains("音色配置无效"));
+
+        // Only clone mode can have an empty selection.
         config.tts_mode = VoiceTtsMode::Clone;
+        assert!(config.validate_asr().is_ok());
         assert!(!config.has_selected_voice());
         assert!(config
             .validate_tts()
@@ -240,6 +229,12 @@ mod tests {
             .contains("未选择朗读音色"));
         config.clone_sample_id = "0123456789abcdef0123456789abcdef".into();
         assert!(config.has_selected_voice());
-        assert_eq!(config.tts_mode, VoiceTtsMode::Clone);
+
+        // Invalid ASR language does not block TTS.
+        config.tts_mode = VoiceTtsMode::Builtin;
+        config.voice = "mimo_default".into();
+        config.language = "invalid-language".into();
+        assert!(config.validate_asr().is_err());
+        assert!(config.validate_tts().is_ok());
     }
 }

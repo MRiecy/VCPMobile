@@ -102,7 +102,7 @@ mod tests {
     }
 
     #[test]
-    fn sample_count_validates_the_complete_container_after_valid_audio() {
+    fn wav_rejects_malformed_truncated_and_wrong_rate_containers() {
         for tail in [
             &b"JUNK\x08\0\0\0"[..],
             &b"JUNK\x01\0\0\0x"[..],
@@ -115,10 +115,7 @@ mod tests {
             assert!(pcm16_mono_sample_count(&bytes, 24000).is_err());
             assert!(pcm16_mono(&bytes, 24000).is_err());
         }
-    }
 
-    #[test]
-    fn truncated_chunks_and_wrong_rates_are_rejected() {
         let bytes = wav_fixture();
         assert!(pcm16_mono(&bytes[..bytes.len() - 1], 24000).is_err());
         assert!(pcm16_mono(&bytes, 16000).is_err());

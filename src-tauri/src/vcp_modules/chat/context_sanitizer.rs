@@ -239,88 +239,65 @@ mod tests {
     // ── strip_thought_chains：桌面行锚定语义 ──
 
     #[test]
-    fn test_strip_thoughts_line_anchored_blocks_removed() {
-        // 起止标记各自独占一行 -> 整块剥离（含 <think> 与 <thinking> 变体）
+    fn test_strip_thought_chains_line_anchored_and_inline_preservation() {
+        // 起止标记各自独占一行（允许行首空白）-> 整块剥离
         let input = "前言\n\
                      [--- VCP元思考链: \"计划\" ---]\n\
                      秘密推理\n\
                      [--- 元思考链结束 ---]\n\
                      正文\n\
-                     <think>\n\
+                       <think>\n\
                      内部独白\n\
-                     </think>\n\
+                     \t</think>\n\
                      <thinking>\n\
                      变体独白\n\
                      </thinking>\n\
                      结尾";
         assert_eq!(strip_thought_chains(input), "前言\n正文\n结尾");
-    }
 
-    #[test]
-    fn test_strip_thoughts_inline_mentions_preserved() {
         // 行内提及（未独占行）必须原样保留
-        let input = "这是 [--- VCP元思考链: \"x\" ---] 示例 [--- 元思考链结束 ---] 与 `<think>a</think>` 讲解";
-        assert_eq!(strip_thought_chains(input), input);
-    }
-
-    #[test]
-    fn test_strip_thoughts_allows_leading_whitespace_on_marker_lines() {
-        let input = "前文\n  <think>\n内容\n\t</thinking>\n后文";
-        assert_eq!(strip_thought_chains(input), "前文\n后文");
+        let inline = "这是 [--- VCP元思考链: \"x\" ---] 示例 [--- 元思考链结束 ---] 与 `<think>a</think>` 讲解";
+        assert_eq!(strip_thought_chains(inline), inline);
     }
 
     // ── VCP 特殊块零损提取 ──
 
     #[test]
-    fn test_prettified_bubble_returns_raw_content_verbatim() {
+    fn test_vcp_bubble_and_raw_marker_pre_passthrough() {
         let html = r#"<pre class="vcp-tool-use-bubble" data-raw-content="<<<[TOOL_REQUEST]>>> call(**kwargs**) <<<[END_TOOL_REQUEST]>>>"><code>美化后的HTML不应出现</code></pre>"#;
-        let md = html_to_vcp_markdown(html, false);
         assert_eq!(
-            md,
+            html_to_vcp_markdown(html, false),
             "<<<[TOOL_REQUEST]>>> call(**kwargs**) <<<[END_TOOL_REQUEST]>>>"
         );
 
-        // maid-diary-bubble 变体
         let html = r#"<pre class="maid-diary-bubble" data-raw-content="<<<DailyNoteStart>>> 日记 <<<DailyNoteEnd>>>">美化</pre>"#;
-        let md = html_to_vcp_markdown(html, false);
-        assert_eq!(md, "<<<DailyNoteStart>>> 日记 <<<DailyNoteEnd>>>");
-    }
-
-    #[test]
-    fn test_raw_marker_pre_passthrough() {
-        // 未美化但含特殊标记的 pre：textContent 原文直通
-        let html = "<pre><<<[TOOL_REQUEST]>>>\nfn call()\n<<<[END_TOOL_REQUEST]>>></pre>";
-        let md = html_to_vcp_markdown(html, false);
         assert_eq!(
-            md,
-            "<<<[TOOL_REQUEST]>>>\nfn call()\n<<<[END_TOOL_REQUEST]>>>"
+            html_to_vcp_markdown(html, false),
+            "<<<DailyNoteStart>>> 日记 <<<DailyNoteEnd>>>"
         );
 
-        // 注意：`<<<DailyNoteStart>>>` 不带方括号，`<DailyNoteStart>` 会被 HTML5 解析器
-        // 当成未知元素吞掉（桌面 jsdom 行为相同），因此完整 DailyNote 块依赖
-        // contains_raw_vcp_blocks 前置直通保护（见 test_contains_raw_vcp_blocks_passthrough），
-        // pre handler 里的 DailyNote 标记检查仅作为与桌面规则4 的镜像兜底。
+        let html = "<pre><<<[TOOL_REQUEST]>>>\nfn call()\n<<<[END_TOOL_REQUEST]>>></pre>";
+        assert_eq!(
+            html_to_vcp_markdown(html, false),
+            "<<<[TOOL_REQUEST]>>>\nfn call()\n<<<[END_TOOL_REQUEST]>>>"
+        );
     }
 
     // ── 元思考链泡泡：keep / drop 两态 ──
 
     #[test]
-    fn test_thought_chain_bubble_keep_with_title() {
+    fn test_thought_chain_bubble_keep_and_drop() {
         let html = r#"<div class="vcp-thought-chain-bubble" data-thought-title="计划"><p>思考内容</p></div>"#;
-        let md = html_to_vcp_markdown(html, true);
-        assert!(md.contains("[--- VCP元思考链: \"计划\" ---]"), "md={md}");
-        assert!(md.contains("思考内容"), "md={md}");
-        assert!(md.contains("[--- 元思考链结束 ---]"), "md={md}");
-    }
+        let kept = html_to_vcp_markdown(html, true);
+        assert!(kept.contains("[--- VCP元思考链: \"计划\" ---]"), "md={kept}");
+        assert!(kept.contains("思考内容"), "md={kept}");
+        assert!(kept.contains("[--- 元思考链结束 ---]"), "md={kept}");
 
-    #[test]
-    fn test_thought_chain_bubble_dropped_when_not_keeping() {
-        let html = r#"<p>前</p><div class="vcp-thought-chain-bubble" data-thought-title="计划"><p>思考内容</p></div><p>后</p>"#;
-        let md = html_to_vcp_markdown(html, false);
-        assert!(!md.contains("思考内容"), "md={md}");
-        assert!(!md.contains("VCP元思考链"), "md={md}");
-        assert!(md.contains('前'), "md={md}");
-        assert!(md.contains('后'), "md={md}");
+        let wrapped = r#"<p>前</p><div class="vcp-thought-chain-bubble" data-thought-title="计划"><p>思考内容</p></div><p>后</p>"#;
+        let dropped = html_to_vcp_markdown(wrapped, false);
+        assert!(!dropped.contains("思考内容"), "md={dropped}");
+        assert!(!dropped.contains("VCP元思考链"), "md={dropped}");
+        assert!(dropped.contains('前') && dropped.contains('后'), "md={dropped}");
     }
 
     #[test]

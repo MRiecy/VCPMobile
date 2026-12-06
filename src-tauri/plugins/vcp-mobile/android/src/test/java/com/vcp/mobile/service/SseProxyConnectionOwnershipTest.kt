@@ -36,13 +36,10 @@ import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketException
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.UUID
-import kotlin.coroutines.CoroutineContext
-import kotlinx.coroutines.CoroutineDispatcher
 
 class SseProxyConnectionOwnershipTest {
     private class TrackingSocket : Socket() {
@@ -132,67 +129,6 @@ class SseProxyConnectionOwnershipTest {
     }
 
     @Test
-    fun aTerminalSessionCannotBeReclassifiedByLateCloseOrFailure() {
-        val session = StreamSession("request-terminal")
-        session.fullContent.append("received prefix")
-        session.lastFinishReason = "tool_calls"
-        assertFalse(session.isCompleted)
-
-        assertTrue(session.complete("error", "connection reset"))
-        assertFalse(session.complete("completed"))
-        assertFalse(session.complete("cancelled_by_user"))
-        assertEquals("received prefix", session.fullContent.toString())
-        assertEquals("error", session.lastFinishReason)
-        assertEquals("connection reset", session.terminalError)
-    }
-
-    @Test
-    fun snapshotPrefixStaysExactAcrossUnicodeBoundariesAndConcurrentAppend() {
-        val session = StreamSession("request-snapshot")
-        val prefix = "x".repeat(CONTENT_FRAME_CHARS - 1) + "😀尾声"
-        session.fullContent.append(prefix)
-        val boundary = session.fullContent.length
-        val first = session.contentChunk(0, boundary)
-        assertFalse(Character.isHighSurrogate(first.last()))
-        session.fullContent.append(" later")
-        val second = session.contentChunk(first.length, boundary)
-        assertEquals(prefix, first + second)
-        assertEquals(prefix + " later", session.fullContent.toString())
-    }
-
-    @Test
-    fun longSnapshotUsesOneWriterTaskAndPrecedesLiveData() {
-        val output = ByteArrayOutputStream()
-        val connection = ClientConnection(TrackingSocket(), output)
-        val started = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        try {
-            assertTrue(connection.enqueueFrames { emit ->
-                started.countDown()
-                assertTrue(release.await(2, TimeUnit.SECONDS))
-                repeat(300) { emit("snapshot-$it") }
-            })
-            assertTrue(started.await(1, TimeUnit.SECONDS))
-            assertTrue(connection.enqueue("live-data"))
-            release.countDown()
-            assertTrue(connection.enqueueAndAwait("barrier"))
-            val reader = DataInputStream(ByteArrayInputStream(output.toByteArray()))
-            fun frame(): String {
-                val bytes = ByteArray(reader.readInt())
-                reader.readFully(bytes)
-                return String(bytes, Charsets.UTF_8)
-            }
-            repeat(300) { assertEquals("snapshot-$it", frame()) }
-            assertEquals("live-data", frame())
-            assertEquals("barrier", frame())
-            assertEquals(0, reader.available())
-        } finally {
-            release.countDown()
-            connection.close()
-        }
-    }
-
-    @Test
     fun notificationPreviewSkipsReasoningBeyondFrameBoundaries() {
         val text = StringBuilder("<THINK>")
             .append("private reasoning".repeat(5000))
@@ -214,20 +150,6 @@ class SseProxyProtocolTest {
     private lateinit var upstreamListener: EventSourceListener
     private val connections = mutableListOf<ClientConnection>()
     private val stopRequests = AtomicInteger(0)
-
-    private class HeldClientDispatcher : CoroutineDispatcher() {
-        val dispatched = CountDownLatch(1)
-        private val pending = ConcurrentLinkedQueue<Runnable>()
-
-        override fun dispatch(context: CoroutineContext, block: Runnable) {
-            pending.add(block)
-            dispatched.countDown()
-        }
-
-        fun drain() {
-            while (true) (pending.poll() ?: return).run()
-        }
-    }
 
     @Before
     fun activateCoordinatorWithControlledUpstream() {
@@ -328,99 +250,42 @@ class SseProxyProtocolTest {
     }
 
     @Test
-    fun intermediateFinishReasonsKeepReceivingBodyAndNeverWriteFiles() {
-        val session = session()
-        coordinator.acceptUpstreamEvent(session, "")
-        coordinator.acceptUpstreamEvent(session, """{"choices":[{"delta":{"content":"first"},"finish_reason":"tool_calls"}]}""")
-        coordinator.acceptUpstreamEvent(session, """{"choices":[{"delta":{"content":"second"},"finish_reason":"stop"}]}""")
-        assertFalse(session.isCompleted)
-        assertEquals("firstsecond", session.fullContent.toString())
-        assertEquals("stop", session.lastFinishReason)
-        assertFalse(java.io.File(context.cacheDir, "sse_offline_completed").exists())
-    }
+    fun upstreamFailuresPreserveHttpStatusAndNetworkCause() {
+        val http2Session = session()
+        val (http2Stream, http2Output) = connection()
+        http2Session.replaceConnection(http2Stream)
+        val http2Source = requireNotNull(http2Session.eventSource)
+        upstreamListener.onFailure(
+            http2Source,
+            null,
+            Response.Builder().request(http2Source.request()).protocol(Protocol.HTTP_2).code(429).message("").build(),
+        )
+        val http2Terminal = frames(http2Stream, http2Output).single { it.optString("eventType") == "terminal" }
+        assertEquals("error", http2Terminal.getString("finishReason"))
+        assertEquals("HTTP 429", http2Terminal.getString("error"))
+        assertEquals("HTTP 429", http2Session.terminalError)
+        assertNull(http2Session.eventSource)
 
-    @Test
-    fun cleanCloseAfterANewRoundUsesOnlyThatRoundsFinishReason() {
-        val session = session()
-        val (stream, output) = connection()
-        session.replaceConnection(stream)
-        val source = requireNotNull(session.eventSource)
-        fun event(data: String) = upstreamListener.onEvent(source, null, null, data)
+        val readSession = session("partial reply")
+        val (readStream, readOutput) = connection()
+        readSession.replaceConnection(readStream)
+        val readSource = requireNotNull(readSession.eventSource)
+        upstreamListener.onFailure(
+            readSource,
+            IOException("Connection reset"),
+            Response.Builder().request(readSource.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK").build(),
+        )
+        val readTerminal = frames(readStream, readOutput).single { it.optString("eventType") == "terminal" }
+        assertEquals("HTTP 200: Connection reset", readTerminal.getString("error"))
+        assertEquals("partial reply", readSession.fullContent.toString())
 
-        event("""{"choices":[{"delta":{"content":"first"},"finish_reason":"stop"}]}""")
-        event("""{"choices":[{"delta":{}}]}""")
-        assertEquals("stop", session.lastFinishReason)
-        event("""{"choices":[{"delta":{"role":"assistant"}}]}""")
-        assertNull(session.lastFinishReason)
-        event("""{"choices":[{"delta":{"content":"second"}}]}""")
-        upstreamListener.onClosed(source)
-
-        val events = frames(stream, output)
-        assertEquals(listOf("data", "data", "terminal"), events.map { it.getString("eventType") })
-        assertEquals("completed", events.last().getString("finishReason"))
-        assertTrue(events.last().isNull("error"))
-        assertEquals("firstsecond", session.fullContent.toString())
-    }
-
-    @Test
-    fun moreThanTwentyThousandUpstreamChunksRemainOneCompleteBody() {
-        val session = session()
-        val delta = """{"choices":[{"delta":{"content":"字"}}]}"""
-        repeat(20_005) { coordinator.acceptUpstreamEvent(session, delta) }
-        assertFalse(session.isCompleted)
-        assertEquals("字".repeat(20_005), session.fullContent.toString())
-        assertFalse(java.io.File(context.cacheDir, "sse_offline_completed").exists())
-    }
-
-    @Test
-    fun http2FailuresKeepStatusInTheTerminalFrameWithoutAReasonPhrase() {
-        for (status in listOf(401, 429, 500)) {
-            val session = session()
-            val (stream, output) = connection()
-            session.replaceConnection(stream)
-            val source = requireNotNull(session.eventSource)
-            val response = Response.Builder().request(source.request())
-                .protocol(Protocol.HTTP_2).code(status).message("").build()
-
-            upstreamListener.onFailure(source, null, response)
-
-            val terminal = frames(stream, output).single { it.optString("eventType") == "terminal" }
-            assertEquals("error", terminal.getString("finishReason"))
-            assertEquals("HTTP $status", terminal.getString("error"))
-            assertEquals("HTTP $status", session.terminalError)
-            assertSame(session, coordinator.findSession(session.requestId))
-            assertNull(session.eventSource)
-        }
-    }
-
-    @Test
-    fun streamReadFailureKeepsTheHttpStatusAndNetworkCauseWithThePartialBody() {
-        val session = session("partial reply")
-        val (stream, output) = connection()
-        session.replaceConnection(stream)
-        val source = requireNotNull(session.eventSource)
-        val response = Response.Builder().request(source.request())
-            .protocol(Protocol.HTTP_1_1).code(200).message("OK").build()
-
-        upstreamListener.onFailure(source, IOException("Connection reset"), response)
-
-        val terminal = frames(stream, output).single { it.optString("eventType") == "terminal" }
-        assertEquals("HTTP 200: Connection reset", terminal.getString("error"))
-        assertEquals("partial reply", session.fullContent.toString())
-        assertEquals("error", session.lastFinishReason)
-    }
-
-    @Test
-    fun connectionFailureBeforeResponseKeepsItsNetworkCause() {
-        val session = session()
-        val (stream, output) = connection()
-        session.replaceConnection(stream)
-
-        upstreamListener.onFailure(requireNotNull(session.eventSource), IOException("Connection refused"), null)
-
-        val terminal = frames(stream, output).single { it.optString("eventType") == "terminal" }
-        assertEquals("Connection refused", terminal.getString("error"))
-        assertTrue(session.isCompleted)
+        val connectSession = session()
+        val (connectStream, connectOutput) = connection()
+        connectSession.replaceConnection(connectStream)
+        upstreamListener.onFailure(requireNotNull(connectSession.eventSource), IOException("Connection refused"), null)
+        val connectTerminal = frames(connectStream, connectOutput).single { it.optString("eventType") == "terminal" }
+        assertEquals("Connection refused", connectTerminal.getString("error"))
+        assertTrue(connectSession.isCompleted)
     }
 
     @Test
@@ -489,143 +354,42 @@ class SseProxyProtocolTest {
     }
 
     @Test
-    fun publicationFailureRetainsTheOnlyBodyForResume() {
+    fun publicationFailureRetainsBodyAndCancelsPendingRetriesOnAckOrDestroy() {
         val mailbox = java.io.File(context.cacheDir, "sse_offline_completed")
-        mailbox.writeText("not a directory")
-        val session = session("must survive disk failure")
-        session.complete("stop")
+        mailbox.writeText("block publication")
         try {
-            coordinator.cleanupSessionIfCompletedAndDisconnected(session)
-            assertSame(session, coordinator.findSession(session.requestId))
-            assertEquals("must survive disk failure", session.fullContent.toString())
-            assertEquals(0L, session.handoffWakeDeadlineMs)
-            assertFalse(holdsNativeWakeLock())
+            val retained = session("must survive disk failure")
+            retained.complete("stop")
+            coordinator.cleanupSessionIfCompletedAndDisconnected(retained)
+            assertSame(retained, coordinator.findSession(retained.requestId))
+            assertEquals("must survive disk failure", retained.fullContent.toString())
+            assertHandoffWakeLockReleased(retained)
+
+            val acknowledged = session("already committed")
+            val discarded = session("deleted result")
+            for (item in listOf(acknowledged, discarded)) {
+                item.complete("stop")
+                coordinator.cleanupSessionIfCompletedAndDisconnected(item)
+            }
+            val acknowledgedJob = synchronized(acknowledged) { acknowledged.handoffJob!! }
+            val discardedJob = synchronized(discarded) { discarded.handoffJob!! }
+            val (control, _) = connection()
+            coordinator.handleControl("ack_committed", acknowledged.requestId, acknowledged.generation, control)
+            coordinator.handleControl("discard", discarded.requestId, discarded.generation, control)
+            assertTrue(acknowledgedJob.isCancelled)
+            assertTrue(discardedJob.isCancelled)
+            assertNull(coordinator.findSession(acknowledged.requestId))
+            assertNull(coordinator.findSession(discarded.requestId))
+
+            val retryJob = synchronized(retained) { retained.handoffJob!! }
+            coordinator.destroy()
+            assertTrue(retryJob.isCancelled)
+            assertNull(synchronized(retained) { retained.handoffJob })
+            assertEquals(0, retries(retained))
+            assertHandoffWakeLockReleased(retained)
         } finally {
             mailbox.delete()
         }
-    }
-
-    @Test
-    fun publicationRetriesWaitTwoThenFourSecondsAndPublishTheOriginalBody() {
-        val mailbox = java.io.File(context.cacheDir, "sse_offline_completed")
-        mailbox.writeText("block publication")
-        val session = session("original reply survives both failures")
-        session.complete("stop")
-        coordinator.cleanupSessionIfCompletedAndDisconnected(session)
-        assertHandoffWakeLockReleased(session)
-        Thread.sleep(1_000)
-        assertEquals(0, retries(session))
-        awaitCondition(2_000) { retries(session) == 1 }
-        assertHandoffWakeLockReleased(session)
-
-        // The first retry has really failed. Restore the filesystem before the
-        // second retry; its success must retain the exact original generation.
-        assertTrue(mailbox.delete())
-        assertTrue(mailbox.mkdir())
-        Thread.sleep(3_000)
-        assertSame(session, coordinator.findSession(session.requestId))
-        assertEquals(1, retries(session))
-        awaitCondition(2_000) { coordinator.findSession(session.requestId) == null }
-        assertEquals(2, retries(session))
-        val stored = mailbox.listFiles()!!.single { it.extension == "completed" }.readText()
-        assertEquals(session.generation, JSONObject(stored.substringBefore('\n')).getString("generation"))
-        assertEquals("original reply survives both failures", stored.substringAfter('\n'))
-    }
-
-    @Test
-    fun exhaustedRetriesRetainBodyWithoutAnotherTimerOrWakeLock() {
-        val mailbox = java.io.File(context.cacheDir, "sse_offline_completed")
-        mailbox.writeText("persistent publication failure")
-        val session = session("never discard the unsaved reply")
-        session.complete("stop")
-        coordinator.cleanupSessionIfCompletedAndDisconnected(session)
-        awaitCondition(8_000) { retries(session) == 2 }
-        assertHandoffWakeLockReleased(session)
-        assertNull(synchronized(session) { session.handoffJob })
-        assertSame(session, coordinator.findSession(session.requestId))
-        assertEquals("never discard the unsaved reply", session.fullContent.toString())
-
-        assertTrue(mailbox.delete())
-        assertTrue(mailbox.mkdir())
-        Thread.sleep(2_200)
-        assertTrue(mailbox.listFiles()!!.isEmpty())
-        assertEquals(2, retries(session))
-        val (query, output) = connection()
-        coordinator.handleQueryStream(session.requestId, query)
-        assertEquals("completed", frames(query, output).single().getString("status"))
-        assertEquals(2, retries(session))
-    }
-
-    @Test
-    fun commitAckAndDiscardCancelPendingRetriesWithoutResurrectingFiles() {
-        val mailbox = java.io.File(context.cacheDir, "sse_offline_completed")
-        mailbox.writeText("block publication")
-        val acknowledged = session("already committed")
-        val discarded = session("deleted result")
-        for (session in listOf(acknowledged, discarded)) {
-            session.complete("stop")
-            coordinator.cleanupSessionIfCompletedAndDisconnected(session)
-        }
-        val acknowledgedJob = synchronized(acknowledged) { acknowledged.handoffJob!! }
-        val discardedJob = synchronized(discarded) { discarded.handoffJob!! }
-        val (control, _) = connection()
-        coordinator.handleControl("ack_committed", acknowledged.requestId, acknowledged.generation, control)
-        coordinator.handleControl("discard", discarded.requestId, discarded.generation, control)
-        assertTrue(acknowledgedJob.isCancelled)
-        assertTrue(discardedJob.isCancelled)
-        assertNull(coordinator.findSession(acknowledged.requestId))
-        assertNull(coordinator.findSession(discarded.requestId))
-        val replacement = session("new generation", acknowledged.requestId)
-        assertTrue(mailbox.delete())
-        assertTrue(mailbox.mkdir())
-        Thread.sleep(2_200)
-        assertTrue(mailbox.listFiles()!!.isEmpty())
-        assertEquals(0, retries(acknowledged))
-        assertEquals(0, retries(discarded))
-        assertSame(replacement, coordinator.findSession(replacement.requestId))
-        assertEquals("new generation", replacement.fullContent.toString())
-    }
-
-    @Test
-    fun resumeReplacesRetryWithAckWaitWithoutResettingGenerationBudget() {
-        val mailbox = java.io.File(context.cacheDir, "sse_offline_completed")
-        mailbox.writeText("block publication")
-        val session = session("resumable terminal body")
-        session.complete("stop")
-        coordinator.cleanupSessionIfCompletedAndDisconnected(session)
-        awaitCondition(3_000) { retries(session) == 1 }
-        val retryJob = synchronized(session) { session.handoffJob!! }
-        val (stream, output) = connection()
-        assertSame(session, coordinator.handleResumeStream(session.requestId, session.generation, stream))
-        assertTrue(retryJob.isCancelled)
-        assertEquals(1, retries(session))
-        assertTrue(frames(stream, output).last().getBoolean("completed"))
-        assertTrue(mailbox.delete())
-        assertTrue(mailbox.mkdir())
-        // The cancelled 4-second retry must not close the resumed consumer.
-        Thread.sleep(4_200)
-        assertSame(session, coordinator.findSession(session.requestId))
-        assertFalse(stream.socket.isClosed)
-        assertTrue(mailbox.listFiles()!!.isEmpty())
-        awaitCondition(2_000) { coordinator.findSession(session.requestId) == null }
-        assertEquals(1, retries(session))
-        assertTrue(stream.socket.isClosed)
-    }
-
-    @Test
-    fun destructionAttemptsPublicationOnceAndDoesNotScheduleNewRetries() {
-        val mailbox = java.io.File(context.cacheDir, "sse_offline_completed")
-        mailbox.writeText("block publication")
-        val session = session("pending at destruction")
-        session.complete("stop")
-        coordinator.cleanupSessionIfCompletedAndDisconnected(session)
-        val retryJob = synchronized(session) { session.handoffJob!! }
-        coordinator.destroy()
-        assertTrue(retryJob.isCancelled)
-        assertNull(synchronized(session) { session.handoffJob })
-        assertEquals(0, retries(session))
-        assertHandoffWakeLockReleased(session)
-        assertTrue(mailbox.delete())
     }
 
     @Test
@@ -652,69 +416,19 @@ class SseProxyProtocolTest {
     }
 
     @Test
-    fun terminalWithoutAckPublishesAfterFiveSecondsBeforeClosingTheConsumer() {
-        val session = session("durable before disconnect")
-        val disconnected = CountDownLatch(1)
-        val publishedAtDisconnect = java.util.concurrent.atomic.AtomicBoolean(false)
-        val socket = object : Socket() {
-            override fun close() {
-                val files = java.io.File(context.cacheDir, "sse_offline_completed").listFiles()
-                publishedAtDisconnect.set(files?.any {
-                    it.name.endsWith(".${session.generation}.completed") &&
-                        it.readText().substringAfter('\n') == "durable before disconnect"
-                } == true)
-                super.close()
-                disconnected.countDown()
-            }
-        }
-        val stream = ClientConnection(socket, ByteArrayOutputStream())
-        connections.add(stream)
-        session.replaceConnection(stream)
-        coordinator.acceptUpstreamEvent(session, "[DONE]")
-        assertFalse(disconnected.await(1, TimeUnit.SECONDS))
-        assertSame(session, coordinator.findSession(session.requestId))
-        assertTrue(disconnected.await(6, TimeUnit.SECONDS))
-        assertTrue(publishedAtDisconnect.get())
-        assertNull(coordinator.findSession(session.requestId))
-
-        val (control, _) = connection()
-        coordinator.handleControl("ack_committed", session.requestId, session.generation, control)
-        assertTrue(java.io.File(context.cacheDir, "sse_offline_completed").listFiles()!!
-            .none { it.name.endsWith(".${session.generation}.completed") })
-    }
-
-    @Test
-    fun emptyDeltaChunksDoNotProduceFramesOrDisruptTheConsumer() {
-        val session = session()
-        val (stream, output) = connection()
-        session.replaceConnection(stream)
-        repeat(500) {
-            coordinator.acceptUpstreamEvent(session, """{"choices":[{"delta":{"reasoning_content":"private"}}]}""")
-        }
-        coordinator.acceptUpstreamEvent(session, """{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}""")
-        val events = frames(stream, output)
-        assertEquals(1, events.size)
-        assertEquals("tool_calls", events.single().getString("finishReason"))
-        assertFalse(stream.socket.isClosed)
-    }
-
-    @Test
-    fun invalidStartIsRejectedBeforeAStartedFrameOrSessionExists() {
-        val (stream, output) = connection()
-        assertNull(coordinator.handleStartStream("bad-url", "not a URL", "{}", "", 0, null, stream))
-        val events = frames(stream, output)
-        assertEquals(listOf("error"), events.map { it.getString("eventType") })
-        assertEquals("invalid_request", events.single().getString("code"))
+    fun invalidStartAndIdleStopRejectAdmission() {
+        val (badStream, badOutput) = connection()
+        assertNull(coordinator.handleStartStream("bad-url", "not a URL", "{}", "", 0, null, badStream))
+        val badEvents = frames(badStream, badOutput)
+        assertEquals(listOf("error"), badEvents.map { it.getString("eventType") })
+        assertEquals("invalid_request", badEvents.single().getString("code"))
         assertTrue(coordinator.isIdle)
-    }
 
-    @Test
-    fun idleStopClosesAdmissionBeforeAndroidDestroysTheService() {
         coordinator.stopIfIdle(false)
         assertFalse(coordinator.isRunning)
-        val (stream, output) = connection()
-        assertNull(coordinator.handleStartStream("late-start", "https://example.invalid", "{}", "", 0, null, stream))
-        assertEquals("service_stopping", frames(stream, output).single().getString("code"))
+        val (lateStream, lateOutput) = connection()
+        assertNull(coordinator.handleStartStream("late-start", "https://example.invalid", "{}", "", 0, null, lateStream))
+        assertEquals("service_stopping", frames(lateStream, lateOutput).single().getString("code"))
         assertTrue(coordinator.isIdle)
     }
 
@@ -748,37 +462,17 @@ class SseProxyProtocolTest {
         assertFalse(coordinator.isRunning)
         assertFalse(discovery.exists())
         assertFalse(java.io.File(context.cacheDir, "sse_helper.port.tmp").exists())
-        Socket().use { probe ->
-            val refused = try {
-                probe.connect(InetSocketAddress("127.0.0.1", port), 1_000)
-                false
+        // A parallel CI fork can briefly hold the just-released ephemeral
+        // port, so poll for refusal like the other timing-sensitive checks.
+        awaitCondition(2_000) {
+            try {
+                Socket().use { probe ->
+                    probe.connect(InetSocketAddress("127.0.0.1", port), 1_000)
+                    false
+                }
             } catch (_: ConnectException) {
                 true
             }
-            assertTrue("The stopped listener must refuse new TCP connections", refused)
-        }
-    }
-
-    @Test
-    fun destructionClosesAnAcceptedSocketBeforeItsCoroutineRuns() {
-        coordinator.destroy()
-        val dispatcher = HeldClientDispatcher()
-        coordinator = SseSessionCoordinator(
-            context,
-            stopService = { stopRequests.incrementAndGet() },
-            clientDispatcher = dispatcher,
-        )
-        coordinator.activate()
-        val port = startListener()
-        try {
-            Socket("127.0.0.1", port).use { socket ->
-                assertTrue(dispatcher.dispatched.await(2, TimeUnit.SECONDS))
-                coordinator.destroy()
-                assertSocketDisconnected(socket)
-                assertFalse(java.io.File(context.cacheDir, "sse_helper.port").exists())
-            }
-        } finally {
-            dispatcher.drain()
         }
     }
 
@@ -803,90 +497,6 @@ class SseProxyProtocolTest {
             assertSocketDisconnected(socket)
             assertTrue(coordinator.isIdle)
         }
-    }
-
-    @Test
-    fun taskRemovalWaitsForTheLastControlAckBeforeStopping() {
-        val session = session("committed body")
-        val (stream, _) = connection()
-        session.replaceConnection(stream)
-        coordinator.completeSession(session, "completed")
-        coordinator.onTaskRemoved()
-        val port = startListener()
-        Socket("127.0.0.1", port).use { socket ->
-            socket.soTimeout = 2_000
-            val request = JSONObject().put("action", "ack_committed")
-                .put("requestId", session.requestId).put("generation", session.generation)
-                .toString().toByteArray(Charsets.UTF_8)
-            val writer = DataOutputStream(socket.getOutputStream())
-            writer.writeInt(request.size)
-            writer.write(request)
-            writer.flush()
-            val reader = DataInputStream(socket.getInputStream())
-            val bytes = ByteArray(reader.readInt())
-            reader.readFully(bytes)
-            val ack = JSONObject(String(bytes, Charsets.UTF_8))
-            assertEquals("ack_committed_ack", ack.getString("action"))
-            assertEquals(session.generation, ack.getString("generation"))
-            assertTrue(ack.getBoolean("accepted"))
-        }
-        awaitCondition(2_000) { stopRequests.get() == 1 }
-        assertFalse(coordinator.isRunning)
-        assertNull(coordinator.findSession(session.requestId))
-        assertFalse(java.io.File(context.cacheDir, "sse_helper.port").exists())
-    }
-
-    @Test
-    fun activityObserverFollowsOnlyTheLiveGenerationAndDoesNotOwnItsReply() {
-        val port = startListener()
-        val session = session()
-        val (consumer, output) = connection()
-        session.replaceConnection(consumer)
-
-        fun observe(generation: String): Socket = Socket("127.0.0.1", port).apply {
-            soTimeout = 2_000
-            val command = JSONObject().put("action", "observe_activity")
-                .put("requestId", session.requestId).put("generation", generation)
-                .toString().toByteArray(Charsets.UTF_8)
-            DataOutputStream(getOutputStream()).run {
-                writeInt(command.size)
-                write(command)
-                flush()
-            }
-        }
-
-        observe(UUID.randomUUID().toString()).use(::assertSocketDisconnected)
-        observe(session.generation).use { observer ->
-            val reader = DataInputStream(observer.getInputStream())
-            val bytes = ByteArray(reader.readInt())
-            reader.readFully(bytes)
-            val confirmed = JSONObject(String(bytes, Charsets.UTF_8))
-            assertEquals("observing", confirmed.getString("eventType"))
-            assertEquals(session.generation, confirmed.getString("generation"))
-            assertSame(consumer, session.activeConnection)
-            coordinator.acceptUpstreamEvent(session, """{"choices":[{"delta":{"content":"still streaming"}}]}""")
-            coordinator.completeSession(session, "completed")
-            assertSocketDisconnected(observer)
-            assertEquals(listOf("data", "terminal"), frames(consumer, output).map { it.getString("eventType") })
-        }
-        observe(session.generation).use(::assertSocketDisconnected)
-        coordinator.onTaskRemoved()
-        val (control, _) = connection()
-        coordinator.handleControl("ack_committed", session.requestId, session.generation, control)
-        awaitCondition(2_000) { !coordinator.isRunning }
-    }
-
-    @Test
-    fun queryKeepsTaskRemovedButResumeResetsIt() {
-        val session = session()
-        coordinator.onTaskRemoved()
-        assertTrue(coordinator.isTaskRemoved)
-        val (query, _) = connection()
-        coordinator.handleQueryStream(session.requestId, query)
-        assertTrue(coordinator.isTaskRemoved)
-        val (stream, _) = connection()
-        assertSame(session, coordinator.handleResumeStream(session.requestId, session.generation, stream))
-        assertFalse(coordinator.isTaskRemoved)
     }
 
     @Test

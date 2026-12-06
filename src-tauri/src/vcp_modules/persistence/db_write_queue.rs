@@ -243,8 +243,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqlx_transaction_holds_coordinator_before_real_queue_writer() {
-        let (_temp_dir, pool, db_state, queue) = file_backed_queue().await;
+    async fn shared_write_coordinator_serializes_sqlx_and_queue_writers_bidirectionally() {
+        {
+            let (_temp_dir, pool, db_state, queue) = file_backed_queue().await;
         let mut sqlx_tx = db_state
             .write_transaction("test.sqlx-holder")
             .await
@@ -279,11 +280,10 @@ mod tests {
                 .await
                 .expect("read queued avatar");
         assert_eq!(avatar_count, 1);
-    }
+        }
 
-    #[tokio::test]
-    async fn real_queue_transaction_holds_coordinator_before_sqlx_writer() {
-        let (temp_dir, pool, db_state, queue) = file_backed_queue().await;
+        {
+            let (temp_dir, pool, db_state, queue) = file_backed_queue().await;
         let db_path = temp_dir.path().join("queue-gate.sqlite");
         let mut external = rusqlite::Connection::open(db_path).expect("open external writer");
         external
@@ -343,6 +343,7 @@ mod tests {
         .await
         .expect("read gated writer results");
         assert_eq!(counts, (500, 1));
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -479,22 +480,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn single_task_uses_the_quiet_window_not_the_hard_window() {
+    async fn collect_batch_windows_flush_budget_carry_and_close() {
         let (_keep_open, mut rx) = mpsc::channel(1);
         let mut carried_task = None;
         let started = tokio::time::Instant::now();
-
         let batch =
             DbWriteQueue::collect_batch(avatar_task("first"), &mut rx, &mut carried_task).await;
-
         assert_eq!(started.elapsed(), BATCH_QUIET_WINDOW);
         assert_eq!(batch.tasks.len(), 1);
         assert!(batch.flush_tx.is_none());
         assert!(carried_task.is_none());
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn continuous_small_tasks_cannot_extend_the_hard_window() {
         let (tx, mut rx) = mpsc::channel(32);
         let producer = tokio::spawn(async move {
             for index in 1..20 {
@@ -506,20 +502,16 @@ mod tests {
         });
         let mut carried_task = None;
         let started = tokio::time::Instant::now();
-
         let batch =
             DbWriteQueue::collect_batch(avatar_task("task-0"), &mut rx, &mut carried_task).await;
-
         assert_eq!(started.elapsed(), BATCH_HARD_WINDOW);
         assert!(batch.tasks.len() > 1);
         assert!(batch.tasks.len() < 20);
         assert!(batch.flush_tx.is_none());
         assert!(carried_task.is_none());
         producer.abort();
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn flush_immediately_closes_the_current_batch() {
+        // Flush closes the batch immediately
         let (tx, mut rx) = mpsc::channel(2);
         let (flush_tx, flush_rx) = oneshot::channel();
         tx.send(DbWriteTask::Flush { tx: flush_tx })
@@ -530,11 +522,9 @@ mod tests {
             .expect("queue trailing task");
         let mut carried_task = None;
         let started = tokio::time::Instant::now();
-
         let batch =
             DbWriteQueue::collect_batch(avatar_task("before-flush"), &mut rx, &mut carried_task)
                 .await;
-
         assert_eq!(started.elapsed(), Duration::ZERO);
         assert_eq!(batch.tasks.len(), 1);
         batch
@@ -548,10 +538,8 @@ mod tests {
             task => panic!("unexpected trailing task: {task:?}"),
         }
         assert!(carried_task.is_none());
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn over_budget_message_task_is_carried_without_reordering() {
+        // Over-budget message task is carried without reordering
         let (tx, mut rx) = mpsc::channel(3);
         tx.send(message_task("topic", 250, 200))
             .await
@@ -563,11 +551,9 @@ mod tests {
             .await
             .expect("queue trailing task");
         let mut carried_task = None;
-
         let batch =
             DbWriteQueue::collect_batch(message_task("topic", 0, 250), &mut rx, &mut carried_task)
                 .await;
-
         assert_eq!(
             batch.tasks.iter().map(task_message_count).sum::<usize>(),
             450
@@ -583,19 +569,15 @@ mod tests {
             task => panic!("unexpected trailing task: {task:?}"),
         }
         assert!(batch.flush_tx.is_none());
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn channel_close_drains_every_buffered_task() {
+        // Channel close drains every buffered task
         let (tx, mut rx) = mpsc::channel(3);
         tx.send(avatar_task("second")).await.expect("queue second");
         tx.send(avatar_task("third")).await.expect("queue third");
         drop(tx);
         let mut carried_task = None;
-
         let batch =
             DbWriteQueue::collect_batch(avatar_task("first"), &mut rx, &mut carried_task).await;
-
         assert_eq!(batch.tasks.len(), 3);
         assert!(batch.flush_tx.is_none());
         assert!(carried_task.is_none());
@@ -603,14 +585,12 @@ mod tests {
     }
 
     #[test]
-    fn adjacent_pull_chunks_for_the_same_topic_are_coalesced_in_order() {
-        let tasks = vec![
+    fn coalesce_adjacent_topic_message_tasks_and_atomic_side_tables() {
+        // Adjacent pull chunks for the same topic coalesce in order
+        let coalesced = DbWriteQueue::coalesce_adjacent_topic_message_tasks(vec![
             message_task("topic", 0, 250),
             message_task("topic", 250, 250),
-        ];
-
-        let coalesced = DbWriteQueue::coalesce_adjacent_topic_message_tasks(tasks);
-
+        ]);
         assert_eq!(coalesced.len(), 1);
         assert_eq!(task_message_count(&coalesced[0]), 500);
         let ids = task_message_ids(&coalesced[0]);
@@ -619,11 +599,9 @@ mod tests {
         assert_eq!(ids[249], "message-249");
         assert_eq!(ids[250], "message-250");
         assert_eq!(ids[499], "message-499");
-    }
 
-    #[test]
-    fn coalescing_never_crosses_topic_or_non_message_boundaries() {
-        let tasks = vec![
+        // Never crosses topic or non-message boundaries
+        let bounded = DbWriteQueue::coalesce_adjacent_topic_message_tasks(vec![
             message_task("topic-a", 0, 100),
             message_task("topic-a", 100, 100),
             message_task("topic-b", 200, 100),
@@ -631,20 +609,15 @@ mod tests {
             avatar_task("boundary"),
             message_task("topic-a", 400, 50),
             message_task("topic-a", 450, 50),
-        ];
+        ]);
+        assert_eq!(bounded.len(), 5);
+        assert_eq!(task_message_count(&bounded[0]), 200);
+        assert_eq!(task_message_count(&bounded[1]), 100);
+        assert_eq!(task_message_count(&bounded[2]), 100);
+        assert!(matches!(&bounded[3], DbWriteTask::Avatar { .. }));
+        assert_eq!(task_message_count(&bounded[4]), 100);
 
-        let coalesced = DbWriteQueue::coalesce_adjacent_topic_message_tasks(tasks);
-
-        assert_eq!(coalesced.len(), 5);
-        assert_eq!(task_message_count(&coalesced[0]), 200);
-        assert_eq!(task_message_count(&coalesced[1]), 100);
-        assert_eq!(task_message_count(&coalesced[2]), 100);
-        assert!(matches!(&coalesced[3], DbWriteTask::Avatar { .. }));
-        assert_eq!(task_message_count(&coalesced[4]), 100);
-    }
-
-    #[test]
-    fn coalescing_refuses_over_budget_or_overlapping_message_ids() {
+        // Refuses over-budget or overlapping message IDs
         let over_budget = DbWriteQueue::coalesce_adjacent_topic_message_tasks(vec![
             message_task("topic", 0, 300),
             message_task("topic", 300, 201),
@@ -656,10 +629,7 @@ mod tests {
             message_task("topic", 249, 250),
         ]);
         assert_eq!(overlapping.len(), 2);
-    }
 
-    #[test]
-    fn coalesced_message_task_updates_every_atomic_side_table_once() {
         let mut conn = rusqlite::Connection::open_in_memory().expect("open test database");
         conn.execute_batch(include_str!("../../../migrations/0100_baseline_v2.sql"))
             .expect("create baseline schema");
@@ -829,14 +799,10 @@ mod tests {
     }
 
     #[test]
-    fn queued_owner_root_hashes_include_default_topics() {
+    fn queued_owner_root_hashes_and_device_local_settings_preservation() {
         assert_queued_owner_root_includes_default("agent");
-    }
 
-    #[test]
-    fn sync_group_upsert_preserves_local_mode_and_parameters() {
-        let mut connection =
-            rusqlite::Connection::open_in_memory().expect("open group sync database");
+        let mut connection = rusqlite::Connection::open_in_memory().expect("open sync database");
         connection
             .execute_batch(include_str!("../../../migrations/0100_baseline_v2.sql"))
             .expect("create shared schema");
@@ -845,6 +811,13 @@ mod tests {
                 "../../../migrations/0104_group_local_settings.sql"
             ))
             .expect("create local settings schema");
+        connection
+            .execute_batch(include_str!(
+                "../../../migrations/0105_agent_voice_config.sql"
+            ))
+            .expect("create local voice schema");
+
+        // Group local settings survive remote group upsert
         let mut local = crate::vcp_modules::group_types::GroupLocalSettings {
             chat_mode: crate::vcp_modules::group_types::GroupChatMode::Jev,
             ..Default::default()
@@ -858,23 +831,23 @@ mod tests {
                 [&raw],
             )
             .expect("import preferences before remote owner exists");
-        let dto: GroupSyncDTO = serde_json::from_value(serde_json::json!({
+        let group_dto: GroupSyncDTO = serde_json::from_value(serde_json::json!({
             "name":"Remote group","members":["a","b"],"mode":"sequential",
             "useUnifiedModel":false,"createdAt":1
         }))
         .expect("decode existing sync DTO");
-        let transaction = connection.transaction().expect("begin sync write");
-        DbWriteQueue::rusqlite_upsert_group(&transaction, "group", &dto)
+        let tx = connection.transaction().expect("begin sync write");
+        DbWriteQueue::rusqlite_upsert_group(&tx, "group", &group_dto)
             .expect("actual sync group writer");
-        transaction.commit().expect("commit sync group");
-        let stored: (String, i64) = connection
+        tx.commit().expect("commit sync group");
+        let stored_group: (String, i64) = connection
             .query_row(
                 "SELECT settings_json,updated_at FROM group_local_settings WHERE group_id='group'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .expect("read preserved local state");
-        assert_eq!(stored, (raw, 7));
+        assert_eq!(stored_group, (raw, 7));
         let (mode, tag_match_mode, hash): (String, String, String) = connection
             .query_row(
                 "SELECT mode,tag_match_mode,config_hash FROM groups WHERE group_id='group'",
@@ -884,52 +857,44 @@ mod tests {
             .expect("read remote shared state");
         assert_eq!(mode, "sequential");
         assert_eq!(tag_match_mode, "strict");
-        assert_eq!(hash, HashAggregator::compute_group_config_hash(&dto));
-    }
+        assert_eq!(hash, HashAggregator::compute_group_config_hash(&group_dto));
 
-    #[test]
-    fn sync_agent_upsert_preserves_device_voice_and_excludes_it_from_the_dto() {
-        let mut connection = rusqlite::Connection::open_in_memory().expect("database");
-        connection
-            .execute_batch(include_str!("../../../migrations/0100_baseline_v2.sql"))
-            .expect("shared schema");
-        connection
-            .execute_batch(include_str!(
-                "../../../migrations/0105_agent_voice_config.sql"
-            ))
-            .expect("local voice schema");
+        // Agent local voice config survives remote agent upsert and is excluded from DTO
         let mut agent = crate::vcp_modules::agent_service::create_default_config("a");
         agent.voice.enabled = true;
         agent.voice.clone_sample_id = "local-sample".into();
         let voice = serde_json::to_string(&agent.voice).expect("encode voice");
-        connection.execute(
-            "INSERT INTO agents(owner_type,agent_id,name,model,voice_config,updated_at) VALUES('agent','a','old','old',?,1)",
-            [&voice],
-        ).expect("seed local voice");
+        connection
+            .execute(
+                "INSERT INTO agents(owner_type,agent_id,name,model,voice_config,updated_at) VALUES('agent','a','old','old',?,1)",
+                [&voice],
+            )
+            .expect("seed local voice");
         agent.name = "remote name".into();
         agent.model = "remote model".into();
-        let dto = AgentSyncDTO::from(&agent);
-        assert!(serde_json::to_value(&dto)
+        let agent_dto = AgentSyncDTO::from(&agent);
+        assert!(serde_json::to_value(&agent_dto)
             .expect("DTO")
             .get("voice")
             .is_none());
         let tx = connection.transaction().expect("transaction");
-        DbWriteQueue::rusqlite_upsert_agent(&tx, "a", &dto).expect("production sync writer");
+        DbWriteQueue::rusqlite_upsert_agent(&tx, "a", &agent_dto).expect("production sync writer");
         tx.commit().expect("commit");
-        let (stored, name): (String, String) = connection
+        let (stored_voice, name): (String, String) = connection
             .query_row(
                 "SELECT voice_config,name FROM agents WHERE agent_id='a'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .expect("read");
-        assert_eq!(stored, voice);
+        assert_eq!(stored_voice, voice);
         assert_eq!(name, "remote name");
     }
 
     #[test]
-    fn sync_entity_upserts_never_rewrite_tombstones_or_children() {
-        let mut conn = rusqlite::Connection::open_in_memory().expect("open test database");
+    fn sync_upserts_enforce_tombstones_and_live_parent_identities() {
+        {
+            let mut conn = rusqlite::Connection::open_in_memory().expect("open test database");
         conn.execute_batch(include_str!("../../../migrations/0100_baseline_v2.sql"))
             .expect("create baseline schema");
         conn.execute_batch(
@@ -1078,16 +1043,16 @@ mod tests {
             )
             .expect("count child topics");
         assert_eq!(child_count, 0);
-    }
+        }
 
-    #[test]
-    fn sync_message_batch_does_not_repopulate_tombstoned_side_tables() {
-        let mut conn = rusqlite::Connection::open_in_memory().expect("open test database");
+        {
+            let mut conn = rusqlite::Connection::open_in_memory().expect("open test database");
         conn.execute_batch(include_str!("../../../migrations/0100_baseline_v2.sql"))
             .expect("create baseline schema");
         conn.execute_batch(
-            "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
-                VALUES ('agent', 'agent', 'Agent', '', 1);
+            "INSERT INTO agents (owner_type, agent_id, name, model, updated_at) VALUES
+                ('agent', 'agent', 'Agent', '', 1),
+                ('agent', 'agent-b', 'Agent B', '', 1);
              INSERT INTO topics (
                 owner_type, owner_id, topic_id, title, created_at, updated_at
              ) VALUES ('agent', 'agent', 'topic', 'Topic', 1, 1);
@@ -1112,7 +1077,7 @@ mod tests {
                 'deleted', 1
              );",
         )
-        .expect("create message tombstone fixture");
+        .expect("create tombstone & parent fixture");
 
         let tx = conn.transaction().expect("begin transaction");
         let stale = ChatMessage {
@@ -1157,27 +1122,10 @@ mod tests {
             .query_row("SELECT hash FROM message_attachments", [], |row| row.get(0))
             .expect("read relation");
         assert_eq!(relation, "deleted-hash");
-    }
-
-    #[test]
-    fn sync_topic_and_message_writes_require_live_matching_parents() {
-        let mut conn = rusqlite::Connection::open_in_memory().expect("open test database");
-        conn.execute_batch(include_str!("../../../migrations/0100_baseline_v2.sql"))
-            .expect("create baseline schema");
-        conn.execute_batch(
-            "INSERT INTO agents (owner_type, agent_id, name, model, updated_at) VALUES
-                ('agent', 'agent-a', 'Agent A', '', 1),
-                ('agent', 'agent-b', 'Agent B', '', 1);
-             INSERT INTO topics (
-                owner_type, owner_id, topic_id, title, created_at, updated_at
-             ) VALUES ('agent', 'agent-a', 'topic', 'Topic', 1, 1);",
-        )
-        .expect("create parent fixture");
-        let tx = conn.transaction().expect("begin transaction");
 
         let identity_mismatch = DbWriteQueue::rusqlite_upsert_agent_topic(
             &tx,
-            &TopicKey::new("agent", "agent-a", "topic"),
+            &TopicKey::new("agent", "agent", "topic"),
             &AgentTopicSyncDTO {
                 id: "topic".into(),
                 name: "Conflict".into(),
@@ -1196,12 +1144,13 @@ mod tests {
 
         let missing_parent = DbWriteQueue::rusqlite_upsert_messages_batch(
             &tx,
-            &TopicKey::new("agent", "agent-a", "missing-topic"),
+            &TopicKey::new("agent", "agent", "missing-topic"),
             Vec::new(),
             std::path::Path::new("attachments"),
         )
         .expect_err("even an empty message batch requires its live topic");
         assert!(missing_parent.to_string().contains("parent topic"));
+        }
     }
 }
 
