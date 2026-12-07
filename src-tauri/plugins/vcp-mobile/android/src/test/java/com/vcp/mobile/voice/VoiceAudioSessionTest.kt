@@ -4,8 +4,12 @@ import android.app.Activity
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.os.Looper
 import com.google.common.collect.ImmutableList
 import io.mockk.*
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -28,7 +32,7 @@ class VoiceAudioSessionTest {
         every { anyConstructed<VoiceAudioRouting>().close() } just Runs
         every { anyConstructed<VoiceAudioRouting>().awaitReady(any()) } just Runs
         activity = Robolectric.buildActivity(Activity::class.java).setup().get()
-        session = VoiceAudioSession(activity)
+        session = VoiceAudioSession(activity, Looper.getMainLooper())
     }
     @After fun tearDown() { session.destroy(); unmockkAll() }
 
@@ -159,5 +163,36 @@ class VoiceAudioSessionTest {
         session.beginCall("new-call")
         session.endCall("old-call")
         assertTrue(session.hasCall("new-call"))
+    }
+
+    @Test fun defaultRoutingThreadExecutesAudioManagerTransitionsOffMainThread() {
+        val openThread = AtomicReference<Thread?>(null)
+        val closeThread = AtomicReference<Thread?>(null)
+        val opened = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        every { anyConstructed<VoiceAudioRouting>().open() } answers {
+            openThread.set(Thread.currentThread())
+            opened.countDown()
+        }
+        every { anyConstructed<VoiceAudioRouting>().close() } answers {
+            closeThread.set(Thread.currentThread())
+            closed.countDown()
+        }
+        val asyncSession = VoiceAudioSession(activity)
+        try {
+            asyncSession.beginCall("bg-routing")
+            val input = asyncSession.acquireInput("bg-routing", {}, {})
+            assertTrue(opened.await(2, TimeUnit.SECONDS))
+            assertNotNull(openThread.get())
+            assertNotSame(Looper.getMainLooper().thread, openThread.get())
+            assertEquals("vcp-voice-routing", openThread.get()?.name)
+            input.close()
+            asyncSession.endCall("bg-routing")
+            assertTrue(closed.await(2, TimeUnit.SECONDS))
+            assertNotSame(Looper.getMainLooper().thread, closeThread.get())
+            assertEquals("vcp-voice-routing", closeThread.get()?.name)
+        } finally {
+            asyncSession.destroy()
+        }
     }
 }

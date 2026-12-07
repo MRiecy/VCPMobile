@@ -10,6 +10,7 @@ import kotlin.math.roundToInt
 /** A 120-second (3.84 MB) ring at the 16 kHz sample clock reported to VAD. */
 internal class VoiceSegmentStore(initialEpoch: Long) {
     companion object {
+        private const val CAPACITY = 120 * 16_000
         private val preparedDirectories = mutableSetOf<String>()
 
         /** Every capture/export passes this process-wide boundary before creating owned files. */
@@ -27,7 +28,8 @@ internal class VoiceSegmentStore(initialEpoch: Long) {
         }
     }
 
-    private val pcm = ShortArray(120 * 16_000)
+    // Allocated lazily off the UI thread so starting a session never stalls Android main.
+    private var pcm: ShortArray? = null
     private val pcmLock = Any()
     private val fileLock = Any()
     private val files = LinkedHashSet<File>()
@@ -36,6 +38,10 @@ internal class VoiceSegmentStore(initialEpoch: Long) {
     @Volatile private var closed = false
     private var sealed = false
 
+    fun prepareBuffer() = synchronized(pcmLock) {
+        if (!closed && !sealed && pcm == null) pcm = ShortArray(CAPACITY)
+    }
+
     fun reset(nextEpoch: Long) = synchronized(pcmLock) {
         if (!closed && !sealed) { epoch = nextEpoch; endSample = 0 }
     }
@@ -43,8 +49,9 @@ internal class VoiceSegmentStore(initialEpoch: Long) {
     fun append(frameEpoch: Long, frameEndSample: Long, frame: FloatArray): Boolean = synchronized(pcmLock) {
         if (closed || sealed || frameEpoch != epoch) return@synchronized false
         check(frameEndSample - frame.size == endSample) { "voice_segment_discontinuity" }
+        val buffer = pcm ?: ShortArray(CAPACITY).also { pcm = it }
         frame.forEachIndexed { index, value ->
-            pcm[((endSample + index) % pcm.size).toInt()] = (value.coerceIn(-1f, 1f) * 32768)
+            buffer[((endSample + index) % buffer.size).toInt()] = (value.coerceIn(-1f, 1f) * 32768)
                 .roundToInt().coerceIn(-32768, 32767).toShort()
         }
         endSample = frameEndSample
@@ -55,12 +62,13 @@ internal class VoiceSegmentStore(initialEpoch: Long) {
         check(!closed) { "cancelled:voice_segment" }
         require(requestEpoch == epoch) { "voice_segment_epoch_expired" }
         require(start >= 0 && end > start && end - start <= 30L * 16_000) { "invalid_voice_segment_range" }
-        require(start >= maxOf(0, endSample - pcm.size) && end <= endSample) { "voice_segment_expired_or_unavailable" }
+        val buffer = pcm
+        require(buffer != null && start >= maxOf(0, endSample - buffer.size) && end <= endSample) { "voice_segment_expired_or_unavailable" }
         val result = ShortArray((end - start).toInt())
-        val position = (start % pcm.size).toInt()
-        val first = minOf(result.size, pcm.size - position)
-        pcm.copyInto(result, 0, position, position + first)
-        if (first < result.size) pcm.copyInto(result, first, 0, result.size - first)
+        val position = (start % buffer.size).toInt()
+        val first = minOf(result.size, buffer.size - position)
+        buffer.copyInto(result, 0, position, position + first)
+        if (first < result.size) buffer.copyInto(result, first, 0, result.size - first)
         result
     }
 
@@ -114,7 +122,7 @@ internal class VoiceSegmentStore(initialEpoch: Long) {
 
     fun close() {
         closed = true
-        synchronized(pcmLock) { sealed = true; endSample = 0; pcm.fill(0) }
+        synchronized(pcmLock) { sealed = true; endSample = 0; pcm?.fill(0); pcm = null }
     }
 
     fun seal() = synchronized(pcmLock) { sealed = true }

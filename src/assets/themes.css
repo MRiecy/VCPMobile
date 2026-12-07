@@ -281,13 +281,17 @@ html[data-vcp-platform="ios"] :is(button, a, input, textarea, select, [tabindex]
 
 /* During a call, one continuous surface owns the reading tint through the
  * controls and safe area. The list must not composite a second translucent fill. */
-.chat-view-container[data-voice-active="true"][data-presentation-mode="panel"] .chat-conversation-surface,
-.chat-view-container[data-voice-active="true"][data-presentation-mode="immersive"] .chat-conversation-surface {
+.chat-conversation-surface {
+  transition: background-color 200ms ease;
+}
+
+.chat-view-container[data-presentation-mode="panel"] > .chat-conversation-surface[data-voice-active="true"],
+.chat-view-container[data-presentation-mode="immersive"] > .chat-conversation-surface[data-voice-active="true"] {
   background-color: var(--vcp-panel-bg-90);
 }
 
-.chat-view-container[data-voice-active="true"][data-presentation-mode="panel"] .messages-inner-container,
-.chat-view-container[data-voice-active="true"][data-presentation-mode="immersive"] .messages-inner-container {
+.chat-view-container[data-presentation-mode="panel"] > .chat-conversation-surface[data-voice-active="true"] > div > .messages-inner-container,
+.chat-view-container[data-presentation-mode="immersive"] > .chat-conversation-surface[data-voice-active="true"] > div > .messages-inner-container {
   background-color: transparent;
 }
 

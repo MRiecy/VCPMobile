@@ -1,7 +1,7 @@
 import { useEventListener, useSwipe } from '@vueuse/core';
 import { useLayoutStore } from '../stores/layout';
 import { useVoiceCallStore } from '../../features/chat/voice/voiceCallStore';
-import { computed, nextTick, onScopeDispose, watch, type Ref } from 'vue';
+import { nextTick, onScopeDispose, watch, type Ref } from 'vue';
 
 export type SidebarSwipeType = 'global' | 'left' | 'right';
 
@@ -281,14 +281,13 @@ export function useSidebarSwipe(target: Ref<HTMLElement | null>, options: Sideba
   }
   const layoutStore = useLayoutStore();
   const voiceCallStore = useVoiceCallStore();
-  const swipeTarget = computed(() => voiceCallStore.active ? null : target.value);
   let gestureAllowed = false;
 
   watch(() => voiceCallStore.active, (active) => {
     if (active) gestureAllowed = false;
   }, { flush: 'sync' });
 
-  const { direction, lengthX, lengthY } = useSwipe(swipeTarget, {
+  const { direction, lengthX, lengthY } = useSwipe(target, {
     threshold: 30,
     onSwipeStart: () => {
       gestureAllowed = !voiceCallStore.active;

@@ -9,6 +9,15 @@ import { useVoiceDocumentStore } from './voiceDocument';
 
 export type MicrophoneState = 'off' | 'requesting' | 'on' | 'error';
 
+export interface AudioMeterSample {
+  level: number;
+  bands: readonly number[];
+}
+
+export type AudioMeterListener = (sample: AudioMeterSample) => void;
+
+const EMPTY_BANDS: readonly number[] = Object.freeze([]);
+
 const AUDIO_ERRORS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bmicrophone_permission_denied\b/, '麦克风权限未开启，请在系统设置中允许后重试。'],
   [/\b(voice_model_unavailable|vad_resources_unavailable|vad_initialization_failed)\b/, '本地人声检测模型暂不可用，请重新开启麦克风。'],
@@ -56,12 +65,29 @@ export const useVoiceCallStore = defineStore('voiceCall', () => {
   const lifecycle = useAppLifecycleStore();
   const document = useVoiceDocumentStore();
   const active = ref(false);
+  const entering = ref(false);
   const notifications = useNotificationStore();
   const captureState = ref<VoiceCallSnapshot['micState']>('closed');
   const inputDeviceId = ref<string | null>(null);
   const microphonePending = ref(false);
   const level = ref(0);
-  const bands = shallowRef<readonly number[]>([]);
+  const bands = shallowRef<readonly number[]>(EMPTY_BANDS);
+  // Non-reactive fast path for the 31.25Hz Canvas waveform so audio frames never
+  // force ChatView or VoiceCallControls through Vue VDOM reconciliation.
+  let audioMeter: AudioMeterSample = { level: 0, bands: EMPTY_BANDS };
+  const meterListeners = new Set<AudioMeterListener>();
+  const publishMeter = (nextLevel: number, nextBands: readonly number[]) => {
+    audioMeter = { level: nextLevel, bands: nextBands };
+    level.value = nextLevel;
+    bands.value = nextBands;
+    for (const listener of meterListeners) listener(audioMeter);
+  };
+  const subscribeAudioMeter = (listener: AudioMeterListener): (() => void) => {
+    meterListeners.add(listener);
+    listener(audioMeter);
+    return () => { meterListeners.delete(listener); };
+  };
+  const getAudioMeter = (): AudioMeterSample => audioMeter;
   const playbackActive = ref(false);
   const errorMessage = ref('');
   const microphoneState = computed<MicrophoneState>(() => {
@@ -95,6 +121,7 @@ export const useVoiceCallStore = defineStore('voiceCall', () => {
     },
     onSnapshot: snapshot => {
       monitor.observe(snapshot?.active && snapshot.micState !== 'closed' ? snapshot.inputSessionId : null);
+      entering.value = false;
       active.value = snapshot?.active ?? false;
       ttsState.value = snapshot?.ttsState ?? 'idle';
       speakingMessageId.value = snapshot?.active && snapshot.ttsState === 'speaking'
@@ -113,8 +140,7 @@ export const useVoiceCallStore = defineStore('voiceCall', () => {
             && reason !== 'webview_replaced' && reason !== 'webview_destroyed' && reason !== 'document_replaced' && reason !== 'document_left'
             && reason !== 'voice_cancelled' && !reason.startsWith('cancelled')
             ? audioErrorText(reason, '麦克风已被系统中断，点击麦克风重试。') : '';
-          level.value = 0;
-          bands.value = [];
+          publishMeter(0, EMPTY_BANDS);
         }
       } else errorMessage.value = snapshot.micStopReason
         ? audioErrorText(snapshot.micStopReason, '麦克风操作失败，请重试。') : '';
@@ -123,7 +149,7 @@ export const useVoiceCallStore = defineStore('voiceCall', () => {
   });
 
   const monitor = createMicrophoneMonitor(
-    (value, spectrum) => { level.value = value; bands.value = spectrum; },
+    (value, spectrum) => { publishMeter(value, spectrum); },
     // Native terminals clean up meters; the versioned call snapshot owns state.
     syncPlaybackState,
     frame => {
@@ -168,16 +194,21 @@ export const useVoiceCallStore = defineStore('voiceCall', () => {
       syncPlaybackState();
       errorMessage.value = audioErrorMessage(error, '麦克风启动失败，请重试。');
     } finally {
-      if (generation === microphoneGeneration) microphonePending.value = false;
+      if (generation === microphoneGeneration) {
+        microphonePending.value = false;
+        if (startingCall) entering.value = false;
+      }
     }
   };
 
   const start = () => {
-    if (active.value || microphonePending.value || !session.currentConversationKey) return;
+    if (active.value || entering.value || microphonePending.value || !session.currentConversationKey || lifecycle.isBackground) return;
+    entering.value = true;
     void enableMicrophone(true);
   };
 
   const end = () => {
+    entering.value = false;
     void voiceConversation.stop().catch(error => {
       notifications.addNotification({ type: 'error', title: '挂断通话时出错',
         message: audioErrorMessage(error, '音频清理未完成，请检查当前通话状态。'), toastOnly: true });
@@ -202,13 +233,16 @@ export const useVoiceCallStore = defineStore('voiceCall', () => {
   // Native lifecycle facts stop capture even when this document is suspended.
   // Foreground recovery only projects the snapshot; it never reopens the mic.
   onScopeDispose(() => {
+    entering.value = false;
     microphoneGeneration += 1;
+    meterListeners.clear();
     monitor.detach();
     voiceConversation.dispose();
   });
 
   return {
-    active, microphoneState, inputDeviceId, listInputs: voiceConversation.listInputs, selectInput, level, bands,
+    active, entering, microphoneState, inputDeviceId, listInputs: voiceConversation.listInputs, selectInput,
+    level, bands, subscribeAudioMeter, getAudioMeter,
     playbackActive, errorMessage, serviceState, serviceMessage, partialText,
     ttsState, speakingMessageId,
     start, end, toggleMicrophone, recover,

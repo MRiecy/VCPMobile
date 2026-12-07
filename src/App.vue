@@ -595,7 +595,11 @@ onUnmounted(() => {
         "
       ></div>
 
-      <AgentSidebar v-show="!voiceCallStore.active" class="vcp-workspace-left" />
+      <AgentSidebar
+        class="vcp-workspace-left"
+        :inert="voiceCallStore.active"
+        :aria-hidden="voiceCallStore.active || undefined"
+      />
 
       <main ref="workspaceMainRef" class="vcp-workspace-main flex-1 min-w-0 min-h-0 relative overflow-hidden">
         <router-view v-slot="{ Component }">
@@ -605,7 +609,8 @@ onUnmounted(() => {
       </main>
 
       <RightSidebar
-        v-show="!voiceCallStore.active"
+        :inert="voiceCallStore.active"
+        :aria-hidden="voiceCallStore.active || undefined"
         class="vcp-workspace-right"
         :is-open="layoutStore.rightDrawerOpen"
         @close="layoutStore.setRightDrawer(false)"
@@ -737,7 +742,25 @@ body,
   transition: none;
 }
 
-/* 沉浸通话收起常驻侧栏后，由聊天区重新承接两侧安全区。 */
+/* 沉浸通话收起常驻侧栏后，由聊天区重新承接两侧安全区。
+ * 窄屏抽屉保持在视口外仅隐藏可见性与交互，避免 display: none 反复销毁/重建渲染树。 */
+.vcp-workspace-row.is-voice-call > .vcp-workspace-left,
+.vcp-workspace-row.is-voice-call > .vcp-workspace-right {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+@media (min-width: 1024px) {
+  .vcp-workspace-row.is-voice-call > .vcp-workspace-left {
+    display: none;
+  }
+}
+
+@media (min-width: 1280px) {
+  .vcp-workspace-row.is-voice-call > .vcp-workspace-right {
+    display: none;
+  }
+}
 .vcp-workspace-row.is-voice-call > .vcp-workspace-main {
 
   padding-left: var(--vcp-workspace-safe-left);

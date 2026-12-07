@@ -115,6 +115,8 @@ final class NativeVoiceAudio {
     private var releasedBeforeStart: [String] = []
     private let worker = DispatchQueue(label: "com.vcp.avatar.voice-inference", qos: .userInitiated)
     private let fileWorker = DispatchQueue(label: "com.vcp.avatar.voice-segment-files", qos: .utility)
+    // Accessed exclusively on `worker` so ORT session initialization is amortized across mute/call cycles.
+    private var cachedModel: SileroVoiceModel?
     var eventsReady: (() -> Bool)?
     var onEvent: ((NativeVoiceAudioEvent) -> Bool)?
     var onPlaybackEvent: ((NativeVoicePlaybackEvent) -> Bool)?
@@ -191,6 +193,7 @@ final class NativeVoiceAudio {
                 guard callId == nil || callId == args.callId else { invoke.reject("voice_call_busy"); return }
                 if callId == nil { NativeAudioSessionCoordinator.shared.forgetCallMediaOutput() }
                 callId = args.callId // logical reservation only: no mic or engine access
+                prewarmModel()
                 invoke.resolve()
             }
         } catch { invoke.reject("invalid_voice_call_args") }
@@ -352,7 +355,7 @@ final class NativeVoiceAudio {
                 guard !run.cancelled.load(ordering: .acquiring) else { return }
                 var stage = "vad_initialization_failed"
                 do {
-                    let model = try SileroVoiceModel()
+                    let model = try self.acquireModel()
                     guard !run.cancelled.load(ordering: .acquiring) else { return }
                     stage = "audio_processing_failed"
                     let pipe = try VoiceAudioPipe(inputRate: sampleRate, model: model, playbackState: run.playbackCaptureState, queue: self.worker,
@@ -763,7 +766,27 @@ final class NativeVoiceAudio {
                 capture.releaseRequested = true
                 releaseIfReady(capture)
             }
+            worker.async { [self] in
+                self.cachedModel = nil
+            }
         }
+    }
+
+    private func prewarmModel() {
+        worker.async { [weak self] in
+            guard let self = self, self.cachedModel == nil else { return }
+            self.cachedModel = try? SileroVoiceModel()
+        }
+    }
+
+    private func acquireModel() throws -> SileroVoiceModel {
+        if let reusable = cachedModel {
+            reusable.reset()
+            return reusable
+        }
+        let created = try SileroVoiceModel()
+        cachedModel = created
+        return created
     }
 
     private func rememberCancellation(_ sessionId: String) {

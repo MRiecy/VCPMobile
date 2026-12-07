@@ -6,10 +6,16 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 internal data class VoiceOutputProfile(val generation: Long, val usage: Int, val legacySco: Boolean,
     val headphones: AudioDeviceInfo? = null, val bluetoothSink: AudioDeviceInfo? = null) {
@@ -18,24 +24,36 @@ internal data class VoiceOutputProfile(val generation: Long, val usage: Int, val
         else VoiceAudioRouting.sameMediaRoute(headphones, actual)
 }
 
-/** Routing survives mute. Call boundaries and microphone changes can reconfigure live playback. */
-internal class VoiceAudioSession(private val activity: Activity) {
+/** Routing survives mute. Call boundaries and microphone changes can reconfigure live playback.
+ * Physical AudioManager Binder transitions run on a dedicated routing looper so Android UI main never stalls. */
+internal class VoiceAudioSession(
+    private val activity: Activity,
+    routingLooper: Looper? = null,
+) {
+    private data class RouteSpec(val forCall: Boolean, val inputId: String?)
     private data class Route(val generation: Long, val forCall: Boolean, val input: VoiceInputDevice?, val headphones: AudioDeviceInfo?, val routing: VoiceAudioRouting,
         val name: AtomicReference<String> = AtomicReference("unknown"))
     private val main = Handler(Looper.getMainLooper())
+    private val ownedRoutingThread: HandlerThread? = if (routingLooper == null) {
+        HandlerThread("vcp-voice-routing", Process.THREAD_PRIORITY_AUDIO).apply { isDaemon = true; start() }
+    } else null
+    private val routingHandler = Handler(routingLooper ?: ownedRoutingThread!!.looper)
     private val route = AtomicReference<Route?>(null)
+    private val routeLock = ReentrantLock()
+    private val routeChanged = routeLock.newCondition()
+    // Owned exclusively by routingHandler.
     private var physicalRoute: Route? = null
+    private var mediaBeforeBluetooth: AudioDeviceInfo? = null
     private val inputs = LinkedHashSet<InputLease>()
     private val outputs = LinkedHashSet<OutputLease>()
     private val endedCalls = LinkedHashSet<String>()
-    private var call: String? = null
+    @Volatile private var call: String? = null
     private var selectedInput: VoiceInputDevice? = null
-    private var mediaBeforeBluetooth: AudioDeviceInfo? = null
+    private var desiredSpec: RouteSpec? = null
     private var callAudioActivated = false
-    private var generation = 0L
-    private var transitioning = false
-    private var suspended = false
-    private var destroyed = false
+    private val generation = AtomicLong(0L)
+    @Volatile private var suspended = false
+    @Volatile private var destroyed = false
     private var outputBarrier: ((() -> Unit) -> Unit) = { ready -> ready() }
 
     fun setOutputBarrier(barrier: (() -> Unit) -> Unit) { outputBarrier = barrier }
@@ -59,9 +77,8 @@ internal class VoiceAudioSession(private val activity: Activity) {
         if (call != id) return
         call = null
         selectedInput = null
-        mediaBeforeBluetooth = null
         callAudioActivated = false
-        reconcile()
+        reconcile(resetBluetoothMedia = true)
     }
 
     inner class InputLease internal constructor(val callId: String, val input: VoiceInputDevice?, internal val changed: (String) -> Unit,
@@ -119,7 +136,15 @@ internal class VoiceAudioSession(private val activity: Activity) {
     private fun awaitProfile(stopped: () -> Boolean): VoiceOutputProfile {
         while (!stopped()) {
             val selected = route.get()
-            if (selected == null) { Thread.sleep(10); continue }
+            if (selected == null) {
+                if (destroyed || suspended) throw IllegalStateException("audio_route_unavailable")
+                routeLock.withLock {
+                    if (route.get() == null && !destroyed && !suspended && !stopped()) {
+                        routeChanged.await(25, TimeUnit.MILLISECONDS)
+                    }
+                }
+                continue
+            }
             try { selected.routing.awaitReady { stopped() || route.get() !== selected } }
             catch (error: InterruptedException) {
                 if (stopped()) throw error
@@ -137,28 +162,40 @@ internal class VoiceAudioSession(private val activity: Activity) {
         throw InterruptedException("cancelled:voice_audio_route")
     }
 
-    private fun reconcile() {
+    private fun publishRoute(next: Route?) {
+        route.set(next)
+        routeLock.withLock { routeChanged.signalAll() }
+    }
+
+    private fun reconcile(resetBluetoothMedia: Boolean = false) {
         if (destroyed || suspended) return
         val needed = (call != null && callAudioActivated) || inputs.isNotEmpty() || outputs.isNotEmpty()
         val forCall = call != null || inputs.isNotEmpty()
-        val existing = physicalRoute
-        if (needed && !transitioning && existing?.forCall == forCall && existing.input?.id == selectedInput?.id) return
-        val request = ++generation
+        val spec = if (needed) RouteSpec(forCall, selectedInput?.id) else null
+        if (needed && desiredSpec == spec) return
+        val request = generation.incrementAndGet()
         if (!needed) {
-            transitioning = false
-            route.set(null)
-            physicalRoute?.routing?.close(); physicalRoute = null
+            desiredSpec = null
+            publishRoute(null)
+            onRouting {
+                if (resetBluetoothMedia) mediaBeforeBluetooth = null
+                if (request == generation.get()) {
+                    physicalRoute?.routing?.close()
+                    physicalRoute = null
+                }
+            }
             return
         }
-        transitioning = true
-        route.set(null)
+        desiredSpec = spec
+        publishRoute(null)
+        val input = selectedInput
         outputBarrier {
-            onMain {
-                if (request != generation || destroyed || suspended) return@onMain
-                val input = selectedInput
+            onRouting {
+                if (request != generation.get() || destroyed || suspended) return@onRouting
+                if (resetBluetoothMedia) mediaBeforeBluetooth = null
                 if (input?.bluetoothSink != null && physicalRoute?.input?.bluetoothSink == null && mediaBeforeBluetooth == null) {
                     try { mediaBeforeBluetooth = VoiceAudioRouting.mediaHeadphones(activity) }
-                    catch (_: Exception) { interrupt("audio_route_unavailable"); return@onMain }
+                    catch (_: Exception) { interrupt("audio_route_unavailable"); return@onRouting }
                 }
                 physicalRoute?.routing?.close()
                 physicalRoute = null
@@ -168,7 +205,8 @@ internal class VoiceAudioSession(private val activity: Activity) {
     }
 
     private fun openRoute(request: Long, forCall: Boolean, input: VoiceInputDevice?, deadline: Long) {
-        if (request != generation || destroyed || suspended) return
+        if (request != generation.get() || destroyed || suspended) return
+        var opening: Route? = null
         try {
             val mediaCall = forCall && input?.bluetoothSink == null
             val headphones = if (mediaCall) VoiceAudioRouting.mediaHeadphones(activity) else null
@@ -177,7 +215,7 @@ internal class VoiceAudioSession(private val activity: Activity) {
                 // SCO teardown and A2DP restoration are asynchronous. Keep the old track
                 // drained and MODE_NORMAL until media policy selects its real destination.
                 if (SystemClock.elapsedRealtime() < deadline) {
-                    main.postDelayed({ openRoute(request, forCall, input, deadline) }, 75)
+                    routingHandler.postDelayed({ openRoute(request, forCall, input, deadline) }, 75)
                     return
                 }
                 check(!VoiceAudioRouting.hasConnectedMediaHeadphones(activity, previous)) { "audio_route_unavailable" }
@@ -187,16 +225,30 @@ internal class VoiceAudioSession(private val activity: Activity) {
             val hardware = VoiceAudioRouting(activity, changed = { name ->
                 if (route.get() === next) {
                     next.name.set(name)
-                    inputs.toList().forEach { it.changed(name) }
+                    onMain {
+                        if (route.get() === next) inputs.toList().forEach { it.changed(name) }
+                    }
                 }
             }, interrupted = { reason -> if (route.get() === next) interrupt(reason) },
-                forCall = forCall, headphones = headphones, input = input)
+                forCall = forCall, headphones = headphones, input = input, controlHandler = routingHandler)
             next = Route(request, forCall, input, headphones, hardware)
+            opening = next
             physicalRoute = next
-            route.set(next)
+            publishRoute(next)
             hardware.open()
-            transitioning = false
+            if (request != generation.get() || destroyed || suspended) {
+                if (physicalRoute === next) {
+                    physicalRoute = null
+                    publishRoute(null)
+                    runCatching { hardware.close() }
+                }
+            }
         } catch (_: Exception) {
+            if (opening != null && physicalRoute === opening) {
+                physicalRoute = null
+                publishRoute(null)
+                runCatching { opening.routing.close() }
+            }
             mediaBeforeBluetooth = null
             interrupt("audio_route_unavailable")
         }
@@ -204,10 +256,14 @@ internal class VoiceAudioSession(private val activity: Activity) {
 
     private fun interrupt(reason: String) = onMain {
         suspended = true
-        transitioning = false
-        generation += 1
-        route.set(null)
-        physicalRoute?.routing?.close(); physicalRoute = null
+        desiredSpec = null
+        generation.incrementAndGet()
+        publishRoute(null)
+        onRouting {
+            physicalRoute?.routing?.close()
+            physicalRoute = null
+            mediaBeforeBluetooth = null
+        }
         inputs.toList().forEach { it.interrupted(reason) }
         outputs.toList().forEach { it.interrupted(reason) }
     }
@@ -215,9 +271,15 @@ internal class VoiceAudioSession(private val activity: Activity) {
     fun destroy() = onMain {
         if (destroyed) return@onMain
         destroyed = true
-        generation += 1
-        route.set(null)
-        physicalRoute?.routing?.close(); physicalRoute = null
+        desiredSpec = null
+        generation.incrementAndGet()
+        publishRoute(null)
+        onRouting {
+            physicalRoute?.routing?.close()
+            physicalRoute = null
+            mediaBeforeBluetooth = null
+            ownedRoutingThread?.quitSafely()
+        }
         inputs.toList().forEach { it.interrupted("destroyed") }
         outputs.toList().forEach { it.interrupted("destroyed") }
         inputs.clear(); outputs.clear(); call = null
@@ -225,5 +287,9 @@ internal class VoiceAudioSession(private val activity: Activity) {
 
     private fun onMain(action: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) action() else main.post(action)
+    }
+
+    private fun onRouting(action: () -> Unit) {
+        if (Looper.myLooper() == routingHandler.looper) action() else routingHandler.post(action)
     }
 }

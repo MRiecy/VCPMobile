@@ -145,6 +145,31 @@ describe('Rust voice conversation projection', () => {
     expect(onSnapshot).toHaveBeenLastCalledWith(expect.objectContaining({ active: true, callId }));
   });
 
+  it('starts document connection in parallel with begin_voice_conversation on openMicrophone', async () => {
+    const beginning = deferred<VoiceCallSnapshot>();
+    const documentConnect = deferred<string>();
+    let callId = '';
+    mockInvoke('begin_voice_conversation', args => {
+      callId = args!.callId as string;
+      return beginning.promise;
+    });
+    mockInvoke('start_voice_microphone', () => ({ configured: true }));
+    connectDocument.mockReturnValueOnce(documentConnect.promise);
+
+    const opening = controller.openMicrophone();
+    expect(connectDocument).toHaveBeenCalledTimes(1);
+    await flushPromises();
+    expect(invokeMock.mock.calls.map(([name]) => name)).toEqual(['begin_voice_conversation']);
+
+    documentConnect.resolve('document-parallel');
+    beginning.resolve(snapshot({ callId }));
+    await expect(opening).resolves.toEqual({ configured: true });
+    expect(invokeMock).toHaveBeenLastCalledWith('start_voice_microphone', expect.objectContaining({
+      callId,
+      documentId: 'document-parallel',
+    }));
+  });
+
   it('cancels an unsubmitted microphone intent without a native start or close', async () => {
     const beginning = deferred<VoiceCallSnapshot>();
     let callId = '';

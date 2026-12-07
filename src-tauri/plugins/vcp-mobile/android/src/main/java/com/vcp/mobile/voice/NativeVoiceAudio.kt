@@ -24,6 +24,8 @@ import app.tauri.plugin.JSObject
 import com.vcp.mobile.runtime.deliverError
 import com.vcp.mobile.runtime.deliverResult
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.ThreadPoolExecutor
@@ -94,6 +96,12 @@ internal class NativeVoiceAudio(
     private val framePosted = AtomicBoolean(false)
     private val capture = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(1),
         { runnable -> Thread(runnable, "vcp-voice-capture").apply { isDaemon = true } }, ThreadPoolExecutor.AbortPolicy())
+    private val vadLoader = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "vcp-voice-vad-init").apply { isDaemon = true }
+    }
+    private val detectorLock = Any()
+    private var cachedDetector: SileroVoiceDetector? = null
+    private var pendingDetector: Future<SileroVoiceDetector>? = null
     private val segmentIo = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(31),
         { runnable -> Thread(runnable, "vcp-voice-export").apply { isDaemon = true } }, ThreadPoolExecutor.AbortPolicy())
     private val segmentCleanup = ConcurrentHashMap.newKeySet<VoiceSegmentStore>()
@@ -101,7 +109,7 @@ internal class NativeVoiceAudio(
     private val retainedCaptures = ConcurrentHashMap<String, Session>()
     private val releasedSegmentIds = LinkedHashSet<String>()
     private val cleanupPosted = AtomicBoolean(false)
-    private var destroyed = false
+    @Volatile private var destroyed = false
     private var foreground = true
     private var permissionWaiter: Session? = null
     private val cancelledBeforeStart = LinkedHashSet<String>()
@@ -151,7 +159,11 @@ internal class NativeVoiceAudio(
         val args = try { invoke.parseArgs(VoiceCallArgs::class.java) }
         catch (_: Exception) { invoke.deliverError("invalid_voice_call"); return@onMain }
         if (!validId(args.callId) || destroyed) { invoke.deliverError("cancelled:voice_call"); return@onMain }
-        try { audioSession.beginCall(args.callId); invoke.deliverResult() }
+        try {
+            audioSession.beginCall(args.callId)
+            prewarmDetector()
+            invoke.deliverResult()
+        }
         catch (error: Exception) { invoke.deliverError(error.message ?: "voice_call_unavailable") }
     }
 
@@ -310,8 +322,94 @@ internal class NativeVoiceAudio(
         permissionWaiter?.reply?.reject("cancelled:plugin_destroyed")
         permissionWaiter = null
         capture.shutdownNow()
+        vadLoader.shutdownNow()
+        closeCachedDetector()
         closing.filter { it.worker == null }.forEach(::sealCapture)
         segmentIo.shutdown() // Already-admitted file jobs settle and clean their files.
+    }
+
+    private fun prewarmDetector() {
+        synchronized(detectorLock) {
+            if (destroyed || cachedDetector != null || pendingDetector != null) return
+            val assets = activity.assets
+            pendingDetector = runCatching {
+                vadLoader.submit<SileroVoiceDetector> {
+                    val created = SileroVoiceDetector(assets)
+                    var keep = false
+                    synchronized(detectorLock) {
+                        if (!destroyed && cachedDetector == null) {
+                            cachedDetector = created
+                            keep = true
+                        }
+                        pendingDetector = null
+                    }
+                    if (!keep) runCatching { created.close() }
+                    created
+                }
+            }.getOrNull()
+        }
+    }
+
+    private fun acquireDetector(): SileroVoiceDetector {
+        val inFlight: Future<SileroVoiceDetector>?
+        synchronized(detectorLock) {
+            cachedDetector?.let { reusable ->
+                cachedDetector = null
+                reusable.reset()
+                return reusable
+            }
+            inFlight = pendingDetector
+        }
+        if (inFlight != null) {
+            try {
+                inFlight.get()
+            } catch (error: InterruptedException) {
+                throw error
+            } catch (_: Throwable) {
+                synchronized(detectorLock) {
+                    if (pendingDetector === inFlight) pendingDetector = null
+                }
+            }
+            synchronized(detectorLock) {
+                cachedDetector?.let { reusable ->
+                    cachedDetector = null
+                    reusable.reset()
+                    return reusable
+                }
+            }
+        }
+        val created = try { SileroVoiceDetector(activity.assets) }
+        catch (error: Throwable) { throw IllegalStateException("voice_model_unavailable", error) }
+        created.reset()
+        return created
+    }
+
+    private fun releaseDetector(detector: SileroVoiceDetector, poisoned: Boolean) {
+        if (poisoned || destroyed) {
+            runCatching { detector.close() }
+            return
+        }
+        var shouldClose = false
+        synchronized(detectorLock) {
+            if (destroyed || cachedDetector != null) {
+                shouldClose = true
+            } else {
+                detector.reset()
+                cachedDetector = detector
+            }
+        }
+        if (shouldClose) runCatching { detector.close() }
+    }
+
+    private fun closeCachedDetector() {
+        val stale: SileroVoiceDetector?
+        synchronized(detectorLock) {
+            pendingDetector?.cancel(true)
+            pendingDetector = null
+            stale = cachedDetector
+            cachedDetector = null
+        }
+        stale?.let { runCatching { it.close() } }
     }
 
     private fun beginCapture(session: Session) {
@@ -349,6 +447,7 @@ internal class NativeVoiceAudio(
         session.worker = Thread.currentThread()
         var recorder: AudioRecord? = null
         var detector: SileroVoiceDetector? = null
+        var detectorPoisoned = false
         val effects = mutableListOf<AudioEffect>()
         var routeListener: AudioRouting.OnRoutingChangedListener? = null
         var pendingPcm: VoiceFrameResampler? = null
@@ -356,10 +455,8 @@ internal class NativeVoiceAudio(
         var samplesSeen = 0L
         try {
             if (!isCurrent(session)) return
-            VoiceSegmentStore.prepareCache(File(activity.cacheDir, "voice-segments"))
-            if (!isCurrent(session)) return
-            // Only this serialized worker can ask for a route lease. Its prior
-            // session has already released the recorder and posted route.close.
+            // Kick off routing first (VoiceAudioSession runs AudioManager Binder IPC off UI main),
+            // then overlap cache/buffer prep and Silero VAD warm-up with the HAL route transition.
             val openRoute = FutureTask {
                 check(isCurrent(session) && foreground && !destroyed) { "voice_session_inactive" }
                 check(eventsReady()) { "voice_events_unavailable" }
@@ -371,10 +468,15 @@ internal class NativeVoiceAudio(
             }
             main.post(openRoute)
             val routing = openRoute.get()
-            val profile = routing.awaitReady { !isCurrent(session) }
-            val vad = try { SileroVoiceDetector(activity.assets) }
-            catch (error: Throwable) { throw IllegalStateException("voice_model_unavailable", error) }
+            if (!isCurrent(session)) return
+            VoiceSegmentStore.prepareCache(File(activity.cacheDir, "voice-segments"))
+            if (!isCurrent(session)) return
+            session.segments.prepareBuffer()
+            if (!isCurrent(session)) return
+            val vad = acquireDetector()
             detector = vad
+            if (!isCurrent(session)) return
+            val profile = routing.awaitReady { !isCurrent(session) }
             if (!isCurrent(session)) return
             val input = createRecorder(session, profile.legacySco)
             recorder = input
@@ -466,7 +568,11 @@ internal class NativeVoiceAudio(
                         session.position.updateAndGet { if (it.epoch == epoch) SegmentPosition(epoch, samplesSeen) else it }
                         if (session.segments.append(epoch, samplesSeen, frame)) {
                             if (isCurrent(session)) {
-                                val probability = vad.process(frame)
+                                val probability = try { vad.process(frame) }
+                                catch (error: Throwable) {
+                                    detectorPoisoned = true
+                                    throw error
+                                }
                                 val reading = meter.measure(frame)
                                 publishFrame(session, epoch, samplesSeen, probability, reading, aecState, frameOutput)
                             }
@@ -503,7 +609,7 @@ internal class NativeVoiceAudio(
             }
             effects.forEach { runCatching { it.release() } }
             recorder?.let { runCatching { it.release() } }
-            detector?.let { runCatching { it.close() } }
+            detector?.let { releaseDetector(it, detectorPoisoned) }
             onMain {
                 runCatching { session.routing?.close() }
                 session.routing = null

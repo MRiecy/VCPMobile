@@ -18,7 +18,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Main-thread route/focus lease. Capture never assumes that an accepted route is already active. */
+/** Single-threaded route/focus lease running on VoiceAudioSession's dedicated routing looper. */
 internal class VoiceAudioRouting(
     context: Context,
     private val changed: (String) -> Unit,
@@ -26,10 +26,10 @@ internal class VoiceAudioRouting(
     private val forCall: Boolean,
     private val headphones: AudioDeviceInfo?,
     private val input: VoiceInputDevice?,
+    private val controlHandler: Handler = Handler(Looper.getMainLooper()),
 ) : AutoCloseable {
     private val context = context.applicationContext
     private val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private val main = Handler(Looper.getMainLooper())
     private val closed = AtomicBoolean(false)
     private val ready = CountDownLatch(1)
     private var communicationRoute: CommunicationRoute? = null
@@ -47,7 +47,7 @@ internal class VoiceAudioRouting(
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
         .setOnAudioFocusChangeListener({ value ->
             if (!closed.get() && value != AudioManager.AUDIOFOCUS_GAIN) interrupted("audio_focus_lost")
-        }, main).build()
+        }, controlHandler).build()
 
     private val devices = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = safelyReconcileDevices()
@@ -55,7 +55,8 @@ internal class VoiceAudioRouting(
     }
     private val mediaRoutes = object : MediaRouter.SimpleCallback() {
         override fun onRouteSelected(router: MediaRouter, type: Int, info: MediaRouter.RouteInfo) {
-            safelyReconcileDevices()
+            if (Looper.myLooper() == controlHandler.looper) safelyReconcileDevices()
+            else controlHandler.post { safelyReconcileDevices() }
         }
     }
     private val recording = object : AudioManager.AudioRecordingCallback() {
@@ -79,7 +80,7 @@ internal class VoiceAudioRouting(
     }
 
     fun open() {
-        check(Looper.myLooper() == Looper.getMainLooper())
+        check(Looper.myLooper() == controlHandler.looper)
         if (input != null) check(VoiceInputDevice.available(manager).any { it.id == input.id }) { "voice_input_unavailable" }
         check(manager.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) { "audio_focus_unavailable" }
         focusGranted = true
@@ -88,11 +89,11 @@ internal class VoiceAudioRouting(
             ready.countDown()
             return
         }
-        manager.registerAudioDeviceCallback(devices, main)
+        manager.registerAudioDeviceCallback(devices, controlHandler)
         deviceRegistered = true
         context.getSystemService(MediaRouter::class.java).addCallback(MediaRouter.ROUTE_TYPE_LIVE_AUDIO, mediaRoutes)
         mediaRoutesRegistered = true
-        manager.registerAudioRecordingCallback(recording, main)
+        manager.registerAudioRecordingCallback(recording, controlHandler)
         recordingRegistered = true
         if (headphones != null) {
             reportRoute(headphones.id.toString(), routeName(headphones))
@@ -102,14 +103,14 @@ internal class VoiceAudioRouting(
         manager.mode = AudioManager.MODE_IN_COMMUNICATION
         modeRequested = true
         if (Build.VERSION.SDK_INT >= 31) {
-            communicationRoute = Api31CommunicationRoute(context, manager, input, ::allowsCommunicationAccessory,
+            communicationRoute = Api31CommunicationRoute(manager, controlHandler, input, ::allowsCommunicationAccessory,
                 ::reportRoute, ready::countDown) { interrupted("audio_route_changed") }
             communicationRoute?.open()
         } else {
             @Suppress("DEPRECATION")
             val hasSco = manager.getDevices(AudioManager.GET_DEVICES_ALL).any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
             if ((input?.bluetoothSink != null || (hasSco && allowsCommunicationAccessory())) && manager.isBluetoothScoAvailableOffCall) {
-                val sticky = context.registerReceiver(scoReceiver, IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED))
+                val sticky = context.registerReceiver(scoReceiver, IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED), null, controlHandler)
                 scoRegistered = true
                 scoRequested = true
                 @Suppress("DEPRECATION")
@@ -209,8 +210,8 @@ internal class VoiceAudioRouting(
     /** API 31 symbols are isolated from the class loaded on minSdk 26. */
     @androidx.annotation.RequiresApi(31)
     private class Api31CommunicationRoute(
-        private val context: Context,
         private val manager: AudioManager,
+        private val controlHandler: Handler,
         private val input: VoiceInputDevice?,
         private val allowsAccessory: () -> Boolean,
         private val report: (String, String) -> Unit,
@@ -231,7 +232,9 @@ internal class VoiceAudioRouting(
         }
 
         override fun open() {
-            manager.addOnCommunicationDeviceChangedListener(context.mainExecutor, listener)
+            manager.addOnCommunicationDeviceChangedListener({ task ->
+                if (Looper.myLooper() == controlHandler.looper) task.run() else controlHandler.post(task)
+            }, listener)
             registered = true
             reconcile()
         }

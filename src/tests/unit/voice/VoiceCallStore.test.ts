@@ -24,6 +24,7 @@ const context = vi.hoisted(() => ({
   onLevel: undefined as ((level: number, bands: readonly number[]) => void) | undefined,
   onEnded: undefined as ((event: VoiceAudioEnd) => void) | undefined,
   onFrame: undefined as ((frame: VoiceAudioFrame) => void) | undefined,
+  autoPublishOnOpen: true,
 }));
 
 vi.mock('../../../core/stores/chatSessionStore', () => ({ useChatSessionStore: () => context.session }));
@@ -33,7 +34,7 @@ vi.mock('../../../features/chat/voice/voiceConversation', () => ({
     context.onSnapshot = options.onSnapshot;
     return { openMicrophone: () => {
       if (!context.onSnapshot) throw new Error('missing listener');
-      publishCapture('closed');
+      if (context.autoPublishOnOpen) publishCapture('closed');
       return context.start();
     }, stop: context.endCall, closeMicrophone: context.stop,
       recover: context.recover, dispose: context.disposeConversation };
@@ -88,6 +89,7 @@ beforeEach(() => {
   context.onLevel = undefined;
   context.onEnded = undefined;
   context.onFrame = undefined;
+  context.autoPublishOnOpen = true;
 });
 
 afterEach(() => disposePinia(pinia));
@@ -215,6 +217,50 @@ describe('voice call lifecycle', () => {
     context.lifecycle.isBackground = true;
     expect(store.playbackActive).toBe(true);
     expect(context.endCall).not.toHaveBeenCalled();
+  });
+
+  it('exposes optimistic entering state before first snapshot, resets on failure, and streams meter updates', async () => {
+    context.autoPublishOnOpen = false;
+    const store = useVoiceCallStore();
+    const failedStart = deferred<{ configured: boolean }>();
+    const samples: Array<{ level: number; length: number }> = [];
+    const unsubscribe = store.subscribeAudioMeter(sample => {
+      samples.push({ level: sample.level, length: sample.bands.length });
+    });
+
+    context.start.mockReturnValueOnce(failedStart.promise);
+    store.start();
+    expect(store.entering).toBe(true);
+    expect(store.active).toBe(false);
+
+    failedStart.reject(new Error('stale_navigation'));
+    await flushPromises();
+    expect(store.entering).toBe(false);
+    expect(store.active).toBe(false);
+
+    const pending = deferred<{ configured: boolean }>();
+    context.start.mockReturnValueOnce(pending.promise);
+    store.start();
+    expect(store.entering).toBe(true);
+    expect(store.active).toBe(false);
+
+    publishCapture('listening');
+    expect(store.entering).toBe(false);
+    expect(store.active).toBe(true);
+
+    context.onLevel!(0.65, [0.1, 0.5, 0.9]);
+    expect(samples[samples.length - 1]).toEqual({ level: 0.65, length: 3 });
+
+    unsubscribe();
+    context.onLevel!(0.2, [0.2]);
+    expect(samples[samples.length - 1]).toEqual({ level: 0.65, length: 3 });
+
+    pending.resolve({ configured: true });
+    await flushPromises();
+    store.end();
+    await flushPromises();
+    expect(store.entering).toBe(false);
+    expect(store.active).toBe(false);
   });
 
   it('maps native errors without leaking diagnostics and keeps normal closure silent', () => {

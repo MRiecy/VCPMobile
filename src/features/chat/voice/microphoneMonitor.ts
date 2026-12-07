@@ -49,17 +49,25 @@ export function createMicrophoneMonitor(
       if (!Number.isSafeInteger(payload.sampleIndex) || payload.sampleIndex < 0
         || (payload.audioEpoch === cursor.epoch && payload.sampleIndex <= cursor.sampleIndex)) return;
       if (!Number.isFinite(payload.level) || !Number.isFinite(payload.probability)
-        || !Array.isArray(payload.bands) || payload.bands.length !== 32
-        || !payload.bands.every(Number.isFinite)) return;
+        || !Array.isArray(payload.bands) || payload.bands.length !== 32) return;
+      const bands = new Array<number>(32);
+      for (let i = 0; i < 32; i += 1) {
+        const value = payload.bands[i];
+        if (!Number.isFinite(value)) return;
+        bands[i] = value < 0 ? 0 : value > 1 ? 1 : value;
+      }
       cursor.epoch = payload.audioEpoch;
       cursor.sampleIndex = payload.sampleIndex;
       // Both fresh and recovered views receive only bounded display data.
-      const frame = {
-        ...payload, level: Math.min(1, Math.max(0, payload.level)),
-        probability: Math.min(1, Math.max(0, payload.probability)),
-        bands: payload.bands.map(value => Math.min(1, Math.max(0, value))),
+      const level = payload.level < 0 ? 0 : payload.level > 1 ? 1 : payload.level;
+      const probability = payload.probability < 0 ? 0 : payload.probability > 1 ? 1 : payload.probability;
+      const frame: VoiceAudioFrame = {
+        ...payload,
+        level,
+        probability,
+        bands,
       };
-      onLevel(frame.level, frame.bands);
+      onLevel(level, bands);
       onFrame(frame);
     } else if (payload.kind === 'stopped' || payload.kind === 'error') {
       // Native terminals already seal input in Rust; this is display cleanup.

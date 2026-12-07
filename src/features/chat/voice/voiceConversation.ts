@@ -211,11 +211,15 @@ export function createVoiceConversation(options: Options) {
     // admission, physical release and any completion after this view is gone.
     const intent = { sessionId: crypto.randomUUID(), submitted: false, observed: false };
     microphoneIntent = intent;
+    // Start document connection in parallel with begin_voice_conversation so cold
+    // voice startup overlaps instead of chaining extra IPC round-trips.
+    const documentReady = options.connectDocument();
+    void documentReady.catch(() => undefined);
     try {
       await run.ready;
       admitted = true;
       if (disposed || call !== run || microphoneIntent !== intent) return null;
-      const documentId = await options.connectDocument();
+      const documentId = await documentReady;
       if (disposed || call !== run || microphoneIntent !== intent) return null;
       intent.submitted = true;
       const result = await invoke<{ configured: boolean }>('start_voice_microphone', {
