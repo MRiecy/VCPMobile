@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
 import type { PermissionStatusDto } from "../../../core/types/native";
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { storeToRefs } from "pinia";
 import {
   Ban,
@@ -38,9 +38,12 @@ const {
   cancelBusy,
 } = storeToRefs(store);
 
+const MAX_COMMAND_INPUT_HEIGHT = 112;
+
 const outputChannel = ref<"stdout" | "stderr">("stdout");
 const notificationPermission = ref<boolean | null>(null);
 const notificationPermissionBusy = ref(false);
+const commandInputRef = ref<HTMLTextAreaElement | null>(null);
 
 const terminalStates = new Set<VcpCliJobState>([
   "completed",
@@ -148,6 +151,11 @@ const runButtonLabel = computed(() => {
   if (phase === "unavailable") return "不可用";
   return "执行";
 });
+const showRunButtonLabel = computed(() => {
+  if (runBusy.value || runtimeLoading.value) return false;
+  const phase = runtimeStatus.value?.phase;
+  return phase === "unprovisioned" || phase === "error";
+});
 
 function stateLabel(state: VcpCliJobState): string {
   const labels: Record<VcpCliJobState, string> = {
@@ -187,8 +195,20 @@ function formatTime(value: number): string {
   }).format(new Date(value));
 }
 
+function syncCommandInputHeight(): void {
+  const el = commandInputRef.value;
+  if (!el) return;
+  el.style.height = "auto";
+  if (el.scrollHeight <= 0) return;
+  const nextHeight = Math.min(el.scrollHeight, MAX_COMMAND_INPUT_HEIGHT);
+  el.style.height = `${nextHeight}px`;
+  el.style.overflowY =
+    el.scrollHeight > MAX_COMMAND_INPUT_HEIGHT ? "auto" : "hidden";
+}
+
 function updateDraft(event: Event): void {
   store.setCommandDraft((event.target as HTMLTextAreaElement).value);
+  syncCommandInputHeight();
 }
 
 async function refreshNotificationPermission(): Promise<void> {
@@ -220,6 +240,14 @@ async function requestNotificationPermission(): Promise<void> {
 watch(selectedJobId, () => {
   outputChannel.value = "stdout";
 });
+
+watch(
+  [commandDraft, commandInputRef],
+  () => {
+    void nextTick(syncCommandInputHeight);
+  },
+  { immediate: true },
+);
 
 onMounted(() => void refreshNotificationPermission());
 </script>
@@ -390,11 +418,6 @@ onMounted(() => void refreshNotificationPermission());
             </p>
           </div>
         </div>
-        <p
-          class="mt-2 border-l-2 border-amber-500/70 pl-2 text-[9px] leading-4 opacity-65"
-        >
-          仅承诺前台运行；切入后台或系统回收后，Job 可能被标记为 interrupted。
-        </p>
         <div
           v-if="notificationPermission === false"
           class="mt-2 flex items-center gap-2 border-l-2 border-amber-500/70 pl-2 text-[9px] leading-4"
@@ -487,13 +510,17 @@ onMounted(() => void refreshNotificationPermission());
       >
         {{ runError.code }} · {{ runError.message }}
       </p>
-      <form class="flex items-end gap-2" @submit.prevent>
+      <form
+        class="flex items-end gap-1.5 rounded-xl border border-black/12 bg-[var(--secondary-bg)] p-1.5 pl-3 transition-colors focus-within:border-[var(--highlight-text)] dark:border-white/12"
+        @submit.prevent
+      >
         <textarea
+          ref="commandInputRef"
           :value="commandDraft"
-          rows="3"
+          rows="1"
           spellcheck="false"
           autocomplete="off"
-          class="min-h-16 min-w-0 flex-1 resize-none rounded-xl border border-black/12 bg-[var(--secondary-bg)] px-3 py-2 font-mono text-[11px] leading-5 outline-none focus:border-[var(--highlight-text)] dark:border-white/12"
+          class="block min-h-8 max-h-[112px] min-w-0 flex-1 resize-none overflow-y-hidden bg-transparent py-1.5 font-mono text-[12px] leading-5 text-[var(--primary-text)] outline-none placeholder:opacity-45"
           placeholder="输入 Bash 命令；Enter 换行"
           aria-label="Bash 命令"
           data-vcp-cli-role="command-input"
@@ -501,7 +528,10 @@ onMounted(() => void refreshNotificationPermission());
         />
         <button
           type="button"
-          class="flex min-h-16 w-20 shrink-0 flex-col items-center justify-center gap-1 rounded-xl bg-[var(--highlight-text)] text-[10px] font-bold text-white disabled:opacity-35"
+          class="inline-flex h-8 shrink-0 items-center justify-center rounded-lg bg-[var(--highlight-text)] text-[10px] font-bold text-white transition-opacity active:opacity-80 disabled:opacity-35"
+          :class="showRunButtonLabel ? 'gap-1 px-2.5' : 'w-8'"
+          :aria-label="runButtonLabel"
+          :title="runButtonLabel"
           data-vcp-cli-action="run"
           :disabled="!canRun"
           @click="store.runDraft()"
@@ -510,15 +540,15 @@ onMounted(() => void refreshNotificationPermission());
             v-if="
               runBusy || runtimeLoading || runtimeStatus?.phase === 'preparing'
             "
-            :size="16"
+            :size="15"
             class="animate-spin"
           />
           <Ban
             v-else-if="!runtimeStatus || runtimeStatus.phase === 'unavailable'"
-            :size="16"
+            :size="15"
           />
-          <Send v-else :size="16" />
-          {{ runButtonLabel }}
+          <Send v-else :size="showRunButtonLabel ? 13 : 15" />
+          <span v-if="showRunButtonLabel">{{ runButtonLabel }}</span>
         </button>
       </form>
     </footer>
