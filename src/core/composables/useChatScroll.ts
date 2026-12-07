@@ -91,6 +91,15 @@ export function useChatScroll(options: UseChatScrollOptions) {
   const isNearBottom = (list: HTMLElement) =>
     list.scrollHeight - list.scrollTop - list.clientHeight < BOTTOM_PROXIMITY_PX;
 
+  const hasScrollableOverflow = (list: HTMLElement) =>
+    list.scrollHeight - list.clientHeight > 1;
+
+  const syncScrollToBottom = (list: HTMLElement | null) => {
+    showScrollToBottom.value = Boolean(
+      list && scrollScene.value === "free" && !isNearBottom(list),
+    );
+  };
+
   const scrollToBottom = (smooth = false, scrollOptions?: { follow?: boolean }) => {
     const list = messageListRef.value;
     if (!list) return;
@@ -448,7 +457,12 @@ export function useChatScroll(options: UseChatScrollOptions) {
       return;
     }
 
-    // 场景3：其他高度变化引起的续载评估
+    // 场景3：自由浏览态下内容增长（如流式追加）将底部推离视口时，同步置底按钮状态
+    if (scrollScene.value === "free") {
+      syncScrollToBottom(list);
+    }
+
+    // 场景4：其他高度变化引起的续载评估
     triggerAutoLoadMoreWithDebounce();
   };
 
@@ -549,9 +563,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
         scrollScene.value = "following";
         readingAnchor = null;
       }
-      showScrollToBottom.value = scrollScene.value === "following"
-        ? false
-        : !nearBottom;
+      syncScrollToBottom(list);
 
       // 触发顶部加载（仅在 free 状态下，避免 following 模式误触）
       if (
@@ -578,10 +590,12 @@ export function useChatScroll(options: UseChatScrollOptions) {
   let lastTouchMovedTowardHistory = false;
 
   const detachFromBottom = () => {
+    const list = messageListRef.value;
+    if (!list || !hasScrollableOverflow(list)) return;
     if (scrollScene.value !== "following") return;
     readingAnchor = null;
     scrollScene.value = "free";
-    showScrollToBottom.value = true;
+    syncScrollToBottom(list);
   };
 
   // Explicit message navigation takes ownership of the viewport, even on
@@ -647,7 +661,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
       if (stepY > 0) lastTouchMovedTowardHistory = true;
       else if (stepY < 0) lastTouchMovedTowardHistory = false;
     }
-    if (deltaY > TOUCH_DETACH_DISTANCE_PX) {
+    if (deltaY > TOUCH_DETACH_DISTANCE_PX && hasScrollableOverflow(list)) {
       isUserDetaching = true;
       detachFromBottom();
     }
@@ -688,8 +702,8 @@ export function useChatScroll(options: UseChatScrollOptions) {
       scrollScene.value = "following";
       readingAnchor = null;
       showScrollToBottom.value = false;
-    } else if (scrollScene.value === "free") {
-      showScrollToBottom.value = true;
+    } else {
+      syncScrollToBottom(list);
     }
   };
 
@@ -697,7 +711,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
     const list = messageListRef.value;
     if (!list) return;
 
-    if (e.deltaY < 0) {
+    if (e.deltaY < 0 && hasScrollableOverflow(list)) {
       isUserDetaching = true;
       detachFromBottom();
     } else if (e.deltaY > 0) {

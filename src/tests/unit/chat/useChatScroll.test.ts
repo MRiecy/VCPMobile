@@ -351,5 +351,118 @@ function createLayoutScroll(list: HTMLElement) {
     }
   });
 
+  it("does not show scroll-to-bottom on downward drag or wheel in empty or non-scrollable views", async () => {
+    const observer = installControllableResizeObserver();
+    const list = document.createElement("div");
+    const inner = document.createElement("div");
+    inner.className = "messages-inner-container";
+    list.appendChild(inner);
+
+    let scrollHeightValue = 400;
+    Object.defineProperties(list, {
+      scrollHeight: { configurable: true, get: () => scrollHeightValue },
+      clientHeight: { configurable: true, value: 400 },
+      scrollTop: { configurable: true, writable: true, value: 0 },
+    });
+    list.scrollTo = vi.fn();
+
+    const messageListRef = ref<HTMLElement | null>(null);
+    const count = ref(0);
+    const isLoadingHistory = ref(false);
+    const scroll = useChatScroll({
+      messageListRef,
+      messageCount: computed(() => count.value),
+      hasMoreHistory: ref(false),
+      hasMoreNewer: ref(false),
+      isLoadingHistory,
+      anchored: ref(false),
+      onLoadMore: async () => ({ addedCount: 0 }),
+    });
+
+    try {
+      messageListRef.value = list;
+      await nextTick();
+      // Exiting a topic or entering an empty topic triggers ResizeObserver -> scrollScene = "free"
+      observer.trigger();
+      await flushFrames();
+
+      list.dispatchEvent(createTouchEvent("touchstart", 100));
+      list.dispatchEvent(createTouchEvent("touchmove", 140));
+      list.dispatchEvent(createTouchEvent("touchend"));
+      list.dispatchEvent(new WheelEvent("wheel", { deltaY: -40 }));
+      await flushFrames();
+      expect(scroll.showScrollToBottom.value).toBe(false);
+
+      // Short topic whose content fits inside the viewport (not scrollable)
+      scroll.reset();
+      count.value = 2;
+      scrollHeightValue = 400;
+      observer.trigger();
+      await settleInitialRendering();
+
+      list.dispatchEvent(createTouchEvent("touchstart", 100));
+      list.dispatchEvent(createTouchEvent("touchmove", 140));
+      list.dispatchEvent(createTouchEvent("touchend"));
+      list.dispatchEvent(new WheelEvent("wheel", { deltaY: -40 }));
+      await flushFrames();
+      expect(scroll.showScrollToBottom.value).toBe(false);
+      expect(scroll.followingLatest.value).toBe(true);
+    } finally {
+      scroll.dispose();
+      observer.restore();
+    }
+  });
+
+  it("reveals scroll-to-bottom when detached near bottom and streaming pushes the tail past threshold", async () => {
+    const observer = installControllableResizeObserver();
+    const list = document.createElement("div");
+    const inner = document.createElement("div");
+    inner.className = "messages-inner-container";
+    list.appendChild(inner);
+
+    let scrollHeightValue = 1000;
+    const clientHeight = 400;
+    Object.defineProperties(list, {
+      scrollHeight: { configurable: true, get: () => scrollHeightValue },
+      clientHeight: { configurable: true, get: () => clientHeight },
+      scrollTop: { configurable: true, writable: true, value: 0 },
+    });
+    const scrollTo = vi.fn((options?: ScrollToOptions | number, y?: number) => {
+      list.scrollTop = Math.min(
+        scrollTopArgument(options, y),
+        Math.max(0, scrollHeightValue - clientHeight),
+      );
+    });
+    list.scrollTo = scrollTo;
+    const scroll = createLayoutScroll(list);
+
+    try {
+      await nextTick();
+      observer.trigger();
+      await settleInitialRendering();
+      scrollTo.mockClear();
+
+      // Slight upward drag (< 150px) pauses following without flashing the button
+      list.dispatchEvent(createTouchEvent("touchstart", 100));
+      list.dispatchEvent(createTouchEvent("touchmove", 120));
+      list.scrollTop = 580;
+      list.dispatchEvent(new Event("scroll"));
+      list.dispatchEvent(createTouchEvent("touchend"));
+      await flushFrames();
+      expect(scroll.followingLatest.value).toBe(false);
+      expect(scroll.showScrollToBottom.value).toBe(false);
+
+      // Streaming content growth pushes bottom past 150px without another scroll event
+      scrollHeightValue = 1200;
+      observer.trigger();
+      await flushFrames();
+      expect(scrollTo).not.toHaveBeenCalled();
+      expect(scroll.showScrollToBottom.value).toBe(true);
+    } finally {
+      scroll.dispose();
+      observer.restore();
+    }
+  });
+
 });
 
