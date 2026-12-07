@@ -1345,6 +1345,28 @@ async fn remove_handoff_file(path: &Path) {
     }
 }
 
+async fn allocate_agent_topic_id(
+    tx: &mut sqlx::SqliteConnection,
+    agent_id: &str,
+    mut now: i64,
+) -> Result<(String, i64), String> {
+    loop {
+        let candidate = format!("topic_{now}");
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM topics WHERE owner_type = 'agent' AND owner_id = ? AND topic_id = ?)",
+        )
+        .bind(agent_id)
+        .bind(&candidate)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if !taken {
+            return Ok((candidate, now));
+        }
+        now = now.checked_add(1).ok_or_else(|| "时间戳溢出".to_string())?;
+    }
+}
+
 #[tauri::command]
 pub async fn bind_current_share(
     app: AppHandle,
@@ -1394,8 +1416,8 @@ pub async fn bind_current_share(
     if exists == 0 {
         return Err("所选助手已不可用，请重新选择".into());
     }
-    let topic = format!("topic_share_{}_{}", delivery_id, uuid::Uuid::new_v4());
-    let now = chrono::Utc::now().timestamp_millis();
+    let (topic, now) =
+        allocate_agent_topic_id(&mut tx, &agent_id, super::utils::now_millis()).await?;
     sqlx::query("INSERT INTO topics(topic_id, owner_id, owner_type, title, created_at, updated_at, msg_count, locked, unread, unread_count) VALUES(?,?,'agent',?,?,?,0,1,0,0)")
         .bind(&topic).bind(&agent_id).bind(format!("分享 {}", chrono::Local::now().format("%H:%M:%S"))).bind(now).bind(now)
         .execute(&mut *tx).await.map_err(|e| e.to_string())?;
@@ -2043,5 +2065,46 @@ mod tests {
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
         db.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn allocate_agent_topic_id_uses_standard_timestamp_format_and_avoids_collisions() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            "CREATE TABLE topics (
+                owner_type TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                topic_id TEXT NOT NULL,
+                deleted_at INTEGER,
+                PRIMARY KEY (owner_type, owner_id, topic_id)
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO topics(owner_type, owner_id, topic_id, deleted_at)
+             VALUES ('agent', 'a1', 'topic_1700000000000', NULL),
+                    ('agent', 'a1', 'topic_1700000000001', 1700000000050),
+                    ('agent', 'a2', 'topic_1700000000002', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        let (topic, ts) = allocate_agent_topic_id(&mut conn, "a1", 1_700_000_000_000)
+            .await
+            .unwrap();
+        assert_eq!(topic, "topic_1700000000002");
+        assert_eq!(ts, 1_700_000_000_002);
+
+        let (fresh, fresh_ts) = allocate_agent_topic_id(&mut conn, "a1", 1_700_000_000_100)
+            .await
+            .unwrap();
+        assert_eq!(fresh, "topic_1700000000100");
+        assert_eq!(fresh_ts, 1_700_000_000_100);
+        drop(conn);
+        pool.close().await;
     }
 }
