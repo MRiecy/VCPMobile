@@ -67,7 +67,7 @@ Tauri 核心组件必须**严格同版本或遵循官方发布的兼容矩阵**�
 | `pulldown-cmark` | `0.13.3` | 每半年检查 | crates.io | Markdown 解析 |
 | `html5ever` / `markup5ever_rcdom` | `0.38` / `0.38` | 每半年检查 | crates.io | HTML 解析直接依赖 |
 | `htmd` | `0.5.5` | 每半年检查 | crates.io | HTML 转 Markdown |
-| `boa_engine` | `0.22.0` | 每季度检查 | crates.io | 纯 Rust 无 JIT 嵌入式 JS 插件沙箱引擎；禁用默认 feature（不引入重型 Temporal/ICU 数据），双端零 C/bindgen 依赖 |
+| `vcp-quickjs` | `0.1.0` (`quickjs-ng v0.18.0`) | 每半年检查 | 本地 workspace crate (`src-tauri/crates/vcp-quickjs`) | 嵌入式 QuickJS-NG 字节码插件沙箱；直接链接 `src-tauri/runtime-assets/quickjs/` 下 SHA-256 哈希锁定的跨平台预编译静态库（Windows/Android/Linux 本地预编译、iOS 由 `ios-archive.yml` 产出并核验），零 `bindgen`、零运行时 JIT |
 | `fancy-regex` | `0.16.2` | 每半年检查 | crates.io | 传递依赖，实际版本由 Cargo.lock 冻结 |
 | `zstd` | `0.13` | 每半年检查 | crates.io | 压缩 |
 | `zip` | `9.0.5` | 每半年检查 | crates.io | ZIP 处理，禁用默认 feature，仅启用 deflate |

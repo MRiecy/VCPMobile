@@ -1,0 +1,7 @@
+*.a binary
+*.lib binary
+*.c text eol=lf
+*.h text eol=lf
+*.py text eol=lf
+*.json text eol=lf
+LICENSE text eol=lf

@@ -2,7 +2,7 @@
 //!
 //! Manages:
 //! 1. Single built-in plugin: `VCPMobileCLI` (`builtin_cli.rs`).
-//! 2. Cross-platform user JS plugins via embedded `boa_engine` (`js_engine.rs`).
+//! 2. Cross-platform user JS plugins via precompiled QuickJS-NG (`vcp-quickjs`, `js_engine.rs`).
 //! 3. Android PRoot Alpine `stdio` plugins (`proot_stdio.rs`) and HTTP webhook plugins (`http_bridge.rs`).
 //! 4. Persistent user plugin files & Distributed allowlist (`storage.rs`).
 

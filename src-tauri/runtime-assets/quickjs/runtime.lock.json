@@ -1,0 +1,32 @@
+{
+  "quickjsNgVersion": "0.18.0",
+  "quickjsNgTag": "v0.18.0",
+  "amalgamZipUrl": "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/quickjs-amalgam.zip",
+  "amalgamZipSha256": "6c05066a6b62b483e2ba0f83d7a16688c6958182b214bfd693529434cef84a9e",
+  "amalgamCSha256": "c58c7ee45ac100e89add606aa5a35ddd7648d8252835c5389b9439c9c9fcfc24",
+  "quickjsHSha256": "6d3879c856551653a1c64fabe52d6d07dc84e97bac3df45848df626702fc30de",
+  "licenseSha256": "96f73f9d2a16c21a36b418f06073be26e7d6d5e7c1bc99756b21a4f2c74ef171",
+  "bridgeHSha256": "6dc7ba40f1e95b6fee35afc3c64fddf50e5b192a9bc5b655687a7f68f547d119",
+  "bridgeCSha256": "e2881492d46c1b7ea4c6591a0a4f69025f0e700f2a6a7d8622ba4b23da108d7c",
+  "androidNdk": "29.0.14206865",
+  "androidApi": 26,
+  "iosDeploymentTarget": "26.0",
+  "artifacts": {
+    "x86_64-pc-windows-msvc": {
+      "path": "prebuilt/x86_64-pc-windows-msvc/vcp_quickjs.lib",
+      "sha256": "394e0888c4f43e7002d97e7e4f934a9dbed9611fc67a30de4c08ad53fed9782f"
+    },
+    "aarch64-linux-android": {
+      "path": "prebuilt/aarch64-linux-android/libvcp_quickjs.a",
+      "sha256": "8d5523b17bdb426deda9b2ae7a8750cba4dea050f93f084c5cd924f2b768e9f5"
+    },
+    "x86_64-unknown-linux-gnu": {
+      "path": "prebuilt/x86_64-unknown-linux-gnu/libvcp_quickjs.a",
+      "sha256": "259131e8b71319a6ca2109e70782f0221197c1c492f26bf233075fcce0d79596"
+    },
+    "aarch64-apple-ios": {
+      "path": "prebuilt/aarch64-apple-ios/libvcp_quickjs.a",
+      "sha256": ""
+    }
+  }
+}

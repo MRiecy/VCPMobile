@@ -82,6 +82,25 @@ jobs:
           python-version: '3.12'
       - name: Verify the vendored voice runtime for iPhoneOS
         run: python src-tauri/runtime-assets/voice/build_runtime.py ios --cache-dir "$RUNNER_TEMP/voice-cache"
+      - name: Verify or build the QuickJS runtime for iPhoneOS
+        id: quickjs-runtime
+        run: |
+          python src-tauri/runtime-assets/quickjs/build_runtime.py ios --cache-dir "$RUNNER_TEMP/quickjs-cache"
+          if python -c "import json, sys; sys.exit(0 if json.load(open('src-tauri/runtime-assets/quickjs/ios/build-report.json'))['runtimeSource'] == 'built' else 1)"; then
+            echo "rebuilt=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload built QuickJS iOS runtime when unvendored
+        if: steps.quickjs-runtime.outputs.rebuilt == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ios-quickjs-runtime-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            src-tauri/runtime-assets/quickjs/prebuilt/aarch64-apple-ios/libvcp_quickjs.a
+            src-tauri/runtime-assets/quickjs/runtime.lock.json
+            src-tauri/runtime-assets/quickjs/ios/build-report.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
       - name: Generate the Xcode project
         run: pnpm tauri ios init --ci --skip-targets-install
       - name: Check the Apple project and archive tools

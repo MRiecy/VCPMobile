@@ -1,11 +1,10 @@
-//! Embedded Pure-Rust JavaScript Plugin Engine (`boa_engine` v0.22).
+//! Embedded Precompiled QuickJS-NG JavaScript Plugin Engine (`vcp-quickjs` / `quickjs-ng` v0.18.0).
 //!
 //! Executes cross-platform (Android + iOS) JS plugins inside `spawn_blocking`
-//! with strict `RuntimeLimits` (loop iteration, recursion depth, stack slots),
-//! wall-clock timeout, and an injected `globalThis.vcp` SDK (`vcp.call`,
-//! `vcp.http.fetch`, `vcp.kv.get/set/remove`, `vcp.config`, and `console.*`).
+//! with VM-enforced memory/stack/interrupt ceilings, wall-clock timeout,
+//! and an injected `globalThis.vcp` SDK (`vcp.call`, `vcp.http.fetch`,
+//! `vcp.kv.get/set/remove`, `vcp.config`, and `console.*`).
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
@@ -13,13 +12,9 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use boa_engine::builtins::promise::PromiseState;
-use boa_engine::object::FunctionObjectBuilder;
-use boa_engine::{
-    js_string, Context, JsArgs, JsError, JsNativeError, JsResult, JsValue, NativeFunction, Source,
-};
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
+use vcp_quickjs::{execute_sandboxed, QuickJsEntryMode, QuickJsRunSpec, QuickJsSandboxLimits};
 
 use crate::vcp_modules::host_api::types::{HostApiCallRequest, HostApiCallResponse};
 
@@ -29,11 +24,11 @@ use super::types::{PluginExecutionContext, PluginManifest};
 
 const MIN_TIMEOUT_MS: u64 = 500;
 const MAX_TIMEOUT_MS: u64 = 120_000;
-const LOOP_ITERATION_LIMIT: u64 = 200_000;
-const RECURSION_LIMIT: usize = 256;
-const STACK_SIZE_LIMIT: usize = 4096;
+const MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_STACK_BYTES: usize = 512 * 1024;
+const MAX_INTERRUPT_TICKS: u64 = 50_000;
 const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_PROMISE_JOB_ROUNDS: usize = 512;
+const MAX_PROMISE_JOB_ROUNDS: u32 = 1024;
 
 pub type HostApiDispatchFn = Arc<
     dyn Fn(HostApiCallRequest) -> Pin<Box<dyn Future<Output = HostApiCallResponse> + Send>>
@@ -75,29 +70,6 @@ struct JsHostEnv {
     deadline: Instant,
 }
 
-thread_local! {
-    static CURRENT_JS_HOST_ENV: RefCell<Option<JsHostEnv>> = const { RefCell::new(None) };
-}
-
-struct HostEnvGuard;
-
-impl HostEnvGuard {
-    fn install(env: JsHostEnv) -> Self {
-        CURRENT_JS_HOST_ENV.with(|slot| {
-            *slot.borrow_mut() = Some(env);
-        });
-        Self
-    }
-}
-
-impl Drop for HostEnvGuard {
-    fn drop(&mut self) {
-        CURRENT_JS_HOST_ENV.with(|slot| {
-            *slot.borrow_mut() = None;
-        });
-    }
-}
-
 fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
@@ -113,7 +85,7 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
 }
 
 const BOOTSTRAP_SDK_SCRIPT: &str = r#"
-(function(nativeCall, nativeHttpFetch, nativeKvGet, nativeKvSet, nativeKvRemove, nativeLog, rawConfig) {
+(function(rawInvoke, rawConfig) {
   function deepFreeze(obj) {
     if (obj && typeof obj === 'object' && !Object.isFrozen(obj)) {
       Object.freeze(obj);
@@ -133,24 +105,25 @@ const BOOTSTRAP_SDK_SCRIPT: &str = r#"
     }
   });
 
+  const invokeHost = (op, payload) => rawInvoke(op, JSON.stringify(payload));
   const frozenConfig = deepFreeze(rawConfig && typeof rawConfig === 'object' ? rawConfig : {});
 
   const kvApi = Object.freeze({
-    get: (key) => nativeKvGet(String(key)),
-    set: (key, value) => nativeKvSet(String(key), value === undefined ? null : value),
-    remove: (key) => nativeKvRemove(String(key)),
-    delete: (key) => nativeKvRemove(String(key)),
+    get: (key) => invokeHost('kv_get', { key: String(key) }),
+    set: (key, value) => invokeHost('kv_set', { key: String(key), value: value === undefined ? null : value }),
+    remove: (key) => invokeHost('kv_remove', { key: String(key) }),
+    delete: (key) => invokeHost('kv_remove', { key: String(key) }),
   });
 
   const httpApi = Object.freeze({
-    fetchSync: (url, options) => nativeHttpFetch(String(url), options === undefined ? {} : options),
-    fetch: wrapPromise((url, options) => nativeHttpFetch(String(url), options === undefined ? {} : options)),
+    fetchSync: (url, options) => invokeHost('http_fetch', { url: String(url), options: options === undefined ? {} : options }),
+    fetch: wrapPromise((url, options) => invokeHost('http_fetch', { url: String(url), options: options === undefined ? {} : options })),
   });
 
   const vcpSdk = Object.freeze({
     config: frozenConfig,
-    callSync: (method, params) => nativeCall(String(method), params === undefined ? {} : params),
-    call: wrapPromise((method, params) => nativeCall(String(method), params === undefined ? {} : params)),
+    callSync: (method, params) => invokeHost('call', { method: String(method), params: params === undefined ? {} : params }),
+    call: wrapPromise((method, params) => invokeHost('call', { method: String(method), params: params === undefined ? {} : params })),
     http: httpApi,
     kv: kvApi,
   });
@@ -174,45 +147,16 @@ const BOOTSTRAP_SDK_SCRIPT: &str = r#"
   }).join(' ');
 
   globalThis.console = Object.freeze({
-    log: (...args) => nativeLog('info', formatConsoleArgs(args)),
-    info: (...args) => nativeLog('info', formatConsoleArgs(args)),
-    debug: (...args) => nativeLog('debug', formatConsoleArgs(args)),
-    warn: (...args) => nativeLog('warn', formatConsoleArgs(args)),
-    error: (...args) => nativeLog('error', formatConsoleArgs(args)),
+    log: (...args) => invokeHost('log', { level: 'info', message: formatConsoleArgs(args) }),
+    info: (...args) => invokeHost('log', { level: 'info', message: formatConsoleArgs(args) }),
+    debug: (...args) => invokeHost('log', { level: 'debug', message: formatConsoleArgs(args) }),
+    warn: (...args) => invokeHost('log', { level: 'warn', message: formatConsoleArgs(args) }),
+    error: (...args) => invokeHost('log', { level: 'error', message: formatConsoleArgs(args) }),
   });
 
   globalThis.module = { exports: {} };
   globalThis.exports = globalThis.module.exports;
 })
-"#;
-
-const RESOLVE_EXECUTE_FN_SCRIPT: &str = r#"
-(function() {
-  if (typeof execute === 'function') return execute;
-  if (typeof globalThis.execute === 'function') return globalThis.execute;
-  if (globalThis.module && globalThis.module.exports) {
-    if (typeof globalThis.module.exports.execute === 'function') return globalThis.module.exports.execute;
-    if (typeof globalThis.module.exports === 'function') return globalThis.module.exports;
-  }
-  if (globalThis.exports && typeof globalThis.exports.execute === 'function') return globalThis.exports.execute;
-  return undefined;
-})()
-"#;
-
-const RESOLVE_POLL_FN_SCRIPT: &str = r#"
-(function() {
-  if (typeof poll === 'function') return poll;
-  if (typeof globalThis.poll === 'function') return globalThis.poll;
-  if (globalThis.module && globalThis.module.exports) {
-    if (typeof globalThis.module.exports.poll === 'function') return globalThis.module.exports.poll;
-    if (typeof globalThis.module.exports.execute === 'function') return globalThis.module.exports.execute;
-    if (typeof globalThis.module.exports === 'function') return globalThis.module.exports;
-  }
-  if (globalThis.exports && typeof globalThis.exports.poll === 'function') return globalThis.exports.poll;
-  if (typeof execute === 'function') return execute;
-  if (typeof globalThis.execute === 'function') return globalThis.execute;
-  return undefined;
-})()
 "#;
 
 /// Executes a `synchronous` or `asynchronous` JS plugin (`execute(args, ctx)`).
@@ -345,9 +289,12 @@ fn run_js_blocking(
         "isLocalChat": req.execution_context.as_ref().is_none_or(|c| c.is_local_chat),
         "config": req.config_values,
     });
-    let config_json_val = serde_json::to_value(&req.config_values).unwrap_or_else(|_| json!({}));
+    let config_json =
+        serde_json::to_string(&req.config_values).unwrap_or_else(|_| "{}".to_string());
+    let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+    let ctx_json = serde_json::to_string(&ctx_payload).unwrap_or_else(|_| "{}".to_string());
 
-    let _env_guard = HostEnvGuard::install(JsHostEnv {
+    let env = JsHostEnv {
         plugin_name: plugin_name.clone(),
         plugin_dir: req.plugin_dir,
         permissions: req.manifest.permissions,
@@ -355,519 +302,270 @@ fn run_js_blocking(
         host_dispatcher: req.host_dispatcher,
         tokio_handle,
         deadline,
-    });
-
-    let mut context = Context::default();
-    context
-        .runtime_limits_mut()
-        .set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
-    context
-        .runtime_limits_mut()
-        .set_recursion_limit(RECURSION_LIMIT);
-    context
-        .runtime_limits_mut()
-        .set_stack_size_limit(STACK_SIZE_LIMIT);
-
-    install_vcp_sdk(&mut context, &config_json_val, &plugin_name)?;
-
-    // Evaluate plugin script source
-    context
-        .eval(Source::from_bytes(req.script_source.as_bytes()))
-        .map_err(|err| {
-            let base = format_js_error(&plugin_name, "脚本加载", err, &mut context);
-            if req.script_source.contains("export ") && base.contains("SyntaxError") {
-                format!(
-                    "{base}（提示：请直接定义 `async function execute(args, ctx)` 或使用 `module.exports = {{ execute }}`，无需 ES Module `export` 关键字）"
-                )
-            } else {
-                base
-            }
-        })?;
-
-    context
-        .run_jobs()
-        .map_err(|err| format_js_error(&plugin_name, "初始化微任务", err, &mut context))?;
-
-    let resolver_src = match mode {
-        JsEntryMode::Execute => RESOLVE_EXECUTE_FN_SCRIPT,
-        JsEntryMode::Poll => RESOLVE_POLL_FN_SCRIPT,
-    };
-    let entry_val = context
-        .eval(Source::from_bytes(resolver_src.as_bytes()))
-        .map_err(|err| format_js_error(&plugin_name, "解析入口函数", err, &mut context))?;
-
-    let callable = entry_val.as_callable().ok_or_else(|| match mode {
-        JsEntryMode::Execute => format!(
-            "JS 插件 '{plugin_name}' 未导出可调用的 execute(args, ctx) 函数（支持顶层 `async function execute(args, ctx)`、`globalThis.execute` 或 `module.exports = {{ execute }}`）"
-        ),
-        JsEntryMode::Poll => format!(
-            "static JS 插件 '{plugin_name}' 未导出可调用的 poll(ctx) 函数（支持顶层 `async function poll(ctx)` 或 `module.exports = {{ poll }}`）"
-        ),
-    })?;
-
-    let js_ctx = JsValue::from_json(&ctx_payload, &mut context)
-        .map_err(|err| format_js_error(&plugin_name, "构造上下文参数", err, &mut context))?;
-
-    let call_result = match mode {
-        JsEntryMode::Execute => {
-            let js_args = JsValue::from_json(&args, &mut context)
-                .map_err(|err| format_js_error(&plugin_name, "构造调用参数", err, &mut context))?;
-            callable
-                .call(&JsValue::undefined(), &[js_args, js_ctx], &mut context)
-                .map_err(|err| format_js_error(&plugin_name, "执行 execute()", err, &mut context))?
-        }
-        JsEntryMode::Poll => callable
-            .call(&JsValue::undefined(), &[js_ctx], &mut context)
-            .map_err(|err| format_js_error(&plugin_name, "执行 poll()", err, &mut context))?,
     };
 
-    if let Some(promise) = call_result.as_promise() {
-        for _ in 0..MAX_PROMISE_JOB_ROUNDS {
-            if !matches!(promise.state(), PromiseState::Pending) {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(format!("JS 插件 '{plugin_name}' 执行超时"));
-            }
-            context
-                .run_jobs()
-                .map_err(|err| format_js_error(&plugin_name, "异步微任务", err, &mut context))?;
-            if matches!(promise.state(), PromiseState::Pending) {
-                break;
-            }
-        }
+    let qjs_mode = match mode {
+        JsEntryMode::Execute => QuickJsEntryMode::Execute,
+        JsEntryMode::Poll => QuickJsEntryMode::Poll,
+    };
 
-        match promise.state() {
-            PromiseState::Fulfilled(resolved_val) => {
-                js_value_to_json(&plugin_name, &resolved_val, &mut context)
-            }
-            PromiseState::Rejected(reason) => {
-                let reason_text = format_js_value(&reason, &mut context);
-                Err(format!("JS 插件 '{plugin_name}' 执行异常: {reason_text}"))
-            }
-            PromiseState::Pending => Err(format!(
-                "JS 插件 '{plugin_name}' 返回的 Promise 未能完成 (存在未决的悬空 Promise)"
-            )),
-        }
+    execute_sandboxed(
+        QuickJsRunSpec {
+            plugin_name: &plugin_name,
+            bootstrap_js: BOOTSTRAP_SDK_SCRIPT,
+            config_json: &config_json,
+            script_source: &req.script_source,
+            args_json: &args_json,
+            ctx_json: &ctx_json,
+            entry_mode: qjs_mode,
+            limits: QuickJsSandboxLimits {
+                memory_limit_bytes: MEMORY_LIMIT_BYTES,
+                max_stack_bytes: MAX_STACK_BYTES,
+                max_interrupt_ticks: MAX_INTERRUPT_TICKS,
+                max_job_rounds: MAX_PROMISE_JOB_ROUNDS,
+            },
+        },
+        |op, payload_json| dispatch_host_op(&env, op, payload_json),
+        || Instant::now() >= env.deadline,
+    )
+}
+
+// ============================================================
+// Host Operations Bound into `globalThis.vcp`
+// ============================================================
+
+fn dispatch_host_op(env: &JsHostEnv, op: &str, payload_json: &str) -> Result<Vec<u8>, String> {
+    if Instant::now() >= env.deadline {
+        return Err(format!("插件 '{}' 执行已超时", env.plugin_name));
+    }
+
+    let payload: Value = if payload_json.trim().is_empty() {
+        Value::Null
     } else {
-        context
-            .run_jobs()
-            .map_err(|err| format_js_error(&plugin_name, "收尾微任务", err, &mut context))?;
-        js_value_to_json(&plugin_name, &call_result, &mut context)
+        serde_json::from_str(payload_json).map_err(|e| format!("解析 JS Host 桥接参数失败: {e}"))?
+    };
+
+    match op {
+        "call" => handle_host_call(env, &payload),
+        "http_fetch" => handle_http_fetch(env, &payload),
+        "kv_get" => handle_kv_get(env, &payload),
+        "kv_set" => handle_kv_set(env, &payload),
+        "kv_remove" => handle_kv_remove(env, &payload),
+        "log" => {
+            handle_console_log(env, &payload);
+            Ok(b"null".to_vec())
+        }
+        other => Err(format!("未知的 VCP Host 桥接操作: '{other}'")),
     }
 }
 
-fn install_vcp_sdk(
-    context: &mut Context,
-    config_json_val: &Value,
-    plugin_name: &str,
-) -> Result<(), String> {
-    let fn_call = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(native_vcp_call),
-    )
-    .length(2)
-    .build();
-
-    let fn_http = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(native_vcp_http_fetch),
-    )
-    .length(2)
-    .build();
-
-    let fn_kv_get = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(native_vcp_kv_get),
-    )
-    .length(1)
-    .build();
-
-    let fn_kv_set = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(native_vcp_kv_set),
-    )
-    .length(2)
-    .build();
-
-    let fn_kv_remove = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(native_vcp_kv_remove),
-    )
-    .length(1)
-    .build();
-
-    let fn_log = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(native_vcp_console_log),
-    )
-    .length(2)
-    .build();
-
-    let js_config = JsValue::from_json(config_json_val, context)
-        .map_err(|err| format_js_error(plugin_name, "注入 config", err, context))?;
-
-    let bootstrap_val = context
-        .eval(Source::from_bytes(BOOTSTRAP_SDK_SCRIPT.as_bytes()))
-        .map_err(|err| format_js_error(plugin_name, "初始化 VCP SDK", err, context))?;
-
-    let bootstrap_fn = bootstrap_val
-        .as_callable()
-        .ok_or_else(|| "内部错误: VCP JS SDK 引导器不可调用".to_string())?;
-
-    bootstrap_fn
-        .call(
-            &JsValue::undefined(),
-            &[
-                fn_call.into(),
-                fn_http.into(),
-                fn_kv_get.into(),
-                fn_kv_set.into(),
-                fn_kv_remove.into(),
-                fn_log.into(),
-                js_config,
-            ],
-            context,
-        )
-        .map_err(|err| format_js_error(plugin_name, "挂载 globalThis.vcp", err, context))?;
-
-    Ok(())
-}
-
-// ============================================================
-// Native Functions Bound into `globalThis.vcp`
-// ============================================================
-
-fn with_host_env<T>(f: impl FnOnce(&JsHostEnv) -> Result<T, String>) -> JsResult<T> {
-    let outcome = CURRENT_JS_HOST_ENV.with(|slot| {
-        let borrow = slot.borrow();
-        let env = borrow
-            .as_ref()
-            .ok_or_else(|| "VCP Host 环境未挂载".to_string())?;
-        if Instant::now() >= env.deadline {
-            return Err(format!("插件 '{}' 执行已超时", env.plugin_name));
-        }
-        f(env)
-    });
-    outcome.map_err(|msg| JsNativeError::error().with_message(msg).into())
-}
-
-fn native_vcp_call(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let method = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_lossy()
+fn handle_host_call(env: &JsHostEnv, payload: &Value) -> Result<Vec<u8>, String> {
+    let method = payload
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
         .trim()
         .to_string();
-    let params = js_arg_to_json(args.get_or_undefined(1), context, json!({}))?;
+    let params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    let response_data = with_host_env(|env| {
-        check_host_api_permission(&env.permissions, &method)?;
-        let remaining = env
-            .deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| format!("插件 '{}' 调用 '{}' 前已超时", env.plugin_name, method))?;
+    check_host_api_permission(&env.permissions, &method)?;
+    let remaining = env
+        .deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| format!("插件 '{}' 调用 '{}' 前已超时", env.plugin_name, method))?;
 
-        let request = HostApiCallRequest {
-            method: method.clone(),
-            params,
-            caller_plugin: Some(env.plugin_name.clone()),
-        };
-        let fut = (env.host_dispatcher)(request);
-        let response = env
-            .tokio_handle
-            .block_on(async move { tokio::time::timeout(remaining, fut).await })
-            .map_err(|_| format!("调用 Host API '{method}' 超时"))?;
+    let request = HostApiCallRequest {
+        method: method.clone(),
+        params,
+        caller_plugin: Some(env.plugin_name.clone()),
+    };
+    let fut = (env.host_dispatcher)(request);
+    let response = env
+        .tokio_handle
+        .block_on(async move { tokio::time::timeout(remaining, fut).await })
+        .map_err(|_| format!("调用 Host API '{method}' 超时"))?;
 
-        if response.ok {
-            Ok(response.data.unwrap_or(Value::Null))
-        } else if let Some(err) = response.error {
-            Err(err.message)
-        } else {
-            Err(format!("Host API '{method}' 调用失败"))
-        }
-    })?;
-
-    JsValue::from_json(&response_data, context)
+    if response.ok {
+        let data = response.data.unwrap_or(Value::Null);
+        serde_json::to_vec(&data).map_err(|e| format!("序列化 Host API 返回值失败: {e}"))
+    } else if let Some(err) = response.error {
+        Err(err.message)
+    } else {
+        Err(format!("Host API '{method}' 调用失败"))
+    }
 }
 
-fn native_vcp_http_fetch(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let url_str = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_lossy()
+fn handle_http_fetch(env: &JsHostEnv, payload: &Value) -> Result<Vec<u8>, String> {
+    let url_str = payload
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
         .trim()
         .to_string();
-    let options_val = js_arg_to_json(args.get_or_undefined(1), context, json!({}))?;
+    let options_val = payload.get("options").cloned().unwrap_or_else(|| json!({}));
 
-    let response_json = with_host_env(|env| {
-        let parsed_url = url::Url::parse(&url_str)
-            .map_err(|err| format!("vcp.http.fetch URL 非法 ('{url_str}'): {err}"))?;
-        if !matches!(parsed_url.scheme(), "http" | "https") {
-            return Err(format!(
-                "vcp.http.fetch 仅支持 http/https 协议，实际为 '{}'",
-                parsed_url.scheme()
-            ));
-        }
+    let parsed_url = url::Url::parse(&url_str)
+        .map_err(|err| format!("vcp.http.fetch URL 非法 ('{url_str}'): {err}"))?;
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        return Err(format!(
+            "vcp.http.fetch 仅支持 http/https 协议，实际为 '{}'",
+            parsed_url.scheme()
+        ));
+    }
 
-        let remaining = env
-            .deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| "vcp.http.fetch 请求前已超时".to_string())?;
+    let remaining = env
+        .deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| "vcp.http.fetch 请求前已超时".to_string())?;
 
-        let opts = options_val.as_object();
-        let method_str = opts
-            .and_then(|o| o.get("method"))
-            .and_then(Value::as_str)
-            .unwrap_or("GET")
-            .trim()
-            .to_ascii_uppercase();
-        let req_method = reqwest::Method::from_bytes(method_str.as_bytes())
-            .map_err(|_| format!("不支持的 HTTP 方法: '{method_str}'"))?;
+    let opts = options_val.as_object();
+    let method_str = opts
+        .and_then(|o| o.get("method"))
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .trim()
+        .to_ascii_uppercase();
+    let req_method = reqwest::Method::from_bytes(method_str.as_bytes())
+        .map_err(|_| format!("不支持的 HTTP 方法: '{method_str}'"))?;
 
-        let req_timeout = opts
-            .and_then(|o| o.get("timeout"))
-            .and_then(Value::as_u64)
-            .map(Duration::from_millis)
-            .map_or(remaining, |custom| custom.min(remaining));
+    let req_timeout = opts
+        .and_then(|o| o.get("timeout"))
+        .and_then(Value::as_u64)
+        .map(Duration::from_millis)
+        .map_or(remaining, |custom| custom.min(remaining));
 
-        let client = shared_http_client()?;
-        let mut builder = client.request(req_method, parsed_url).timeout(req_timeout);
+    let client = shared_http_client()?;
+    let mut builder = client.request(req_method, parsed_url).timeout(req_timeout);
 
-        if let Some(headers_obj) = opts
-            .and_then(|o| o.get("headers"))
-            .and_then(Value::as_object)
-        {
-            for (k, v) in headers_obj {
-                let val_str = match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                builder = builder.header(k.as_str(), val_str);
-            }
-        }
-
-        if let Some(body_val) = opts.and_then(|o| o.get("body")) {
-            if !body_val.is_null() {
-                match body_val {
-                    Value::String(s) => {
-                        builder = builder.body(s.clone());
-                    }
-                    other => {
-                        let encoded = serde_json::to_string(other)
-                            .map_err(|e| format!("序列化 HTTP 请求体失败: {e}"))?;
-                        builder = builder
-                            .header("content-type", "application/json")
-                            .body(encoded);
-                    }
-                }
-            }
-        }
-
-        env.tokio_handle.block_on(async move {
-            let fut = async {
-                let resp = builder
-                    .send()
-                    .await
-                    .map_err(|err| format!("HTTP 请求失败: {err}"))?;
-                let status = resp.status().as_u16();
-                let ok = resp.status().is_success();
-                let mut headers_map = Map::new();
-                for (name, value) in resp.headers() {
-                    if let Ok(v_str) = value.to_str() {
-                        headers_map
-                            .insert(name.as_str().to_string(), Value::String(v_str.to_string()));
-                    }
-                }
-
-                let mut body_bytes = Vec::new();
-                let mut stream = resp.bytes_stream();
-                while let Some(chunk) = stream.next().await {
-                    let chunk = chunk.map_err(|err| format!("读取 HTTP 响应流失败: {err}"))?;
-                    if body_bytes.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
-                        return Err("HTTP 响应体超过 2MB 安全上限".to_string());
-                    }
-                    body_bytes.extend_from_slice(&chunk);
-                }
-
-                let text = String::from_utf8_lossy(&body_bytes).into_owned();
-                let parsed_json = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
-
-                Ok(json!({
-                    "status": status,
-                    "ok": ok,
-                    "headers": headers_map,
-                    "text": text,
-                    "json": parsed_json,
-                }))
+    if let Some(headers_obj) = opts
+        .and_then(|o| o.get("headers"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in headers_obj {
+            let val_str = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
             };
-
-            tokio::time::timeout(req_timeout, fut)
-                .await
-                .map_err(|_| "vcp.http.fetch 请求超时".to_string())?
-        })
-    })?;
-
-    JsValue::from_json(&response_json, context)
-}
-
-fn native_vcp_kv_get(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let key = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_lossy();
-
-    let val = with_host_env(|env| {
-        let _guard = env
-            .kv_lock
-            .lock()
-            .map_err(|_| "插件 KV 状态锁已损坏".to_string())?;
-        let map = read_plugin_kv_map(&env.plugin_dir)?;
-        Ok(map.get(&key).cloned().unwrap_or(Value::Null))
-    })?;
-
-    JsValue::from_json(&val, context)
-}
-
-fn native_vcp_kv_set(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let key = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_lossy();
-    let value = js_arg_to_json(args.get_or_undefined(1), context, Value::Null)?;
-
-    with_host_env(|env| {
-        let _guard = env
-            .kv_lock
-            .lock()
-            .map_err(|_| "插件 KV 状态锁已损坏".to_string())?;
-        write_plugin_kv_entry(&env.plugin_dir, &key, Some(value))?;
-        Ok(())
-    })?;
-
-    Ok(JsValue::from(true))
-}
-
-fn native_vcp_kv_remove(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let key = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_lossy();
-
-    with_host_env(|env| {
-        let _guard = env
-            .kv_lock
-            .lock()
-            .map_err(|_| "插件 KV 状态锁已损坏".to_string())?;
-        write_plugin_kv_entry(&env.plugin_dir, &key, None)?;
-        Ok(())
-    })?;
-
-    Ok(JsValue::from(true))
-}
-
-fn native_vcp_console_log(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let level = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_lossy();
-    let message = args
-        .get_or_undefined(1)
-        .to_string(context)?
-        .to_std_string_lossy();
-
-    CURRENT_JS_HOST_ENV.with(|slot| {
-        let plugin_name = slot
-            .borrow()
-            .as_ref()
-            .map(|e| e.plugin_name.clone())
-            .unwrap_or_else(|| "unknown".to_string());
-        match level.as_str() {
-            "warn" | "error" => log::warn!("[JSPlugin:{plugin_name}] {message}"),
-            _ => log::info!("[JSPlugin:{plugin_name}] {message}"),
+            builder = builder.header(k.as_str(), val_str);
         }
-    });
-
-    Ok(JsValue::undefined())
-}
-
-// ============================================================
-// Value & Error Conversion Helpers
-// ============================================================
-
-fn js_arg_to_json(val: &JsValue, context: &mut Context, default: Value) -> JsResult<Value> {
-    if val.is_undefined() {
-        return Ok(default);
     }
-    Ok(val.to_json(context)?.unwrap_or(default))
-}
 
-fn js_value_to_json(
-    plugin_name: &str,
-    val: &JsValue,
-    context: &mut Context,
-) -> Result<Value, String> {
-    if val.is_undefined() {
-        return Ok(Value::Null);
-    }
-    val.to_json(context)
-        .map(|opt| opt.unwrap_or(Value::Null))
-        .map_err(|err| format_js_error(plugin_name, "序列化返回值", err, context))
-}
-
-fn format_js_error(
-    plugin_name: &str,
-    stage: &str,
-    error: JsError,
-    context: &mut Context,
-) -> String {
-    let detail = if let Ok(opaque) = error.try_native(context) {
-        opaque.to_string()
-    } else {
-        match error.into_opaque(context) {
-            Ok(val) => format_js_value(&val, context),
-            Err(fallback) => fallback.to_string(),
-        }
-    };
-    format!("JS 插件 '{plugin_name}' {stage}失败: {detail}")
-}
-
-fn format_js_value(val: &JsValue, context: &mut Context) -> String {
-    if let Some(obj) = val.as_object() {
-        if let Ok(msg_val) = obj.get(js_string!("message"), context) {
-            if !msg_val.is_undefined() {
-                if let Ok(msg_str) = msg_val.to_string(context) {
-                    let text = msg_str.to_std_string_lossy();
-                    if !text.is_empty() {
-                        return text;
-                    }
+    if let Some(body_val) = opts.and_then(|o| o.get("body")) {
+        if !body_val.is_null() {
+            match body_val {
+                Value::String(s) => {
+                    builder = builder.body(s.clone());
+                }
+                other => {
+                    let encoded = serde_json::to_string(other)
+                        .map_err(|e| format!("序列化 HTTP 请求体失败: {e}"))?;
+                    builder = builder
+                        .header("content-type", "application/json")
+                        .body(encoded);
                 }
             }
         }
     }
-    val.to_string(context)
-        .map(|s| s.to_std_string_lossy())
-        .unwrap_or_else(|_| format!("{val:?}"))
+
+    let response_json = env.tokio_handle.block_on(async move {
+        let fut = async {
+            let resp = builder
+                .send()
+                .await
+                .map_err(|err| format!("HTTP 请求失败: {err}"))?;
+            let status = resp.status().as_u16();
+            let ok = resp.status().is_success();
+            let mut headers_map = Map::new();
+            for (name, value) in resp.headers() {
+                if let Ok(v_str) = value.to_str() {
+                    headers_map.insert(name.as_str().to_string(), Value::String(v_str.to_string()));
+                }
+            }
+
+            let mut body_bytes = Vec::new();
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|err| format!("读取 HTTP 响应流失败: {err}"))?;
+                if body_bytes.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
+                    return Err("HTTP 响应体超过 2MB 安全上限".to_string());
+                }
+                body_bytes.extend_from_slice(&chunk);
+            }
+
+            let text = String::from_utf8_lossy(&body_bytes).into_owned();
+            let parsed_json = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+
+            Ok(json!({
+                "status": status,
+                "ok": ok,
+                "headers": headers_map,
+                "text": text,
+                "json": parsed_json,
+            }))
+        };
+
+        tokio::time::timeout(req_timeout, fut)
+            .await
+            .map_err(|_| "vcp.http.fetch 请求超时".to_string())?
+    })?;
+
+    serde_json::to_vec(&response_json).map_err(|e| format!("序列化 HTTP 响应失败: {e}"))
+}
+
+fn handle_kv_get(env: &JsHostEnv, payload: &Value) -> Result<Vec<u8>, String> {
+    let key = payload
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let _guard = env
+        .kv_lock
+        .lock()
+        .map_err(|_| "插件 KV 状态锁已损坏".to_string())?;
+    let map = read_plugin_kv_map(&env.plugin_dir)?;
+    let val = map.get(key).cloned().unwrap_or(Value::Null);
+    serde_json::to_vec(&val).map_err(|e| format!("序列化 KV 读取结果失败: {e}"))
+}
+
+fn handle_kv_set(env: &JsHostEnv, payload: &Value) -> Result<Vec<u8>, String> {
+    let key = payload
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let value = payload.get("value").cloned().unwrap_or(Value::Null);
+    let _guard = env
+        .kv_lock
+        .lock()
+        .map_err(|_| "插件 KV 状态锁已损坏".to_string())?;
+    write_plugin_kv_entry(&env.plugin_dir, key, Some(value))?;
+    Ok(b"true".to_vec())
+}
+
+fn handle_kv_remove(env: &JsHostEnv, payload: &Value) -> Result<Vec<u8>, String> {
+    let key = payload
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let _guard = env
+        .kv_lock
+        .lock()
+        .map_err(|_| "插件 KV 状态锁已损坏".to_string())?;
+    write_plugin_kv_entry(&env.plugin_dir, key, None)?;
+    Ok(b"true".to_vec())
+}
+
+fn handle_console_log(env: &JsHostEnv, payload: &Value) {
+    let level = payload
+        .get("level")
+        .and_then(Value::as_str)
+        .unwrap_or("info");
+    let message = payload
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match level {
+        "warn" | "error" => log::warn!("[JSPlugin:{}] {message}", env.plugin_name),
+        _ => log::info!("[JSPlugin:{}] {message}", env.plugin_name),
+    }
 }
 
 #[cfg(test)]
@@ -1057,7 +755,7 @@ mod tests {
             json!({}),
         )
         .await
-        .expect_err("infinite loop must hit Boa RuntimeLimits");
+        .expect_err("infinite loop must hit QuickJS interrupt limit");
         assert!(err.contains("InfiniteLoop"));
     }
 }
