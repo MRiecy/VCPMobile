@@ -25,9 +25,8 @@ pub struct ProvisionPaths {
     pub proot_loader: PathBuf,
     pub rootfs_parent: PathBuf,
     pub workspace: PathBuf,
-    pub skills: PathBuf,
+    pub home: PathBuf,
     pub output: PathBuf,
-    pub projection_root: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +34,8 @@ pub struct ProvisionedRuntime {
     pub profile: VcpCliCommandProfile,
     pub rootfs: PathBuf,
     pub workspace: PathBuf,
-    pub skills: PathBuf,
+    pub home: PathBuf,
     pub output: PathBuf,
-    pub projection_root: PathBuf,
     pub proot_binary: PathBuf,
 }
 
@@ -93,9 +91,9 @@ pub fn provision_verified_runtime_blocking(
 ) -> Result<ProvisionedRuntime, ProvisionError> {
     ensure_private_directory(&paths.rootfs_parent, "rootfsParent")?;
     ensure_private_directory(&paths.workspace, "workspace")?;
-    ensure_private_directory(&paths.skills, "skills")?;
+    ensure_private_directory(&paths.home, "home")?;
+    ensure_private_directory(&paths.home.join(".ssh"), "home.ssh")?;
     ensure_private_directory(&paths.output, "output")?;
-    ensure_private_directory(&paths.projection_root, "projectionRoot")?;
 
     cleanup_stale_staging_directories(&paths.rootfs_parent, &profile.profile_id)?;
     let final_root = paths.rootfs_parent.join(&profile.profile_id);
@@ -107,9 +105,8 @@ pub fn provision_verified_runtime_blocking(
                     profile,
                     rootfs: final_root,
                     workspace: paths.workspace,
-                    skills: paths.skills,
+                    home: paths.home,
                     output: paths.output,
-                    projection_root: paths.projection_root,
                     proot_binary: paths.proot_binary,
                 });
             }
@@ -182,9 +179,8 @@ pub fn provision_verified_runtime_blocking(
         profile,
         rootfs: final_root,
         workspace: paths.workspace,
-        skills: paths.skills,
+        home: paths.home,
         output: paths.output,
-        projection_root: paths.projection_root,
         proot_binary: paths.proot_binary,
     })
 }
@@ -423,12 +419,6 @@ fn extract_archive(
         )
     })?;
     verify_tar_content_hash(hashing_reader, expected_tar_sha256)?;
-    // 第二遍已完全读取后再复核压缩实物，阻止两遍之间或读取期间的替换被提交。
-    drop(open_verified_archive(
-        archive_path,
-        expected_archive_bytes,
-        expected_archive_sha256,
-    )?);
 
     // Android app domain 不允许建立 tar hardlink；从已验证的最终普通文件复制。
     for plan in plans

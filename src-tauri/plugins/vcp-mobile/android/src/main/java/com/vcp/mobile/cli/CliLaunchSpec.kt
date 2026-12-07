@@ -58,6 +58,7 @@ internal fun buildProotArguments(
     prootPath: String,
     rootfsPath: String,
     workspacePath: String,
+    homePath: String,
     cwd: String,
     command: String,
     sessionId: String? = null,
@@ -74,6 +75,8 @@ internal fun buildProotArguments(
     add("/proc")
     add("-b")
     add("$workspacePath:/workspace")
+    add("-b")
+    add("$homePath:/root")
     add("-w")
     add(validateGuestCwd(cwd))
     add("/usr/bin/env")
@@ -96,6 +99,7 @@ internal fun buildProotTerminalArguments(
     prootPath: String,
     rootfsPath: String,
     workspacePath: String,
+    homePath: String,
     cwd: String,
 ): List<String> = buildList {
     add(prootPath)
@@ -110,6 +114,8 @@ internal fun buildProotTerminalArguments(
     add("/proc")
     add("-b")
     add("$workspacePath:/workspace")
+    add("-b")
+    add("$homePath:/root")
     add("-w")
     add(validateGuestCwd(cwd))
     add("/usr/bin/env")

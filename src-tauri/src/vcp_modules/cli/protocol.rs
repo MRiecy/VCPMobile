@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::{Component, Path};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -28,7 +27,6 @@ pub const MAX_COMMAND_BYTES: usize = 65_536;
 
 const MAX_IDENTIFIER_BYTES: usize = 128;
 const MAX_CURSOR_BYTES: usize = 512;
-const MAX_RESOURCE_PATH_BYTES: usize = 4_096;
 
 static REASONING_TAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)<\s*(/?)\s*(think(?:ing)?)\b[^>]*>")
@@ -68,17 +66,6 @@ pub enum VcpCliAction {
         timeout_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_in_background: Option<bool>,
-    },
-    ListSkills,
-    ReadSkill {
-        skill_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        resource_path: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_bytes: Option<usize>,
-    },
-    MaterializeSkill {
-        skill_id: String,
     },
     Poll {
         job_id: String,
@@ -132,25 +119,6 @@ pub fn validate_structured_vcp_cli_action(
                 );
             }
         }
-        VcpCliAction::ListSkills => push_field(&mut fields, "action", "list_skills"),
-        VcpCliAction::ReadSkill {
-            skill_id,
-            resource_path,
-            max_bytes,
-        } => {
-            push_field(&mut fields, "action", "read_skill");
-            push_field(&mut fields, "skill_id", skill_id);
-            if let Some(resource_path) = resource_path {
-                push_field(&mut fields, "resource_path", resource_path);
-            }
-            if let Some(max_bytes) = max_bytes {
-                push_field(&mut fields, "max_bytes", max_bytes.to_string());
-            }
-        }
-        VcpCliAction::MaterializeSkill { skill_id } => {
-            push_field(&mut fields, "action", "materialize_skill");
-            push_field(&mut fields, "skill_id", skill_id);
-        }
         VcpCliAction::Poll {
             job_id,
             cursor,
@@ -193,9 +161,6 @@ impl VcpCliAction {
     fn name(&self) -> &'static str {
         match self {
             Self::Run { .. } => "run",
-            Self::ListSkills => "list_skills",
-            Self::ReadSkill { .. } => "read_skill",
-            Self::MaterializeSkill { .. } => "materialize_skill",
             Self::Poll { .. } => "poll",
             Self::Cancel { .. } => "cancel",
             Self::List => "list",
@@ -285,10 +250,7 @@ pub fn validate_vcp_mobile_cli_request(
         .map(|field| field.value.trim())
         .unwrap_or("run");
     let allowed_fields = allowed_fields(action_name).ok_or_else(|| {
-        VcpCliProtocolError::invalid(
-            "action",
-            "expected run|list_skills|read_skill|materialize_skill|poll|cancel|list",
-        )
+        VcpCliProtocolError::invalid("action", "expected run|poll|cancel|list")
     })?;
 
     let mut values = HashMap::<&str, &str>::new();
@@ -321,11 +283,6 @@ pub fn validate_vcp_mobile_cli_request(
 
     let action = match action_name {
         "run" => validate_run(&values)?,
-        "list_skills" => VcpCliAction::ListSkills,
-        "read_skill" => validate_read_skill(&values)?,
-        "materialize_skill" => VcpCliAction::MaterializeSkill {
-            skill_id: validate_skill_id_field(&values)?,
-        },
         "poll" => validate_poll(&values)?,
         "cancel" => VcpCliAction::Cancel {
             job_id: validate_identifier(required_value(&values, "job_id")?, "job_id")?,
@@ -362,15 +319,12 @@ pub(crate) fn validate_distributed_vcp_cli_args(
         Some(_) => {
             return Err(VcpCliProtocolError::invalid(
                 "action",
-                "expected run|list_skills|read_skill|materialize_skill|poll|cancel|list",
+                "expected run|poll|cancel|list",
             ));
         }
     };
     let allowed = allowed_fields(&action_name).ok_or_else(|| {
-        VcpCliProtocolError::invalid(
-            "action",
-            "expected run|list_skills|read_skill|materialize_skill|poll|cancel|list",
-        )
+        VcpCliProtocolError::invalid("action", "expected run|poll|cancel|list")
     })?;
 
     let mut fields = Vec::with_capacity(object.len().saturating_add(1));
@@ -573,15 +527,6 @@ fn allowed_fields(action: &str) -> Option<&'static [&'static str]> {
         "timeout_ms",
         "run_in_background",
     ];
-    const LIST_SKILLS: &[&str] = &["tool_name", "action"];
-    const READ_SKILL: &[&str] = &[
-        "tool_name",
-        "action",
-        "skill_id",
-        "resource_path",
-        "max_bytes",
-    ];
-    const MATERIALIZE_SKILL: &[&str] = &["tool_name", "action", "skill_id"];
     const POLL: &[&str] = &[
         "tool_name",
         "action",
@@ -595,27 +540,11 @@ fn allowed_fields(action: &str) -> Option<&'static [&'static str]> {
 
     match action {
         "run" => Some(RUN),
-        "list_skills" => Some(LIST_SKILLS),
-        "read_skill" => Some(READ_SKILL),
-        "materialize_skill" => Some(MATERIALIZE_SKILL),
         "poll" => Some(POLL),
         "cancel" => Some(CANCEL),
         "list" => Some(LIST),
         _ => None,
     }
-}
-
-fn parse_positive_u32(value: &str, field: &str) -> Result<u32, VcpCliProtocolError> {
-    let parsed = value
-        .parse::<u32>()
-        .map_err(|_| VcpCliProtocolError::invalid(field, "expected a positive integer"))?;
-    if parsed == 0 {
-        return Err(VcpCliProtocolError::invalid(
-            field,
-            "expected a positive integer",
-        ));
-    }
-    Ok(parsed)
 }
 
 fn validate_run(values: &HashMap<&str, &str>) -> Result<VcpCliAction, VcpCliProtocolError> {
@@ -664,31 +593,6 @@ fn validate_run(values: &HashMap<&str, &str>) -> Result<VcpCliAction, VcpCliProt
     })
 }
 
-fn validate_read_skill(values: &HashMap<&str, &str>) -> Result<VcpCliAction, VcpCliProtocolError> {
-    let skill_id = validate_skill_id_field(values)?;
-
-    let resource_path = values.get("resource_path").copied().unwrap_or("SKILL.md");
-    validate_resource_path(resource_path)?;
-
-    let max_bytes = parse_bounded_read_size(values, "max_bytes")?;
-    Ok(VcpCliAction::ReadSkill {
-        skill_id,
-        resource_path: Some(resource_path.to_string()),
-        max_bytes: Some(max_bytes),
-    })
-}
-
-fn validate_skill_id_field(values: &HashMap<&str, &str>) -> Result<String, VcpCliProtocolError> {
-    let skill_id = validate_identifier(required_value(values, "skill_id")?, "skill_id")?;
-    if skill_id.contains(['/', '\\']) {
-        return Err(VcpCliProtocolError::invalid(
-            "skill_id",
-            "must be a catalog identifier, not a path",
-        ));
-    }
-    Ok(skill_id)
-}
-
 fn validate_poll(values: &HashMap<&str, &str>) -> Result<VcpCliAction, VcpCliProtocolError> {
     let job_id = validate_identifier(required_value(values, "job_id")?, "job_id")?;
     let cursor = optional_nonempty(values, "cursor")?.map(str::to_string);
@@ -717,28 +621,6 @@ fn validate_poll(values: &HashMap<&str, &str>) -> Result<VcpCliAction, VcpCliPro
         max_output_bytes: Some(max_output_bytes),
         wait_ms: Some(wait_ms),
     })
-}
-
-fn validate_resource_path(value: &str) -> Result<(), VcpCliProtocolError> {
-    if value.is_empty() || value.len() > MAX_RESOURCE_PATH_BYTES || value.contains('\0') {
-        return Err(VcpCliProtocolError::invalid(
-            "resource_path",
-            "must be a bounded relative file path",
-        ));
-    }
-
-    let path = Path::new(value);
-    if path.is_absolute()
-        || !path
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-    {
-        return Err(VcpCliProtocolError::invalid(
-            "resource_path",
-            "must stay inside the selected Skill root",
-        ));
-    }
-    Ok(())
 }
 
 fn parse_bounded_read_size(

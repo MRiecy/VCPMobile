@@ -21,7 +21,7 @@ const MAX_OPERATION_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_COMMAND_PREVIEW_BYTES: usize = 160;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 pub(super) struct JobRecord {
     pub id: String,
     pub attempt_id: String,
@@ -38,8 +38,6 @@ pub(super) struct JobRecord {
     pub deadline_at_ms: u64,
     pub stdout_path: Option<PathBuf>,
     pub stderr_path: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub river_projection_path: Option<PathBuf>,
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
     pub stdout_truncated: bool,
@@ -108,14 +106,13 @@ pub(super) struct MutationOperationBinding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 pub(super) struct RuntimePathsRecord {
     pub rootfs: PathBuf,
     pub workspace: PathBuf,
-    pub skills: PathBuf,
-    pub output: PathBuf,
     #[serde(default)]
-    pub projection_root: PathBuf,
+    pub home: PathBuf,
+    pub output: PathBuf,
     pub proot_binary: PathBuf,
 }
 
@@ -566,7 +563,6 @@ mod tests {
             deadline_at_ms: 30_001,
             stdout_path: None,
             stderr_path: None,
-            river_projection_path: None,
             stdout_bytes: 0,
             stderr_bytes: 0,
             stdout_truncated: false,

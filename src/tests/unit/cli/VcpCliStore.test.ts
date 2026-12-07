@@ -2,12 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import {
   VCP_CLI_ACTION_COMMAND,
-  VCP_CLI_STATUS_COMMAND,
+  VCP_CLI_ACTIVE_TAB_STORAGE_KEY,
   VCP_CLI_NATIVE_PICK_FILE_COMMAND,
-  VCP_CLI_SKILL_CATALOG_COMMAND,
-  VCP_CLI_SKILL_IMPORT_COMMIT_COMMAND,
-  VCP_CLI_SKILL_IMPORT_INSPECT_COMMAND,
+  VCP_CLI_STATUS_COMMAND,
   VCP_CLI_TAIL_BYTES,
+  VCP_CLI_WORKSPACE_IMPORT_COMMAND,
+  VCP_CLI_WORKSPACE_LIST_COMMAND,
   appendBoundedCliTail,
   type VcpCliAction,
   type VcpCliActionResponse,
@@ -314,76 +314,77 @@ describe("VCP CLI view snapshot ownership", () => {
     store.closeView();
   });
 
-  it("keeps ZIP import inspect and commit explicit and reuses an ambiguous commit operation id", async () => {
+  it("imports a picked file into workspace and cleans up the temporary picker copy", async () => {
     mockInvoke(VCP_CLI_STATUS_COMMAND, () => status());
     mockInvoke(VCP_CLI_ACTION_COMMAND, (args) => {
       const request = requestFromArgs(args);
       if (request.action.action === "list") {
         return success(request.operation_id, { jobs: [] });
       }
-      if (request.action.action === "list_skills") {
-        return success(request.operation_id, { skills: [] });
-      }
       throw new Error(`unexpected action ${request.action.action}`);
     });
-    mockInvoke(VCP_CLI_SKILL_CATALOG_COMMAND, () => ({
-      schema_version: 2,
-      generation: 3,
-      skills: [],
-      warnings: ["Legacy unmanaged Skill directory is not active: old"],
-    }));
     mockInvoke(VCP_CLI_NATIVE_PICK_FILE_COMMAND, () => ({
-      path: "/private/cache/uploads/pick.zip",
-      name: "sample.zip",
-      mime: "application/zip",
-      size: 42,
-      hash: "c".repeat(64),
+      path: "/private/cache/uploads/report.csv",
+      name: "report.csv",
+      mime: "text/csv",
+      size: 64,
+      hash: "a".repeat(64),
     }));
-    mockInvoke(VCP_CLI_SKILL_IMPORT_INSPECT_COMMAND, () => ({
-      token: "vcp-skill-import-v1:00000000-0000-4000-8000-000000000001",
-      candidate_sha256: "c".repeat(64),
-      catalog_generation: 3,
-      skill_id: "sample",
-      name: "Sample",
-      description: "Sample Skill",
-      version: "1.0.0",
-      source_name: "sample.zip",
-      resource_count: 2,
-      total_bytes: 128,
-      tree_sha256: "d".repeat(64),
-      replaces_existing: false,
-      warnings: ["包含 scripts/；不会自动执行。"],
+    mockInvoke(VCP_CLI_WORKSPACE_IMPORT_COMMAND, () => ({
+      name: "report.csv",
+      relative_path: "report.csv",
+      is_dir: false,
+      size_bytes: 64,
+      modified_ms: 1_700_000_000_000,
+      host_path: "/files/vcp-cli/workspace/report.csv",
     }));
-    const commits: Array<Record<string, unknown>> = [];
-    let commitAttempt = 0;
-    mockInvoke(VCP_CLI_SKILL_IMPORT_COMMIT_COMMAND, (args) => {
-      commits.push(args?.request as Record<string, unknown>);
-      commitAttempt += 1;
-      if (commitAttempt === 1) throw new Error("ambiguous IPC");
-      return {
-        operation_id: (args?.request as { operation_id: string }).operation_id,
-        catalog_generation: 4,
-        replayed: true,
-      };
-    });
+    mockInvoke(VCP_CLI_WORKSPACE_LIST_COMMAND, () => ({
+      current_path: "",
+      entries: [
+        {
+          name: "report.csv",
+          relative_path: "report.csv",
+          is_dir: false,
+          size_bytes: 64,
+          modified_ms: 1_700_000_000_000,
+          host_path: "/files/vcp-cli/workspace/report.csv",
+        },
+      ],
+      total_bytes: 64,
+      budget_bytes: 2_147_483_648,
+    }));
+    mockInvoke("plugin:vcp-mobile|delete_temp_file", () => undefined);
 
     const store = useVcpCliStore();
     await store.openView();
-    await store.loadSkills();
-    await store.inspectSkillImport();
-    expect(store.skillImportCandidate?.skill_id).toBe("sample");
-    expect(store.skillImportCandidate?.warnings[0]).toContain("不会自动执行");
+    const created = await store.importFileToWorkspace();
 
-    await store.commitSkillImport();
-    expect(store.skillImportCandidate?.skill_id).toBe("sample");
-    await store.commitSkillImport();
-    expect(store.skillImportCandidate).toBeNull();
-    expect(commits).toHaveLength(2);
-    expect(commits[0].operation_id).toBe(commits[1].operation_id);
-    expect(commits[0]).toMatchObject({
-      candidate_sha256: "c".repeat(64),
-      expected_catalog_generation: 3,
-    });
+    expect(created?.name).toBe("report.csv");
+    expect(store.workspaceEntries.map((item) => item.name)).toEqual([
+      "report.csv",
+    ]);
+    expect(
+      invokeMock.mock.calls.some(
+        ([command, args]) =>
+          command === "plugin:vcp-mobile|delete_temp_file" &&
+          args?.filePath === "/private/cache/uploads/report.csv",
+      ),
+    ).toBe(true);
+  });
+
+  it("persists workspace tab and falls back cleanly from retired skills tab", () => {
+    globalThis.localStorage?.setItem(VCP_CLI_ACTIVE_TAB_STORAGE_KEY, "skills");
+    setActivePinia(createPinia());
+    const store = useVcpCliStore();
+    expect(store.activeTab).toBe("terminal");
+
+    store.setActiveTab("workspace");
+    expect(
+      globalThis.localStorage?.getItem(VCP_CLI_ACTIVE_TAB_STORAGE_KEY),
+    ).toBe("workspace");
+    setActivePinia(createPinia());
+    expect(useVcpCliStore().activeTab).toBe("workspace");
+    globalThis.localStorage?.removeItem(VCP_CLI_ACTIVE_TAB_STORAGE_KEY);
   });
 
   it("keeps the combined stdout/stderr tail within the WebView byte budget", () => {
@@ -409,10 +410,12 @@ describe("VCP CLI view snapshot ownership", () => {
     let statusIndex = 0;
     const oldPoll = deferred<VcpCliActionResponse>();
     mockInvoke(VCP_CLI_STATUS_COMMAND, () => statuses[statusIndex++]);
+    let listCalls = 0;
     mockInvoke(VCP_CLI_ACTION_COMMAND, (args) => {
       const request = requestFromArgs(args);
       if (request.action.action === "list") {
-        const generation = statusIndex >= 2 ? 2 : 1;
+        listCalls += 1;
+        const generation = listCalls >= 2 ? 2 : 1;
         const jobs =
           generation === 2
             ? [summary("new-job", "queued")]
@@ -423,15 +426,12 @@ describe("VCP CLI view snapshot ownership", () => {
         if (request.action.job_id === "old-job") return oldPoll.promise;
         throw new Error("unexpected new-job poll");
       }
-      if (request.action.action === "list_skills") {
-        return success(request.operation_id, { skills: [] }, 2);
-      }
       throw new Error(`unexpected action ${request.action.action}`);
     });
     const store = useVcpCliStore();
     await store.openView();
     store.openJob(store.jobs[0]);
-    await store.loadSkills();
+    await store.refreshJobs();
     await flushPromises();
 
     expect(store.runtimeGeneration).toBe(2);

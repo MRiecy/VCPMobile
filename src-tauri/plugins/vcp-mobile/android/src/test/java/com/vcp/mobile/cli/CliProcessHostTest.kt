@@ -54,8 +54,9 @@ class CliProcessHostTest {
         }
         val first = launchArgs("session-a")
         val retry = launchArgs("session-a").apply { operationId = "retry" }
-        assertTrue(buildProotArguments("/proot", first.rootfsPath, "/workspace", first.cwd, first.command, first.sessionId)
-            .contains("VCP_CLI_SESSION_ID=session-a"))
+        val prootArgs = buildProotArguments("/proot", first.rootfsPath, "/workspace", "/home", first.cwd, first.command, first.sessionId)
+        assertTrue(prootArgs.contains("VCP_CLI_SESSION_ID=session-a"))
+        assertTrue(prootArgs.contains("/home:/root"))
         assertEquals(fingerprint(first), fingerprint(retry))
         assertNotEquals(fingerprint(first), fingerprint(launchArgs("session-b")))
         assertNotEquals(fingerprint(first), fingerprint(launchArgs(null)))

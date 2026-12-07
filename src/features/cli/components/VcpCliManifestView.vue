@@ -8,8 +8,8 @@ import { useModalHistory } from "../../../core/composables/useModalHistory";
 import { type VcpCliTab, useVcpCliStore } from "../vcpCliStore";
 import VcpCliManifestPanel from "./VcpCliManifestPanel.vue";
 import VcpCliRunPanel from "./VcpCliRunPanel.vue";
-import VcpCliSkillsPanel from "./VcpCliSkillsPanel.vue";
 import VcpCliTerminalPanel from "./VcpCliTerminalPanel.vue";
+import VcpCliWorkspacePanel from "./VcpCliWorkspacePanel.vue";
 
 const props = defineProps<{
   isOpen: boolean;
@@ -25,7 +25,9 @@ const {
   activeTab,
   hasInternalDetail,
   selectedJobId,
-  selectedSkillId,
+  selectedWorkspaceFile,
+  workspaceFileLoading,
+  workspaceFileError,
   runtimeGenerationRefreshing,
   runtimeError,
 } = storeToRefs(store);
@@ -37,20 +39,27 @@ const hasPageDetail = computed(
   () => hasInternalDetail.value || showInfo.value,
 );
 
+const hasWorkspaceDetail = computed(
+  () =>
+    selectedWorkspaceFile.value !== null ||
+    workspaceFileLoading.value ||
+    workspaceFileError.value !== null,
+);
+
 const pageTitle = computed(() => {
   if (selectedJobId.value) return "Job 输出";
-  if (selectedSkillId.value) return "Skill 阅读";
+  if (hasWorkspaceDetail.value) return "工作区文件";
   if (showInfo.value) return "工具说明";
   return "VCP CLI";
 });
 
 const pageEyebrow = computed(() => {
   if (selectedJobId.value) return "执行日志";
-  if (selectedSkillId.value) return "技能文档";
+  if (hasWorkspaceDetail.value) return "文件预览";
   if (showInfo.value) return "Manifest 清单";
   if (activeTab.value === "terminal") return "本地交互终端";
   if (activeTab.value === "jobs") return "命令任务";
-  return "本地技能库";
+  return "工作区 /workspace";
 });
 
 function registerInternalDetail(): void {
@@ -88,7 +97,7 @@ function handleNavigation(): void {
 function selectTab(tab: VcpCliTab): void {
   showInfo.value = false;
   store.setActiveTab(tab);
-  if (tab === "skills") void store.loadSkills();
+  if (tab === "workspace") void store.loadWorkspace();
 }
 
 watch(
@@ -97,8 +106,8 @@ watch(
     if (isOpen) {
       showInfo.value = false;
       void store.openView().then(() => {
-        if (props.isOpen && activeTab.value === "skills") {
-          void store.loadSkills();
+        if (props.isOpen && activeTab.value === "workspace") {
+          void store.loadWorkspace();
         }
       });
       return;
@@ -174,7 +183,7 @@ onBeforeUnmount(() => {
             v-for="tab in [
               { id: 'terminal', label: '终端' },
               { id: 'jobs', label: 'Jobs' },
-              { id: 'skills', label: 'Skills' },
+              { id: 'workspace', label: '工作区' },
             ] as const"
             :key="tab.id"
             type="button"
@@ -218,11 +227,16 @@ onBeforeUnmount(() => {
       </div>
 
       <VcpCliRunPanel
-        v-if="selectedJobId || (!selectedSkillId && !showInfo && activeTab === 'jobs')"
+        v-if="
+          selectedJobId || (!hasWorkspaceDetail && !showInfo && activeTab === 'jobs')
+        "
         :keyboard-height="keyboardHeight"
       />
-      <VcpCliSkillsPanel
-        v-else-if="selectedSkillId || (!showInfo && activeTab === 'skills')"
+      <VcpCliWorkspacePanel
+        v-else-if="
+          hasWorkspaceDetail || (!showInfo && activeTab === 'workspace')
+        "
+        @attached-to-chat="emit('close')"
       />
       <VcpCliManifestPanel
         v-else-if="showInfo"

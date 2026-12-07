@@ -2,12 +2,13 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, Runtime, State};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use super::ledger::{
@@ -15,12 +16,12 @@ use super::ledger::{
     ProcessObservation, ProcessOutputFacts, RuntimePathsRecord, TerminalIntent,
     TerminalIntentTarget,
 };
+use super::native_bridge::{CliNativeBridge, NoopCliNativeBridge};
 use super::output::{
     gc_orphan_outputs, hash_output_artifact_pair, initial_cursor, read_incremental_output,
     remove_job_outputs, require_filesystem_headroom, workspace_usage_bytes, OutputReadRequest,
 };
 use super::profile::{embedded_command_profile, VcpCliCommandProfile};
-use super::projection::{gc_stale_river_projections, remove_river_projection};
 use super::protocol::{
     validate_structured_vcp_cli_action, VcpCliAction, DEFAULT_BOUNDED_READ_BYTES, MAX_POLL_WAIT_MS,
 };
@@ -32,17 +33,6 @@ use super::result::{
     VcpCliArtifactRef, VcpCliContentPart, VcpCliErrorCode, VcpCliJobResult, VcpCliJobState,
     VcpCliJobSummary, VcpCliResultBody, VcpCliResultEnvelope, VcpCliRuntimeInfo,
 };
-use super::skill_catalog::{
-    catalog_snapshot, ensure_skill_catalog, list_skills_v2, materialize_skill, read_skill_v2,
-    SkillCatalogSnapshot,
-};
-use super::skill_import::{
-    commit_skill_import, discard_skill_import, inspect_skill_import,
-    replay_skill_import_inspection, validate_picker_source, CommitSkillImportRequest,
-    CommitSkillImportResponse, DiscardSkillImportRequest, InspectSkillImportRequest,
-    SkillImportCandidate,
-};
-use super::skills::{SkillError, SkillErrorKind, MAX_SKILL_BYTES};
 use tauri_plugin_vcp_mobile::cli::{
     cancel_cli_process_inner, inspect_cli_process_inner, prepare_cli_runtime_inner,
     start_cli_process_inner, CancelCliProcessRequest, CancelCliProcessResponse, CliProcessState,
@@ -107,7 +97,7 @@ pub struct MobileCliRuntimeState {
     operation_gate: Mutex<()>,
     provision_gate: Mutex<()>,
     workspace_gate: Mutex<()>,
-    skill_mutation_gate: Mutex<()>,
+    native_bridge: RwLock<Arc<dyn CliNativeBridge>>,
 }
 
 struct RuntimeOwner {
@@ -163,8 +153,42 @@ impl MobileCliRuntimeState {
             operation_gate: Mutex::new(()),
             provision_gate: Mutex::new(()),
             workspace_gate: Mutex::new(()),
-            skill_mutation_gate: Mutex::new(()),
+            native_bridge: RwLock::new(Arc::new(NoopCliNativeBridge)),
         }
+    }
+
+    /// 预留：插件系统重构完成后用于注入宿主原生能力桥。
+    #[allow(dead_code)]
+    pub async fn set_native_bridge(&self, bridge: Arc<dyn CliNativeBridge>) {
+        *self.native_bridge.write().await = bridge;
+    }
+
+    #[allow(dead_code)]
+    pub async fn native_bridge(&self) -> Arc<dyn CliNativeBridge> {
+        Arc::clone(&*self.native_bridge.read().await)
+    }
+
+    /// 解析 `/workspace` 的宿主绝对路径及空间预算（供工作区面板与文件桥使用）。
+    pub(crate) async fn workspace_root<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+    ) -> Result<(PathBuf, u64), String> {
+        self.ensure_initialized(app).await?;
+        {
+            let owner = self.inner.lock().await;
+            if let Some(runtime) = &owner.provisioned {
+                return Ok((
+                    runtime.workspace.clone(),
+                    runtime.profile.budgets.workspace_default_bytes,
+                ));
+            }
+        }
+        let operation_id = format!("workspace-prepare-{}", Uuid::new_v4());
+        let runtime = self
+            .ensure_provisioned(app, &operation_id)
+            .await
+            .map_err(|error| format!("{}: {}", error.code.as_str(), error.message))?;
+        Ok((runtime.workspace, runtime.profile.budgets.workspace_default_bytes))
     }
 
     async fn ensure_initialized<R: Runtime>(&self, app: &AppHandle<R>) -> Result<(), String> {
@@ -368,34 +392,6 @@ impl MobileCliRuntimeState {
                     response
                 }
             }
-            VcpCliAction::ListSkills => self.list_skills_action(app, &request.operation_id).await?,
-            VcpCliAction::ReadSkill {
-                skill_id,
-                resource_path,
-                max_bytes,
-            } => {
-                self.read_skill_action(
-                    app,
-                    &request.operation_id,
-                    skill_id,
-                    resource_path
-                        .ok_or_else(|| "validated Skill resource path is missing".to_string())?,
-                    max_bytes.ok_or_else(|| "validated Skill max_bytes is missing".to_string())?,
-                )
-                .await?
-            }
-            VcpCliAction::MaterializeSkill { skill_id } => {
-                let _operation_guard = self.operation_gate.lock().await;
-                if let Some(replay) = self
-                    .replay_operation(&request.operation_id, &action_sha256)
-                    .await?
-                {
-                    replay
-                } else {
-                    self.materialize_skill_action(app, &request.operation_id, skill_id)
-                        .await?
-                }
-            }
             VcpCliAction::Poll {
                 job_id,
                 cursor,
@@ -568,9 +564,8 @@ impl MobileCliRuntimeState {
             proot_loader: PathBuf::from(staged.proot_loader_path),
             rootfs_parent: PathBuf::from(staged.rootfs_parent_path),
             workspace: PathBuf::from(staged.workspace_path),
-            skills: PathBuf::from(staged.skills_path),
+            home: PathBuf::from(staged.home_path),
             output: PathBuf::from(staged.output_path),
-            projection_root: PathBuf::from(staged.projection_root_path),
         };
         let verified_profile = verify_staged_provision_inputs(&paths)
             .await
@@ -581,14 +576,6 @@ impl MobileCliRuntimeState {
         .await
         .map_err(|error| DomainError::internal(format!("provision task failed: {error}")))?
         .map_err(|error| DomainError::internal(error.to_string()))?;
-        let skills = runtime.skills.clone();
-        let installed_at_ms = now_ms().map_err(DomainError::internal)?;
-        tauri::async_runtime::spawn_blocking(move || {
-            ensure_skill_catalog(&skills, installed_at_ms)
-        })
-        .await
-        .map_err(|error| DomainError::internal(format!("Skill catalog task failed: {error}")))?
-        .map_err(domain_skill_error)?;
 
         let referenced = {
             let owner = self.inner.lock().await;
@@ -605,17 +592,6 @@ impl MobileCliRuntimeState {
             .await
             .map_err(|error| DomainError::internal(format!("CLI output GC task failed: {error}")))?
             .map_err(DomainError::internal)?;
-
-        let projection_root = runtime.projection_root.clone();
-        if let Err(error) = tauri::async_runtime::spawn_blocking(move || {
-            gc_stale_river_projections(&projection_root)
-        })
-        .await
-        .map_err(|error| format!("legacy river projection GC task failed: {error}"))
-        .and_then(|result| result)
-        {
-            eprintln!("[VCPMobileCLI] optional legacy projection cleanup skipped: {error}");
-        }
 
         let mut owner = self.inner.lock().await;
         if owner.ledger.runtime_generation != generation {
@@ -700,8 +676,6 @@ impl MobileCliRuntimeState {
                         deadline_at_ms: now.saturating_add(parameters.timeout_ms),
                         stdout_path: None,
                         stderr_path: None,
-                        // Decode/cleanup compatibility for old ledgers; new Jobs never create River.
-                        river_projection_path: None,
                         stdout_bytes: 0,
                         stderr_bytes: 0,
                         stdout_truncated: false,
@@ -728,20 +702,6 @@ impl MobileCliRuntimeState {
                 tauri::async_runtime::spawn_blocking(move || {
                     remove_job_outputs(&output, stale_paths)
                 });
-            }
-            for stale in evicted {
-                if let Some(path) = stale.river_projection_path {
-                    let root = runtime.projection_root.clone();
-                    tauri::async_runtime::spawn_blocking(move || {
-                        remove_river_projection(
-                            &root,
-                            stale.runtime_generation,
-                            &stale.id,
-                            &stale.attempt_id,
-                            &path,
-                        )
-                    });
-                }
             }
             persist_owner(&owner).await?;
             Ok::<(), String>(())
@@ -1018,15 +978,7 @@ impl MobileCliRuntimeState {
                 }
             }
         }
-        let terminal = next
-            .find_job(&job.id)
-            .filter(|current| current.is_terminal())
-            .cloned();
         replace_ledger_atomically(&mut owner, next).await?;
-        drop(owner);
-        if let Some(terminal) = terminal {
-            self.cleanup_river_projection(&terminal).await?;
-        }
         Ok(())
     }
 
@@ -1047,7 +999,6 @@ impl MobileCliRuntimeState {
             }
             let job = self.ensure_deadline_intent(&job).await?;
             if job.is_terminal() {
-                self.cleanup_river_projection(&job).await?;
                 return Ok(());
             }
             if let Some(intent) = job.terminal_intent.clone() {
@@ -1474,276 +1425,9 @@ impl MobileCliRuntimeState {
                 content: vec![VcpCliContentPart::text(render_job_list(&summaries))],
                 job: None,
                 jobs: Some(summaries),
-                skill: None,
-                skills: None,
                 runtime: Some(VcpCliRuntimeInfo::vcp_plugin()),
             }),
         })
-    }
-
-    async fn list_skills_action<R: Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        operation_id: &str,
-    ) -> Result<ExecuteVcpMobileCliResponse, String> {
-        let runtime = match self.ensure_provisioned(app, operation_id).await {
-            Ok(runtime) => runtime,
-            Err(error) => return self.domain_response(operation_id, error).await,
-        };
-        let root = runtime.skills;
-        let listed = tauri::async_runtime::spawn_blocking(move || list_skills_v2(&root))
-            .await
-            .map_err(|error| format!("Skill scan task failed: {error}"))?;
-        let listed = match listed {
-            Ok(listed) => listed,
-            Err(error) => {
-                return self
-                    .domain_response(operation_id, domain_skill_error(error))
-                    .await
-            }
-        };
-        let mut content = vec![VcpCliContentPart::text(render_skill_list(&listed.skills))];
-        content.extend(listed.warnings.into_iter().map(VcpCliContentPart::text));
-        let generation = self.inner.lock().await.ledger.runtime_generation;
-        Ok(ExecuteVcpMobileCliResponse {
-            operation_id: operation_id.to_string(),
-            runtime_generation: generation,
-            envelope: VcpCliResultEnvelope::success(VcpCliResultBody {
-                content,
-                job: None,
-                jobs: None,
-                skill: None,
-                skills: Some(listed.skills),
-                runtime: Some(VcpCliRuntimeInfo::vcp_plugin()),
-            }),
-        })
-    }
-
-    async fn read_skill_action<R: Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        operation_id: &str,
-        skill_id: String,
-        resource_path: String,
-        max_bytes: usize,
-    ) -> Result<ExecuteVcpMobileCliResponse, String> {
-        let runtime = match self.ensure_provisioned(app, operation_id).await {
-            Ok(runtime) => runtime,
-            Err(error) => return self.domain_response(operation_id, error).await,
-        };
-        let root = runtime.skills;
-        let result = tauri::async_runtime::spawn_blocking(move || {
-            read_skill_v2(
-                &root,
-                &skill_id,
-                &resource_path,
-                max_bytes.min(MAX_SKILL_BYTES),
-            )
-        })
-        .await
-        .map_err(|error| format!("Skill read task failed: {error}"))?;
-        let (skill, content) = match result {
-            Ok(result) => result,
-            Err(error) => {
-                return self
-                    .domain_response(operation_id, domain_skill_error(error))
-                    .await
-            }
-        };
-        let generation = self.inner.lock().await.ledger.runtime_generation;
-        Ok(ExecuteVcpMobileCliResponse {
-            operation_id: operation_id.to_string(),
-            runtime_generation: generation,
-            envelope: VcpCliResultEnvelope::success(VcpCliResultBody {
-                content: vec![VcpCliContentPart::text(content)],
-                job: None,
-                jobs: None,
-                skill: Some(skill),
-                skills: None,
-                runtime: Some(VcpCliRuntimeInfo::vcp_plugin()),
-            }),
-        })
-    }
-
-    async fn materialize_skill_action<R: Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        operation_id: &str,
-        skill_id: String,
-    ) -> Result<ExecuteVcpMobileCliResponse, String> {
-        let runtime = match self.ensure_provisioned(app, operation_id).await {
-            Ok(runtime) => runtime,
-            Err(error) => return self.domain_response(operation_id, error).await,
-        };
-        let _skill_guard = self.skill_mutation_gate.lock().await;
-        let _workspace_guard = self.workspace_gate.lock().await;
-        {
-            let owner = self.inner.lock().await;
-            if owner.ledger.jobs.iter().any(|job| !job.is_terminal()) {
-                return self
-                    .domain_response(
-                        operation_id,
-                        DomainError::new(
-                            VcpCliErrorCode::RuntimeUnavailable,
-                            "Skill materialization requires zero active CLI jobs; wait or cancel them and retry.",
-                        ),
-                    )
-                    .await;
-            }
-        }
-
-        let skills_root = runtime.skills.clone();
-        let workspace = runtime.workspace.clone();
-        let workspace_limit = runtime.profile.budgets.workspace_default_bytes;
-        let storage_paths = vec![
-            runtime.rootfs.clone(),
-            runtime.workspace.clone(),
-            runtime.output.clone(),
-        ];
-        let result = tauri::async_runtime::spawn_blocking(move || {
-            let snapshot = catalog_snapshot(&skills_root)?;
-            let selected = snapshot
-                .skills
-                .iter()
-                .find(|skill| skill.id == skill_id)
-                .ok_or_else(|| SkillError::not_found("Skill was not found in the catalog"))?;
-            if selected.integrity_status != "valid" {
-                return Err(SkillError::integrity(
-                    "Skill failed catalog integrity validation",
-                ));
-            }
-            let current_bytes = workspace_usage_bytes(&workspace, workspace_limit)
-                .map_err(SkillError::integrity)?;
-            if current_bytes
-                .checked_add(selected.total_bytes)
-                .is_none_or(|projected| projected > workspace_limit)
-            {
-                return Err(SkillError::integrity(
-                    "workspace budget cannot admit the Skill snapshot",
-                ));
-            }
-            require_filesystem_headroom(&storage_paths, MIN_RUNTIME_STORAGE_HEADROOM_BYTES)
-                .map_err(SkillError::integrity)?;
-            materialize_skill(&skills_root, &workspace, &skill_id)
-        })
-        .await
-        .map_err(|error| format!("Skill materialization task failed: {error}"))?;
-        let (skill, guest_path) = match result {
-            Ok(result) => result,
-            Err(error) => {
-                return self
-                    .domain_response(operation_id, domain_skill_error(error))
-                    .await
-            }
-        };
-        let generation = self.inner.lock().await.ledger.runtime_generation;
-        Ok(ExecuteVcpMobileCliResponse {
-            operation_id: operation_id.to_string(),
-            runtime_generation: generation,
-            envelope: VcpCliResultEnvelope::success(VcpCliResultBody {
-                content: vec![VcpCliContentPart::text(format!(
-                    "Skill snapshot materialized at {guest_path}. This is a non-writeback workspace copy; inspect it before a separate action=run."
-                ))],
-                job: None,
-                jobs: None,
-                skill: Some(skill),
-                skills: None,
-                runtime: Some(VcpCliRuntimeInfo::vcp_plugin()),
-            }),
-        })
-    }
-
-    async fn skill_catalog_snapshot<R: Runtime>(
-        &self,
-        app: &AppHandle<R>,
-    ) -> Result<SkillCatalogSnapshot, String> {
-        let operation_id = format!("skill-catalog-{}", Uuid::new_v4());
-        let runtime = self
-            .ensure_provisioned(app, &operation_id)
-            .await
-            .map_err(|error| format!("{}: {}", error.code.as_str(), error.message))?;
-        let root = runtime.skills;
-        tauri::async_runtime::spawn_blocking(move || catalog_snapshot(&root))
-            .await
-            .map_err(|error| format!("Skill catalog task failed: {error}"))?
-            .map_err(|error| error.message)
-    }
-
-    async fn inspect_skill_import<R: Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        request: InspectSkillImportRequest,
-    ) -> Result<SkillImportCandidate, String> {
-        let runtime = self
-            .ensure_provisioned(app, &request.operation_id)
-            .await
-            .map_err(|error| format!("{}: {}", error.code.as_str(), error.message))?;
-        let _mutation_guard = self.skill_mutation_gate.lock().await;
-        let root = runtime.skills;
-        let app_cache_dir = app
-            .path()
-            .app_cache_dir()
-            .map_err(|error| format!("cannot resolve native picker staging root: {error}"))?;
-        let source = PathBuf::from(&request.picked.path);
-        let task_source = source.clone();
-        let inspected_task = tauri::async_runtime::spawn_blocking(move || {
-            validate_picker_source(&app_cache_dir, &task_source)?;
-            if let Some(candidate) = replay_skill_import_inspection(&root, &request)? {
-                return Ok(candidate);
-            }
-            inspect_skill_import(
-                &root,
-                &task_source,
-                &request,
-                now_ms().map_err(SkillError::integrity)?,
-            )
-        })
-        .await;
-        if let Err(error) = tokio::fs::remove_file(&source).await {
-            log::warn!(
-                "[VCPMobileCLI] cannot remove consumed native picker Skill candidate: {error}"
-            );
-        }
-        let inspected =
-            inspected_task.map_err(|error| format!("Skill inspection task failed: {error}"))?;
-        inspected.map_err(|error| error.message)
-    }
-
-    async fn commit_skill_import<R: Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        request: CommitSkillImportRequest,
-    ) -> Result<CommitSkillImportResponse, String> {
-        let runtime = self
-            .ensure_provisioned(app, &request.operation_id)
-            .await
-            .map_err(|error| format!("{}: {}", error.code.as_str(), error.message))?;
-        let _mutation_guard = self.skill_mutation_gate.lock().await;
-        let root = runtime.skills;
-        tauri::async_runtime::spawn_blocking(move || {
-            commit_skill_import(&root, &request, now_ms().map_err(SkillError::integrity)?)
-        })
-        .await
-        .map_err(|error| format!("Skill commit task failed: {error}"))?
-        .map_err(|error| error.message)
-    }
-
-    async fn discard_skill_import<R: Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        request: DiscardSkillImportRequest,
-    ) -> Result<(), String> {
-        let operation_id = format!("skill-discard-{}", Uuid::new_v4());
-        let runtime = self
-            .ensure_provisioned(app, &operation_id)
-            .await
-            .map_err(|error| format!("{}: {}", error.code.as_str(), error.message))?;
-        let _mutation_guard = self.skill_mutation_gate.lock().await;
-        let root = runtime.skills;
-        tauri::async_runtime::spawn_blocking(move || discard_skill_import(&root, &request))
-            .await
-            .map_err(|error| format!("Skill discard task failed: {error}"))?
-            .map_err(|error| error.message)
     }
 
     async fn job_response(
@@ -1862,8 +1546,6 @@ impl MobileCliRuntimeState {
                     reason: job.reason,
                 }),
                 jobs: None,
-                skill: None,
-                skills: None,
                 runtime: Some(VcpCliRuntimeInfo::vcp_plugin_shell()),
             }),
         })
@@ -1965,50 +1647,6 @@ impl MobileCliRuntimeState {
                 }
             }
             replace_ledger_atomically(&mut owner, next).await?;
-        }
-        drop(owner);
-        if let Some(terminal) = self
-            .job_snapshot(&job.id)
-            .await
-            .filter(JobRecord::is_terminal)
-        {
-            self.cleanup_river_projection(&terminal).await?;
-        }
-        Ok(())
-    }
-
-    async fn cleanup_river_projection(&self, job: &JobRecord) -> Result<(), String> {
-        let Some(path) = job.river_projection_path.clone() else {
-            return Ok(());
-        };
-        let root = {
-            let owner = self.inner.lock().await;
-            owner
-                .provisioned
-                .as_ref()
-                .map(|runtime| runtime.projection_root.clone())
-                .ok_or_else(|| "river projection root is unavailable".to_string())?
-        };
-        let generation = job.runtime_generation;
-        let job_id = job.id.clone();
-        let attempt_id = job.attempt_id.clone();
-        let cleanup_path = path.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            remove_river_projection(&root, generation, &job_id, &attempt_id, &cleanup_path)
-        })
-        .await
-        .map_err(|error| format!("river projection cleanup task failed: {error}"))??;
-
-        let mut owner = self.inner.lock().await;
-        if let Some(current) = owner.ledger.find_job_mut(&job.id) {
-            if current.attempt_id == job.attempt_id
-                && current.runtime_generation == job.runtime_generation
-                && current.is_terminal()
-                && current.river_projection_path.as_ref() == Some(&path)
-            {
-                current.river_projection_path = None;
-                persist_owner(&owner).await?;
-            }
         }
         Ok(())
     }
@@ -2121,41 +1759,6 @@ pub async fn execute_vcp_mobile_cli_action(
     state.execute(&app, request).await
 }
 
-#[tauri::command]
-pub async fn get_vcp_mobile_cli_skill_catalog(
-    app: AppHandle,
-    state: State<'_, MobileCliRuntimeState>,
-) -> Result<SkillCatalogSnapshot, String> {
-    state.skill_catalog_snapshot(&app).await
-}
-
-#[tauri::command]
-pub async fn inspect_vcp_mobile_cli_skill_import(
-    app: AppHandle,
-    state: State<'_, MobileCliRuntimeState>,
-    request: InspectSkillImportRequest,
-) -> Result<SkillImportCandidate, String> {
-    state.inspect_skill_import(&app, request).await
-}
-
-#[tauri::command]
-pub async fn commit_vcp_mobile_cli_skill_import(
-    app: AppHandle,
-    state: State<'_, MobileCliRuntimeState>,
-    request: CommitSkillImportRequest,
-) -> Result<CommitSkillImportResponse, String> {
-    state.commit_skill_import(&app, request).await
-}
-
-#[tauri::command]
-pub async fn discard_vcp_mobile_cli_skill_import(
-    app: AppHandle,
-    state: State<'_, MobileCliRuntimeState>,
-    request: DiscardSkillImportRequest,
-) -> Result<(), String> {
-    state.discard_skill_import(&app, request).await
-}
-
 fn status_from_owner(owner: &RuntimeOwner, profile: &VcpCliCommandProfile) -> MobileCliStatus {
     let running_jobs = owner
         .ledger
@@ -2213,24 +1816,6 @@ fn render_job_list(jobs: &[VcpCliJobSummary]) -> String {
     text
 }
 
-fn render_skill_list(skills: &[super::result::VcpCliSkillSummary]) -> String {
-    let mut text = format!("validated_skills: {}", skills.len());
-    for skill in skills {
-        text.push_str(&format!(
-            "\n- skill_id: {} | name: {} | version: {} | source: {} | sha256: {}",
-            skill.id,
-            skill.name,
-            skill.version.as_deref().unwrap_or("unknown"),
-            skill.source,
-            skill.sha256
-        ));
-    }
-    text.push_str(
-        "\nUse action=read_skill to inspect instructions; use action=materialize_skill only when a separate Bash run needs an audited workspace copy.",
-    );
-    text
-}
-
 fn render_job_result(
     job: &JobRecord,
     cursor: Option<&str>,
@@ -2279,9 +1864,8 @@ fn runtime_paths_record(runtime: &ProvisionedRuntime) -> RuntimePathsRecord {
     RuntimePathsRecord {
         rootfs: runtime.rootfs.clone(),
         workspace: runtime.workspace.clone(),
-        skills: runtime.skills.clone(),
+        home: runtime.home.clone(),
         output: runtime.output.clone(),
-        projection_root: runtime.projection_root.clone(),
         proot_binary: runtime.proot_binary.clone(),
     }
 }
@@ -2410,14 +1994,6 @@ fn protocol_error_envelope(code: VcpCliErrorCode, diagnostic: &str) -> VcpCliRes
     VcpCliResultEnvelope::error(code, "Invalid VCPMobileCLI action", diagnostic)
 }
 
-fn domain_skill_error(error: SkillError) -> DomainError {
-    let code = match error.kind {
-        SkillErrorKind::NotFound => VcpCliErrorCode::SkillNotFound,
-        SkillErrorKind::Integrity => VcpCliErrorCode::SkillIntegrityFailed,
-    };
-    DomainError::new(code, error.message)
-}
-
 fn inspect_identity_matches(
     job: &JobRecord,
     operation_id: &str,
@@ -2532,7 +2108,6 @@ mod tests {
             deadline_at_ms: 300_001,
             stdout_path: None,
             stderr_path: None,
-            river_projection_path: None,
             stdout_bytes: 0,
             stderr_bytes: 0,
             stdout_truncated: false,
@@ -2826,7 +2401,6 @@ mod tests {
             deadline_at_ms: 1_100,
             stdout_path: None,
             stderr_path: None,
-            river_projection_path: None,
             stdout_bytes: 0,
             stderr_bytes: 0,
             stdout_truncated: false,

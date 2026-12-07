@@ -36,9 +36,8 @@ pub struct PrepareCliRuntimeResponse {
     pub archive_path: String,
     pub rootfs_parent_path: String,
     pub workspace_path: String,
-    pub skills_path: String,
+    pub home_path: String,
     pub output_path: String,
-    pub projection_root_path: String,
     pub proot_path: String,
     pub proot_loader_path: String,
 }

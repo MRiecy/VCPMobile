@@ -274,6 +274,83 @@ export const useAttachmentStore = defineStore("attachment", () => {
     }
   };
   /**
+   * 将后端已暂存在 uploads staging 目录的文件注册为当前对话的待发送附件。
+   * 用于 CLI 工作区等内部来源将产物一键发回聊天。
+   */
+  const attachStagedFile = async (staged: {
+    stagedPath: string;
+    name: string;
+    mimeType: string;
+    sizeBytes: number;
+  }): Promise<boolean> => {
+    const notificationStore = useNotificationStore();
+    const id = `att_${crypto.randomUUID()}`;
+    activeOperations.add(id);
+    stagedAttachments.value.unshift({
+      id,
+      name: staged.name,
+      type: staged.mimeType || "application/octet-stream",
+      src: "",
+      size: staged.sizeBytes,
+      progress: 90,
+      status: "loading",
+    });
+    await nextTick();
+    try {
+      if (!(await beginImport(id))) return false;
+      await invoke("check_attachment_support", { originalName: staged.name });
+      if (!activeOperations.has(id)) return false;
+      const finalData = await invoke<AttachmentData>("register_local_file", {
+        localPath: staged.stagedPath,
+        originalName: staged.name,
+        mimeType: staged.mimeType || "application/octet-stream",
+        thumbnailPath: null,
+        stableId: id,
+        operationId: id,
+        expectedHash: null,
+      });
+      if (!activeOperations.has(id)) {
+        discardUnreferencedHash(finalData.hash);
+        return false;
+      }
+      const index = stagedAttachments.value.findIndex((a) => a.id === id);
+      if (index !== -1) {
+        stagedAttachments.value[index] = {
+          ...stagedAttachments.value[index],
+          ...finalData,
+          id,
+          src: finalData.internalPath,
+          internalPath: finalData.internalPath,
+          thumbnailPath: finalData.thumbnailPath ?? undefined,
+          extractedText: finalData.extractedText ?? undefined,
+          status: "done",
+          progress: undefined,
+          transferredBytes: undefined,
+        };
+        return true;
+      }
+      discardUnreferencedHash(finalData.hash);
+      return false;
+    } catch (error) {
+      stagedAttachments.value = stagedAttachments.value.filter(
+        (a) => a.id !== id,
+      );
+      notificationStore.addNotification({
+        type: "warning",
+        title: "无法添加到聊天附件",
+        message: `${staged.name}: ${String(error)}`,
+        toastOnly: true,
+      });
+      return false;
+    } finally {
+      await finishImport(id);
+      await invoke("plugin:vcp-mobile|delete_temp_file", {
+        filePath: staged.stagedPath,
+      }).catch(() => undefined);
+    }
+  };
+
+  /**
    * 移除特定位置的暂存附件
    */
   const removeStaged = (index: number) => {
@@ -306,6 +383,7 @@ export const useAttachmentStore = defineStore("attachment", () => {
   return {
     stagedAttachments,
     handleAttachment,
+    attachStagedFile,
     removeStaged,
     clearStaged,
     discardUnreferencedHash,

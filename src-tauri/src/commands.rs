@@ -56,12 +56,13 @@ macro_rules! app_command_handler {
             list_voice_clone_samples, delete_voice_clone_sample,
         };
         use crate::vcp_modules::cli::{
-            close_vcp_mobile_cli_terminal, commit_vcp_mobile_cli_skill_import,
-            discard_vcp_mobile_cli_skill_import, execute_vcp_mobile_cli_action,
-            get_vcp_mobile_cli_manifest, get_vcp_mobile_cli_skill_catalog,
-            get_vcp_mobile_cli_status, inspect_vcp_mobile_cli_skill_import,
-            open_vcp_mobile_cli_terminal, read_vcp_mobile_cli_terminal,
-            resize_vcp_mobile_cli_terminal, write_vcp_mobile_cli_terminal,
+            close_vcp_mobile_cli_terminal, create_vcp_cli_workspace_dir,
+            delete_vcp_cli_workspace_entry, execute_vcp_mobile_cli_action,
+            get_vcp_mobile_cli_manifest, get_vcp_mobile_cli_status,
+            import_file_to_vcp_cli_workspace, list_vcp_cli_workspace,
+            open_vcp_mobile_cli_terminal, read_vcp_cli_workspace_file,
+            read_vcp_mobile_cli_terminal, resize_vcp_mobile_cli_terminal,
+            stage_vcp_cli_workspace_file_for_chat, write_vcp_mobile_cli_terminal,
         };
         use crate::vcp_modules::context_injection::{
             delete_tarven_rule, get_tarven_rules, preview_tarven_injection, reorder_rules,
@@ -311,16 +312,18 @@ macro_rules! app_command_handler {
                 diary_semantic_search,
                 // ── 移动端 CLI（cli）──
                 close_vcp_mobile_cli_terminal,
-                commit_vcp_mobile_cli_skill_import,
-                discard_vcp_mobile_cli_skill_import,
+                create_vcp_cli_workspace_dir,
+                delete_vcp_cli_workspace_entry,
                 execute_vcp_mobile_cli_action,
                 get_vcp_mobile_cli_manifest,
-                get_vcp_mobile_cli_skill_catalog,
                 get_vcp_mobile_cli_status,
-                inspect_vcp_mobile_cli_skill_import,
+                import_file_to_vcp_cli_workspace,
+                list_vcp_cli_workspace,
                 open_vcp_mobile_cli_terminal,
+                read_vcp_cli_workspace_file,
                 read_vcp_mobile_cli_terminal,
                 resize_vcp_mobile_cli_terminal,
+                stage_vcp_cli_workspace_file_for_chat,
                 write_vcp_mobile_cli_terminal,
                 // ── 任务中心与委派（taskcenter）──
                 delegation_cancel,

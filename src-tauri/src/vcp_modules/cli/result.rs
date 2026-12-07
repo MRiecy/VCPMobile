@@ -19,8 +19,6 @@ pub enum VcpCliErrorCode {
     InvalidRequest,
     UnsupportedMode,
     JobNotFound,
-    SkillNotFound,
-    SkillIntegrityFailed,
     PermissionDenied,
     UserDisabled,
     RemoteDisconnected,
@@ -34,8 +32,6 @@ impl VcpCliErrorCode {
             Self::InvalidRequest => "invalid_request",
             Self::UnsupportedMode => "unsupported_mode",
             Self::JobNotFound => "job_not_found",
-            Self::SkillNotFound => "skill_not_found",
-            Self::SkillIntegrityFailed => "skill_integrity_failed",
             Self::PermissionDenied => "permission_denied",
             Self::UserDisabled => "user_disabled",
             Self::RemoteDisconnected => "remote_disconnected",
@@ -94,28 +90,6 @@ pub struct VcpCliJobSummary {
     pub updated_at_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VcpCliSkillResult {
-    pub id: String,
-    pub name: String,
-    pub resource_path: String,
-    pub skill_root: String,
-    pub sha256: String,
-    pub truncated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub materialized_path: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VcpCliSkillSummary {
-    pub id: String,
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    pub source: String,
-    pub sha256: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VcpCliRuntimeSource {
@@ -164,10 +138,6 @@ pub struct VcpCliResultBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jobs: Option<Vec<VcpCliJobSummary>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub skill: Option<VcpCliSkillResult>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skills: Option<Vec<VcpCliSkillSummary>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<VcpCliRuntimeInfo>,
 }
 
@@ -177,8 +147,6 @@ impl VcpCliResultBody {
             content,
             job: None,
             jobs: None,
-            skill: None,
-            skills: None,
             runtime: None,
         }
     }

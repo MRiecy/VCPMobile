@@ -4,13 +4,15 @@ import { computed, ref } from "vue";
 
 export const VCP_CLI_STATUS_COMMAND = "get_vcp_mobile_cli_status";
 export const VCP_CLI_ACTION_COMMAND = "execute_vcp_mobile_cli_action";
-export const VCP_CLI_SKILL_CATALOG_COMMAND = "get_vcp_mobile_cli_skill_catalog";
-export const VCP_CLI_SKILL_IMPORT_INSPECT_COMMAND =
-  "inspect_vcp_mobile_cli_skill_import";
-export const VCP_CLI_SKILL_IMPORT_COMMIT_COMMAND =
-  "commit_vcp_mobile_cli_skill_import";
-export const VCP_CLI_SKILL_IMPORT_DISCARD_COMMAND =
-  "discard_vcp_mobile_cli_skill_import";
+export const VCP_CLI_WORKSPACE_LIST_COMMAND = "list_vcp_cli_workspace";
+export const VCP_CLI_WORKSPACE_READ_COMMAND = "read_vcp_cli_workspace_file";
+export const VCP_CLI_WORKSPACE_MKDIR_COMMAND = "create_vcp_cli_workspace_dir";
+export const VCP_CLI_WORKSPACE_IMPORT_COMMAND =
+  "import_file_to_vcp_cli_workspace";
+export const VCP_CLI_WORKSPACE_DELETE_COMMAND =
+  "delete_vcp_cli_workspace_entry";
+export const VCP_CLI_WORKSPACE_STAGE_CHAT_COMMAND =
+  "stage_vcp_cli_workspace_file_for_chat";
 export const VCP_CLI_NATIVE_PICK_FILE_COMMAND = "plugin:vcp-mobile|pick_file";
 export const VCP_CLI_WORKSPACE = "/workspace";
 export const VCP_CLI_SHELL = "/bin/bash";
@@ -21,14 +23,14 @@ export const VCP_CLI_READ_BYTES = 65_536;
 export const VCP_CLI_TAIL_BYTES = 262_144;
 export const VCP_CLI_ACTIVE_TAB_STORAGE_KEY = "vcp_cli_active_tab";
 
-export type VcpCliTab = "terminal" | "jobs" | "skills";
+export type VcpCliTab = "terminal" | "jobs" | "workspace";
 
 function readPersistedTab(): VcpCliTab {
   try {
     const saved = globalThis.localStorage?.getItem(
       VCP_CLI_ACTIVE_TAB_STORAGE_KEY,
     );
-    if (saved === "terminal" || saved === "jobs" || saved === "skills") {
+    if (saved === "terminal" || saved === "jobs" || saved === "workspace") {
       return saved;
     }
   } catch {
@@ -108,57 +110,37 @@ export interface VcpCliJobResult {
   reason?: string | null;
 }
 
-export interface VcpCliSkillSummary {
-  id: string;
+export interface VcpCliWorkspaceEntry {
   name: string;
-  version?: string | null;
-  source: string;
-  sha256: string;
+  relative_path: string;
+  is_dir: boolean;
+  size_bytes: number;
+  modified_ms: number;
+  host_path?: string | null;
 }
 
-export interface VcpCliSkillResult {
-  id: string;
+export interface VcpCliWorkspaceListing {
+  current_path: string;
+  entries: VcpCliWorkspaceEntry[];
+  total_bytes: number;
+  budget_bytes: number;
+}
+
+export interface VcpCliWorkspaceFilePreview {
+  relative_path: string;
   name: string;
-  resource_path: string;
-  skill_root: string;
-  sha256: string;
+  size_bytes: number;
+  is_binary: boolean;
   truncated: boolean;
-  materialized_path?: string | null;
+  content: string;
+  host_path: string;
 }
 
-export interface VcpCliSkillCatalogItem {
-  id: string;
+export interface VcpCliWorkspaceChatStageResult {
+  staged_path: string;
   name: string;
-  description: string;
-  version?: string | null;
-  source: string;
-  tree_sha256: string;
-  resource_count: number;
-  total_bytes: number;
-  integrity_status: "valid" | "invalid";
-}
-
-export interface VcpCliSkillCatalogSnapshot {
-  schema_version: number;
-  generation: number;
-  skills: VcpCliSkillCatalogItem[];
-  warnings: string[];
-}
-
-export interface VcpCliSkillImportCandidate {
-  token: string;
-  candidate_sha256: string;
-  catalog_generation: number;
-  skill_id: string;
-  name: string;
-  description: string;
-  version?: string | null;
-  source_name: string;
-  resource_count: number;
-  total_bytes: number;
-  tree_sha256: string;
-  replaces_existing: boolean;
-  warnings: string[];
+  mime_type: string;
+  size_bytes: number;
 }
 
 interface NativePickedFile {
@@ -186,8 +168,6 @@ export interface VcpCliResultBody {
   content: VcpCliContentPart[];
   job?: VcpCliJobResult | null;
   jobs?: VcpCliJobSummary[] | null;
-  skill?: VcpCliSkillResult | null;
-  skills?: VcpCliSkillSummary[] | null;
   runtime?: VcpCliRuntimeInfo;
 }
 
@@ -216,15 +196,7 @@ export type VcpCliAction =
       max_output_bytes: number;
       wait_ms: number;
     }
-  | { action: "cancel"; job_id: string }
-  | { action: "list_skills" }
-  | {
-      action: "read_skill";
-      skill_id: string;
-      resource_path: "SKILL.md";
-      max_bytes: number;
-    }
-  | { action: "materialize_skill"; skill_id: string };
+  | { action: "cancel"; job_id: string };
 
 export interface VcpCliActionRequest {
   operation_id: string;
@@ -359,24 +331,20 @@ export const useVcpCliStore = defineStore("vcpCli", () => {
   let generationRefreshOwner = 0;
   let statusRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const skills = ref<VcpCliSkillSummary[]>([]);
-  const skillsLoading = ref(false);
-  const skillsLoaded = ref(false);
-  const skillsError = ref<VcpCliUiError | null>(null);
-  const selectedSkillId = ref<string | null>(null);
-  const selectedSkill = ref<VcpCliSkillResult | null>(null);
-  const selectedSkillContent = ref("");
-  const skillLoading = ref(false);
-  const skillError = ref<VcpCliUiError | null>(null);
-  const skillCatalog = ref<VcpCliSkillCatalogSnapshot | null>(null);
-  const skillImportCandidate = ref<VcpCliSkillImportCandidate | null>(null);
-  const skillImportBusy = ref(false);
-  const skillImportError = ref<VcpCliUiError | null>(null);
-  const pendingSkillImportOperationId = ref<string | null>(null);
-  const pendingSkillCommitOperationId = ref<string | null>(null);
-  let skillGeneration = 0;
-  let skillCatalogGeneration = 0;
-  let skillMutationGeneration = 0;
+  const workspacePath = ref("");
+  const workspaceEntries = ref<VcpCliWorkspaceEntry[]>([]);
+  const workspaceTotalBytes = ref(0);
+  const workspaceBudgetBytes = ref(0);
+  const workspaceLoading = ref(false);
+  const workspaceLoaded = ref(false);
+  const workspaceBusy = ref(false);
+  const workspaceError = ref<VcpCliUiError | null>(null);
+  const selectedWorkspaceFile = ref<VcpCliWorkspaceFilePreview | null>(null);
+  const workspaceFileLoading = ref(false);
+  const workspaceFileError = ref<VcpCliUiError | null>(null);
+  const pendingWorkspaceImportOperationId = ref<string | null>(null);
+  let workspaceGeneration = 0;
+  let workspaceFileGeneration = 0;
 
   const canRun = computed(() => {
     const status = runtimeStatus.value;
@@ -395,7 +363,11 @@ export const useVcpCliStore = defineStore("vcpCli", () => {
   });
 
   const hasInternalDetail = computed(
-    () => selectedJobId.value !== null || selectedSkillId.value !== null,
+    () =>
+      selectedJobId.value !== null ||
+      selectedWorkspaceFile.value !== null ||
+      workspaceFileLoading.value ||
+      workspaceFileError.value !== null,
   );
 
   function isCurrentView(generation: number): boolean {
@@ -428,7 +400,7 @@ export const useVcpCliStore = defineStore("vcpCli", () => {
           return;
         }
         if (
-          (runBusy.value || skillsLoading.value) &&
+          (runBusy.value || workspaceLoading.value) &&
           runtimeStatus.value?.phase === "unprovisioned"
         ) {
           schedulePreparingStatusRefresh(generation);
@@ -447,13 +419,11 @@ export const useVcpCliStore = defineStore("vcpCli", () => {
     pollRetryAttempt = 0;
   }
 
-  function resetSkillDetail(): void {
-    skillGeneration += 1;
-    selectedSkillId.value = null;
-    selectedSkill.value = null;
-    selectedSkillContent.value = "";
-    skillLoading.value = false;
-    skillError.value = null;
+  function resetWorkspaceFileDetail(): void {
+    workspaceFileGeneration += 1;
+    selectedWorkspaceFile.value = null;
+    workspaceFileLoading.value = false;
+    workspaceFileError.value = null;
   }
 
   function adoptRuntimeGeneration(next: number): boolean {
@@ -465,14 +435,10 @@ export const useVcpCliStore = defineStore("vcpCli", () => {
     runtimeStatus.value = null;
     jobs.value = [];
     resetJobDetail();
-    resetSkillDetail();
-    skills.value = [];
-    skillsLoaded.value = false;
-    skillCatalog.value = null;
-    skillImportCandidate.value = null;
-    skillImportError.value = null;
-    pendingSkillImportOperationId.value = null;
-    pendingSkillCommitOperationId.value = null;
+    resetWorkspaceFileDetail();
+    workspaceEntries.value = [];
+    workspaceLoaded.value = false;
+    workspaceError.value = null;
     return true;
   }
 
@@ -621,23 +587,26 @@ export const useVcpCliStore = defineStore("vcpCli", () => {
   }
 
   function closeView(): void {
-    if (pendingSkillImportOperationId.value) {
+    if (pendingWorkspaceImportOperationId.value) {
       void invoke("plugin:vcp-mobile|cancel_file_operation", {
-        operationId: pendingSkillImportOperationId.value,
+        operationId: pendingWorkspaceImportOperationId.value,
       }).catch(console.warn);
+      pendingWorkspaceImportOperationId.value = null;
     }
     viewVisible.value = false;
     viewGeneration.value += 1;
     runGeneration += 1;
+    workspaceGeneration += 1;
     generationRefreshOwner += 1;
     generationRefreshPromise = null;
     clearStatusRefreshTimer();
     resetJobDetail();
-    resetSkillDetail();
+    resetWorkspaceFileDetail();
     runtimeLoading.value = false;
     runtimeGenerationRefreshing.value = false;
     jobsLoading.value = false;
-    skillsLoading.value = false;
+    workspaceLoading.value = false;
+    workspaceBusy.value = false;
     runBusy.value = false;
   }
 
@@ -783,7 +752,7 @@ export const useVcpCliStore = defineStore("vcpCli", () => {
     job: VcpCliJobSummary,
     initialResult?: VcpCliJobResult,
   ): void {
-    resetSkillDetail();
+    resetWorkspaceFileDetail();
     invalidatePolling();
     selectedJobId.value = job.id;
     selectedJob.value = {
@@ -939,62 +908,139 @@ export const useVcpCliStore = defineStore("vcpCli", () => {
     }
   }
 
-  async function loadSkills(force = false): Promise<void> {
-    if ((skillsLoaded.value && !force) || skillsLoading.value) return;
+  async function loadWorkspace(
+    path = workspacePath.value,
+    force = false,
+  ): Promise<void> {
+    if (
+      !force &&
+      workspaceLoaded.value &&
+      path === workspacePath.value &&
+      !workspaceLoading.value
+    ) {
+      return;
+    }
     const view = viewGeneration.value;
-    skillsLoading.value = true;
-    skillsError.value = null;
+    const generation = ++workspaceGeneration;
+    workspaceLoading.value = true;
+    workspaceError.value = null;
     if (runtimeStatus.value?.phase !== "ready") {
       schedulePreparingStatusRefresh(view);
     }
-    const operationId = newOperationId("list-skills");
-    const catalogOwner = ++skillCatalogGeneration;
     try {
-      const response = await invokeAction(operationId, {
-        action: "list_skills",
-      });
-      if (!isCurrentView(view) || !acceptActionResponse(response)) return;
-      if (response.envelope.status === "error") {
-        skillsError.value = errorFromEnvelope(response.envelope);
-        return;
-      }
-      skills.value = response.envelope.result.skills ?? [];
-      skillsLoaded.value = true;
-      try {
-        const catalog = await invoke<VcpCliSkillCatalogSnapshot>(
-          VCP_CLI_SKILL_CATALOG_COMMAND,
-        );
-        if (isCurrentView(view) && catalogOwner === skillCatalogGeneration) {
-          skillCatalog.value = catalog;
-        }
-      } catch (error) {
-        if (isCurrentView(view) && catalogOwner === skillCatalogGeneration) {
-          skillsError.value = {
-            code: "catalog_error",
-            message: `Skill 索引可用，但 catalog 诊断加载失败：${describeError(error)}`,
-          };
-        }
-      }
+      const listing = await invoke<VcpCliWorkspaceListing>(
+        VCP_CLI_WORKSPACE_LIST_COMMAND,
+        { path: path || null },
+      );
+      if (!isCurrentView(view) || generation !== workspaceGeneration) return;
+      workspacePath.value = listing.current_path;
+      workspaceEntries.value = listing.entries;
+      workspaceTotalBytes.value = listing.total_bytes;
+      workspaceBudgetBytes.value = listing.budget_bytes;
+      workspaceLoaded.value = true;
     } catch (error) {
-      if (!isCurrentView(view)) return;
-      skillsError.value = { code: "ipc_error", message: describeError(error) };
+      if (!isCurrentView(view) || generation !== workspaceGeneration) return;
+      workspaceError.value = {
+        code: "workspace_error",
+        message: describeError(error),
+      };
     } finally {
-      if (isCurrentView(view)) {
-        skillsLoading.value = false;
-        void refreshStatus(view);
+      if (isCurrentView(view) && generation === workspaceGeneration) {
+        workspaceLoading.value = false;
       }
     }
   }
 
-  async function inspectSkillImport(): Promise<void> {
-    if (skillImportBusy.value) return;
-    const mutation = ++skillMutationGeneration;
+  async function openWorkspaceDir(relativePath: string): Promise<void> {
+    resetWorkspaceFileDetail();
+    await loadWorkspace(relativePath, true);
+  }
+
+  async function navigateWorkspaceUp(): Promise<void> {
+    const current = workspacePath.value;
+    if (!current) return;
+    const segments = current.split("/").filter(Boolean);
+    segments.pop();
+    await openWorkspaceDir(segments.join("/"));
+  }
+
+  async function openWorkspaceFile(
+    entry: VcpCliWorkspaceEntry,
+  ): Promise<void> {
+    if (entry.is_dir) {
+      await openWorkspaceDir(entry.relative_path);
+      return;
+    }
+    resetJobDetail();
     const view = viewGeneration.value;
-    const operationId =
-      pendingSkillImportOperationId.value ?? newOperationId("skill-inspect");
-    pendingSkillImportOperationId.value = operationId;
-    skillImportBusy.value = true;
-    skillImportError.value = null;
+    const generation = ++workspaceFileGeneration;
+    selectedWorkspaceFile.value = null;
+    workspaceFileLoading.value = true;
+    workspaceFileError.value = null;
+    try {
+      const preview = await invoke<VcpCliWorkspaceFilePreview>(
+        VCP_CLI_WORKSPACE_READ_COMMAND,
+        { relativePath: entry.relative_path },
+      );
+      if (!isCurrentView(view) || generation !== workspaceFileGeneration) {
+        return;
+      }
+      selectedWorkspaceFile.value = preview;
+    } catch (error) {
+      if (!isCurrentView(view) || generation !== workspaceFileGeneration) {
+        return;
+      }
+      workspaceFileError.value = {
+        code: "workspace_read_error",
+        message: describeError(error),
+      };
+    } finally {
+      if (isCurrentView(view) && generation === workspaceFileGeneration) {
+        workspaceFileLoading.value = false;
+      }
+    }
+  }
+
+  function closeWorkspaceFile(): void {
+    resetWorkspaceFileDetail();
+  }
+
+  async function createWorkspaceDir(name: string): Promise<boolean> {
+    const trimmed = name.trim();
+    if (!trimmed || workspaceBusy.value) return false;
+    const view = viewGeneration.value;
+    workspaceBusy.value = true;
+    workspaceError.value = null;
+    const relativePath = workspacePath.value
+      ? `${workspacePath.value}/${trimmed}`
+      : trimmed;
+    try {
+      await invoke<VcpCliWorkspaceEntry>(VCP_CLI_WORKSPACE_MKDIR_COMMAND, {
+        relativePath,
+      });
+      if (!isCurrentView(view)) return false;
+      await loadWorkspace(workspacePath.value, true);
+      return true;
+    } catch (error) {
+      if (isCurrentView(view)) {
+        workspaceError.value = {
+          code: "workspace_mkdir_error",
+          message: describeError(error),
+        };
+      }
+      return false;
+    } finally {
+      if (isCurrentView(view)) workspaceBusy.value = false;
+    }
+  }
+
+  async function importFileToWorkspace(): Promise<VcpCliWorkspaceEntry | null> {
+    if (workspaceBusy.value) return null;
+    const view = viewGeneration.value;
+    const operationId = newOperationId("workspace-import");
+    pendingWorkspaceImportOperationId.value = operationId;
+    workspaceBusy.value = true;
+    workspaceError.value = null;
     let pickedPath: string | undefined;
     try {
       const picked = await invoke<NativePickedFile | null>(
@@ -1003,236 +1049,75 @@ export const useVcpCliStore = defineStore("vcpCli", () => {
       );
       pickedPath = picked?.path;
       if (!isCurrentView(view) || !picked?.path) {
-        if (isCurrentView(view)) pendingSkillImportOperationId.value = null;
-        return;
+        return null;
       }
-      const candidate = await invoke<VcpCliSkillImportCandidate>(
-        VCP_CLI_SKILL_IMPORT_INSPECT_COMMAND,
+      const created = await invoke<VcpCliWorkspaceEntry>(
+        VCP_CLI_WORKSPACE_IMPORT_COMMAND,
         {
-          request: {
-            operation_id: operationId,
-            picked: {
-              path: picked.path,
-              name: picked.name,
-              mime: picked.mime,
-              size: picked.size,
-              hash: picked.hash,
-            },
-          },
+          sourcePath: picked.path,
+          targetDir: workspacePath.value || null,
+          fileName: picked.name || "imported-file",
         },
       );
-      if (
-        !isCurrentView(view) ||
-        pendingSkillImportOperationId.value !== operationId
-      )
-        return;
-      skillImportCandidate.value = candidate;
-      pendingSkillImportOperationId.value = null;
-      pendingSkillCommitOperationId.value = null;
+      if (!isCurrentView(view)) return null;
+      await loadWorkspace(workspacePath.value, true);
+      return created;
     } catch (error) {
-      if (
-        !isCurrentView(view) ||
-        pendingSkillImportOperationId.value !== operationId
-      )
-        return;
+      if (!isCurrentView(view)) return null;
       if (String(error).toLowerCase().includes("cancel")) {
-        pendingSkillImportOperationId.value = null;
-        return;
+        return null;
       }
-      skillImportError.value = {
-        code: "skill_import_error",
+      workspaceError.value = {
+        code: "workspace_import_error",
         message: describeError(error),
       };
-      // Preserve the operation id so an ambiguous inspect IPC can replay its owned candidate.
+      return null;
     } finally {
       if (pickedPath) {
-        await invoke("plugin:vcp-mobile|delete_temp_file", { filePath: pickedPath }).catch(console.warn);
+        await invoke("plugin:vcp-mobile|delete_temp_file", {
+          filePath: pickedPath,
+        }).catch(console.warn);
       }
-      if (mutation === skillMutationGeneration) skillImportBusy.value = false;
+      if (pendingWorkspaceImportOperationId.value === operationId) {
+        pendingWorkspaceImportOperationId.value = null;
+      }
+      if (isCurrentView(view)) workspaceBusy.value = false;
     }
   }
 
-  async function commitSkillImport(): Promise<void> {
-    const candidate = skillImportCandidate.value;
-    if (!candidate || skillImportBusy.value) return;
-    const mutation = ++skillMutationGeneration;
+  async function deleteWorkspaceEntry(relativePath: string): Promise<boolean> {
+    if (!relativePath || workspaceBusy.value) return false;
     const view = viewGeneration.value;
-    const operationId =
-      pendingSkillCommitOperationId.value ?? newOperationId("skill-commit");
-    pendingSkillCommitOperationId.value = operationId;
-    skillImportBusy.value = true;
-    skillImportError.value = null;
+    workspaceBusy.value = true;
+    workspaceError.value = null;
     try {
-      await invoke(VCP_CLI_SKILL_IMPORT_COMMIT_COMMAND, {
-        request: {
-          operation_id: operationId,
-          token: candidate.token,
-          candidate_sha256: candidate.candidate_sha256,
-          expected_catalog_generation: candidate.catalog_generation,
-        },
-      });
-      if (
-        !isCurrentView(view) ||
-        skillImportCandidate.value?.token !== candidate.token
-      )
-        return;
-      skillImportCandidate.value = null;
-      pendingSkillCommitOperationId.value = null;
-      skillsLoaded.value = false;
-      await loadSkills(true);
-    } catch (error) {
-      if (
-        isCurrentView(view) &&
-        skillImportCandidate.value?.token === candidate.token
-      ) {
-        skillImportError.value = {
-          code: "skill_import_error",
-          message: describeError(error),
-        };
+      await invoke(VCP_CLI_WORKSPACE_DELETE_COMMAND, { relativePath });
+      if (!isCurrentView(view)) return false;
+      if (selectedWorkspaceFile.value?.relative_path === relativePath) {
+        resetWorkspaceFileDetail();
       }
-    } finally {
-      if (mutation === skillMutationGeneration) skillImportBusy.value = false;
-    }
-  }
-
-  async function discardSkillImport(): Promise<void> {
-    const candidate = skillImportCandidate.value;
-    if (!candidate || skillImportBusy.value) return;
-    const mutation = ++skillMutationGeneration;
-    const view = viewGeneration.value;
-    skillImportBusy.value = true;
-    skillImportError.value = null;
-    try {
-      await invoke(VCP_CLI_SKILL_IMPORT_DISCARD_COMMAND, {
-        request: { token: candidate.token },
-      });
-      if (
-        isCurrentView(view) &&
-        skillImportCandidate.value?.token === candidate.token
-      ) {
-        skillImportCandidate.value = null;
-        pendingSkillCommitOperationId.value = null;
-      }
+      await loadWorkspace(workspacePath.value, true);
+      return true;
     } catch (error) {
       if (isCurrentView(view)) {
-        skillImportError.value = {
-          code: "skill_import_error",
+        workspaceError.value = {
+          code: "workspace_delete_error",
           message: describeError(error),
         };
       }
+      return false;
     } finally {
-      if (mutation === skillMutationGeneration) skillImportBusy.value = false;
+      if (isCurrentView(view)) workspaceBusy.value = false;
     }
   }
 
-  async function materializeSelectedSkill(): Promise<void> {
-    const skillId = selectedSkillId.value;
-    if (!skillId || skillLoading.value) return;
-    const view = viewGeneration.value;
-    const generation = skillGeneration;
-    skillLoading.value = true;
-    skillError.value = null;
-    try {
-      const response = await invokeAction(newOperationId("materialize-skill"), {
-        action: "materialize_skill",
-        skill_id: skillId,
-      });
-      if (
-        !isCurrentView(view) ||
-        generation !== skillGeneration ||
-        selectedSkillId.value !== skillId ||
-        !acceptActionResponse(response)
-      )
-        return;
-      if (response.envelope.status === "error") {
-        skillError.value = errorFromEnvelope(response.envelope);
-        return;
-      }
-      const metadata = response.envelope.result.skill;
-      if (!metadata?.materialized_path) {
-        skillError.value = {
-          code: "invalid_response",
-          message: "materialize_skill 未返回工作区路径",
-        };
-        return;
-      }
-      selectedSkill.value = metadata;
-    } catch (error) {
-      if (isCurrentView(view) && generation === skillGeneration) {
-        skillError.value = { code: "ipc_error", message: describeError(error) };
-      }
-    } finally {
-      if (isCurrentView(view) && generation === skillGeneration)
-        skillLoading.value = false;
-    }
-  }
-
-  async function openSkill(skill: VcpCliSkillSummary): Promise<void> {
-    resetJobDetail();
-    const generation = ++skillGeneration;
-    const view = viewGeneration.value;
-    selectedSkillId.value = skill.id;
-    selectedSkill.value = null;
-    selectedSkillContent.value = "";
-    skillLoading.value = true;
-    skillError.value = null;
-    const operationId = newOperationId("read-skill");
-    try {
-      const response = await invokeAction(operationId, {
-        action: "read_skill",
-        skill_id: skill.id,
-        resource_path: "SKILL.md",
-        max_bytes: VCP_CLI_READ_BYTES,
-      });
-      if (
-        !isCurrentView(view) ||
-        generation !== skillGeneration ||
-        selectedSkillId.value !== skill.id ||
-        !acceptActionResponse(response)
-      ) {
-        return;
-      }
-      if (response.envelope.status === "error") {
-        skillError.value = errorFromEnvelope(response.envelope);
-        return;
-      }
-      const metadata = response.envelope.result.skill;
-      if (!metadata) {
-        skillError.value = {
-          code: "invalid_response",
-          message: "read_skill 未返回 Skill 元数据",
-        };
-        return;
-      }
-      selectedSkill.value = metadata;
-      selectedSkillContent.value = response.envelope.result.content
-        .filter((part) => part.type === "text")
-        .map((part) => part.text)
-        .join("");
-    } catch (error) {
-      if (
-        isCurrentView(view) &&
-        generation === skillGeneration &&
-        selectedSkillId.value === skill.id
-      ) {
-        skillError.value = {
-          code: "ipc_error",
-          message: describeError(error),
-        };
-      }
-    } finally {
-      if (
-        isCurrentView(view) &&
-        generation === skillGeneration &&
-        selectedSkillId.value === skill.id
-      ) {
-        skillLoading.value = false;
-      }
-    }
-  }
-
-  function closeSkill(): void {
-    resetSkillDetail();
+  async function stageWorkspaceFileForChat(
+    relativePath: string,
+  ): Promise<VcpCliWorkspaceChatStageResult> {
+    return invoke<VcpCliWorkspaceChatStageResult>(
+      VCP_CLI_WORKSPACE_STAGE_CHAT_COMMAND,
+      { relativePath },
+    );
   }
 
   function setActiveTab(tab: VcpCliTab): void {
@@ -1246,7 +1131,13 @@ export const useVcpCliStore = defineStore("vcpCli", () => {
 
   function closeInternalDetail(): void {
     if (selectedJobId.value) closeJob();
-    else if (selectedSkillId.value) closeSkill();
+    else if (
+      selectedWorkspaceFile.value ||
+      workspaceFileLoading.value ||
+      workspaceFileError.value
+    ) {
+      closeWorkspaceFile();
+    }
   }
 
   return {
@@ -1270,19 +1161,17 @@ export const useVcpCliStore = defineStore("vcpCli", () => {
     selectedJob,
     jobDetailError,
     cancelBusy,
-    skills,
-    skillsLoading,
-    skillsLoaded,
-    skillsError,
-    selectedSkillId,
-    selectedSkill,
-    selectedSkillContent,
-    skillLoading,
-    skillError,
-    skillCatalog,
-    skillImportCandidate,
-    skillImportBusy,
-    skillImportError,
+    workspacePath,
+    workspaceEntries,
+    workspaceTotalBytes,
+    workspaceBudgetBytes,
+    workspaceLoading,
+    workspaceLoaded,
+    workspaceBusy,
+    workspaceError,
+    selectedWorkspaceFile,
+    workspaceFileLoading,
+    workspaceFileError,
     canRun,
     hasInternalDetail,
     openView,
@@ -1297,13 +1186,15 @@ export const useVcpCliStore = defineStore("vcpCli", () => {
     closeJob,
     pollSelectedJob,
     cancelSelectedJob,
-    loadSkills,
-    openSkill,
-    closeSkill,
-    inspectSkillImport,
-    commitSkillImport,
-    discardSkillImport,
-    materializeSelectedSkill,
+    loadWorkspace,
+    openWorkspaceDir,
+    navigateWorkspaceUp,
+    openWorkspaceFile,
+    closeWorkspaceFile,
+    createWorkspaceDir,
+    importFileToWorkspace,
+    deleteWorkspaceEntry,
+    stageWorkspaceFileForChat,
     setActiveTab,
     closeInternalDetail,
   };

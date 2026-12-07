@@ -3,20 +3,17 @@ use serde::{Deserialize, Serialize};
 pub const VCP_MOBILE_CLI_TOOL_NAME: &str = "VCPMobileCLI";
 
 const MANIFEST_DESCRIPTION: &str =
-    "手机端私有 Alpine Linux 沙箱中的非交互 Bash 执行器：后台 Job、游标分页输出与 Skill 资产，覆盖文件、构建、数据处理与网络类任务。";
+    "手机端私有 Alpine Linux 沙箱中的非交互 Bash 执行器：持久 /workspace 工作区、后台 Job 与游标分页输出，覆盖文件、脚本、数据处理与网络/SSH 类任务。";
 
-const INVOCATION_DESCRIPTION: &str = r#"VCPMobileCLI — 在手机 Alpine 沙箱执行非交互 bash 命令，管理后台 Job 与 Skill。
+const INVOCATION_DESCRIPTION: &str = r#"VCPMobileCLI — 在手机 Alpine 沙箱执行非交互 bash 命令与管理后台 Job。
 
-action: run | list_skills | read_skill | materialize_skill | poll | cancel | list（未知 action 拒绝）
+action: run | poll | cancel | list（未知 action 拒绝）
 
 - run：command(必填) + description / cwd(默认 /workspace) / timeout_ms(默认30min,范围1s–12h) / run_in_background(默认false)
   长任务必须 run_in_background=true；前台最多等8s返回 job_id，state=running 时用 poll 跟踪
 - poll：job_id(必填) + cursor / max_output_bytes(默认64KiB) / wait_ms(≤8s)
 - cancel：job_id(必填)
 - list：无参 → 当前 Job 摘要（找回 job_id）
-- list_skills：无参
-- read_skill：skill_id(必填) + resource_path(默认SKILL.md) / max_bytes
-- materialize_skill：skill_id(必填)；流程 list_skills → read_skill → materialize_skill → run
 
 输出：job.state / stdout / stderr / exit_code；exit_code≠0 或 state=failed 时先读 stderr
 
@@ -33,27 +30,6 @@ tool_name:「始」VCPMobileCLI「末」,
 action:「始」run「末」,
 command:「始」find . -maxdepth 3 -type f | sort「末」,
 description:「始」列出工作区文件「末」
-<<<[END_TOOL_REQUEST]>>>
-
-列出 Skill:
-<<<[TOOL_REQUEST]>>>
-tool_name:「始」VCPMobileCLI「末」,
-action:「始」list_skills「末」
-<<<[END_TOOL_REQUEST]>>>
-
-读取 Skill:
-<<<[TOOL_REQUEST]>>>
-tool_name:「始」VCPMobileCLI「末」,
-action:「始」read_skill「末」,
-skill_id:「始」example-skill「末」,
-resource_path:「始」SKILL.md「末」
-<<<[END_TOOL_REQUEST]>>>
-
-物化 Skill 副本:
-<<<[TOOL_REQUEST]>>>
-tool_name:「始」VCPMobileCLI「末」,
-action:「始」materialize_skill「末」,
-skill_id:「始」example-skill「末」
 <<<[END_TOOL_REQUEST]>>>
 
 后台执行:

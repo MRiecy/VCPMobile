@@ -58,7 +58,7 @@
     },
     {
       "name": "unclosed reasoning discards its tail",
-      "input": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」VCPMobileCLI「末」,\naction:「始」list_skills「末」\n<<<[END_TOOL_REQUEST]>>>\n<thinking>never execute\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」VCPMobileCLI「末」,\ncommand:「始」danger「末」\n<<<[END_TOOL_REQUEST]>>>",
+      "input": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」VCPMobileCLI「末」,\naction:「始」list「末」\n<<<[END_TOOL_REQUEST]>>>\n<thinking>never execute\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」VCPMobileCLI「末」,\ncommand:「始」danger「末」\n<<<[END_TOOL_REQUEST]>>>",
       "expected": [
         [
           {
@@ -67,7 +67,7 @@
           },
           {
             "key": "action",
-            "value": "list_skills"
+            "value": "list"
           }
         ]
       ]
@@ -79,7 +79,7 @@
     },
     {
       "name": "multiple complete blocks preserve order",
-      "input": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」VCPMobileCLI「末」,\naction:「始」list_skills「末」\n<<<[END_TOOL_REQUEST]>>>\ntext\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」VCPMobileCLI「末」,\naction:「始」cancel「末」,\njob_id:「始」job_01「末」\n<<<[END_TOOL_REQUEST]>>>",
+      "input": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」VCPMobileCLI「末」,\naction:「始」list「末」\n<<<[END_TOOL_REQUEST]>>>\ntext\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」VCPMobileCLI「末」,\naction:「始」cancel「末」,\njob_id:「始」job_01「末」\n<<<[END_TOOL_REQUEST]>>>",
       "expected": [
         [
           {
@@ -88,7 +88,7 @@
           },
           {
             "key": "action",
-            "value": "list_skills"
+            "value": "list"
           }
         ],
         [

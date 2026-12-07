@@ -52,7 +52,7 @@ let lastRows = 0;
 let lastCols = 0;
 
 const panelStyle = computed(() => ({
-  paddingBottom: `${Math.max(0, props.keyboardHeight)}px`,
+  paddingBottom: `calc(var(--vcp-safe-bottom, 0px) + ${Math.max(0, props.keyboardHeight)}px)`,
 }));
 
 function operationId(prefix: string): string {
@@ -232,6 +232,26 @@ async function newSession(): Promise<void> {
   await openTerminal();
 }
 
+async function pasteClipboard(): Promise<void> {
+  try {
+    const text = await navigator.clipboard.readText();
+    if (text) {
+      queueText(text);
+      return;
+    }
+  } catch {
+    // Fallback to native clipboard plugin when WebView Clipboard API is restricted.
+  }
+  try {
+    const result = await invoke<{ text?: string }>(
+      "plugin:vcp-mobile|read_clipboard",
+    );
+    if (result?.text) queueText(result.text);
+  } catch (error) {
+    errorMessage.value = `粘贴失败：${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
 function toggleKeyboard(): void {
   const textarea = terminalRoot.value?.querySelector("textarea");
   if (document.activeElement === textarea) (textarea as HTMLTextAreaElement)?.blur();
@@ -301,15 +321,27 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <div class="grid shrink-0 grid-cols-8 border-t border-white/10 bg-[#111418] text-[11px] text-white/75">
-      <button type="button" class="min-h-11" :class="ctrlLatched ? 'bg-blue-500/20 text-blue-300' : ''" @click="ctrlLatched = !ctrlLatched">Ctrl</button>
-      <button type="button" class="min-h-11" @click="queueText('\x1b')">Esc</button>
-      <button type="button" class="min-h-11" @click="queueText('\t')">Tab</button>
-      <button type="button" class="min-h-11 font-mono" @click="queueText('\x1b[D')">←</button>
-      <button type="button" class="min-h-11 font-mono" @click="queueText('\x1b[B')">↓</button>
-      <button type="button" class="min-h-11 font-mono" @click="queueText('\x1b[A')">↑</button>
-      <button type="button" class="min-h-11 font-mono" @click="queueText('\x1b[C')">→</button>
-      <button type="button" class="min-h-11" aria-label="显示或隐藏键盘" @click="toggleKeyboard"><Keyboard :size="16" class="mx-auto" /></button>
+    <div class="shrink-0 border-t border-white/10 bg-[#111418] text-[11px] text-white/75">
+      <div class="grid grid-cols-8 border-b border-white/5 font-mono text-[10px]">
+        <button type="button" class="min-h-8 active:bg-white/10" @click="queueText('\x03')">^C</button>
+        <button type="button" class="min-h-8 active:bg-white/10" @click="queueText('/')">/</button>
+        <button type="button" class="min-h-8 active:bg-white/10" @click="queueText('|')">|</button>
+        <button type="button" class="min-h-8 active:bg-white/10" @click="queueText('-')">-</button>
+        <button type="button" class="min-h-8 active:bg-white/10" @click="queueText('~')">~</button>
+        <button type="button" class="min-h-8 active:bg-white/10" @click="queueText('_')">_</button>
+        <button type="button" class="min-h-8 active:bg-white/10" @click="queueText('\x0c')">清屏</button>
+        <button type="button" class="min-h-8 active:bg-white/10" @click="pasteClipboard">粘贴</button>
+      </div>
+      <div class="grid grid-cols-8">
+        <button type="button" class="min-h-10 active:bg-white/10" :class="ctrlLatched ? 'bg-blue-500/20 text-blue-300' : ''" @click="ctrlLatched = !ctrlLatched">Ctrl</button>
+        <button type="button" class="min-h-10 active:bg-white/10" @click="queueText('\x1b')">Esc</button>
+        <button type="button" class="min-h-10 active:bg-white/10" @click="queueText('\t')">Tab</button>
+        <button type="button" class="min-h-10 font-mono active:bg-white/10" @click="queueText('\x1b[D')">←</button>
+        <button type="button" class="min-h-10 font-mono active:bg-white/10" @click="queueText('\x1b[B')">↓</button>
+        <button type="button" class="min-h-10 font-mono active:bg-white/10" @click="queueText('\x1b[A')">↑</button>
+        <button type="button" class="min-h-10 font-mono active:bg-white/10" @click="queueText('\x1b[C')">→</button>
+        <button type="button" class="min-h-10 active:bg-white/10" aria-label="显示或隐藏键盘" @click="toggleKeyboard"><Keyboard :size="16" class="mx-auto" /></button>
+      </div>
     </div>
   </section>
 </template>

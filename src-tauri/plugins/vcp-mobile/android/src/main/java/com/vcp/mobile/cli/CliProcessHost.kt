@@ -72,9 +72,8 @@ private data class PrepareResult(
         put("archivePath", prepared.archive.absolutePath)
         put("rootfsParentPath", prepared.rootfsParent.absolutePath)
         put("workspacePath", prepared.workspace.absolutePath)
-        put("skillsPath", prepared.skills.absolutePath)
+        put("homePath", prepared.home.absolutePath)
         put("outputPath", prepared.output.absolutePath)
-        put("projectionRootPath", prepared.projectionRoot.absolutePath)
         put("prootPath", prepared.proot.absolutePath)
         put("prootLoaderPath", prepared.prootLoader.absolutePath)
     }
@@ -193,6 +192,7 @@ internal class CliProcessHost(private val context: Context) : AutoCloseable {
                 prootPath = prepared.proot.absolutePath,
                 rootfsPath = rootfs.absolutePath,
                 workspacePath = prepared.workspace.absolutePath,
+                homePath = prepared.home.absolutePath,
                 cwd = cwd,
             ),
             environment = buildHostEnvironment(
@@ -352,6 +352,7 @@ internal class CliProcessHost(private val context: Context) : AutoCloseable {
                 prootPath = prepared.proot.absolutePath,
                 rootfsPath = rootfs.absolutePath,
                 workspacePath = prepared.workspace.absolutePath,
+                homePath = prepared.home.absolutePath,
                 cwd = cwd,
                 command = args.command,
                 sessionId = args.sessionId,

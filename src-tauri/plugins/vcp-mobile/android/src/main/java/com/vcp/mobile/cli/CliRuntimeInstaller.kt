@@ -34,9 +34,8 @@ internal data class PreparedRuntime(
     val archive: File,
     val rootfsParent: File,
     val workspace: File,
-    val skills: File,
+    val home: File,
     val output: File,
-    val projectionRoot: File,
     val proot: File,
     val prootLoader: File,
     val prootTmpParent: File,
@@ -198,11 +197,11 @@ internal class CliRuntimeInstaller(private val context: Context) {
 
         val rootfsParent = File(privateRoot, "rootfs").ensureDirectory()
         val output = File(privateRoot, "output").ensureDirectory()
-        val projectionRoot = File(privateRoot, "projections").ensureDirectory(mode = 0x1c0)
         val prootTmpParent = File(privateRoot, "proot-tmp").ensureDirectory(mode = 0x1c0)
         val handshakeParent = File(privateRoot, "handshakes").ensureDirectory(mode = 0x1c0)
         val workspace = File(context.filesDir, "vcp-cli/workspace").ensureDirectory()
-        val skills = File(context.filesDir, "vcp-cli/skills").ensureDirectory()
+        val home = File(context.filesDir, "vcp-cli/home").ensureDirectory(mode = 0x1c0)
+        File(home, ".ssh").ensureDirectory(mode = 0x1c0)
 
         return PreparedRuntime(
             profileId = args.profileId,
@@ -210,9 +209,8 @@ internal class CliRuntimeInstaller(private val context: Context) {
             archive = archive.canonicalFile,
             rootfsParent = rootfsParent.canonicalFile,
             workspace = workspace.canonicalFile,
-            skills = skills.canonicalFile,
+            home = home.canonicalFile,
             output = output.canonicalFile,
-            projectionRoot = projectionRoot.canonicalFile,
             proot = proot,
             prootLoader = prootLoader,
             prootTmpParent = prootTmpParent.canonicalFile,
