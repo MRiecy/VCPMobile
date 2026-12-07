@@ -362,19 +362,30 @@ watch(() => historyStore.editingMessage, async (intent, previousIntent) => {
   }
 });
 
-watch(() => shareStore.activeDraft?.deliveryId, async (deliveryId) => {
-  if (deliveryId) {
+watch(
+  () => [
+    shareStore.pendingInjection?.deliveryId,
+    sessionStore.currentSelectedItem?.type,
+    sessionStore.currentSelectedItem?.id,
+    sessionStore.currentTopicId,
+  ] as const,
+  async ([deliveryId, ownerType, ownerId, topicId]) => {
+    if (!deliveryId || ownerType !== 'agent' || !ownerId || !topicId) return;
+    const handoff = shareStore.takePendingInjection(ownerId, topicId);
+    if (!handoff) return;
     inputEditingIntent = null;
-    attachmentStore.clearStaged();
-    attachmentStore.stagedAttachments = (shareStore.activeDraft?.attachments ?? []).map((item, index) => ({ ...item, id: `share_${deliveryId}_${index}` }));
-    setProgrammaticInput(shareStore.activeDraft?.text ?? '');
+    attachmentStore.replaceStaged(
+      handoff.attachments.map((item, index) => ({ ...item, id: `share_${handoff.deliveryId}_${index}` })),
+    );
+    setProgrammaticInput(handoff.text);
     await nextTick();
     if (textareaRef.value && !props.suspended) {
       textareaRef.value.focus();
       textareaRef.value.dispatchEvent(new Event('input', { bubbles: true }));
     }
-  }
-}, { immediate: true });
+  },
+  { immediate: true },
+);
 
 const handleSend = () => {
   if (canSend.value) {
@@ -386,9 +397,6 @@ const handleSend = () => {
         setProgrammaticInput('');
       }
     });
-    if (shareStore.activeDraft) {
-      shareStore.clearDraft();
-    }
     attachMenuOpen.value = false;
   }
 };

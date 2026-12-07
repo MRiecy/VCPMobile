@@ -12,7 +12,6 @@ const props = defineProps<{
   failures: Array<{ itemId: string; fileName: string; sha256?: string; error?: string }>;
   busy: boolean;
   error?: string;
-  isDraft: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -89,7 +88,7 @@ onUnmounted(() => {
         <!-- 标题 -->
         <div class="flex flex-col mb-4 px-1">
           <span class="text-[10px] font-bold text-zinc-400 uppercase tracking-widest leading-none">Share Intent</span>
-          <span class="text-[17px] font-extrabold text-zinc-800 dark:text-zinc-100 mt-1">{{ isDraft ? '继续当前分享' : '选择对话助手' }}</span>
+          <span class="text-[17px] font-extrabold text-zinc-800 dark:text-zinc-100 mt-1">选择对话助手</span>
         </div>
 
         <!-- 分享内容预览 -->

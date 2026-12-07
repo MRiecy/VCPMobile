@@ -1354,6 +1354,7 @@ mod tests {
         expected.push(104);
         expected.push(105);
         expected.push(106);
+        expected.push(107);
         assert_eq!(versions, expected);
         let voice_column: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agents') WHERE name = 'voice_config')",
@@ -1382,7 +1383,6 @@ mod tests {
             "topics",
             "active_generations",
             "render_cache",
-            "current_share",
             "config_domains",
             "config_recovery",
             "config_metadata",
@@ -1396,6 +1396,16 @@ mod tests {
                     .expect("inspect table");
             assert!(exists, "fresh install must create {}", name);
         }
+        let has_current_share: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'current_share')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("inspect dropped current_share table");
+        assert!(
+            !has_current_share,
+            "migration 0107 must drop legacy current_share table"
+        );
     }
 
     #[tokio::test]

@@ -1,12 +1,14 @@
-//! A single durable share slot. Its file lock is also used by the iOS extension.
-//! Copy/render work happens before the short identity + SQLite commit boundary.
+//! A single in-memory share inbox backed only by the cross-process `ShareInbox`
+//! staging slot (used by the iOS Share Extension and Android handoff). Once a
+//! share is bound to a new topic or discarded, its slot is marked consumed and
+//! no share draft is persisted in SQLite.
 use crate::vcp_modules::{
     chat_manager::Attachment, db_manager::DbState, sync_hash::HashAggregator, topic_types::TopicKey,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -18,12 +20,85 @@ use tauri::{AppHandle, Emitter, State};
 const MAX_MANIFEST: u64 = 2 * 1024 * 1024;
 const MAX_TEXT: usize = 1024 * 1024;
 
-/// Shared by every WebView document. Only native read and durable acceptance
-/// hold this gate; file handoff, cancellation and ACK keep their existing owners.
+/// Shared by every WebView document. Holds the short Android intake gate and
+/// the in-memory pre-confirmation share state (cleared immediately on bind/discard).
 #[derive(Default)]
 pub struct ShareInboxState {
     intake: tokio::sync::Mutex<()>,
     cleanup_checked: AtomicBool,
+    current: std::sync::Mutex<Option<CurrentShare>>,
+}
+
+impl ShareInboxState {
+    fn read_current(&self) -> Option<CurrentShare> {
+        self.current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn write_current(&self, value: Option<CurrentShare>) {
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+    }
+
+    fn take_if_matches(&self, generation: u64, delivery_id: &str) -> Option<CurrentShare> {
+        let mut guard = self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|share| matches(share, generation, delivery_id))
+        {
+            guard.take()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn is_hash_active(&self, hash: &str) -> bool {
+        let guard = self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(share) = guard.as_ref() else {
+            return false;
+        };
+        share_attachment_hashes(share)
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(hash))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_prepared_hash(&self, hash: &str) {
+        self.write_current(Some(CurrentShare {
+            generation: 1,
+            delivery_id: "test-delivery".into(),
+            state: "prepared".into(),
+            error: None,
+            text: String::new(),
+            items: vec![],
+            attachments: vec![Attachment {
+                r#type: "text/plain".into(),
+                src: String::new(),
+                internal_path: String::new(),
+                name: "s.txt".into(),
+                size: 5,
+                hash: Some(hash.to_owned()),
+                status: Some("done".into()),
+                ..Default::default()
+            }],
+            manifest_hash: String::new(),
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_state(&self) {
+        self.write_current(None);
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,12 +144,17 @@ pub struct CurrentShare {
     attachments: Vec<Attachment>,
     #[serde(default)]
     manifest_hash: String,
-    #[serde(default)]
-    agent_id: Option<String>,
-    #[serde(default)]
-    topic_id: Option<String>,
-    #[serde(default)]
-    revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareHandoff {
+    pub generation: u64,
+    pub delivery_id: String,
+    pub agent_id: String,
+    pub topic_id: String,
+    pub text: String,
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Serialize)]
@@ -217,10 +297,16 @@ fn slot(root: &Path) -> Result<Option<Slot>, String> {
         .map_err(|error| error.to_string())?;
     let slot: Slot = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     leaf(&slot.delivery_id)?;
-    if slot.generation == 0 || !["receiving", "ready", "failed"].contains(&slot.state.as_str()) {
+    if slot.generation == 0
+        || !["receiving", "ready", "failed", "consumed"].contains(&slot.state.as_str())
+    {
         return Err("分享槽位状态损坏".into());
     }
     Ok(Some(slot))
+}
+
+fn slot_consumed(slot: &Slot) -> bool {
+    slot.state == "consumed"
 }
 
 fn write_slot(root: &Path, slot: &Slot) -> Result<(), String> {
@@ -240,92 +326,82 @@ fn assert_current(root: &Path, generation: u64, delivery_id: &str) -> Result<Slo
         .ok_or_else(|| "分享已被新的分享替换".to_string())
 }
 
-async fn load(db: &mut sqlx::SqliteConnection) -> Result<Option<CurrentShare>, String> {
-    let value: Option<(String,)> =
-        sqlx::query_as("SELECT record FROM current_share WHERE singleton = 1")
-            .fetch_optional(&mut *db)
-            .await
-            .map_err(|e| e.to_string())?;
-    value
-        .map(|v| serde_json::from_str(&v.0).map_err(|e| e.to_string()))
-        .transpose()
+type AttachmentPathKey = (
+    Option<String>,
+    u64,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
+type AttachmentPathProjection = (String, String, Option<String>, Option<String>);
+
+async fn refresh_one_attachment_path<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    paths: &mut HashMap<AttachmentPathKey, AttachmentPathProjection>,
+    attachment: &mut Attachment,
+) {
+    let key = (
+        attachment.hash.clone(),
+        attachment.size,
+        attachment.internal_path.clone(),
+        attachment.src.clone(),
+        attachment.thumbnail_path.clone(),
+        attachment.status.clone(),
+    );
+    if let Some((internal_path, src, status, thumbnail)) = paths.get(&key) {
+        attachment.internal_path = internal_path.clone();
+        attachment.src = src.clone();
+        attachment.status = status.clone();
+        attachment.thumbnail_path = thumbnail.clone();
+    } else {
+        super::file_manager::refresh_attachment_paths(app, attachment).await;
+        paths.insert(
+            key,
+            (
+                attachment.internal_path.clone(),
+                attachment.src.clone(),
+                attachment.status.clone(),
+                attachment.thumbnail_path.clone(),
+            ),
+        );
+    }
+    // The composer consumes import status (`done`); stored messages use
+    // the generic local-availability status (`ready`).
+    if attachment.status.as_deref() == Some("ready") {
+        attachment.status = Some("done".into());
+    }
 }
 
-async fn save(db: &mut sqlx::SqliteConnection, share: &CurrentShare) -> Result<(), String> {
-    sqlx::query("INSERT INTO current_share(singleton,record) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET record=excluded.record")
-        .bind(serde_json::to_string(share).map_err(|e| e.to_string())?)
-        .execute(&mut *db).await.map_err(|e| e.to_string())?;
-    Ok(())
+async fn refresh_attachment_slice_paths<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    attachments: &mut [Attachment],
+) {
+    let mut paths = HashMap::new();
+    for attachment in attachments {
+        refresh_one_attachment_path(app, &mut paths, attachment).await;
+    }
 }
 
 async fn refresh_share_attachment_paths<R: tauri::Runtime>(
     app: &AppHandle<R>,
     share: &mut CurrentShare,
 ) {
-    // One file may occur in both the original items and the editable draft.
+    // One file may occur in both the original items and the prepared attachments.
     // Reuse only its path projection, preserving each copy's other fields.
-    let mut paths: HashMap<_, (String, String, Option<String>, Option<String>)> = HashMap::new();
-    for attachment in share.attachments.iter_mut().chain(
-        share
-            .items
-            .iter_mut()
-            .filter_map(|item| item.attachment.as_mut()),
-    ) {
-        let key = (
-            attachment.hash.clone(),
-            attachment.size,
-            attachment.internal_path.clone(),
-            attachment.src.clone(),
-            attachment.thumbnail_path.clone(),
-            attachment.status.clone(),
-        );
-        if let Some((internal_path, src, status, thumbnail)) = paths.get(&key) {
-            attachment.internal_path = internal_path.clone();
-            attachment.src = src.clone();
-            attachment.status = status.clone();
-            attachment.thumbnail_path = thumbnail.clone();
-        } else {
-            super::file_manager::refresh_attachment_paths(app, attachment).await;
-            paths.insert(
-                key,
-                (
-                    attachment.internal_path.clone(),
-                    attachment.src.clone(),
-                    attachment.status.clone(),
-                    attachment.thumbnail_path.clone(),
-                ),
-            );
-        }
-        // The composer consumes import status (`done`); stored messages use
-        // the generic local-availability status (`ready`).
-        if attachment.status.as_deref() == Some("ready") {
-            attachment.status = Some("done".into());
+    let mut paths = HashMap::new();
+    for attachment in &mut share.attachments {
+        refresh_one_attachment_path(app, &mut paths, attachment).await;
+    }
+    for item in &mut share.items {
+        if let Some(attachment) = item.attachment.as_mut() {
+            refresh_one_attachment_path(app, &mut paths, attachment).await;
         }
     }
 }
 
 fn needs_preparation(share: &CurrentShare) -> bool {
     share.state == "ready"
-        || share.state == "draft"
-            && share.items.iter().any(|item| {
-                !item.sha256.is_empty()
-                    && item.attachment.as_ref().is_none_or(|attachment| {
-                        attachment.status.as_deref() == Some("desktop_only")
-                    })
-            })
-}
-
-/// The startup relocation transaction owns this update; share identity,
-/// generation, revision and committed message contents remain unchanged.
-pub(crate) async fn reconcile_current_share_paths<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    db: &mut sqlx::SqliteConnection,
-) -> Result<(), String> {
-    if let Some(mut share) = load(db).await? {
-        refresh_share_attachment_paths(app, &mut share).await;
-        save(db, &share).await?;
-    }
-    Ok(())
 }
 
 fn from_slot(slot: &Slot) -> CurrentShare {
@@ -338,9 +414,6 @@ fn from_slot(slot: &Slot) -> CurrentShare {
         items: vec![],
         attachments: vec![],
         manifest_hash: String::new(),
-        agent_id: None,
-        topic_id: None,
-        revision: 0,
     }
 }
 
@@ -348,8 +421,47 @@ fn matches(share: &CurrentShare, generation: u64, delivery_id: &str) -> bool {
     share.generation == generation && share.delivery_id == delivery_id
 }
 
-fn terminal(share: &CurrentShare) -> bool {
-    share.state == "sent" || share.state == "discarded"
+fn share_operation_ids(share: &CurrentShare) -> Vec<String> {
+    share
+        .items
+        .iter()
+        .map(|item| format!("share_{}_{}", share.delivery_id, item.item_id))
+        .collect()
+}
+
+fn share_attachment_hashes(share: &CurrentShare) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut hashes = Vec::new();
+    for hash in share
+        .attachments
+        .iter()
+        .chain(share.items.iter().filter_map(|i| i.attachment.as_ref()))
+        .filter_map(|a| a.hash.as_deref())
+        .chain(share.items.iter().map(|item| item.sha256.as_str()))
+    {
+        if super::utils::is_valid_cas_hash(hash) {
+            let normalized = hash.to_ascii_lowercase();
+            if seen.insert(normalized.clone()) {
+                hashes.push(normalized);
+            }
+        }
+    }
+    hashes
+}
+
+async fn discard_unreferenced_share_hashes<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    db: &DbState,
+    state: &ShareInboxState,
+    hashes: Vec<String>,
+) {
+    for hash in hashes {
+        if let Err(error) =
+            super::file_manager::discard_staged_attachment_for_app(app, db, state, &hash).await
+        {
+            log::warn!("Cannot reclaim unreferenced share attachment {hash}: {error}");
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -386,26 +498,6 @@ fn acquisition_interrupted(
     }
 }
 
-pub(crate) fn active_attachment_hashes(record: &str) -> Result<Vec<String>, String> {
-    let share: CurrentShare = serde_json::from_str(record).map_err(|e| e.to_string())?;
-    if terminal(&share) {
-        return Ok(vec![]);
-    }
-    Ok(share
-        .attachments
-        .iter()
-        .chain(share.items.iter().filter_map(|i| i.attachment.as_ref()))
-        .filter_map(|a| a.hash.clone())
-        .chain(
-            share
-                .items
-                .iter()
-                .filter(|item| super::utils::is_valid_cas_hash(&item.sha256))
-                .map(|item| item.sha256.clone()),
-        )
-        .collect())
-}
-
 async fn cleanup(root: PathBuf, finished_delivery: Option<String>) -> bool {
     tokio::task::spawn_blocking(move || {
         let Ok(entries) = std::fs::read_dir(&root) else {
@@ -437,7 +529,9 @@ async fn cleanup(root: PathBuf, finished_delivery: Option<String>) -> bool {
             let Ok(latest) = slot(&root) else {
                 continue;
             };
-            if latest.as_ref().is_some_and(|s| s.delivery_id == name)
+            if latest
+                .as_ref()
+                .is_some_and(|s| s.delivery_id == name && !slot_consumed(s))
                 && finished_delivery.as_deref() != Some(&name)
             {
                 continue;
@@ -466,31 +560,15 @@ async fn cleanup(root: PathBuf, finished_delivery: Option<String>) -> bool {
     .unwrap_or(true)
 }
 
-async fn cleanup_if_needed(
-    root: PathBuf,
-    db: &DbState,
-    state: &ShareInboxState,
-) -> Result<(), String> {
+async fn cleanup_if_needed(root: PathBuf, state: &ShareInboxState) -> Result<(), String> {
     if state.cleanup_checked.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
-    let result = async {
-        // Read the terminal receipt after claiming cleanup. An older UI snapshot
-        // must not consume a retry left by a send whose files still had a lease.
-        let finished = {
-            let mut connection = db.pool.acquire().await.map_err(|error| error.to_string())?;
-            load(&mut connection)
-                .await?
-                .filter(terminal)
-                .map(|share| share.delivery_id)
-        };
-        Ok::<_, String>(cleanup(root, finished).await)
-    }
-    .await;
-    if !matches!(result, Ok(false)) {
+    let pending = cleanup(root, None).await;
+    if pending {
         state.cleanup_checked.store(false, Ordering::Release);
     }
-    result.map(|_| ())
+    Ok(())
 }
 
 async fn cleanup_finished(root: PathBuf, delivery_id: String, state: &ShareInboxState) {
@@ -512,7 +590,7 @@ async fn read_slot(root: &Path) -> Result<Option<Slot>, String> {
 async fn locked_slot(
     root: &Path,
     android_owner: Option<&AndroidOwnerSnapshot>,
-) -> Result<(File, Option<Slot>, bool), String> {
+) -> Result<(File, Option<Slot>, bool, bool), String> {
     let guard = lock(root).await?;
     let root = root.to_owned();
     let android_owner = android_owner.cloned();
@@ -521,60 +599,75 @@ async fn locked_slot(
         let interrupted = source
             .as_ref()
             .is_some_and(|source| acquisition_interrupted(&root, source, android_owner.as_ref()));
-        Ok((guard, source, interrupted))
+        let manifest_exists = source.as_ref().is_some_and(|source| {
+            source.state == "ready"
+                && root
+                    .join(&source.delivery_id)
+                    .join("manifest.json")
+                    .is_file()
+        });
+        Ok((guard, source, interrupted, manifest_exists))
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
-fn needs_reconciliation(previous: Option<&CurrentShare>, source: &Slot) -> bool {
-    let Some(previous) =
-        previous.filter(|share| matches(share, source.generation, &source.delivery_id))
-    else {
-        return true;
-    };
-    !terminal(previous)
-        && match source.state.as_str() {
-            "failed" | "receiving" => {
-                previous.state != source.state || previous.error != source.error
-            }
-            "ready" => previous.state == "receiving",
-            _ => false,
-        }
-}
-
 async fn reconcile_share(
     root: &Path,
-    db: &DbState,
+    state: &ShareInboxState,
     android_owner: Option<&AndroidOwnerSnapshot>,
 ) -> Result<(Option<CurrentShare>, Vec<String>, bool), String> {
-    // Acquire a read connection before the slot lock. A normal snapshot never
-    // enters the global writer queue or waits for a connection while holding the slot.
-    {
-        let mut connection = db.pool.acquire().await.map_err(|error| error.to_string())?;
-        let (_guard, source, interrupted) = locked_slot(root, android_owner).await?;
-        let Some(source) = source else {
-            return Ok((None, vec![], false));
-        };
-        let previous = load(&mut connection).await?;
-        if !interrupted && !needs_reconciliation(previous.as_ref(), &source) {
-            return Ok((previous, vec![], false));
-        }
-    }
-    // Only transitions write. Re-read after acquiring DB -> slot in the same
-    // order as editors/senders; never commit the earlier read-only snapshot.
-    let mut tx = db.write_transaction("share.reconcile").await?;
-    let (guard, source, interrupted) = locked_slot(root, android_owner).await?;
+    let (guard, source, interrupted, manifest_exists) = locked_slot(root, android_owner).await?;
+    let previous = state.read_current();
     let Some(mut source) = source else {
-        return Ok((None, vec![], false));
+        state.write_current(None);
+        drop(guard);
+        let old_operations = previous
+            .as_ref()
+            .map(share_operation_ids)
+            .unwrap_or_default();
+        return Ok((None, old_operations, false));
     };
+    if slot_consumed(&source) {
+        state.write_current(None);
+        drop(guard);
+        let old_operations = previous
+            .as_ref()
+            .map(share_operation_ids)
+            .unwrap_or_default();
+        return Ok((None, old_operations, false));
+    }
+    let already_prepared = previous.as_ref().is_some_and(|share| {
+        matches(share, source.generation, &source.delivery_id) && share.state == "prepared"
+    });
+    if source.state == "ready" && !already_prepared && !manifest_exists {
+        // Legacy versions left `current.json` in `ready` after deleting the
+        // delivery folder on bind/discard. Seal orphaned ready slots cleanly.
+        source.state = "consumed".into();
+        source.error = None;
+        let root_owned = root.to_owned();
+        let consumed = source.clone();
+        let guard = tokio::task::spawn_blocking(move || {
+            write_slot(&root_owned, &consumed)?;
+            Ok::<_, String>(guard)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        state.write_current(None);
+        drop(guard);
+        let old_operations = previous
+            .as_ref()
+            .map(share_operation_ids)
+            .unwrap_or_default();
+        return Ok((None, old_operations, false));
+    }
     let guard = if interrupted {
         source.state = "failed".into();
         source.error = Some("分享获取已中断，请从来源应用重新分享".into());
-        let root = root.to_owned();
+        let root_owned = root.to_owned();
         let failed = source.clone();
         tokio::task::spawn_blocking(move || {
-            write_slot(&root, &failed)?;
+            write_slot(&root_owned, &failed)?;
             Ok::<_, String>(guard)
         })
         .await
@@ -582,36 +675,23 @@ async fn reconcile_share(
     } else {
         guard
     };
-    let previous = load(&mut tx).await?;
-    let changed = needs_reconciliation(previous.as_ref(), &source);
     let replaced = previous
         .as_ref()
         .filter(|share| !matches(share, source.generation, &source.delivery_id));
-    let old_operations = replaced
-        .map(|share| {
-            share
-                .items
-                .iter()
-                .map(|item| format!("share_{}_{}", share.delivery_id, item.item_id))
-                .collect()
-        })
-        .unwrap_or_default();
+    let old_operations = replaced.map(share_operation_ids).unwrap_or_default();
     let new_delivery = previous
         .as_ref()
         .is_none_or(|share| !matches(share, source.generation, &source.delivery_id));
     let mut share = previous
         .filter(|share| matches(share, source.generation, &source.delivery_id))
         .unwrap_or_else(|| from_slot(&source));
-    if !terminal(&share) && (source.state == "failed" || source.state == "receiving") {
+    if source.state == "failed" || source.state == "receiving" {
         share.state = source.state;
         share.error = source.error;
     } else if share.state == "receiving" && source.state == "ready" {
         share.state = "ready".into();
     }
-    if changed {
-        save(&mut tx, &share).await?;
-    }
-    tx.commit().await.map_err(|error| error.to_string())?;
+    state.write_current(Some(share.clone()));
     drop(guard);
     Ok((Some(share), old_operations, new_delivery))
 }
@@ -619,18 +699,26 @@ async fn reconcile_share(
 #[tauri::command]
 pub async fn read_current_share(
     app: AppHandle,
-    db: State<'_, DbState>,
     state: State<'_, ShareInboxState>,
 ) -> Result<ShareReadResult, String> {
     let Some(root) = available_root(&app).await? else {
         return Ok(ShareReadResult::Unavailable);
     };
     let Some(observed_slot) = read_slot(&root).await? else {
+        state.write_current(None);
         return Ok(ShareReadResult::Available {
             current: None,
             needs_preparation: false,
         });
     };
+    if slot_consumed(&observed_slot) {
+        state.write_current(None);
+        cleanup_if_needed(root, &state).await?;
+        return Ok(ShareReadResult::Available {
+            current: None,
+            needs_preparation: false,
+        });
+    }
     #[cfg(target_os = "android")]
     let android_owner = if observed_slot.state == "receiving" {
         #[derive(Deserialize)]
@@ -663,18 +751,17 @@ pub async fn read_current_share(
         None
     };
     let (mut current, old_operations, new_delivery) =
-        reconcile_share(&root, &db, android_owner.as_ref()).await?;
+        reconcile_share(&root, &state, android_owner.as_ref()).await?;
     for operation in old_operations {
         super::file_manager::cancel_attachment_operation(&operation).await;
     }
-    if let Some(share) = current.as_mut().filter(|share| !terminal(share)) {
-        // Filesystem projections belong to this response, outside DB/slot locks.
+    if let Some(share) = current.as_mut() {
         refresh_share_attachment_paths(&app, share).await;
     }
     if new_delivery {
         state.cleanup_checked.store(false, Ordering::Release);
     }
-    cleanup_if_needed(root, &db, &state).await?;
+    cleanup_if_needed(root, &state).await?;
     let needs_preparation = current.as_ref().is_some_and(needs_preparation);
     Ok(ShareReadResult::Available {
         current: current.map(Box::new),
@@ -686,21 +773,21 @@ pub async fn read_current_share(
 pub async fn prepare_current_share(
     app: AppHandle,
     db: State<'_, DbState>,
+    state: State<'_, ShareInboxState>,
     generation: u64,
     delivery_id: String,
 ) -> Result<CurrentShare, String> {
     let root = root(&app).await?;
     {
-        let mut connection = db.pool.acquire().await.map_err(|error| error.to_string())?;
         let guard = lock(&root).await?;
-        assert_current(&root, generation, &delivery_id)?;
-        let share = load(&mut connection)
-            .await?
+        let source = assert_current(&root, generation, &delivery_id)?;
+        if slot_consumed(&source) {
+            return Err("当前分享已结束或被替换".into());
+        }
+        state
+            .read_current()
             .filter(|s| matches(s, generation, &delivery_id))
             .ok_or("分享已被替换")?;
-        if terminal(&share) {
-            return Ok(share);
-        }
         drop(guard);
     }
     let folder = root.join(&delivery_id);
@@ -740,30 +827,32 @@ pub async fn prepare_current_share(
     if total_bytes > 512 * 1024 * 1024 {
         return Err("分享总大小超过 512 MiB".into());
     }
-    let mut tx = db.write_transaction("share.prepare").await?;
-    let guard = lock(&root).await?;
-    let source = assert_current(&root, generation, &delivery_id)?;
-    let mut share = load(&mut tx)
-        .await?
-        .filter(|s| matches(s, generation, &delivery_id))
-        .ok_or("分享已被替换")?;
-    if terminal(&share) {
-        return Ok(share);
-    }
-    if source.state != "ready" {
-        return Err("当前分享尚未准备完成".into());
-    }
-    if !share.manifest_hash.is_empty() && share.manifest_hash != manifest_hash {
-        return Err("同一分享的内容摘要已变化".into());
-    }
-    if share.manifest_hash.is_empty() {
-        share.text = manifest.text;
-        share.items = manifest.items;
-        share.manifest_hash = manifest_hash;
-        save(&mut tx, &share).await?;
-    }
-    tx.commit().await.map_err(|e| e.to_string())?;
-    drop(guard);
+    let mut share = {
+        let guard = lock(&root).await?;
+        let source = assert_current(&root, generation, &delivery_id)?;
+        if slot_consumed(&source) {
+            return Err("当前分享已结束或被替换".into());
+        }
+        let mut share = state
+            .read_current()
+            .filter(|s| matches(s, generation, &delivery_id))
+            .ok_or("分享已被替换")?;
+        if source.state != "ready" {
+            return Err("当前分享尚未准备完成".into());
+        }
+        if !share.manifest_hash.is_empty() && share.manifest_hash != manifest_hash {
+            return Err("同一分享的内容摘要已变化".into());
+        }
+        if share.manifest_hash.is_empty() {
+            share.text = manifest.text;
+            share.items = manifest.items;
+            share.manifest_hash = manifest_hash;
+            state.write_current(Some(share.clone()));
+        }
+        drop(guard);
+        share
+    };
+    let mut newly_imported_hashes = Vec::new();
     for index in 0..share.items.len() {
         if let Some(hash) = share.items[index]
             .attachment
@@ -785,7 +874,10 @@ pub async fn prepare_current_share(
         let result = async {
             leaf(&item.item_id)?;
             let guard = lock(&root).await?;
-            assert_current(&root, generation, &delivery_id)?;
+            let source = assert_current(&root, generation, &delivery_id)?;
+            if slot_consumed(&source) {
+                return Err("当前分享已结束或被替换".into());
+            }
             drop(guard);
             let source = tokio::fs::canonicalize(folder.join(&item.item_id))
                 .await
@@ -833,35 +925,56 @@ pub async fn prepare_current_share(
         .await;
         match result {
             Ok(attachment) => {
+                if let Some(hash) = attachment.hash.clone() {
+                    newly_imported_hashes.push(hash);
+                }
                 share.items[index].attachment = Some(attachment);
                 share.items[index].error = None;
             }
             Err(error) => share.items[index].error = Some(error),
         }
     }
-    let mut tx = db.write_transaction("share.prepared").await?;
-    let guard = lock(&root).await?;
-    assert_current(&root, generation, &delivery_id)?;
-    let mut stored = load(&mut tx).await?.ok_or("分享记录丢失")?;
-    if terminal(&stored) {
-        return Ok(stored);
-    }
-    stored.items = share.items;
-    if stored.state != "draft" {
-        stored.state = "prepared".into();
-        stored.attachments = stored
-            .items
-            .iter()
-            .filter_map(|item| item.attachment.clone())
-            .collect();
-    }
-    share = stored;
-    save(&mut tx, &share).await?;
-    tx.commit().await.map_err(|e| e.to_string())?;
-    drop(guard);
+    let prepared = {
+        let guard = lock(&root).await?;
+        let still_active = assert_current(&root, generation, &delivery_id)
+            .ok()
+            .filter(|source| !slot_consumed(source))
+            .is_some();
+        let stored = if still_active {
+            state
+                .read_current()
+                .filter(|s| matches(s, generation, &delivery_id))
+        } else {
+            None
+        };
+        let result = match stored {
+            Some(mut stored) => {
+                stored.items = share.items;
+                stored.state = "prepared".into();
+                stored.attachments = stored
+                    .items
+                    .iter()
+                    .filter_map(|item| item.attachment.clone())
+                    .collect();
+                state.write_current(Some(stored.clone()));
+                Ok(stored)
+            }
+            None => Err("当前分享已结束或被替换".to_string()),
+        };
+        drop(guard);
+        result
+    };
     drop(lease);
-    refresh_share_attachment_paths(&app, &mut share).await;
-    Ok(share)
+    match prepared {
+        Ok(mut stored) => {
+            refresh_share_attachment_paths(&app, &mut stored).await;
+            Ok(stored)
+        }
+        Err(error) => {
+            discard_unreferenced_share_hashes(&app, &db, &state, newly_imported_hashes).await;
+            Err(error)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -879,22 +992,32 @@ fn notify_share_changed(app: &AppHandle) {
     let _ = app.emit("vcp-share-inbox-changed", ());
 }
 
+enum AndroidAcceptResult {
+    Accepted(CurrentShare, Vec<String>),
+    AlreadyConsumed,
+}
+
 /// A document can request a fresh pull, never resubmit a previously read payload.
 /// The command itself owns its continuation after the short intake gate is released.
 #[tauri::command]
 pub async fn receive_android_share(
     app: AppHandle,
-    db: State<'_, DbState>,
     intake_state: State<'_, ShareInboxState>,
 ) -> Result<(), String> {
     let root = root(&app).await?;
-    let Some((payload, share, old_operations)) =
-        pull_and_accept_android(&intake_state, &root, &db, || {
-            read_android_share(app.clone())
-        })
-        .await?
+    let Some((payload, outcome)) =
+        pull_and_accept_android(&intake_state, &root, || read_android_share(app.clone())).await?
     else {
         return Ok(());
+    };
+    let (share, old_operations) = match outcome {
+        AndroidAcceptResult::Accepted(share, old_operations) => (share, old_operations),
+        AndroidAcceptResult::AlreadyConsumed => {
+            acknowledge_android_payload(&app, &payload.intent_id, payload.payload_revision, true)
+                .await;
+            cleanup_if_needed(root, &intake_state).await?;
+            return Ok(());
+        }
     };
     intake_state.cleanup_checked.store(false, Ordering::Release);
     // Publish acceptance before any potentially slow native ACK or file work.
@@ -911,12 +1034,12 @@ pub async fn receive_android_share(
             payload.state == "failed",
         )
         .await;
-        cleanup_if_needed(root, &db, &intake_state).await?;
+        cleanup_if_needed(root, &intake_state).await?;
         return Ok(());
     }
     let result = finish_android_share(
         app.clone(),
-        &db,
+        &intake_state,
         share.generation,
         payload.intent_id.clone(),
         payload.text,
@@ -930,40 +1053,39 @@ pub async fn receive_android_share(
         let still_current = {
             let _guard = lock(&root).await?;
             slot(&root)?.is_some_and(|current| {
-                current.generation == share.generation && current.delivery_id == payload.intent_id
+                current.generation == share.generation
+                    && current.delivery_id == payload.intent_id
+                    && !slot_consumed(&current)
             })
         };
         if !still_current {
             return Ok(());
         }
-        // The ready file publication may have succeeded before a DB error.
-        // Preserve the old frontend's failure reread, now without a cached payload.
         notify_share_changed(&app);
         return Err(error);
     }
-    cleanup_if_needed(root, &db, &intake_state).await?;
+    cleanup_if_needed(root, &intake_state).await?;
     Ok(())
 }
 
 async fn pull_and_accept_android<F, R>(
     state: &ShareInboxState,
     root: &Path,
-    db: &DbState,
     read: F,
-) -> Result<Option<(AndroidSharePayload, CurrentShare, Vec<String>)>, String>
+) -> Result<Option<(AndroidSharePayload, AndroidAcceptResult)>, String>
 where
     F: FnOnce() -> R,
     R: std::future::Future<Output = Result<Option<AndroidSharePayload>, String>>,
 {
     // Construct the native read only after acquiring the process-wide gate.
     // A second (including replacement-document) request cannot cache an older
-    // payload while a first request is still deciding its durable acceptance.
+    // payload while a first request is still deciding its acceptance.
     let _intake = state.intake.lock().await;
     let Some(payload) = read().await? else {
         return Ok(None);
     };
-    let (share, old_operations) = accept_android_share(root, db, &payload).await?;
-    Ok(Some((payload, share, old_operations)))
+    let outcome = accept_android_share(root, state, &payload).await?;
+    Ok(Some((payload, outcome)))
 }
 
 async fn read_android_share(app: AppHandle) -> Result<Option<AndroidSharePayload>, String> {
@@ -1021,9 +1143,9 @@ async fn acknowledge_android_payload(
 
 async fn accept_android_share(
     root: &Path,
-    db: &DbState,
+    state: &ShareInboxState,
     payload: &AndroidSharePayload,
-) -> Result<(CurrentShare, Vec<String>), String> {
+) -> Result<AndroidAcceptResult, String> {
     let delivery_id = payload.intent_id.clone();
     let error = payload.error.clone();
     leaf(&delivery_id)?;
@@ -1035,32 +1157,31 @@ async fn accept_android_share(
     if payload.text.len() > MAX_TEXT {
         return Err("分享文字超过 1 MiB".into());
     }
-    let mut tx = db.write_transaction("share.android.accept").await?;
     let guard = lock(root).await?;
     let old = slot(root)?;
-    let old_record = load(&mut tx).await?;
-    if old.as_ref().is_some_and(|s| s.delivery_id == delivery_id) {
-        if let Some(mut current) = load(&mut tx).await? {
-            if current.delivery_id == delivery_id {
-                if let Some(error) = error {
-                    if !terminal(&current) {
-                        current.state = "failed".into();
-                        current.error = Some(error);
-                        let source = Slot {
-                            generation: current.generation,
-                            delivery_id: current.delivery_id.clone(),
-                            state: "failed".into(),
-                            error: current.error.clone(),
-                        };
-                        write_slot(root, &source)?;
-                        save(&mut tx, &current).await?;
-                    }
-                }
-                tx.commit().await.map_err(|e| e.to_string())?;
-                drop(guard);
-                return Ok((current, vec![]));
-            }
+    let old_record = state.read_current();
+    if let Some(existing_slot) = old.as_ref().filter(|s| s.delivery_id == delivery_id) {
+        if slot_consumed(existing_slot) {
+            drop(guard);
+            return Ok(AndroidAcceptResult::AlreadyConsumed);
         }
+        let mut current = old_record
+            .filter(|share| matches(share, existing_slot.generation, &existing_slot.delivery_id))
+            .unwrap_or_else(|| from_slot(existing_slot));
+        if let Some(error) = error {
+            current.state = "failed".into();
+            current.error = Some(error);
+            let source = Slot {
+                generation: current.generation,
+                delivery_id: current.delivery_id.clone(),
+                state: "failed".into(),
+                error: current.error.clone(),
+            };
+            write_slot(root, &source)?;
+        }
+        state.write_current(Some(current.clone()));
+        drop(guard);
+        return Ok(AndroidAcceptResult::Accepted(current, vec![]));
     }
     let slot = Slot {
         generation: old.map_or(1, |s| s.generation + 1),
@@ -1076,24 +1197,18 @@ async fn accept_android_share(
     write_slot(root, &slot)?;
     let mut share = from_slot(&slot);
     share.text = payload.text.clone();
-    save(&mut tx, &share).await?;
-    tx.commit().await.map_err(|e| e.to_string())?;
+    state.write_current(Some(share.clone()));
     drop(guard);
     let old_operations = old_record
-        .map(|previous| {
-            previous
-                .items
-                .iter()
-                .map(|item| format!("share_{}_{}", previous.delivery_id, item.item_id))
-                .collect()
-        })
+        .as_ref()
+        .map(share_operation_ids)
         .unwrap_or_default();
-    Ok((share, old_operations))
+    Ok(AndroidAcceptResult::Accepted(share, old_operations))
 }
 
 async fn finish_android_share(
     app: AppHandle,
-    db: &DbState,
+    state: &ShareInboxState,
     generation: u64,
     delivery_id: String,
     text: String,
@@ -1102,7 +1217,7 @@ async fn finish_android_share(
 ) -> Result<CurrentShare, String> {
     let result = finish_android_share_inner(
         app.clone(),
-        db,
+        state,
         generation,
         delivery_id.clone(),
         text,
@@ -1117,9 +1232,9 @@ async fn finish_android_share(
         acknowledge_android_payload(&app, &delivery_id, payload_revision, true).await;
     } else if let Err(error) = &result {
         // Native acquisition may still remember this owner. Persist the actual failed handoff,
-        // so a copy/disk/DB error cannot remain a permanently invisible receiving slot.
+        // so a copy/disk error cannot remain a permanently invisible receiving slot.
         if let Ok(root) = root(&app).await {
-            if mark_android_share_failed(&root, generation, &delivery_id, error).await {
+            if mark_android_share_failed(&root, state, generation, &delivery_id, error).await {
                 notify_share_changed(&app);
                 acknowledge_android_payload(&app, &delivery_id, payload_revision, true).await;
             }
@@ -1130,6 +1245,7 @@ async fn finish_android_share(
 
 async fn mark_android_share_failed(
     root: &Path,
+    state: &ShareInboxState,
     generation: u64,
     delivery_id: &str,
     error: &str,
@@ -1140,7 +1256,6 @@ async fn mark_android_share_failed(
     let Ok(mut current) = assert_current(root, generation, delivery_id) else {
         return false;
     };
-    // Ready files remain recoverable even if the subsequent SQLite commit failed.
     if current.state == "receiving" {
         current.state = "failed".into();
         current.error = Some(error.to_owned());
@@ -1148,13 +1263,21 @@ async fn mark_android_share_failed(
             log::warn!("Cannot persist share acquisition failure: {failure}");
             return false;
         }
+        if let Some(mut mem) = state
+            .read_current()
+            .filter(|share| matches(share, generation, delivery_id))
+        {
+            mem.state = "failed".into();
+            mem.error = current.error.clone();
+            state.write_current(Some(mem));
+        }
     }
     current.state == "failed"
 }
 
 async fn finish_android_share_inner(
     app: AppHandle,
-    db: &DbState,
+    state: &ShareInboxState,
     generation: u64,
     delivery_id: String,
     text: String,
@@ -1166,17 +1289,19 @@ async fn finish_android_share_inner(
     let root = root(&app).await?;
     let folder = root.join(&delivery_id);
     leaf(&delivery_id)?;
-    let mut tx = db.write_transaction("share.android.acquire").await?;
     let guard = lock(&root).await?;
     let source = assert_current(&root, generation, &delivery_id)?;
-    let mut existing = load(&mut tx).await?.ok_or("分享记录丢失")?;
+    if slot_consumed(&source) {
+        return Err("当前分享已结束或被替换".into());
+    }
+    let mut existing = state
+        .read_current()
+        .filter(|share| matches(share, generation, &delivery_id))
+        .unwrap_or_else(|| from_slot(&source));
     if source.state != "receiving" && existing.state == "receiving" {
-        // Publication succeeded but the previous call could not commit SQLite.
-        // Reconcile without claiming the already consumed native file tickets.
         existing.state = source.state;
         existing.error = source.error;
-        save(&mut tx, &existing).await?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        state.write_current(Some(existing.clone()));
         return Ok(existing);
     }
     if existing.state != "receiving" {
@@ -1196,8 +1321,7 @@ async fn finish_android_share_inner(
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             // A reloaded WebView may request the same snapshot while its old
-            // command still owns the copy. Wait without holding the DB/slot locks.
-            tx.commit().await.map_err(|error| error.to_string())?;
+            // command still owns the copy. Wait without holding the slot lock.
             drop(guard);
             let _lease = tokio::task::spawn_blocking(move || {
                 lock_file(&lease).map_err(|error| error.to_string())?;
@@ -1205,21 +1329,24 @@ async fn finish_android_share_inner(
             })
             .await
             .map_err(|error| error.to_string())??;
-            let mut tx = db.write_transaction("share.android.join").await?;
             let _guard = lock(&root).await?;
             let source = assert_current(&root, generation, &delivery_id)?;
-            let mut share = load(&mut tx).await?.ok_or("分享记录丢失")?;
+            if slot_consumed(&source) {
+                return Err("当前分享已结束或被替换".into());
+            }
+            let mut share = state
+                .read_current()
+                .filter(|share| matches(share, generation, &delivery_id))
+                .unwrap_or_else(|| from_slot(&source));
             if share.state == "receiving" {
                 share.state = source.state;
                 share.error = source.error;
-                save(&mut tx, &share).await?;
+                state.write_current(Some(share.clone()));
             }
-            tx.commit().await.map_err(|error| error.to_string())?;
             return Ok(share);
         }
         Err(error) => return Err(error.to_string()),
     }
-    tx.commit().await.map_err(|e| e.to_string())?;
     drop(guard);
     let mut created = Vec::<PathBuf>::new();
     let mut published = false;
@@ -1277,32 +1404,31 @@ async fn finish_android_share_inner(
         )
         .await
         .map_err(|e| e.to_string())?;
-        let mut tx = db.write_transaction("share.android.ready").await?;
         let guard = lock(&root).await?;
         let mut source = assert_current(&root, generation, &delivery_id)?;
-        let mut share = load(&mut tx).await?.ok_or("分享记录丢失")?;
-        if terminal(&share) {
-            return Ok(share);
+        if slot_consumed(&source) {
+            return Err("当前分享已结束或被替换".into());
         }
+        let mut share = state
+            .read_current()
+            .filter(|share| matches(share, generation, &delivery_id))
+            .ok_or("当前分享已结束或被替换")?;
         source.state = "ready".into();
         write_slot(&root, &source)?;
         published = true;
         share.state = "ready".into();
-        save(&mut tx, &share).await?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        state.write_current(Some(share.clone()));
         drop(guard);
         Ok::<_, String>(share)
     }
     .await;
-    // A published manifest remains recoverable if SQLite failed afterwards.
-    // All other paths belong exclusively to this lease, including partial copies.
     if !published {
         for path in created {
             remove_handoff_file(&path).await;
         }
     }
     if let Err(error) = &result {
-        mark_android_share_failed(&root, generation, &delivery_id, error).await;
+        mark_android_share_failed(&root, state, generation, &delivery_id, error).await;
     }
     drop(lease);
     result
@@ -1376,28 +1502,18 @@ pub async fn bind_current_share(
     delivery_id: String,
     agent_id: String,
     allow_partial: bool,
-) -> Result<CurrentShare, String> {
+) -> Result<ShareHandoff, String> {
     let root = root(&app).await?;
     let mut tx = db.write_transaction("share.bind").await?;
     let guard = lock(&root).await?;
-    assert_current(&root, generation, &delivery_id)?;
-    let mut share = load(&mut tx).await?.ok_or("分享记录丢失")?;
-    if !matches(&share, generation, &delivery_id) || terminal(&share) {
+    let mut source = assert_current(&root, generation, &delivery_id)?;
+    if slot_consumed(&source) {
         return Err("当前分享已结束或被替换".into());
     }
-    if share.state == "draft" {
-        let available: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM topics t JOIN agents a ON a.agent_id=t.owner_id AND a.owner_type=t.owner_type WHERE t.owner_type='agent' AND t.owner_id=? AND t.topic_id=? AND t.deleted_at IS NULL AND a.deleted_at IS NULL")
-            .bind(&share.agent_id).bind(&share.topic_id).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
-        if available > 0 {
-            tx.commit().await.map_err(|error| error.to_string())?;
-            drop(guard);
-            refresh_share_attachment_paths(&app, &mut share).await;
-            return Ok(share);
-        }
-        share.state = "prepared".into();
-        share.agent_id = None;
-        share.topic_id = None;
-    }
+    let share = state
+        .read_current()
+        .filter(|s| matches(s, generation, &delivery_id))
+        .ok_or("当前分享已结束或被替换")?;
     if share.state != "prepared" {
         return Err("分享内容尚未完成导入".into());
     }
@@ -1422,16 +1538,26 @@ pub async fn bind_current_share(
         .bind(&topic).bind(&agent_id).bind(format!("分享 {}", chrono::Local::now().format("%H:%M:%S"))).bind(now).bind(now)
         .execute(&mut *tx).await.map_err(|e| e.to_string())?;
     HashAggregator::bubble_from_topic(&mut tx, &TopicKey::new("agent", &agent_id, &topic)).await?;
-    share.agent_id = Some(agent_id);
-    share.topic_id = Some(topic);
-    share.state = "draft".into();
-    share.revision += 1;
-    save(&mut tx, &share).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
+    // Consume the share immediately once the topic is committed; no draft is persisted.
+    source.state = "consumed".into();
+    source.error = None;
+    if let Err(error) = write_slot(&root, &source) {
+        log::warn!("Cannot mark share slot consumed after binding topic {topic}: {error}");
+    }
+    state.write_current(None);
     drop(guard);
-    cleanup_finished(root, delivery_id, &state).await;
-    refresh_share_attachment_paths(&app, &mut share).await;
-    Ok(share)
+    cleanup_finished(root, delivery_id.clone(), &state).await;
+    let mut attachments = share.attachments;
+    refresh_attachment_slice_paths(&app, &mut attachments).await;
+    Ok(ShareHandoff {
+        generation,
+        delivery_id,
+        agent_id,
+        topic_id: topic,
+        text: share.text,
+        attachments,
+    })
 }
 
 #[tauri::command]
@@ -1443,19 +1569,21 @@ pub async fn discard_current_share(
     delivery_id: String,
 ) -> Result<(), String> {
     let root = root(&app).await?;
-    let mut tx = db.write_transaction("share.discard").await?;
     let guard = lock(&root).await?;
-    assert_current(&root, generation, &delivery_id)?;
-    let mut share = load(&mut tx).await?.ok_or("分享记录丢失")?;
-    if share.state != "sent" {
-        share.state = "discarded".into();
-        share.text.clear();
-        share.attachments.clear();
-        share.items.clear();
-        save(&mut tx, &share).await?;
+    let mut source = assert_current(&root, generation, &delivery_id)?;
+    let previous = state.take_if_matches(generation, &delivery_id);
+    if !slot_consumed(&source) {
+        source.state = "consumed".into();
+        source.error = None;
+        write_slot(&root, &source)?;
     }
-    tx.commit().await.map_err(|e| e.to_string())?;
     drop(guard);
+    if let Some(share) = previous {
+        for operation in share_operation_ids(&share) {
+            super::file_manager::cancel_attachment_operation(&operation).await;
+        }
+        discard_unreferenced_share_hashes(&app, &db, &state, share_attachment_hashes(&share)).await;
+    }
     cleanup_finished(root, delivery_id, &state).await;
     Ok(())
 }
@@ -1478,59 +1606,56 @@ mod tests {
         }
     }
 
-    async fn intake_database() -> DbState {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("../../../migrations/0101_current_share.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        DbState::new(pool, PathBuf::from("tests/share-intake.sqlite"))
+    fn unwrap_accepted(outcome: AndroidAcceptResult) -> (CurrentShare, Vec<String>) {
+        match outcome {
+            AndroidAcceptResult::Accepted(share, ops) => (share, ops),
+            AndroidAcceptResult::AlreadyConsumed => panic!("expected accepted share"),
+        }
     }
 
     #[tokio::test]
     async fn android_intake_serializes_read_through_commit_across_documents() {
         let temporary = tempfile::tempdir_in("tests").unwrap();
         let root = temporary.path().to_owned();
-        let db = Arc::new(intake_database().await);
         let state = Arc::new(ShareInboxState::default());
         let mailbox = Arc::new(tokio::sync::Mutex::new("A"));
         let (read_a, read_a_done) = oneshot::channel();
         let (release_a, wait_a) = oneshot::channel();
         let first = {
-            let (state, db, root, mailbox) =
-                (state.clone(), db.clone(), root.clone(), mailbox.clone());
+            let (state, root, mailbox) = (state.clone(), root.clone(), mailbox.clone());
             tokio::spawn(async move {
-                pull_and_accept_android(&state, &root, &db, || async {
-                    let observed = *mailbox.lock().await;
-                    read_a.send(()).unwrap();
-                    wait_a.await.unwrap();
-                    Ok(Some(android_payload(observed, "receiving")))
-                })
-                .await
-                .unwrap()
-                .unwrap()
-                .1
+                unwrap_accepted(
+                    pull_and_accept_android(&state, &root, || async {
+                        let observed = *mailbox.lock().await;
+                        read_a.send(()).unwrap();
+                        wait_a.await.unwrap();
+                        Ok(Some(android_payload(observed, "receiving")))
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .1,
+                )
+                .0
             })
         };
         read_a_done.await.unwrap();
         *mailbox.lock().await = "B";
         let (read_b, mut read_b_done) = oneshot::channel();
         let second = {
-            let (state, db, root, mailbox) =
-                (state.clone(), db.clone(), root.clone(), mailbox.clone());
+            let (state, root, mailbox) = (state.clone(), root.clone(), mailbox.clone());
             tokio::spawn(async move {
-                pull_and_accept_android(&state, &root, &db, || async {
-                    read_b.send(()).unwrap();
-                    Ok(Some(android_payload(*mailbox.lock().await, "ready")))
-                })
-                .await
-                .unwrap()
-                .unwrap()
-                .1
+                unwrap_accepted(
+                    pull_and_accept_android(&state, &root, || async {
+                        read_b.send(()).unwrap();
+                        Ok(Some(android_payload(*mailbox.lock().await, "ready")))
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .1,
+                )
+                .0
             })
         };
         // B must not even capture its native snapshot while A's read is pending.
@@ -1547,45 +1672,49 @@ mod tests {
 
         // An old document's delayed wake has no payload argument. It pulls B,
         // instead of minting a newer generation for the old A snapshot.
-        let (_, repeated, operations) = pull_and_accept_android(&state, &root, &db, || async {
-            Ok(Some(android_payload(*mailbox.lock().await, "ready")))
-        })
-        .await
-        .unwrap()
-        .unwrap();
+        let (repeated, operations) = unwrap_accepted(
+            pull_and_accept_android(&state, &root, || async {
+                Ok(Some(android_payload(*mailbox.lock().await, "ready")))
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .1,
+        );
         assert_eq!(
             (repeated.delivery_id.as_str(), repeated.generation),
             ("B", 2)
         );
         assert!(operations.is_empty());
-        let mut connection = db.pool.acquire().await.unwrap();
-        let persisted = load(&mut connection).await.unwrap().unwrap();
-        assert_eq!(
-            (persisted.delivery_id.as_str(), persisted.generation),
-            ("B", 2)
-        );
+        let current = state.read_current().unwrap();
+        assert_eq!((current.delivery_id.as_str(), current.generation), ("B", 2));
     }
 
     #[tokio::test]
     async fn repeated_android_ready_and_late_failure_preserve_published_slot() {
         let temporary = tempfile::tempdir_in("tests").unwrap();
         let root = temporary.path();
-        let db = intake_database().await;
         let state = ShareInboxState::default();
-        let (_, first, _) = pull_and_accept_android(&state, root, &db, || async {
-            Ok(Some(android_payload("delivery", "ready")))
-        })
-        .await
-        .unwrap()
-        .unwrap();
+        let (first, _) = unwrap_accepted(
+            pull_and_accept_android(&state, root, || async {
+                Ok(Some(android_payload("delivery", "ready")))
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .1,
+        );
         let owner = directory(root, "delivery");
         lock_file(&owner).unwrap();
-        let (_, replay, operations) = pull_and_accept_android(&state, root, &db, || async {
-            Ok(Some(android_payload("delivery", "ready")))
-        })
-        .await
-        .unwrap()
-        .unwrap();
+        let (replay, operations) = unwrap_accepted(
+            pull_and_accept_android(&state, root, || async {
+                Ok(Some(android_payload("delivery", "ready")))
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .1,
+        );
         assert!(matches(&replay, first.generation, &first.delivery_id));
         assert!(operations.is_empty());
         let contender = File::options()
@@ -1604,36 +1733,70 @@ mod tests {
         // Late failure cannot revoke published ("ready") or replaced slots
         write_slot(root, &test_slot(first.generation, "published")).unwrap();
         assert!(
-            !mark_android_share_failed(root, first.generation, "published", "late database error")
+            !mark_android_share_failed(root, &state, first.generation, "published", "late error")
                 .await
         );
         assert_eq!(slot(root).unwrap().unwrap().state, "ready");
         write_slot(root, &test_slot(first.generation + 1, "newer")).unwrap();
         assert!(
-            !mark_android_share_failed(root, first.generation, "published", "late failure").await
+            !mark_android_share_failed(root, &state, first.generation, "published", "late failure")
+                .await
         );
         assert_eq!(slot(root).unwrap().unwrap().delivery_id, "newer");
+    }
+
+    #[tokio::test]
+    async fn consumed_android_delivery_is_not_revived_by_unacked_replay() {
+        let temporary = tempfile::tempdir_in("tests").unwrap();
+        let root = temporary.path();
+        let state = ShareInboxState::default();
+        let (first, _) = unwrap_accepted(
+            pull_and_accept_android(&state, root, || async {
+                Ok(Some(android_payload("delivery", "ready")))
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .1,
+        );
+        let mut consumed = test_slot(first.generation, "delivery");
+        consumed.state = "consumed".into();
+        write_slot(root, &consumed).unwrap();
+        state.write_current(None);
+
+        let replay = pull_and_accept_android(&state, root, || async {
+            Ok(Some(android_payload("delivery", "ready")))
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .1;
+        assert!(matches!(replay, AndroidAcceptResult::AlreadyConsumed));
+        assert!(state.read_current().is_none());
+        assert_eq!(slot(root).unwrap().unwrap().state, "consumed");
     }
 
     #[tokio::test]
     async fn slow_handoff_and_ack_leave_intake_open_and_cannot_publish_old_results() {
         let temporary = tempfile::tempdir_in("tests").unwrap();
         let root = temporary.path().to_owned();
-        let db = Arc::new(intake_database().await);
         let state = Arc::new(ShareInboxState::default());
         let (handoff_started, wait_handoff_started) = oneshot::channel();
         let (release_handoff, wait_handoff) = oneshot::channel();
         let (ack_started, wait_ack_started) = oneshot::channel();
         let (release_ack, wait_ack) = oneshot::channel();
         let first = {
-            let (state, db, root) = (state.clone(), db.clone(), root.clone());
+            let (state, root) = (state.clone(), root.clone());
             tokio::spawn(async move {
-                let (_, share, _) = pull_and_accept_android(&state, &root, &db, || async {
-                    Ok(Some(android_payload("A", "ready")))
-                })
-                .await
-                .unwrap()
-                .unwrap();
+                let (share, _) = unwrap_accepted(
+                    pull_and_accept_android(&state, &root, || async {
+                        Ok(Some(android_payload("A", "ready")))
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .1,
+                );
                 let lease = directory(&root, "A");
                 lock_file(&lease).unwrap();
                 handoff_started.send(()).unwrap();
@@ -1643,8 +1806,14 @@ mod tests {
                     assert!(assert_current(&root, share.generation, "A").is_err());
                 }
                 assert!(
-                    !mark_android_share_failed(&root, share.generation, "A", "late copy failure")
-                        .await
+                    !mark_android_share_failed(
+                        &root,
+                        &state,
+                        share.generation,
+                        "A",
+                        "late copy failure"
+                    )
+                    .await
                 );
                 drop(lease);
                 ack_started.send(()).unwrap();
@@ -1652,36 +1821,41 @@ mod tests {
             })
         };
         wait_handoff_started.await.unwrap();
-        let (_, second, _) = tokio::time::timeout(
-            Duration::from_secs(2),
-            pull_and_accept_android(&state, &root, &db, || async {
-                Ok(Some(android_payload("B", "ready")))
-            }),
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+        let (second, _) = unwrap_accepted(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                pull_and_accept_android(&state, &root, || async {
+                    Ok(Some(android_payload("B", "ready")))
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .1,
+        );
         assert_eq!((second.delivery_id.as_str(), second.generation), ("B", 2));
         release_handoff.send(()).unwrap();
         wait_ack_started.await.unwrap();
-        let (_, third, _) = tokio::time::timeout(
-            Duration::from_secs(2),
-            pull_and_accept_android(&state, &root, &db, || async {
-                Ok(Some(android_payload("C", "receiving")))
-            }),
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+        let (third, _) = unwrap_accepted(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                pull_and_accept_android(&state, &root, || async {
+                    Ok(Some(android_payload("C", "receiving")))
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .1,
+        );
         assert_eq!((third.delivery_id.as_str(), third.generation), ("C", 3));
         release_ack.send(()).unwrap();
         first.await.unwrap();
-        let mut connection = db.pool.acquire().await.unwrap();
-        let persisted = load(&mut connection).await.unwrap().unwrap();
+        let current = state.read_current().unwrap();
         assert_eq!(
-            (persisted.delivery_id.as_str(), persisted.state.as_str()),
+            (current.delivery_id.as_str(), current.state.as_str()),
             ("C", "receiving")
         );
     }
@@ -1811,7 +1985,7 @@ mod tests {
         drop(second);
         write_slot(root, &test_slot(2, "second")).unwrap();
         drop(slot_guard);
-        // A's sent callback arrives after B already replaced the slot.
+        // A's finished callback arrives after B already replaced the slot.
         cleanup(root.to_owned(), Some("first".into())).await;
         assert!(root.join("first/payload").exists());
         assert!(root.join("second/payload").exists());
@@ -1894,135 +2068,93 @@ mod tests {
         drop(guard);
     }
 
-    async fn share_wal_database(root: &Path) -> DbState {
-        let path = root.join("share-read.sqlite");
-        let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(4)
-            .connect_with(options)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("../../../migrations/0101_current_share.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(mode, "wal");
-        DbState::new(pool, path)
-    }
-
     #[tokio::test]
-    async fn unchanged_share_reconciliation_reads_while_another_writer_holds_the_database() {
+    async fn consumed_and_legacy_orphaned_slots_never_revive_on_reconcile() {
         let temporary = tempfile::tempdir_in("tests").unwrap();
         let root = temporary.path();
-        let db = share_wal_database(root).await;
-        let source = test_slot(9, "draft");
-        let slot_guard = lock(root).await.unwrap();
-        write_slot(root, &source).unwrap();
-        drop(slot_guard);
-        let mut draft = from_slot(&source);
-        draft.state = "draft".into();
-        draft.text = "unsent user edit".into();
-        draft.revision = 12;
-        let before = serde_json::to_string(&draft).unwrap();
-        {
-            let mut connection = db.pool.acquire().await.unwrap();
-            save(&mut connection, &draft).await.unwrap();
-        }
-        let mut metrics = db.subscribe_write_metrics();
-        let writer = db.write_transaction("test.share.writer").await.unwrap();
+        let state = ShareInboxState::default();
 
-        // This is a concurrency deadline, not a latency benchmark. A read that
-        // entered the writer queue would wait forever for the writer below.
-        let (observed, cancelled, replaced) =
-            tokio::time::timeout(Duration::from_secs(2), reconcile_share(root, &db, None))
-                .await
-                .expect("an unchanged share must remain readable while a writer is active")
-                .unwrap();
-        let observed = observed.unwrap();
-        assert_eq!(observed.text, "unsent user edit");
-        assert_eq!(observed.revision, 12);
+        // 1. A consumed slot stays None across a fresh in-memory state (restart).
+        let mut consumed = test_slot(9, "done-delivery");
+        consumed.state = "consumed".into();
+        let slot_guard = lock(root).await.unwrap();
+        write_slot(root, &consumed).unwrap();
+        drop(slot_guard);
+        let (observed, cancelled, replaced) = reconcile_share(root, &state, None).await.unwrap();
+        assert!(observed.is_none());
         assert!(cancelled.is_empty());
         assert!(!replaced);
-        let after: String =
-            sqlx::query_scalar("SELECT record FROM current_share WHERE singleton = 1")
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
-        assert_eq!(after, before);
-        assert!(matches!(
-            metrics.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
+        assert!(state.read_current().is_none());
 
-        writer.rollback().await.unwrap();
-        assert_eq!(metrics.recv().await.unwrap().operation, "test.share.writer");
-        assert!(matches!(
-            metrics.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
-        db.pool.close().await;
+        // 2. A legacy ready slot whose delivery folder was already cleaned up
+        // (e.g. upgraded from a previous build) heals into consumed instead of erroring.
+        let legacy = test_slot(10, "legacy-cleaned");
+        let slot_guard = lock(root).await.unwrap();
+        write_slot(root, &legacy).unwrap();
+        drop(slot_guard);
+        let (observed, _, _) = reconcile_share(root, &state, None).await.unwrap();
+        assert!(observed.is_none());
+        assert_eq!(read_slot(root).await.unwrap().unwrap().state, "consumed");
+        assert_eq!(read_slot(root).await.unwrap().unwrap().generation, 10);
+
+        // 3. A real unconsumed ready slot with manifest.json is preserved and keeps
+        // its in-memory prepared state across repeated reads.
+        let live = test_slot(11, "live-delivery");
+        let folder = root.join("live-delivery");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("manifest.json"), br#"{"text":"hi","items":[]}"#).unwrap();
+        let slot_guard = lock(root).await.unwrap();
+        write_slot(root, &live).unwrap();
+        drop(slot_guard);
+        let (first, _, new_delivery) = reconcile_share(root, &state, None).await.unwrap();
+        assert_eq!(first.unwrap().state, "ready");
+        assert!(new_delivery);
+
+        let mut prepared = state.read_current().unwrap();
+        prepared.state = "prepared".into();
+        prepared.text = "hi".into();
+        state.write_current(Some(prepared));
+        let (second, _, new_delivery) = reconcile_share(root, &state, None).await.unwrap();
+        let second = second.unwrap();
+        assert_eq!(second.state, "prepared");
+        assert_eq!(second.text, "hi");
+        assert!(!new_delivery);
     }
 
     #[tokio::test]
     async fn terminal_cleanup_retry_survives_a_late_read_until_its_file_lease_is_released() {
         let temporary = tempfile::tempdir_in("tests").unwrap();
         let root = temporary.path();
-        let db = share_wal_database(root).await;
         let state = ShareInboxState::default();
-        let source = test_slot(5, "sent-delivery");
+        let mut source = test_slot(5, "consumed-delivery");
+        source.state = "consumed".into();
         let slot_guard = lock(root).await.unwrap();
         write_slot(root, &source).unwrap();
         let lease = directory(root, &source.delivery_id);
         lock_file(&lease).unwrap();
         drop(slot_guard);
-        let mut receipt = from_slot(&source);
-        receipt.state = "sent".into();
-        {
-            let mut connection = db.pool.acquire().await.unwrap();
-            save(&mut connection, &receipt).await.unwrap();
-        }
 
         cleanup_finished(root.to_owned(), source.delivery_id.clone(), &state).await;
-        assert!(root.join("sent-delivery/payload").exists());
+        assert!(root.join("consumed-delivery/payload").exists());
         assert!(!state.cleanup_checked.load(Ordering::Acquire));
 
-        // A read started before send may finish now with its old draft view.
-        // Cleanup must consult the committed receipt rather than consume the
-        // retry while treating this delivery as a still-active draft.
-        cleanup_if_needed(root.to_owned(), &db, &state)
-            .await
-            .unwrap();
-        assert!(root.join("sent-delivery/payload").exists());
+        cleanup_if_needed(root.to_owned(), &state).await.unwrap();
+        assert!(root.join("consumed-delivery/payload").exists());
         assert!(!state.cleanup_checked.load(Ordering::Acquire));
         drop(lease);
-        cleanup_if_needed(root.to_owned(), &db, &state)
-            .await
-            .unwrap();
-        assert!(!root.join("sent-delivery").exists());
+        cleanup_if_needed(root.to_owned(), &state).await.unwrap();
+        assert!(!root.join("consumed-delivery").exists());
         assert!(state.cleanup_checked.load(Ordering::Acquire));
-        assert_eq!(
-            read_slot(root).await.unwrap().unwrap().delivery_id,
-            "sent-delivery"
-        );
-        {
-            let mut connection = db.pool.acquire().await.unwrap();
-            assert_eq!(load(&mut connection).await.unwrap().unwrap().state, "sent");
-        }
-        db.pool.close().await;
+        let final_slot = read_slot(root).await.unwrap().unwrap();
+        assert_eq!(final_slot.delivery_id, "consumed-delivery");
+        assert_eq!(final_slot.state, "consumed");
     }
 
     #[tokio::test]
     async fn receiving_share_reconciliation_writes_only_when_its_provider_lease_disappears() {
         let temporary = tempfile::tempdir_in("tests").unwrap();
         let root = temporary.path();
-        let db = share_wal_database(root).await;
+        let state = ShareInboxState::default();
         let mut source = test_slot(3, "provider");
         source.state = "receiving".into();
         let slot_guard = lock(root).await.unwrap();
@@ -2030,22 +2162,14 @@ mod tests {
         let lease = directory(root, &source.delivery_id);
         lock_file(&lease).unwrap();
         drop(slot_guard);
-        {
-            let mut connection = db.pool.acquire().await.unwrap();
-            save(&mut connection, &from_slot(&source)).await.unwrap();
-        }
-        let mut metrics = db.subscribe_write_metrics();
+        state.write_current(Some(from_slot(&source)));
 
-        let (live, _, replaced) = reconcile_share(root, &db, None).await.unwrap();
+        let (live, _, replaced) = reconcile_share(root, &state, None).await.unwrap();
         assert_eq!(live.unwrap().state, "receiving");
         assert!(!replaced);
-        assert!(matches!(
-            metrics.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
 
         drop(lease);
-        let (failed, _, replaced) = reconcile_share(root, &db, None).await.unwrap();
+        let (failed, _, replaced) = reconcile_share(root, &state, None).await.unwrap();
         let failed = failed.unwrap();
         assert_eq!(failed.state, "failed");
         assert!(failed.error.is_some());
@@ -2053,18 +2177,12 @@ mod tests {
         let published = read_slot(root).await.unwrap().unwrap();
         assert_eq!(published.state, "failed");
         assert_eq!(published.error, failed.error);
-        assert_eq!(metrics.recv().await.unwrap().operation, "share.reconcile");
 
-        let (stable, _, _) = reconcile_share(root, &db, None).await.unwrap();
+        let (stable, _, _) = reconcile_share(root, &state, None).await.unwrap();
         assert_eq!(
             serde_json::to_string(&stable.unwrap()).unwrap(),
             serde_json::to_string(&failed).unwrap()
         );
-        assert!(matches!(
-            metrics.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
-        db.pool.close().await;
     }
 
     #[tokio::test]

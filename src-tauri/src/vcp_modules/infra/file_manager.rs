@@ -444,7 +444,6 @@ pub(crate) async fn reconcile_attachment_storage<R: tauri::Runtime>(
     db: &DbState,
 ) -> Result<(), String> {
     reconcile_attachment_storage_at(
-        app,
         db,
         get_attachments_root_dir(app)?,
         get_thumbnails_root_dir(app)?,
@@ -452,8 +451,7 @@ pub(crate) async fn reconcile_attachment_storage<R: tauri::Runtime>(
     .await
 }
 
-async fn reconcile_attachment_storage_at<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+async fn reconcile_attachment_storage_at(
     db: &DbState,
     attachments_root: PathBuf,
     thumbnails_root: PathBuf,
@@ -475,7 +473,7 @@ async fn reconcile_attachment_storage_at<R: tauri::Runtime>(
         return Ok(());
     }
 
-    // Serialize root changes with concurrent imports and draft updates.
+    // Serialize root changes with concurrent imports.
     let mut tx = db.write_transaction("file.attachment.relocate").await?;
     if roots_match()
         .fetch_one(&mut *tx)
@@ -538,7 +536,6 @@ async fn reconcile_attachment_storage_at<R: tauri::Runtime>(
         .await
         .map_err(|error| error.to_string())?;
     }
-    super::share_inbox::reconcile_current_share_paths(app, &mut tx).await?;
     sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
         .bind(ATTACHMENT_STORAGE_ROOTS_KEY)
@@ -2190,6 +2187,7 @@ pub(crate) async fn discard_staged_attachment_at(
     thumbnails_root: &Path,
     multimodal_root: &Path,
     hash: &str,
+    share_state: Option<&super::share_inbox::ShareInboxState>,
 ) -> Result<bool, String> {
     let normalized = hash.trim().to_ascii_lowercase();
     if !crate::vcp_modules::infra::utils::is_valid_cas_hash(&normalized) {
@@ -2215,18 +2213,8 @@ pub(crate) async fn discard_staged_attachment_at(
         return Ok(false);
     }
 
-    let current_share: Option<String> =
-        sqlx::query_scalar("SELECT record FROM current_share WHERE singleton = 1")
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|error| format!("检查分享草稿引用失败: {error}"))?;
-    if let Some(record) = current_share {
-        if crate::vcp_modules::infra::share_inbox::active_attachment_hashes(&record)?
-            .iter()
-            .any(|item| item.eq_ignore_ascii_case(&normalized))
-        {
-            return Ok(false);
-        }
+    if share_state.is_some_and(|share| share.is_hash_active(&normalized)) {
+        return Ok(false);
     }
 
     let internal_path: Option<String> =
@@ -2258,24 +2246,35 @@ pub(crate) async fn discard_staged_attachment_at(
     Ok(true)
 }
 
-/// 实时清理在暂存区移除且未被任何消息或分享草稿引用的 CAS 附件。
+pub(crate) async fn discard_staged_attachment_for_app<R: tauri::Runtime>(
+    app_handle: &AppHandle<R>,
+    db_state: &DbState,
+    share_state: &super::share_inbox::ShareInboxState,
+    hash: &str,
+) -> Result<bool, String> {
+    let attachments_root = get_attachments_root_dir(app_handle)?;
+    let thumbnails_root = get_thumbnails_root_dir(app_handle)?;
+    let multimodal_root = get_multimodal_cache_dir(app_handle)?;
+    discard_staged_attachment_at(
+        db_state,
+        &attachments_root,
+        &thumbnails_root,
+        &multimodal_root,
+        hash,
+        Some(share_state),
+    )
+    .await
+}
+
+/// 实时清理在暂存区移除且未被任何消息或待确认分享引用的 CAS 附件。
 #[tauri::command]
 pub async fn discard_staged_attachment(
     app_handle: AppHandle,
     db_state: State<'_, DbState>,
+    share_state: State<'_, super::share_inbox::ShareInboxState>,
     hash: String,
 ) -> Result<bool, String> {
-    let attachments_root = get_attachments_root_dir(&app_handle)?;
-    let thumbnails_root = get_thumbnails_root_dir(&app_handle)?;
-    let multimodal_root = get_multimodal_cache_dir(&app_handle)?;
-    discard_staged_attachment_at(
-        &db_state,
-        &attachments_root,
-        &thumbnails_root,
-        &multimodal_root,
-        &hash,
-    )
-    .await
+    discard_staged_attachment_for_app(&app_handle, &db_state, &share_state, &hash).await
 }
 
 /// 统一校验附件格式支持情况 (合并多模态媒体白名单与文本提取文档白名单)
@@ -2310,7 +2309,7 @@ mod security_boundary_tests {
     use std::fs;
 
     #[tokio::test]
-    async fn attachment_relocation_only_runs_for_new_roots_and_retries_a_failed_draft_repair() {
+    async fn attachment_relocation_only_runs_for_new_roots() {
         let temp = tempfile::tempdir().unwrap();
         let attachments = temp.path().join("attachments");
         let thumbnails = temp.path().join("thumbnails");
@@ -2327,8 +2326,7 @@ mod security_boundary_tests {
         sqlx::raw_sql(
             "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER);
              CREATE TABLE attachments (hash TEXT PRIMARY KEY, size INTEGER, internal_path TEXT, thumbnail_path TEXT);
-             CREATE TABLE message_attachments (hash TEXT, src TEXT, status TEXT);
-             CREATE TABLE current_share (singleton INTEGER PRIMARY KEY, record TEXT);",
+             CREATE TABLE message_attachments (hash TEXT, src TEXT, status TEXT);",
         ).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO attachments VALUES (?, 4, ?, NULL)")
             .bind(&hash)
@@ -2342,14 +2340,8 @@ mod security_boundary_tests {
             .await
             .unwrap();
         let db = DbState::new(pool, temp.path().join("test.db"));
-        let app = tauri::test::mock_app();
         let reconcile = |files: &std::path::Path, thumbs: &std::path::Path| {
-            super::reconcile_attachment_storage_at(
-                app.handle(),
-                &db,
-                files.to_owned(),
-                thumbs.to_owned(),
-            )
+            super::reconcile_attachment_storage_at(&db, files.to_owned(), thumbs.to_owned())
         };
         let read = || {
             sqlx::query_as::<_, (String, String, String)>(
@@ -2363,22 +2355,11 @@ mod security_boundary_tests {
         assert!(initial.1.starts_with("file://"));
         assert_eq!(initial.2, "ready");
 
-        // A matching marker does not read even the draft. A cache-only root
-        // change does, and its failure must roll back both the catalog and marker.
+        // A matching marker skips re-projection; a cache-only root change refreshes it.
         let new_thumbs = temp.path().join("new-cache").join("thumbnails");
         fs::remove_file(attachments.join(&name)).unwrap();
-        sqlx::query("INSERT INTO current_share VALUES (1, 'invalid draft')")
-            .execute(&db.pool)
-            .await
-            .unwrap();
         reconcile(&attachments, &thumbnails).await.unwrap();
-        assert!(reconcile(&attachments, &new_thumbs).await.is_err());
         assert_eq!(read().await.unwrap(), initial);
-        sqlx::query("UPDATE current_share SET record = ?")
-            .bind(r#"{"generation":3,"deliveryId":"keep","state":"draft","revision":5}"#)
-            .execute(&db.pool)
-            .await
-            .unwrap();
         reconcile(&attachments, &new_thumbs).await.unwrap();
         assert_eq!(
             read().await.unwrap(),
@@ -2603,8 +2584,7 @@ mod security_boundary_tests {
              CREATE TABLE message_attachments (
                 owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT,
                 hash TEXT, status TEXT, src TEXT
-             );
-             CREATE TABLE current_share (singleton INTEGER PRIMARY KEY, record TEXT);",
+             );",
         )
         .execute(&pool)
         .await
@@ -2637,11 +2617,16 @@ mod security_boundary_tests {
         // 1. Unreferenced staged attachment is deleted along with thumbnail/cache and DB row.
         let orphan = "a".repeat(64);
         let (orphan_cas, orphan_thumb, orphan_cache) = insert_cas(orphan.clone()).await;
-        assert!(
-            discard_staged_attachment_at(&db, &attachments, &thumbnails, &multimodal, &orphan)
-                .await
-                .expect("discard orphan")
-        );
+        assert!(discard_staged_attachment_at(
+            &db,
+            &attachments,
+            &thumbnails,
+            &multimodal,
+            &orphan,
+            None,
+        )
+        .await
+        .expect("discard orphan"));
         assert!(!orphan_cas.exists());
         assert!(!orphan_thumb.exists());
         assert!(!orphan_cache.exists());
@@ -2667,46 +2652,41 @@ mod security_boundary_tests {
             &attachments,
             &thumbnails,
             &multimodal,
-            &msg_hash
+            &msg_hash,
+            None,
         )
         .await
         .expect("keep message ref"));
         assert!(msg_cas.exists());
 
-        // 3. Referenced by current_share -> kept.
+        // 3. Referenced by an in-memory pending share -> kept until consumed/cleared.
         let share_hash = "c".repeat(64);
         let (share_cas, _, _) = insert_cas(share_hash.clone()).await;
-        let share_record = serde_json::json!({
-            "state": "prepared",
-            "generation": 1,
-            "deliveryId": "d1",
-            "text": "",
-            "items": [],
-            "attachments": [{
-                "name": "s.txt",
-                "type": "text/plain",
-                "size": 5,
-                "src": share_cas.to_string_lossy(),
-                "hash": share_hash,
-                "status": "done"
-            }]
-        })
-        .to_string();
-        sqlx::query("INSERT INTO current_share VALUES (1, ?)")
-            .bind(share_record)
-            .execute(&pool)
-            .await
-            .unwrap();
+        let share_state = super::super::share_inbox::ShareInboxState::default();
+        share_state.set_test_prepared_hash(&share_hash);
         assert!(!discard_staged_attachment_at(
             &db,
             &attachments,
             &thumbnails,
             &multimodal,
-            &share_hash
+            &share_hash,
+            Some(&share_state),
         )
         .await
-        .expect("keep share ref"));
+        .expect("keep in-memory share ref"));
         assert!(share_cas.exists());
+        share_state.clear_test_state();
+        assert!(discard_staged_attachment_at(
+            &db,
+            &attachments,
+            &thumbnails,
+            &multimodal,
+            &share_hash,
+            Some(&share_state),
+        )
+        .await
+        .expect("reclaim share attachment after consumption"));
+        assert!(!share_cas.exists());
 
         // 4. Protected by active_hash guard -> kept until guard drops.
         let active_hash = "d".repeat(64);
@@ -2719,6 +2699,7 @@ mod security_boundary_tests {
                 &thumbnails,
                 &multimodal,
                 &active_hash,
+                None,
             )
             .await
             .expect("keep active hash"));
@@ -2730,6 +2711,7 @@ mod security_boundary_tests {
             &thumbnails,
             &multimodal,
             &active_hash,
+            None,
         )
         .await
         .expect("discard after guard drops"));

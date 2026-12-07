@@ -79,7 +79,7 @@ const LIVE_ATTACHMENT_HASHES: &str = "SELECT DISTINCT ma.hash FROM message_attac
                  ))\
                )";
 
-/// Read live messages, recoverable share drafts and the CAS index at one revision.
+/// Read live messages and the CAS index at one revision.
 async fn load_attachment_gc_snapshot(
     tx: &mut sqlx::SqliteConnection,
     candidate_hashes: Option<&str>,
@@ -103,23 +103,12 @@ async fn load_attachment_gc_snapshot(
             sqlx::query_as(index_sql),
         ),
     };
-    let mut live_hashes: HashSet<String> = references
+    let live_hashes: HashSet<String> = references
         .fetch_all(&mut *tx)
         .await
         .map_err(|error| format!("读取附件 GC 有效引用失败: {error}"))?
         .into_iter()
         .collect();
-
-    let current_share: Option<String> =
-        sqlx::query_scalar("SELECT record FROM current_share WHERE singleton = 1")
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|error| format!("读取附件 GC 分享引用失败: {error}"))?;
-    if let Some(record) = current_share {
-        // A recoverable share may have imported CAS files before its first
-        // message exists. Its persisted draft owns those files across restart.
-        live_hashes.extend(super::share_inbox::active_attachment_hashes(&record)?);
-    }
 
     let indexed_attachments = indexed
         .fetch_all(&mut *tx)
@@ -811,12 +800,6 @@ mod tests {
         .execute(pool)
         .await
         .expect("create groups");
-        sqlx::query(
-            "CREATE TABLE current_share (singleton INTEGER PRIMARY KEY, record TEXT NOT NULL)",
-        )
-        .execute(pool)
-        .await
-        .expect("create current share");
     }
 
     #[tokio::test]
@@ -855,12 +838,11 @@ mod tests {
             std::fs::create_dir(roots.path(dir)).unwrap();
         }
         let from_message = "a".repeat(64);
-        let from_share = "b".repeat(64);
         let orphan = "c".repeat(64);
         let ghost = "d".repeat(64);
         let indexed_later = "e".repeat(64);
         let not_scanned = roots.attachments.join(format!("{}.bin", "f".repeat(64)));
-        for hash in [&from_message, &from_share, &orphan, &ghost, &indexed_later] {
+        for hash in [&from_message, &orphan, &ghost, &indexed_later] {
             let filename = format!("{hash}.bin");
             std::fs::write(roots.attachments.join(&filename), b"original").unwrap();
             std::fs::write(roots.thumbnails.join(format!("{hash}_thumb.jpg")), b"thumb").unwrap();
@@ -910,13 +892,6 @@ mod tests {
         .execute(&db.pool)
         .await
         .unwrap();
-        let share = serde_json::json!({"generation":1, "deliveryId":"d", "state":"draft",
-            "items":[{"itemId":"x", "fileName":"x.bin", "sha256":from_share}]});
-        sqlx::query("INSERT INTO current_share VALUES (1,?)")
-            .bind(share.to_string())
-            .execute(&db.pool)
-            .await
-            .unwrap();
         sqlx::query("INSERT INTO attachments VALUES (?,?)")
             .bind(&indexed_later)
             .bind(format!("{indexed_later}.bin"))
@@ -938,7 +913,7 @@ mod tests {
         assert!(roots.attachments.join(&media_temp).exists());
         assert!(roots.multimodal.join(&lookalike).exists());
         assert!(not_scanned.exists() && stale_temp.is_dir());
-        for hash in [&from_message, &from_share, &indexed_later, &orphan] {
+        for hash in [&from_message, &indexed_later, &orphan] {
             assert!(roots.attachments.join(format!("{hash}.bin")).exists());
             assert!(roots.thumbnails.join(format!("{hash}_thumb.jpg")).exists());
             assert!(roots.multimodal.join(format!("{hash}.json")).exists());
@@ -994,7 +969,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gc_snapshot_tracks_live_refs_share_drafts_desktop_only_orphans_and_fails_closed() {
+    async fn gc_snapshot_tracks_live_refs_desktop_only_orphans_and_fails_closed() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -1036,44 +1011,15 @@ mod tests {
         .await
         .expect("seed gc snapshot fixture");
 
-        let mut record = serde_json::json!({
-            "generation": 1, "deliveryId": "share-1", "state": "draft",
-            "attachments": [{"hash": "draft-hash", "type": "image/png", "src": "/draft", "name": "draft.png", "size": 4}],
-            "items": [{"itemId": "item-1", "fileName": "import.png", "attachment": {"hash": "import-hash", "type": "image/png", "src": "/import", "name": "import.png", "size": 4}}]
-        });
-        sqlx::query("INSERT INTO current_share VALUES (1, ?)")
-            .bind(record.to_string())
-            .execute(&pool)
-            .await
-            .expect("persist draft");
-
         let mut tx = pool.begin().await.expect("begin snapshot");
         let snapshot = load_attachment_gc_snapshot(&mut tx, None)
             .await
             .expect("complete live-set snapshot");
         assert!(snapshot.live_hashes.contains("live-hash"));
         assert!(snapshot.live_hashes.contains("desktop-hash"));
-        assert!(snapshot.live_hashes.contains("draft-hash"));
-        assert!(snapshot.live_hashes.contains("import-hash"));
         assert!(!snapshot.live_hashes.contains("deleted-hash"));
         assert!(!snapshot.live_hashes.contains("orphan-hash"));
         assert_eq!(snapshot.indexed_attachments.len(), 4);
         tx.commit().await.expect("finish snapshot");
-
-        // Discarding the share releases its draft/import hashes
-        record["state"] = "discarded".into();
-        sqlx::query("UPDATE current_share SET record = ? WHERE singleton = 1")
-            .bind(record.to_string())
-            .execute(&pool)
-            .await
-            .expect("discard share");
-        let mut tx = pool.begin().await.expect("begin post-discard snapshot");
-        let after = load_attachment_gc_snapshot(&mut tx, None)
-            .await
-            .expect("read post-discard refs");
-        assert!(!after.live_hashes.contains("draft-hash"));
-        assert!(!after.live_hashes.contains("import-hash"));
-        assert!(after.live_hashes.contains("live-hash"));
-        assert!(after.live_hashes.contains("desktop-hash"));
     }
 }

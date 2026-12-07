@@ -86,7 +86,7 @@ watch(() => lifecycleStore.lifecycleSnapshot?.phase, (phase, previous) => {
   if (phase === "active" && previous !== "active") refreshShare();
 });
 const handleShareAgentSelected = (agent: AgentListItemDto, allowPartial = false) => {
-  void shareStore.openDraft(agent.id, allowPartial);
+  void shareStore.confirmShare(agent.id, allowPartial);
 };
 
 // --- Notification Click Routing State & Logic ---
@@ -634,7 +634,6 @@ onUnmounted(() => {
       :failures="shareStore.failures"
       :busy="shareStore.busy"
       :error="shareStore.current?.error"
-      :is-draft="shareStore.current?.state === 'draft'"
       @close="shareStore.closeSelector"
       @discard="shareStore.discard"
       @retry="shareStore.prepare().catch(shareStore.notify)"

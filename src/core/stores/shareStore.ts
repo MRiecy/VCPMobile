@@ -1,23 +1,27 @@
-import { computed, onScopeDispose, ref } from 'vue';
+import { computed, onScopeDispose, ref, watch } from 'vue';
 import { defineStore } from 'pinia';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useChatSessionStore } from './chatSessionStore';
 import { useAssistantStore } from './assistant';
+import { useAttachmentStore } from './attachmentStore';
 import { useNotificationStore } from './notification';
 import { isAndroid } from '../utils/platform';
 import type { Attachment } from '../types/chat';
 
 export interface ShareIdentity { generation: number; deliveryId: string }
 export interface CurrentShare extends ShareIdentity {
-  state: 'receiving' | 'ready' | 'prepared' | 'draft' | 'sent' | 'discarded' | 'failed';
+  state: 'receiving' | 'ready' | 'prepared' | 'failed';
   error?: string;
   text: string;
   items: Array<{ itemId: string; fileName: string; sha256?: string; error?: string; attachment?: Attachment }>;
   attachments: Attachment[];
-  agentId?: string;
-  topicId?: string;
-  revision?: number;
+}
+export interface ShareHandoff extends ShareIdentity {
+  agentId: string;
+  topicId: string;
+  text: string;
+  attachments: Attachment[];
 }
 export type ShareReadResult =
   | { status: 'unavailable' }
@@ -25,6 +29,7 @@ export type ShareReadResult =
 
 export const useShareStore = defineStore('share', () => {
   const current = ref<CurrentShare | null>(null);
+  const pendingInjection = ref<ShareHandoff | null>(null);
   const selectorOpen = ref(false);
   const busy = ref(false);
   const session = useChatSessionStore();
@@ -32,17 +37,31 @@ export const useShareStore = defineStore('share', () => {
   let readInFlight: Promise<void> | null = null;
   let readAgain = false;
   let preparingId: string | null = null;
+  let lastSettled: ShareIdentity | null = null;
   let disposed = false;
   let listening: Promise<void> | null = null;
   let unlisten: (() => void) | null = null;
-  const activeDraft = computed(() => current.value?.state === 'draft'
-    && current.value.topicId === session.currentTopicId
-    && session.currentSelectedItem?.type === 'agent'
-    && current.value.agentId === session.currentSelectedItem?.id ? current.value : null);
   const failures = computed(() => current.value?.items.filter(item => item.error) ?? []);
   const identity = (value: ShareIdentity): ShareIdentity => ({ generation: value.generation, deliveryId: value.deliveryId });
   const isCurrent = (value: ShareIdentity) => current.value?.generation === value.generation && current.value?.deliveryId === value.deliveryId;
-  const isTerminal = (value: CurrentShare) => value.state === 'sent' || value.state === 'discarded';
+  const isSettled = (value: ShareIdentity) => Boolean(
+    lastSettled && (
+      value.generation < lastSettled.generation
+      || (value.generation === lastSettled.generation && value.deliveryId === lastSettled.deliveryId)
+    ),
+  );
+  const markSettled = (value: ShareIdentity) => {
+    if (!lastSettled || value.generation >= lastSettled.generation) {
+      lastSettled = identity(value);
+    }
+  };
+  const releaseHandoffAttachments = (handoff: ShareHandoff) => {
+    const attachments = useAttachmentStore();
+    const hashes = new Set(
+      handoff.attachments.map(item => item.hash).filter((hash): hash is string => Boolean(hash)),
+    );
+    for (const hash of hashes) attachments.discardUnreferencedHash(hash);
+  };
   const closeSelector = () => {
     void discard();
   };
@@ -54,28 +73,22 @@ export const useShareStore = defineStore('share', () => {
     type: 'error', title: '分享处理失败', message: error instanceof Error ? error.message : String(error), toastOnly: false,
   });
   const apply = (value: CurrentShare | null): boolean => {
+    if (value && isSettled(value)) return false;
     if (value && current.value && value.generation < current.value.generation) return false;
-    if (value && current.value && isCurrent(value)) {
-      if (value.revision !== undefined && current.value.revision !== undefined && value.revision < current.value.revision) return false;
-      // Rust's sent/discarded states cannot return to a draft. Their revision
-      // does not advance, so an older read/import can otherwise revive them.
-      if (isTerminal(current.value) && !isTerminal(value)) return false;
-    }
     const changed = value?.deliveryId !== current.value?.deliveryId;
-    if (changed) { selectorOpen.value = false; }
+    if (changed) selectorOpen.value = false;
     current.value = value;
-    if (value && isTerminal(value)) selectorOpen.value = false;
-    if (value && !['sent', 'discarded', 'receiving', 'draft'].includes(value.state) && changed) showSelector();
+    if (value && ['ready', 'prepared', 'failed'].includes(value.state) && changed) showSelector();
     return true;
   };
   const prepare = async () => {
     const share = current.value;
-    if (!share || !['ready', 'prepared', 'draft'].includes(share.state) || preparingId === share.deliveryId) return;
+    if (!share || !['ready', 'prepared'].includes(share.state) || preparingId === share.deliveryId) return;
     preparingId = share.deliveryId;
     busy.value = true;
     try {
       const result = await invoke<CurrentShare>('prepare_current_share', { ...identity(share) });
-      if (isCurrent(share) && apply(result) && !activeDraft.value) showSelector();
+      if (isCurrent(share) && apply(result)) showSelector();
     } catch (error) { if (isCurrent(share)) throw error; }
     finally { if (preparingId === share.deliveryId) { preparingId = null; busy.value = false; } }
   };
@@ -92,7 +105,7 @@ export const useShareStore = defineStore('share', () => {
       if (value === null && current.value !== observed) return;
       if (!apply(value)) return;
       if (value && result.needsPreparation) void prepare().catch(notify);
-      else if (value && ['prepared', 'failed'].includes(value.state) && !activeDraft.value) showSelector();
+      else if (value && ['prepared', 'failed'].includes(value.state)) showSelector();
     })().finally(() => {
       readInFlight = null;
       if (readAgain && !disposed) { readAgain = false; void readCurrent().catch(notify); }
@@ -106,8 +119,6 @@ export const useShareStore = defineStore('share', () => {
     if (disposed || unlisten) return Promise.resolve();
     if (listening) return listening;
     listening = listen('vcp-share-inbox-changed', () => {
-      // Admission and file publication can precede a slow handoff's completion.
-      // Read the durable current share without reopening a dismissed selector.
       if (!disposed) void readCurrent().catch(notify);
     }).then(stop => {
       if (disposed) stop();
@@ -119,54 +130,89 @@ export const useShareStore = defineStore('share', () => {
     await ensureListening();
     if (disposed) return;
     // Rust reads and accepts the native current slot itself; no payload or cached
-    // admission result crosses this call. A later read always sees the owner now.
+    // admission result crosses this call.
     await invoke<void>('receive_android_share');
     await readCurrent();
   };
-  const openDraft = async (agentId: string, allowPartial = false) => {
+  const confirmShare = async (agentId: string, allowPartial = false) => {
     const share = current.value;
     if (!share || busy.value) return;
     const intent = session.beginNavigation();
     busy.value = true;
     try {
-      const result = await invoke<CurrentShare>('bind_current_share', {
+      const handoff = await invoke<ShareHandoff>('bind_current_share', {
         ...identity(share), agentId, allowPartial,
       });
-      if (!isCurrent(share) || !apply(result)) return;
-      if (!result.agentId || !result.topicId || !session.isNavigationCurrent(intent)) return;
+      markSettled(handoff);
+      if (isCurrent(handoff)) {
+        current.value = null;
+        selectorOpen.value = false;
+      }
+      if (!session.isNavigationCurrent(intent)) {
+        releaseHandoffAttachments(handoff);
+        return;
+      }
       try {
         if (!assistant.agents.length) await assistant.fetchAgentsAndGroups();
-        if (!isCurrent(share) || !session.isNavigationCurrent(intent)) return;
-        const status = await session.selectTopicById(result.agentId, 'agent', result.topicId, intent);
-        if (!isCurrent(share) || !session.isNavigationCurrent(intent)) return;
-        if (status === 'accepted') selectorOpen.value = false;
-        else session.notifyNavigationResult(status);
+        if (!session.isNavigationCurrent(intent)) {
+          releaseHandoffAttachments(handoff);
+          return;
+        }
+        const status = await session.selectTopicById(handoff.agentId, 'agent', handoff.topicId, intent);
+        if (!session.isNavigationCurrent(intent)) {
+          releaseHandoffAttachments(handoff);
+          return;
+        }
+        if (status === 'accepted') {
+          if (pendingInjection.value) releaseHandoffAttachments(pendingInjection.value);
+          pendingInjection.value = handoff;
+        } else {
+          releaseHandoffAttachments(handoff);
+          session.notifyNavigationResult(status);
+        }
       } catch (error) {
-        if (isCurrent(share) && session.isNavigationCurrent(intent)) {
-          useNotificationStore().addNotification({ type: 'error', title: '分享草稿已保存，打开失败', message: String(error), toastOnly: true });
+        releaseHandoffAttachments(handoff);
+        if (session.isNavigationCurrent(intent)) {
+          useNotificationStore().addNotification({ type: 'error', title: '分享话题已创建，打开失败', message: String(error), toastOnly: true });
         }
       }
     } catch (error) { notify(error); }
     finally { busy.value = false; }
   };
+  const takePendingInjection = (agentId: string, topicId: string): ShareHandoff | null => {
+    const pending = pendingInjection.value;
+    if (!pending || pending.agentId !== agentId || pending.topicId !== topicId) return null;
+    pendingInjection.value = null;
+    return pending;
+  };
+  watch(
+    () => [session.currentSelectedItem?.type, session.currentSelectedItem?.id, session.currentTopicId] as const,
+    ([ownerType, ownerId, topicId]) => {
+      const pending = pendingInjection.value;
+      if (pending && (ownerType !== 'agent' || ownerId !== pending.agentId || topicId !== pending.topicId)) {
+        pendingInjection.value = null;
+        releaseHandoffAttachments(pending);
+      }
+    },
+  );
   const discard = async () => {
     if (!current.value) return;
     const share = identity(current.value);
     try {
       await invoke('discard_current_share', { ...share });
-      if (isCurrent(share) && current.value && current.value.state !== 'sent') { current.value = { ...current.value, state: 'discarded' }; selectorOpen.value = false; }
+      markSettled(share);
+      if (isCurrent(share)) {
+        current.value = null;
+        selectorOpen.value = false;
+      }
     } catch (error) { notify(error); }
-  };
-  const clearDraft = () => {
-    const discarding = discard();
-    current.value = null;
-    return discarding;
   };
   onScopeDispose(() => {
     disposed = true;
     readAgain = false;
+    pendingInjection.value = null;
     unlisten?.();
     unlisten = null;
   });
-  return { current, activeDraft, failures, selectorOpen, busy, refresh, readCurrent, prepare, pollAndroid, openDraft, discard, closeSelector, clearDraft, notify };
+  return { current, pendingInjection, failures, selectorOpen, busy, refresh, readCurrent, prepare, pollAndroid, confirmShare, takePendingInjection, discard, closeSelector, notify };
 });

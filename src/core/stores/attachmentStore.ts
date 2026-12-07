@@ -366,12 +366,19 @@ export const useAttachmentStore = defineStore("attachment", () => {
    * 清空暂存附件
    */
   const clearStaged = () => {
+    replaceStaged([]);
+  };
+
+  /**
+   * 以新的暂存附件列表替换当前暂存区；仅回收不再被保留的旧附件哈希。
+   */
+  const replaceStaged = (nextAttachments: Attachment[]) => {
     const hashes = new Set<string>();
     for (const item of stagedAttachments.value) {
       if (item.hash) hashes.add(item.hash);
     }
     for (const operationId of activeOperations) cancelOperation(operationId);
-    stagedAttachments.value = [];
+    stagedAttachments.value = nextAttachments;
     for (const hash of hashes) discardUnreferencedHash(hash);
   };
 
@@ -386,6 +393,7 @@ export const useAttachmentStore = defineStore("attachment", () => {
     attachStagedFile,
     removeStaged,
     clearStaged,
+    replaceStaged,
     discardUnreferencedHash,
     beginImport,
     finishImport,

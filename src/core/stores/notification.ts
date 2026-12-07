@@ -133,8 +133,8 @@ export const useNotificationStore = defineStore('notification', () => {
       }
     }
 
-    // 2. 推入活动气泡 (抽屉打开或开启 historyOnly 时抑制 Toast)
-    if (!isDrawerOpen.value && !payload.historyOnly) {
+    // 2. 推入活动气泡 (抽屉打开时抑制常规入库通知的 Toast；toastOnly 不入历史列表，仍需弹出反馈)
+    if ((!isDrawerOpen.value || payload.toastOnly) && !payload.historyOnly) {
       // 超出上限时按 FIFO 淘汰最旧气泡，通知历史不受影响。
       activeToasts.value = [...activeToasts.value, notification].slice(-MAX_ACTIVE_TOASTS);
 

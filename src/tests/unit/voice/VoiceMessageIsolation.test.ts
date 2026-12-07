@@ -44,8 +44,7 @@ describe('persisted voice message projection', () => {
     attachments.stagedAttachments = [{ id: 'upload', type: 'file', name: 'pending.pdf', size: 123, src: 'pending', status: 'loading' }];
     const share = useShareStore();
     share.current = {
-      state: 'draft', generation: 1, deliveryId: 'share', text: '未发送草稿', items: [], attachments: [],
-      agentId: 'agent', topicId: 'topic', revision: 1,
+      state: 'prepared', generation: 1, deliveryId: 'share', text: '待确认分享', items: [], attachments: [],
     };
     const editing = { key: { conversation: key, messageId: 'original' }, initialContent: '正在编辑' };
     history.editingMessage = editing;
@@ -60,7 +59,7 @@ describe('persisted voice message projection', () => {
     expect(invokeMock.mock.calls.some(([command]) => command === 'append_single_message'
       || command === 'handle_agent_chat_message' || command.includes('haptic') || command.includes('tts'))).toBe(false);
     expect(attachments.stagedAttachments[0].id).toBe('upload');
-    expect(share.activeDraft?.text).toBe('未发送草稿');
+    expect(share.current?.text).toBe('待确认分享');
     expect(history.editingMessage).toEqual(editing);
     expect(invokeMock.mock.calls.some(([command]) => command === 'truncate_history_after_message')).toBe(false);
   });
