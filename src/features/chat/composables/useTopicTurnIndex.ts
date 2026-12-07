@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useChatSessionStore, type ConversationKey } from "../../../core/stores/chatSessionStore";
 import { useChatHistoryStore } from "../../../core/stores/chatHistoryStore";
 import { useNotificationStore } from "../../../core/stores/notification";
-import { scrollToMessageById } from "../../../core/utils/scrollToMessage";
+import type { ScrollToMessageOptions } from "../../../core/composables/useChatScroll";
 
 export interface TopicTurnIndexItem {
   msgId: string;
@@ -37,6 +37,7 @@ export function formatTurnTime(timestamp: number, now = Date.now()): string {
 
 export function useTopicTurnIndex(options: {
   activeViewportMessageId: Readonly<Ref<string | null>>;
+  scrollToMessage: (msgId: string, scrollOptions?: ScrollToMessageOptions) => boolean;
 }) {
   const sessionStore = useChatSessionStore();
   const historyStore = useChatHistoryStore();
@@ -189,7 +190,7 @@ export function useTopicTurnIndex(options: {
     if (!key) return;
 
     if (historyStore.currentChatHistory.some((msg) => msg.id === turn.msgId)) {
-      if (scrollToMessageById(turn.msgId, { behavior: "instant", block: "start", flash: true })) {
+      if (options.scrollToMessage(turn.msgId, { behavior: "instant", block: "start", flash: true })) {
         return;
       }
     }
@@ -198,7 +199,7 @@ export function useTopicTurnIndex(options: {
       const result = await historyStore.jumpToMessage(turn.msgId);
       if (result.aborted || result.error) return;
       await nextTick();
-      scrollToMessageById(turn.msgId, { behavior: "instant", block: "start", flash: true });
+      options.scrollToMessage(turn.msgId, { behavior: "instant", block: "start", flash: true });
     } catch (error) {
       notificationStore.addNotification({
         type: "error",

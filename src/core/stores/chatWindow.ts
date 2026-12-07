@@ -52,6 +52,9 @@ export function useChatWindow() {
   const anchored = computed(() => ready.value
     ? Boolean(activeAnchorId.value)
     : Boolean(session.acceptedWindow?.anchorId));
+  const isDetachedFromLatest = computed(() =>
+    anchored.value || pinned.value || hasEvictedNewer.value,
+  );
   const ready = computed(() => session.isConversationCurrent(loadedConversationKey.value)
     && loadedWindowRevision.value === (session.acceptedWindow?.windowRevision ?? null));
   const canCommitConversation = (key: ConversationKey) => ready.value && session.isConversationCurrent(key);
@@ -100,7 +103,7 @@ export function useChatWindow() {
     }
     const oldest = currentChatHistory.value[0];
     if (oldest && compareMessages(message, oldest) < 0) return;
-    if (anchored.value || pinned.value || hasEvictedNewer.value ||
+    if (isDetachedFromLatest.value ||
       (!followingLatest.value && currentChatHistory.value.length >= MAX_HISTORY_MESSAGES)) {
       hasEvictedNewer.value = true;
       return;
@@ -154,7 +157,7 @@ export function useChatWindow() {
         task.changed = new Set();
         const page = mode === 'reconcile'
           ? await invoke<WindowPage>('reconcile_chat_window', {
-            ...identity, observedIds, followLatest: followingLatest.value && !anchored.value && !pinned.value && !hasEvictedNewer.value,
+            ...identity, observedIds, followLatest: followingLatest.value && !isDetachedFromLatest.value,
             known, force,
           })
           : await invoke<WindowPage>('read_chat_window', {
@@ -242,13 +245,13 @@ export function useChatWindow() {
   const returnToLatest = async (): Promise<HistoryPageResult> => {
     const key = session.currentConversationKey;
     if (!key || !ready.value) return { addedCount: 0, aborted: true };
-    if (anchored.value || pinned.value || hasEvictedNewer.value) {
+    if (isDetachedFromLatest.value) {
       return read('latest', false, false);
     }
     return ensureWindow();
   };
   return { currentChatHistory, loadedConversationKey, loadedWindowRevision, isLoadingHistory, hasMoreHistory,
-    hasEvictedNewer, followingLatest, pinned, anchored, anchorRemoved, replacementAnchorId, ready, canCommitConversation,
+    hasEvictedNewer, followingLatest, pinned, anchored, isDetachedFromLatest, anchorRemoved, replacementAnchorId, ready, canCommitConversation,
     noteMessageChange, projectLiveMessage, ensureWindow, loadMoreHistory, loadNewerHistory, jumpToMessage, returnToLatest,
     reconcileWindow, resetHistoryForConversation };
 }

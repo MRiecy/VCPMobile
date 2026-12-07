@@ -1,5 +1,31 @@
-import { computed, ref, watch, nextTick, type Ref, type ComputedRef } from "vue";
-import { MESSAGE_ANCHOR_EVENT } from "../utils/scrollToMessage";
+import {
+  computed,
+  getCurrentScope,
+  nextTick,
+  onScopeDispose,
+  readonly,
+  ref,
+  watch,
+  type ComputedRef,
+  type Ref,
+} from "vue";
+import {
+  applyViewportAnchor,
+  captureViewportAnchor,
+  computeMessageScrollTop,
+  findMessageElement,
+  flashMessageElement,
+  hasScrollableOverflow,
+  isNearBottom,
+  isNearBottomForNewer,
+  isNearTop,
+  needsAutoLoadMore,
+  resolveActiveViewportMessageId,
+  type ScrollToMessageOptions,
+  type ViewportAnchor,
+} from "./chatScrollGeometry";
+
+export type { ScrollToMessageOptions };
 
 interface UseChatScrollOptions {
   /** 消息列表容器的 ref */
@@ -31,25 +57,17 @@ interface UseChatScrollOptions {
 
 type ScrollScene = "initial" | "following" | "free" | "loading-top" | "loading-bottom";
 
-const BOTTOM_PROXIMITY_PX = 150;
-const NEWER_LOAD_PROXIMITY_PX = 180;
 const TOUCH_DETACH_DISTANCE_PX = 8;
-
-interface ViewportAnchor {
-  stickToBottom: boolean;
-  messageId?: string;
-  viewportOffset?: number;
-  fallbackScrollTop: number;
-}
+const PROGRAMMATIC_SCROLL_GRACE_MS = 80;
+const PROGRAMMATIC_SMOOTH_SCROLL_GRACE_MS = 450;
 
 /**
- * ChatView 滚动管理组合式函数 —— 根治版
+ * ChatView 滚动管理组合式函数
  *
- * 核心架构：场景状态机 + 锚定元素恢复 + RAF 节流
+ * 核心架构：单一场景状态机 + 统一视口锚点几何（chatScrollGeometry）+ ResizeObserver
  *
- * 放弃 IntersectionObserver 的模糊 rootMargin 和 nextTick 的"猜时机"，
- * 改用用户滚动意图 + ResizeObserver 物理尺寸信号。内容增长不会被误判为
- * 用户离底，异步媒体与视口尺寸变化也能在布局后统一收口。
+ * 所有 DOM 滚动测量、锚点恢复与消息定位均收敛于本模块及 chatScrollGeometry，
+ * 以用户触摸意图驱动离底，以物理几何作为置底按钮与分页触发的唯一真相源。
  */
 export function useChatScroll(options: UseChatScrollOptions) {
   const {
@@ -64,40 +82,70 @@ export function useChatScroll(options: UseChatScrollOptions) {
   const scrollScene = ref<ScrollScene>("initial");
   const activeViewportMessageId = ref<string | null>(null);
   const followingLatest = computed(() => !options.anchored?.value
-    && (scrollScene.value === 'following' || scrollScene.value === 'initial'));
+    && (scrollScene.value === "following" || scrollScene.value === "initial"));
   let readingAnchor: ViewportAnchor | null = null;
 
-  // 高性能测量与安全保护罩状态
   let lastScrollHeight = 0;
   let lastClientHeight = 0;
-  const isInitialRendering = ref(true);
-
-  // 加载锚点：记录加载前视口中最顶部可见消息
-  let loadAnchor: { messageId: string; offsetFromTop: number } | null = null;
   let scrollThrottleId: number | null = null;
   let resizeObserver: ResizeObserver | null = null;
   let scrollRafId: number | null = null;
   let loadMoreDebounceId: number | null = null;
   let loadRequestGeneration = 0;
-  let loadInFlight = false;
   let layoutChangeGeneration = 0;
   let isLayoutChanging = false;
   let isUserDetaching = false;
   let isTouching = false;
   let pendingScrollSample = false;
   let lastObservedScrollTop = 0;
+  let programmaticScrollActive = false;
+  let programmaticScrollSmooth = false;
+  let programmaticTargetTop: number | null = null;
+  let programmaticScrollTimer: number | null = null;
   const layoutFrameResolvers = new Map<number, () => void>();
 
-  const isNearBottom = (list: HTMLElement) =>
-    list.scrollHeight - list.scrollTop - list.clientHeight < BOTTOM_PROXIMITY_PX;
+  const clearProgrammaticScroll = () => {
+    programmaticScrollActive = false;
+    programmaticScrollSmooth = false;
+    programmaticTargetTop = null;
+    if (programmaticScrollTimer !== null) {
+      clearTimeout(programmaticScrollTimer);
+      programmaticScrollTimer = null;
+    }
+  };
 
-  const hasScrollableOverflow = (list: HTMLElement) =>
-    list.scrollHeight - list.clientHeight > 1;
+  const runProgrammaticScroll = (
+    list: HTMLElement,
+    smooth: boolean,
+    apply: () => void,
+  ) => {
+    clearProgrammaticScroll();
+    programmaticScrollActive = true;
+    programmaticScrollSmooth = smooth;
+    try {
+      apply();
+    } finally {
+      programmaticTargetTop = list.scrollTop;
+      programmaticScrollTimer = window.setTimeout(() => {
+        programmaticScrollTimer = null;
+        programmaticScrollActive = false;
+        programmaticScrollSmooth = false;
+        programmaticTargetTop = null;
+      }, smooth ? PROGRAMMATIC_SMOOTH_SCROLL_GRACE_MS : PROGRAMMATIC_SCROLL_GRACE_MS);
+    }
+  };
 
   const syncScrollToBottom = (list: HTMLElement | null) => {
     showScrollToBottom.value = Boolean(
       list && scrollScene.value === "free" && !isNearBottom(list),
     );
+  };
+
+  const updateActiveViewportMessageId = (list: HTMLElement) => {
+    const followTail =
+      (scrollScene.value === "following" || isNearBottom(list))
+      && !options.hasMoreNewer?.value;
+    activeViewportMessageId.value = resolveActiveViewportMessageId(list, { followTail });
   };
 
   const scrollToBottom = (smooth = false, scrollOptions?: { follow?: boolean }) => {
@@ -109,9 +157,11 @@ export function useChatScroll(options: UseChatScrollOptions) {
       scrollScene.value = "following";
       showScrollToBottom.value = false;
     }
-    list.scrollTo({
-      top: list.scrollHeight,
-      behavior: smooth ? "smooth" : "auto",
+    runProgrammaticScroll(list, smooth, () => {
+      list.scrollTo({
+        top: list.scrollHeight,
+        behavior: smooth ? "smooth" : "auto",
+      });
     });
     if (!smooth) lastObservedScrollTop = list.scrollTop;
     updateActiveViewportMessageId(list);
@@ -133,69 +183,12 @@ export function useChatScroll(options: UseChatScrollOptions) {
     layoutFrameResolvers.clear();
   };
 
-  const findMessageAtViewportY = (list: HTMLElement, targetY: number): HTMLElement | null => {
-    const messages = list.querySelectorAll<HTMLElement>("[data-message-id]");
-    let first = 0;
-    let last = messages.length;
-    while (first < last) {
-      const middle = Math.floor((first + last) / 2);
-      if (messages[middle].getBoundingClientRect().bottom <= targetY) first = middle + 1;
-      else last = middle;
-    }
-    const candidate = messages[first];
-    const listRect = list.getBoundingClientRect();
-    if (candidate && candidate.getBoundingClientRect().top < listRect.bottom) return candidate;
-    return messages.length > 0 ? messages[messages.length - 1] : null;
-  };
-
-  const updateActiveViewportMessageId = (list: HTMLElement) => {
-    const listRect = list.getBoundingClientRect();
-    const nearBottom = isNearBottom(list);
-    if (
-      (scrollScene.value === "following" || nearBottom)
-      && !options.hasMoreNewer?.value
-    ) {
-      const messages = list.querySelectorAll<HTMLElement>("[data-message-id]");
-      const lastEl = messages.length > 0 ? messages[messages.length - 1] : null;
-      activeViewportMessageId.value = lastEl?.getAttribute("data-message-id") ?? null;
-      return;
-    }
-    const focalY = listRect.top + 24;
-    const visible = findMessageAtViewportY(list, focalY) ?? findMessageAtViewportY(list, listRect.top);
-    activeViewportMessageId.value = visible?.getAttribute("data-message-id") ?? null;
-  };
-
-  const captureViewportAnchor = (): ViewportAnchor | null => {
+  const captureAnchor = (allowStickToBottom: boolean): ViewportAnchor | null => {
     const list = messageListRef.value;
     if (!list) return null;
-
-    const fallbackScrollTop = list.scrollTop;
-    const stickToBottom = !options.anchored?.value && isNearBottom(list);
-    if (stickToBottom) return { stickToBottom: true, fallbackScrollTop };
-
-    const listRect = list.getBoundingClientRect();
-    const messages = list.querySelectorAll<HTMLElement>("[data-message-id]");
-    let first = 0;
-    let last = messages.length;
-    while (first < last) {
-      const middle = Math.floor((first + last) / 2);
-      if (messages[middle].getBoundingClientRect().bottom <= listRect.top + 2) first = middle + 1;
-      else last = middle;
-    }
-    const candidate = messages[first];
-    const visible = candidate && candidate.getBoundingClientRect().top < listRect.bottom ? candidate : null;
-
-    const messageId = visible?.getAttribute("data-message-id");
-    if (!visible || !messageId) {
-      return { stickToBottom: false, fallbackScrollTop };
-    }
-
-    return {
-      stickToBottom: false,
-      messageId,
-      viewportOffset: visible.getBoundingClientRect().top - listRect.top,
-      fallbackScrollTop,
-    };
+    return captureViewportAnchor(list, {
+      allowStickToBottom: allowStickToBottom && !options.anchored?.value,
+    });
   };
 
   const restoreViewportAnchor = (anchor: ViewportAnchor | null) => {
@@ -209,32 +202,24 @@ export function useChatScroll(options: UseChatScrollOptions) {
       return;
     }
 
-    const target = anchor.messageId
-      ? list.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(anchor.messageId)}"]`)
-      : undefined;
-
-    if (target && anchor.viewportOffset !== undefined) {
-      const currentOffset = target.getBoundingClientRect().top - list.getBoundingClientRect().top;
-      list.scrollTop += currentOffset - anchor.viewportOffset;
-    } else {
-      const maximumScrollTop = Math.max(0, list.scrollHeight - list.clientHeight);
-      list.scrollTop = Math.min(anchor.fallbackScrollTop, maximumScrollTop);
-    }
+    runProgrammaticScroll(list, false, () => {
+      applyViewportAnchor(list, anchor);
+    });
+    lastObservedScrollTop = list.scrollTop;
 
     const nearBottom = isNearBottom(list);
-    lastObservedScrollTop = list.scrollTop;
-    showScrollToBottom.value = !nearBottom;
     if (scrollScene.value !== "loading-top") {
       const nextScene = nearBottom && !options.anchored?.value ? "following" : "free";
       scrollScene.value = nextScene;
       if (nextScene === "following") readingAnchor = null;
     }
+    syncScrollToBottom(list);
   };
 
   const preserveViewportAcrossLayoutChange = async (
     change: () => void | Promise<void>,
   ): Promise<void> => {
-    const anchor = captureViewportAnchor();
+    const anchor = captureAnchor(true);
     const generation = ++layoutChangeGeneration;
     isLayoutChanging = true;
 
@@ -257,40 +242,10 @@ export function useChatScroll(options: UseChatScrollOptions) {
     }
   };
 
-  // --- 锚定元素 ---
-  const prepareLoadAnchor = () => {
-    const list = messageListRef.value;
-    if (!list) return;
-    const messages = list.querySelectorAll("[data-message-id]");
-    const listRect = list.getBoundingClientRect();
-    for (const el of Array.from(messages)) {
-      const rect = el.getBoundingClientRect();
-      if (rect.top >= listRect.top) {
-        loadAnchor = {
-          messageId: el.getAttribute("data-message-id")!,
-          offsetFromTop: rect.top - listRect.top,
-        };
-        break;
-      }
-    }
-  };
-
-  const restoreScrollByAnchor = () => {
-    if (!loadAnchor || !messageListRef.value) return;
-    const el = messageListRef.value.querySelector(
-      `[data-message-id="${loadAnchor.messageId}"]`,
-    );
-    if (el) {
-      messageListRef.value.scrollTop =
-        (el as HTMLElement).offsetTop - loadAnchor.offsetFromTop;
-      lastObservedScrollTop = messageListRef.value.scrollTop;
-    }
-    loadAnchor = null;
-  };
-
   const requestLoadMore = async (pinOlder = true) => {
+    const list = messageListRef.value;
     if (
-      loadInFlight ||
+      !list ||
       scrollScene.value === "loading-top" ||
       scrollScene.value === "loading-bottom" ||
       !hasMoreHistory.value ||
@@ -299,33 +254,40 @@ export function useChatScroll(options: UseChatScrollOptions) {
       return;
     }
 
-    loadAnchor = null;
-    prepareLoadAnchor();
-    const hadAnchor = Boolean(loadAnchor);
+    const previousScene = scrollScene.value;
+    const anchor = captureViewportAnchor(list, {
+      allowStickToBottom: !pinOlder && previousScene === "following" && !options.anchored?.value,
+    });
     const generation = ++loadRequestGeneration;
-    loadInFlight = true;
     scrollScene.value = "loading-top";
     try {
       await onLoadMore(pinOlder);
     } finally {
       await nextTick();
       if (generation === loadRequestGeneration) {
-        if (hadAnchor) {
-          restoreScrollByAnchor();
+        const currentList = messageListRef.value;
+        if (currentList && !anchor.stickToBottom && anchor.messageId) {
+          runProgrammaticScroll(currentList, false, () => {
+            applyViewportAnchor(currentList, anchor);
+          });
+          lastObservedScrollTop = currentList.scrollTop;
           scrollScene.value = "free";
+          readingAnchor = captureViewportAnchor(currentList, { allowStickToBottom: false });
+          syncScrollToBottom(currentList);
+          updateActiveViewportMessageId(currentList);
         } else {
-          loadAnchor = null;
           if (!options.anchored?.value) scrollToBottom(false);
           scrollScene.value = options.anchored?.value ? "free" : "following";
+          if (currentList) syncScrollToBottom(currentList);
         }
-        loadInFlight = false;
       }
     }
   };
 
   const requestLoadNewer = async () => {
+    const list = messageListRef.value;
     if (
-      loadInFlight ||
+      !list ||
       scrollScene.value === "loading-top" ||
       scrollScene.value === "loading-bottom" ||
       !options.hasMoreNewer?.value ||
@@ -335,38 +297,36 @@ export function useChatScroll(options: UseChatScrollOptions) {
       return;
     }
 
-    loadAnchor = null;
-    prepareLoadAnchor();
-    const hadAnchor = Boolean(loadAnchor);
+    const anchor = captureViewportAnchor(list, { allowStickToBottom: false });
     const generation = ++loadRequestGeneration;
-    loadInFlight = true;
     scrollScene.value = "loading-bottom";
     try {
       await options.onLoadNewer();
     } finally {
       await nextTick();
       if (generation === loadRequestGeneration) {
-        if (hadAnchor) {
-          restoreScrollByAnchor();
-        } else {
-          loadAnchor = null;
+        const currentList = messageListRef.value;
+        if (currentList && anchor.messageId) {
+          runProgrammaticScroll(currentList, false, () => {
+            applyViewportAnchor(currentList, anchor);
+          });
+          lastObservedScrollTop = currentList.scrollTop;
         }
-        const list = messageListRef.value;
         const reachedLiveTail = Boolean(
-          list
+          currentList
           && !options.hasMoreNewer?.value
           && !options.anchored?.value
-          && isNearBottom(list),
+          && isNearBottom(currentList),
         );
         scrollScene.value = reachedLiveTail ? "following" : "free";
         if (reachedLiveTail) {
           readingAnchor = null;
           showScrollToBottom.value = false;
-        } else if (list) {
-          showScrollToBottom.value = !isNearBottom(list);
-          updateActiveViewportMessageId(list);
+        } else if (currentList) {
+          readingAnchor = captureViewportAnchor(currentList, { allowStickToBottom: false });
+          syncScrollToBottom(currentList);
+          updateActiveViewportMessageId(currentList);
         }
-        loadInFlight = false;
       }
     }
   };
@@ -376,12 +336,9 @@ export function useChatScroll(options: UseChatScrollOptions) {
     const list = messageListRef.value;
     if (!list) return;
 
-    // 首屏防抖稳定后，关闭首屏渲染保护罩
-    isInitialRendering.value = false;
-
     if (
       scrollScene.value !== "initial" &&
-      list.scrollHeight <= list.clientHeight + 10 &&
+      needsAutoLoadMore(list) &&
       hasMoreHistory.value &&
       !isLoadingHistory.value
     ) {
@@ -396,13 +353,27 @@ export function useChatScroll(options: UseChatScrollOptions) {
     if (loadMoreDebounceId) {
       clearTimeout(loadMoreDebounceId);
     }
-    loadMoreDebounceId = setTimeout(() => {
+    loadMoreDebounceId = window.setTimeout(() => {
       loadMoreDebounceId = null;
       evaluateAutoLoadMore();
-    }, 200) as unknown as number; // 200ms 防抖，完美等待图片、头像与异步排版彻底稳定
+    }, 200);
   };
 
-  // --- 内容变化处理（等效于 ResizeObserver 的布局稳定信号）---
+  const settleInitialScene = () => {
+    if (scrollScene.value !== "initial" || isLoadingHistory.value) return;
+    const list = messageListRef.value;
+    if (messageCount.value > 0) {
+      if (!options.anchored?.value) scrollToBottom(false);
+      scrollScene.value = options.anchored?.value ? "free" : "following";
+      if (list) syncScrollToBottom(list);
+      triggerAutoLoadMoreWithDebounce();
+    } else {
+      scrollScene.value = "free";
+      showScrollToBottom.value = false;
+    }
+  };
+
+  // --- 内容变化处理（ResizeObserver 的布局稳定信号）---
   const handleContentChange = () => {
     const list = messageListRef.value;
     if (!list) return;
@@ -421,38 +392,26 @@ export function useChatScroll(options: UseChatScrollOptions) {
     ) return;
     lastScrollHeight = currentScrollHeight;
     lastClientHeight = currentClientHeight;
-    if (scrollScene.value === 'free' && readingAnchor?.messageId) {
+    if (scrollScene.value === "free" && readingAnchor?.messageId) {
       if (isTouching || pendingScrollSample) {
         // User is actively scrolling or scroll position hasn't been sampled yet;
         // refresh the anchor instead of pulling back to an outdated position.
-        readingAnchor = captureViewportAnchor();
+        readingAnchor = captureAnchor(true);
       } else {
         restoreViewportAnchor(readingAnchor);
-        readingAnchor = scrollScene.value === 'free' ? captureViewportAnchor() : null;
+        readingAnchor = scrollScene.value === "free" ? captureAnchor(true) : null;
       }
     }
 
     // 场景1：首屏加载完成（initial → following/free）
     if (scrollScene.value === "initial") {
-      if (!isLoadingHistory.value) {
-        if (messageCount.value > 0) {
-          if (!options.anchored?.value) scrollToBottom(false);
-          scrollScene.value = options.anchored?.value ? "free" : "following";
-          // 状态迁移后，触发防抖续载判定，防抖时间内的高频高度增长（如头像加载）会重定位滚动位置并推迟加载
-          triggerAutoLoadMoreWithDebounce();
-        } else {
-          // 首屏无消息，切换到 free，允许用户上滑尝试加载
-          scrollScene.value = "free";
-          isInitialRendering.value = false; // 空状态直接解除首屏保护罩
-        }
-      }
+      settleInitialScene();
       return;
     }
 
     // 场景2：跟随模式下的新内容/流式追加
     if (scrollScene.value === "following" && !showScrollToBottom.value) {
       scrollToBottom(false);
-      // 随着内容变动，持续评估并推迟可能的自动续载
       triggerAutoLoadMoreWithDebounce();
       return;
     }
@@ -523,7 +482,19 @@ export function useChatScroll(options: UseChatScrollOptions) {
   // --- scroll 事件 ---
   const onScroll = () => {
     if (isLayoutChanging) return;
-    options.onScrollActivity?.();
+    const immediateList = messageListRef.value;
+    if (
+      programmaticScrollActive
+      && !programmaticScrollSmooth
+      && programmaticTargetTop !== null
+      && immediateList
+      && Math.abs(immediateList.scrollTop - programmaticTargetTop) > 2
+    ) {
+      clearProgrammaticScroll();
+    }
+    if (!programmaticScrollActive) {
+      options.onScrollActivity?.();
+    }
     pendingScrollSample = true;
     if (scrollThrottleId) return; // 已调度，节流中
     scrollThrottleId = requestAnimationFrame(() => {
@@ -535,20 +506,14 @@ export function useChatScroll(options: UseChatScrollOptions) {
       const movedTowardHistory = currentScrollTop < lastObservedScrollTop - 1;
       lastObservedScrollTop = currentScrollTop;
 
-      if (scrollScene.value === 'free') readingAnchor = captureViewportAnchor();
+      if (scrollScene.value === "free") {
+        readingAnchor = captureAnchor(true);
+      }
       updateActiveViewportMessageId(list);
 
-      // 如果首屏渲染尚未彻底完成稳定（高度还在持续图片加载增长），屏蔽自由滚动，防止状态机提前叛逃
-      if (isInitialRendering.value && !options.anchored?.value) {
-        showScrollToBottom.value = false;
-        scrollScene.value = "following";
-        readingAnchor = null;
-        return;
-      }
-
-      const nearTop = currentScrollTop < 100;
+      const nearTop = isNearTop(list);
       const nearBottom = isNearBottom(list);
-      const nearBottomForNewer = list.scrollHeight - currentScrollTop - list.clientHeight < NEWER_LOAD_PROXIMITY_PX;
+      const nearBottomForNewer = isNearBottomForNewer(list);
 
       // following 表示用户仍希望跟随。程序置底后的延迟 scroll 事件，
       // 或下一批内容到达造成的几何偏离，都不得将它误判为 free。
@@ -565,7 +530,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
       }
       syncScrollToBottom(list);
 
-      // 触发顶部加载（仅在 free 状态下，避免 following 模式误触）
+      // 触发顶部/底部加载（仅在 free 状态下，避免 following 模式误触）
       if (
         nearTop &&
         scrollScene.value === "free" &&
@@ -584,7 +549,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
     });
   };
 
-  // --- 手势与鼠标滚轮物理置顶继续滑动判定 ---
+  // --- 触摸手势与显式消息定位 ---
   let startY = 0;
   let lastTouchY = 0;
   let lastTouchMovedTowardHistory = false;
@@ -598,48 +563,58 @@ export function useChatScroll(options: UseChatScrollOptions) {
     syncScrollToBottom(list);
   };
 
-  // Explicit message navigation takes ownership of the viewport, even on
-  // first paint or while an older top-pagination request is settling.
-  const onMessageAnchor = (event: Event) => {
-    const anchorEl = event.target instanceof Element
-      ? event.target.closest<HTMLElement>("[data-message-id]")
-      : null;
-    const anchorMsgId = anchorEl?.getAttribute("data-message-id") ?? null;
-    const alignBlock = (event as CustomEvent<{ block?: ScrollLogicalPosition }>).detail?.block ?? "center";
-    reset();
-    if (anchorMsgId) {
-      activeViewportMessageId.value = anchorMsgId;
-    }
-    isInitialRendering.value = false;
-    scrollScene.value = "free";
+  /**
+   * 精准滚动定位到指定消息并短暂高亮。
+   * @returns 是否在当前已加载 DOM 窗口内找到目标元素
+   */
+  const scrollToMessage = (
+    msgId: string,
+    scrollOptions?: ScrollToMessageOptions,
+  ): boolean => {
     const list = messageListRef.value;
-    if (list && anchorEl && anchorMsgId && alignBlock === "start") {
+    if (!list) return false;
+    const el = findMessageElement(list, msgId);
+    if (!el) return false;
+
+    const block = scrollOptions?.block ?? "center";
+    const behavior = scrollOptions?.behavior ?? "smooth";
+    const { targetTop, relativeTop } = computeMessageScrollTop(list, el, block);
+
+    // 显式消息跳转接管视口所有权，取消挂起的自动续载与旧分页回写
+    isUserDetaching = false;
+    loadRequestGeneration += 1;
+    if (loadMoreDebounceId) {
+      clearTimeout(loadMoreDebounceId);
+      loadMoreDebounceId = null;
+    }
+
+    scrollScene.value = "free";
+    activeViewportMessageId.value = msgId;
+
+    runProgrammaticScroll(list, behavior === "smooth", () => {
+      list.scrollTo({ top: targetTop, behavior });
+    });
+    if (behavior !== "smooth") {
+      lastObservedScrollTop = list.scrollTop;
       readingAnchor = {
         stickToBottom: false,
-        messageId: anchorMsgId,
-        viewportOffset: 0,
-        fallbackScrollTop: list.scrollTop,
+        messageId: msgId,
+        viewportOffset: relativeTop - targetTop,
+        fallbackScrollTop: targetTop,
       };
+    } else {
+      readingAnchor = null;
     }
-    const generation = layoutChangeGeneration;
-    void waitForLayoutFrame().then(() => {
-      if (generation !== layoutChangeGeneration || scrollScene.value !== 'free') return;
-      const currentList = messageListRef.value;
-      if (alignBlock === "start" && anchorMsgId && anchorEl?.isConnected && currentList) {
-        const settledOffset = anchorEl.getBoundingClientRect().top - currentList.getBoundingClientRect().top;
-        readingAnchor = {
-          stickToBottom: false,
-          messageId: anchorMsgId,
-          viewportOffset: Math.abs(settledOffset) < 4 ? 0 : Math.max(0, settledOffset),
-          fallbackScrollTop: currentList.scrollTop,
-        };
-      } else {
-        readingAnchor = captureViewportAnchor();
-      }
-    });
+    syncScrollToBottom(list);
+
+    if (scrollOptions?.flash !== false) {
+      flashMessageElement(el);
+    }
+    return true;
   };
 
   const onTouchStart = (e: TouchEvent) => {
+    clearProgrammaticScroll();
     isTouching = true;
     isUserDetaching = false;
     lastTouchMovedTowardHistory = false;
@@ -707,104 +682,51 @@ export function useChatScroll(options: UseChatScrollOptions) {
     }
   };
 
-  const onWheel = (e: WheelEvent) => {
-    const list = messageListRef.value;
-    if (!list) return;
-
-    if (e.deltaY < 0 && hasScrollableOverflow(list)) {
-      isUserDetaching = true;
-      detachFromBottom();
-    } else if (e.deltaY > 0) {
-      isUserDetaching = false;
-    }
-
-    // 如果已经在最顶部，且鼠标滚轮继续向上滚（试图拉出顶部）
-    if (list.scrollTop <= 2 && e.deltaY < 0) {
-      if (hasMoreHistory.value && !isLoadingHistory.value) {
-        void requestLoadMore();
-      }
-    }
-
-    // 如果已经在最底部，且鼠标滚轮继续向下滚
-    if (
-      list.scrollHeight - list.scrollTop - list.clientHeight <= 2
-      && e.deltaY > 0
-      && options.hasMoreNewer?.value
-      && !isLoadingHistory.value
-    ) {
-      void requestLoadNewer();
-    }
+  // --- 监听 messageListRef 变化，自动绑定/解绑事件与 Observer ---
+  const attachListListeners = (el: HTMLElement) => {
+    startContentObserver();
+    el.addEventListener("scroll", onScroll, { passive: true });
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: true });
+    el.addEventListener("touchend", onTouchEnd, { passive: true });
+    el.addEventListener("touchcancel", onTouchEnd, { passive: true });
   };
 
-  // --- 监听 messageListRef 变化，自动设置/清理事件与 Observer ---
-  const stopWatchListRef = watch(messageListRef, (el, oldEl) => {
-    if (oldEl) {
-      oldEl.removeEventListener(MESSAGE_ANCHOR_EVENT, onMessageAnchor);
-      oldEl.removeEventListener("scroll", onScroll);
-      oldEl.removeEventListener("touchstart", onTouchStart);
-      oldEl.removeEventListener("touchmove", onTouchMove);
-      oldEl.removeEventListener("touchend", onTouchEnd);
-      oldEl.removeEventListener("touchcancel", onTouchEnd);
-      oldEl.removeEventListener("wheel", onWheel);
-    }
-    if (el) {
-      startContentObserver();
-      el.addEventListener(MESSAGE_ANCHOR_EVENT, onMessageAnchor);
-      el.addEventListener("scroll", onScroll, { passive: true });
-      el.addEventListener("touchstart", onTouchStart, { passive: true });
-      el.addEventListener("touchmove", onTouchMove, { passive: true });
-      el.addEventListener("touchend", onTouchEnd, { passive: true });
-      el.addEventListener("touchcancel", onTouchEnd, { passive: true });
-      el.addEventListener("wheel", onWheel, { passive: true });
-      stopWatchListRef();
-    }
-  });
+  const detachListListeners = (el: HTMLElement) => {
+    stopContentObserver();
+    el.removeEventListener("scroll", onScroll);
+    el.removeEventListener("touchstart", onTouchStart);
+    el.removeEventListener("touchmove", onTouchMove);
+    el.removeEventListener("touchend", onTouchEnd);
+    el.removeEventListener("touchcancel", onTouchEnd);
+  };
+
+  watch(
+    messageListRef,
+    (el, oldEl) => {
+      if (oldEl) detachListListeners(oldEl);
+      if (el) attachListListeners(el);
+    },
+    { immediate: true },
+  );
 
   // 首屏完成由 history loading 明确信号驱动；分页完成由 requestLoadMore 的 Promise 驱动。
   watch(isLoadingHistory, async (loading) => {
     if (loading || scrollScene.value !== "initial") return;
     await nextTick();
-    if (scrollScene.value !== "initial") return;
-    if (messageCount.value > 0) {
-      if (!options.anchored?.value) scrollToBottom(false);
-      scrollScene.value = options.anchored?.value ? "free" : "following";
-      triggerAutoLoadMoreWithDebounce();
-    } else {
-      scrollScene.value = "free";
-      isInitialRendering.value = false;
-    }
+    settleInitialScene();
   });
 
-  // --- 话题切换/消息清空时重置状态 ---
-  watch(messageCount, (newCount) => {
-    if (newCount === 0) {
-      readingAnchor = null;
-      activeViewportMessageId.value = null;
-      scrollScene.value = "initial";
-      showScrollToBottom.value = false;
-      loadAnchor = null;
-      lastScrollHeight = 0;
-      lastClientHeight = 0;
-      isUserDetaching = false;
-      isTouching = false;
-      pendingScrollSample = false;
-      lastObservedScrollTop = 0;
-      isInitialRendering.value = true;
-    }
-  });
-
-  // --- 兼容旧 API（调用方 ChatView.vue 无需改动）---
   const reset = () => {
     readingAnchor = null;
     activeViewportMessageId.value = null;
     loadRequestGeneration += 1;
     layoutChangeGeneration += 1;
-    loadInFlight = false;
     isLayoutChanging = false;
     cancelLayoutFrames();
+    clearProgrammaticScroll();
     scrollScene.value = "initial";
     showScrollToBottom.value = false;
-    loadAnchor = null;
     lastScrollHeight = 0;
     lastClientHeight = 0;
     isUserDetaching = false;
@@ -813,7 +735,6 @@ export function useChatScroll(options: UseChatScrollOptions) {
     lastObservedScrollTop = 0;
     lastTouchY = 0;
     lastTouchMovedTowardHistory = false;
-    isInitialRendering.value = true;
     if (scrollRafId) {
       cancelAnimationFrame(scrollRafId);
       scrollRafId = null;
@@ -828,58 +749,30 @@ export function useChatScroll(options: UseChatScrollOptions) {
     }
   };
 
-  const startAutoScroll = () => {
-    // 新架构中由 ResizeObserver 自动处理，此函数保留以保持调用方兼容
-  };
-
-  const stopAutoScroll = () => {
-    // 新架构中不再需要显式停止，此函数保留以保持调用方兼容
-  };
-
-  const checkAndLoadMore = () => {
-    triggerAutoLoadMoreWithDebounce();
-  };
+  // --- 话题切换/消息清空时重置状态 ---
+  watch(messageCount, (newCount) => {
+    if (newCount === 0) reset();
+  });
 
   const dispose = () => {
-    loadRequestGeneration += 1;
-    layoutChangeGeneration += 1;
-    loadInFlight = false;
-    isLayoutChanging = false;
-    cancelLayoutFrames();
-    stopContentObserver();
-    if (scrollThrottleId) {
-      cancelAnimationFrame(scrollThrottleId);
-      scrollThrottleId = null;
-    }
-    if (loadMoreDebounceId) {
-      clearTimeout(loadMoreDebounceId);
-      loadMoreDebounceId = null;
-    }
+    reset();
     if (messageListRef.value) {
-      const list = messageListRef.value;
-      list.removeEventListener(MESSAGE_ANCHOR_EVENT, onMessageAnchor);
-      list.removeEventListener("scroll", onScroll);
-      list.removeEventListener("touchstart", onTouchStart);
-      list.removeEventListener("touchmove", onTouchMove);
-      list.removeEventListener("touchend", onTouchEnd);
-      list.removeEventListener("touchcancel", onTouchEnd);
-      list.removeEventListener("wheel", onWheel);
+      detachListListeners(messageListRef.value);
+    } else {
+      stopContentObserver();
     }
-    isUserDetaching = false;
-    isTouching = false;
-    pendingScrollSample = false;
-    lastObservedScrollTop = 0;
-    loadAnchor = null;
   };
+
+  if (getCurrentScope()) {
+    onScopeDispose(dispose);
+  }
 
   return {
     followingLatest,
-    showScrollToBottom,
-    activeViewportMessageId,
+    showScrollToBottom: readonly(showScrollToBottom),
+    activeViewportMessageId: readonly(activeViewportMessageId),
     scrollToBottom,
-    startAutoScroll,
-    stopAutoScroll,
-    checkAndLoadMore,
+    scrollToMessage,
     preserveViewportAcrossLayoutChange,
     reset,
     dispose,

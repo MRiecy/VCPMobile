@@ -55,7 +55,7 @@ const sameConversation = (a: ConversationKey | null, b: ConversationKey | null) 
 
 export const useChatHistoryStore = defineStore("chatHistory", () => {
   const window = useChatWindow();
-  const { currentChatHistory, hasEvictedNewer, canCommitConversation,
+  const { currentChatHistory, isDetachedFromLatest, canCommitConversation,
     projectLiveMessage, reconcileWindow, noteMessageChange, returnToLatest } = window;
 
   // “编辑重发”意图必须绑定完整会话身份，避免异步读取后误落到其他话题。
@@ -390,9 +390,9 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
     };
     isSubmitting.value = true;
     try {
-      if ((window.anchored.value || window.pinned.value || hasEvictedNewer.value) && !editingMessage.value) {
+      if (isDetachedFromLatest.value && !editingMessage.value) {
         const latest = await returnToLatest();
-        if (latest.error || latest.aborted || window.anchored.value || window.pinned.value || hasEvictedNewer.value) return;
+        if (latest.error || latest.aborted || isDetachedFromLatest.value) return;
       }
       if (!canCommitConversation(key) || editingMessage.value !== intentAtSend) return;
 

@@ -2,7 +2,6 @@
 import { ref, computed, nextTick, onMounted, onUnmounted, watch } from "vue";
 import { useChatSessionStore, type ConversationKey } from "../../core/stores/chatSessionStore";
 import { useChatHistoryStore } from "../../core/stores/chatHistoryStore";
-import { useChatStreamStore } from "../../core/stores/chatStreamStore";
 import { useTopicStore } from "../../core/stores/topicListManager";
 import { useThemeStore } from "../../core/stores/theme";
 import { useChatPreferencesStore } from "./preferences/store";
@@ -20,7 +19,6 @@ import VoiceCallControls from "./voice/VoiceCallControls.vue";
 import { useVoiceCallStore } from "./voice/voiceCallStore";
 import { useKeyboardInsets } from "../../core/composables/useKeyboardInsets";
 import { useChatScroll } from "../../core/composables/useChatScroll";
-import { scrollToMessageById } from "../../core/utils/scrollToMessage";
 import { openPresentationMenu } from "./presentationMenu";
 import TurnJumpRail from "./components/TurnJumpRail.vue";
 import { useTopicTurnIndex } from "./composables/useTopicTurnIndex";
@@ -35,7 +33,6 @@ let viewDisposed = false;
 const sessionStore = useChatSessionStore();
 const historyStore = useChatHistoryStore();
 const topicStore = useTopicStore();
-const streamStore = useChatStreamStore();
 const themeStore = useThemeStore();
 const chatPreferences = useChatPreferencesStore();
 const lifecycleStore = useAppLifecycleStore();
@@ -53,24 +50,16 @@ const footerRef = ref<HTMLElement | null>(null);
 const footerHeight = ref(0);
 let footerObserver: ResizeObserver | null = null;
 
-// 哨兵元素已废弃，新滚动架构不再需要
-// const topSentinelRef = ref<HTMLElement | null>(null);
-// const bottomSentinelRef = ref<HTMLElement | null>(null);
-
-// 流式状态
-const isStreamingActive = computed(() => streamStore.activeStreamingIds.size > 0);
 const isConversationReady = computed(() => historyStore.ready);
 const scrollActivityToken = ref(0);
 
-// 滚动管理 composable（封装 IO 双哨兵 + RAF 轮询 + 消息新增自动滚动）
+// 滚动管理 composable（场景状态机 + 统一视口锚点几何 + ResizeObserver）
 const {
   showScrollToBottom,
   followingLatest,
   activeViewportMessageId,
   scrollToBottom,
-  startAutoScroll,
-  stopAutoScroll,
-  checkAndLoadMore,
+  scrollToMessage,
   preserveViewportAcrossLayoutChange,
   reset: resetChatScroll,
   dispose: disposeChatScroll,
@@ -95,7 +84,7 @@ const {
   truncated: topicTurnsTruncated,
   activeTurnIndex,
   jumpToTurn,
-} = useTopicTurnIndex({ activeViewportMessageId });
+} = useTopicTurnIndex({ activeViewportMessageId, scrollToMessage });
 
 const isPresentationMenuOpen = computed(
   () => overlayStore.contextMenuConfig?.title === "消息呈现",
@@ -125,7 +114,7 @@ const startVoiceCall = () => {
 
 const scrollToLatest = async (smooth = true) => {
   let swappedWindow = false;
-  if ((historyStore.anchored || historyStore.pinned || historyStore.hasEvictedNewer) && !historyStore.editingMessage) {
+  if (historyStore.isDetachedFromLatest && !historyStore.editingMessage) {
     const result = await historyStore.returnToLatest();
     if (result.error || result.aborted || historyStore.hasEvictedNewer) return;
     swappedWindow = true;
@@ -140,7 +129,6 @@ watch(
   async ([key, revision], previous, onCleanup) => {
     let current = true;
     onCleanup(() => { current = false; });
-    showScrollToBottom.value = false;
     resetChatScroll();
     if (!key) {
       historyStore.resetHistoryForConversation();
@@ -151,7 +139,7 @@ watch(
     if (!current || result.aborted || result.error || !sessionStore.isConversationCurrent(key)) return;
     const anchor = sessionStore.acceptedWindow?.anchorId;
     const target = historyStore.anchorRemoved ? historyStore.replacementAnchorId : anchor;
-    if (target) scrollToMessageById(target, { behavior: 'instant' });
+    if (target) scrollToMessage(target, { behavior: 'instant' });
     if (previous?.[0]?.epoch !== key.epoch) topicStore.markTopicAsRead(key.ownerId, key.ownerType, key.topicId);
   },
   { immediate: true }
@@ -160,7 +148,7 @@ watch(
 watch(() => historyStore.replacementAnchorId, (replacement, previous) => {
   // A live deletion can remove the original anchor after the initial positioning.
   if (replacement && previous !== undefined && historyStore.ready) {
-    scrollToMessageById(replacement, { behavior: 'instant', flash: false });
+    scrollToMessage(replacement, { behavior: 'instant', flash: false });
   }
 }, { flush: 'post' });
 
@@ -204,12 +192,6 @@ const handleVcpButtonClick = (e: any) => {
   }
 };
 
-
-watch(isStreamingActive, (active) => {
-  if (active) startAutoScroll();
-  else stopAutoScroll();
-});
-
 // --- Keyboard Offset & Inset Handler ---
 watch(keyboardHeight, (height) => {
   if (!chatViewContainerRef.value) return;
@@ -228,7 +210,6 @@ onMounted(async () => {
     chatViewContainerRef.value.addEventListener("focusin", forceRecalculate);
   }
 
-  checkAndLoadMore();
   if (footerRef.value) {
     footerHeight.value = footerRef.value.getBoundingClientRect().height;
     footerObserver = new ResizeObserver(() => {
@@ -392,7 +373,7 @@ onUnmounted(() => {
 
     <!-- 一键置底按钮 -->
     <Transition name="fade-slide-up">
-      <button v-if="showScrollToBottom || historyStore.pinned || historyStore.anchored || historyStore.hasEvictedNewer" @click="scrollToLatest(true)"
+      <button v-if="showScrollToBottom || historyStore.isDetachedFromLatest" @click="scrollToLatest(true)"
         class="absolute right-4 w-10 h-10 bg-white/80 dark:bg-gray-800/80 rounded-full shadow-lg border border-black/10 dark:border-white/10 flex items-center justify-center text-primary-text z-local active:scale-90 transition-[bottom,transform,opacity] duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)]"
         :style="{ bottom: `${footerHeight + 12}px` }"
       >
