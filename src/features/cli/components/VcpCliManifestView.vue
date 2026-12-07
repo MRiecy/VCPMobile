@@ -5,7 +5,7 @@ import { ChevronLeft, Info, SquareTerminal } from "@lucide/vue";
 import SlidePage from "../../../components/ui/SlidePage.vue";
 import { useKeyboardInsets } from "../../../core/composables/useKeyboardInsets";
 import { useModalHistory } from "../../../core/composables/useModalHistory";
-import { useVcpCliStore } from "../vcpCliStore";
+import { type VcpCliTab, useVcpCliStore } from "../vcpCliStore";
 import VcpCliManifestPanel from "./VcpCliManifestPanel.vue";
 import VcpCliRunPanel from "./VcpCliRunPanel.vue";
 import VcpCliSkillsPanel from "./VcpCliSkillsPanel.vue";
@@ -20,10 +20,9 @@ const emit = defineEmits<{
   close: [];
 }>();
 
-type CliTab = "terminal" | "jobs" | "skills";
-
 const store = useVcpCliStore();
 const {
+  activeTab,
   hasInternalDetail,
   selectedJobId,
   selectedSkillId,
@@ -32,7 +31,6 @@ const {
 } = storeToRefs(store);
 const { keyboardHeight } = useKeyboardInsets();
 const { registerModal, unregisterModal } = useModalHistory();
-const activeTab = ref<CliTab>("terminal");
 const showInfo = ref(false);
 const internalRegistered = ref(false);
 const hasPageDetail = computed(
@@ -47,11 +45,12 @@ const pageTitle = computed(() => {
 });
 
 const pageEyebrow = computed(() => {
-  if (selectedJobId.value) return "LOCAL JOB · BOUNDED TAIL";
-  if (selectedSkillId.value) return "CONTROLLED CATALOG · READ ONLY";
-  if (showInfo.value) return "MANIFEST · AGENT CONTRACT";
-  if (activeTab.value === "terminal") return "LOCAL PTY · FOREGROUND SESSION";
-  return "LOCAL WORKBENCH · JOBS FOREGROUND ONLY";
+  if (selectedJobId.value) return "执行日志";
+  if (selectedSkillId.value) return "技能文档";
+  if (showInfo.value) return "Manifest 清单";
+  if (activeTab.value === "terminal") return "本地交互终端";
+  if (activeTab.value === "jobs") return "命令任务";
+  return "本地技能库";
 });
 
 function registerInternalDetail(): void {
@@ -86,9 +85,9 @@ function handleNavigation(): void {
   emit("close");
 }
 
-function selectTab(tab: CliTab): void {
+function selectTab(tab: VcpCliTab): void {
   showInfo.value = false;
-  activeTab.value = tab;
+  store.setActiveTab(tab);
   if (tab === "skills") void store.loadSkills();
 }
 
@@ -96,9 +95,12 @@ watch(
   () => props.isOpen,
   (isOpen) => {
     if (isOpen) {
-      activeTab.value = "terminal";
       showInfo.value = false;
-      void store.openView();
+      void store.openView().then(() => {
+        if (props.isOpen && activeTab.value === "skills") {
+          void store.loadSkills();
+        }
+      });
       return;
     }
     releaseInternalDetail();
@@ -144,7 +146,7 @@ onBeforeUnmount(() => {
           />
           <div class="min-w-0 flex-1">
             <p
-              class="truncate text-[8px] font-black uppercase tracking-[0.14em] opacity-45"
+              class="truncate text-[9px] font-semibold tracking-[0.04em] opacity-50"
             >
               {{ pageEyebrow }}
             </p>

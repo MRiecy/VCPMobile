@@ -19,6 +19,23 @@ export const VCP_CLI_POLL_WAIT_MS = 8_000;
 export const VCP_CLI_POLL_RETRY_DELAYS_MS = [500, 1_500, 4_000] as const;
 export const VCP_CLI_READ_BYTES = 65_536;
 export const VCP_CLI_TAIL_BYTES = 262_144;
+export const VCP_CLI_ACTIVE_TAB_STORAGE_KEY = "vcp_cli_active_tab";
+
+export type VcpCliTab = "terminal" | "jobs" | "skills";
+
+function readPersistedTab(): VcpCliTab {
+  try {
+    const saved = globalThis.localStorage?.getItem(
+      VCP_CLI_ACTIVE_TAB_STORAGE_KEY,
+    );
+    if (saved === "terminal" || saved === "jobs" || saved === "skills") {
+      return saved;
+    }
+  } catch {
+    // Ignore storage read failures in restricted environments.
+  }
+  return "terminal";
+}
 
 export type VcpCliRuntimePhase =
   | "unavailable"
@@ -312,6 +329,7 @@ export function appendBoundedCliTail(
 
 export const useVcpCliStore = defineStore("vcpCli", () => {
   const viewVisible = ref(false);
+  const activeTab = ref<VcpCliTab>(readPersistedTab());
   const viewGeneration = ref(0);
   const runtimeGeneration = ref<number | null>(null);
   const pollGeneration = ref(0);
@@ -1217,12 +1235,22 @@ export const useVcpCliStore = defineStore("vcpCli", () => {
     resetSkillDetail();
   }
 
+  function setActiveTab(tab: VcpCliTab): void {
+    activeTab.value = tab;
+    try {
+      globalThis.localStorage?.setItem(VCP_CLI_ACTIVE_TAB_STORAGE_KEY, tab);
+    } catch {
+      // Ignore storage write failures in restricted environments.
+    }
+  }
+
   function closeInternalDetail(): void {
     if (selectedJobId.value) closeJob();
     else if (selectedSkillId.value) closeSkill();
   }
 
   return {
+    activeTab,
     viewVisible,
     viewGeneration,
     runtimeGeneration,
@@ -1276,6 +1304,7 @@ export const useVcpCliStore = defineStore("vcpCli", () => {
     commitSkillImport,
     discardSkillImport,
     materializeSelectedSkill,
+    setActiveTab,
     closeInternalDetail,
   };
 });

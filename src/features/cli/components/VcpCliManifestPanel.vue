@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { openFileNative, writeTempFile } from "tauri-plugin-vcp-mobile";
+import {
+  deleteTempFile,
+  openFileNative,
+  shareFileNative,
+  writeTempFile,
+} from "tauri-plugin-vcp-mobile";
+import { isAndroid, isIOS } from "../../../core/utils/platform";
 import {
   Copy,
   FileOutput,
@@ -29,9 +35,21 @@ const shareBusy = ref(false);
 const actionFeedback = ref<{ tone: FeedbackTone; message: string } | null>(
   null,
 );
+const manifestScrollRef = ref<HTMLElement | null>(null);
+const scrollbarVisible = ref(false);
+const verticalScrollable = ref(false);
+const verticalThumbHeight = ref(28);
+const verticalThumbTop = ref(0);
+const horizontalScrollable = ref(false);
+const horizontalThumbWidth = ref(28);
+const horizontalThumbLeft = ref(0);
+let scrollbarHideTimer: ReturnType<typeof setTimeout> | null = null;
 let loadGeneration = 0;
 
-const canUseSystemShare = computed(() => typeof navigator.share === "function");
+const canUseNativeShare = isAndroid || isIOS;
+const canUseSystemShare = computed(
+  () => canUseNativeShare || typeof navigator.share === "function",
+);
 const manifest = computed(() => manifestDocument.value?.manifest ?? null);
 const manifestSizeLabel = computed(() => {
   if (!manifestDocument.value) return "—";
@@ -85,17 +103,19 @@ async function copyManifest(): Promise<void> {
 async function exportManifest(): Promise<void> {
   if (!manifestDocument.value || exportBusy.value) return;
   exportBusy.value = true;
+  let tempPath = "";
   try {
     const bytes = new TextEncoder().encode(manifestDocument.value.rawJson);
     const fileName = manifestExportFileName(
       manifestDocument.value.manifest.version,
     );
-    const path = await writeTempFile(bytes, fileName);
-    await openFileNative(path);
-    setFeedback("success", "已生成临时 JSON，并交给系统中的可用应用打开。");
+    tempPath = await writeTempFile(bytes, fileName);
+    await openFileNative(tempPath, fileName);
+    setFeedback("success", "已交给系统应用打开。");
   } catch (error) {
     setFeedback("error", `导出失败：${describeError(error)}`);
   } finally {
+    if (tempPath) await deleteTempFile(tempPath).catch(() => undefined);
     exportBusy.value = false;
   }
 }
@@ -104,18 +124,96 @@ async function shareManifest(): Promise<void> {
   if (!manifestDocument.value || !canUseSystemShare.value || shareBusy.value)
     return;
   shareBusy.value = true;
+  let tempPath = "";
   try {
+    if (canUseNativeShare) {
+      const bytes = new TextEncoder().encode(manifestDocument.value.rawJson);
+      const fileName = manifestExportFileName(
+        manifestDocument.value.manifest.version,
+      );
+      tempPath = await writeTempFile(bytes, fileName);
+      const result = await shareFileNative(tempPath, fileName);
+      if (result.outcome === "cancelled") return;
+      setFeedback(
+        "success",
+        result.outcome === "completed"
+          ? "已分享给所选应用。"
+          : "已打开系统分享面板。",
+      );
+      return;
+    }
     await navigator.share({
       title: `${manifestDocument.value.manifest.displayName} manifest`,
       text: manifestDocument.value.rawJson,
     });
     setFeedback("success", "系统分享面板已完成交付。");
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") return;
+    if (
+      (error instanceof DOMException && error.name === "AbortError") ||
+      describeError(error).toLowerCase().includes("cancel")
+    ) {
+      return;
+    }
     setFeedback("error", `分享失败：${describeError(error)}`);
   } finally {
+    if (tempPath) await deleteTempFile(tempPath).catch(() => undefined);
     shareBusy.value = false;
   }
+}
+
+function clearScrollbarTimer(): void {
+  if (scrollbarHideTimer !== null) {
+    clearTimeout(scrollbarHideTimer);
+    scrollbarHideTimer = null;
+  }
+}
+
+function resetScrollbar(): void {
+  clearScrollbarTimer();
+  scrollbarVisible.value = false;
+  verticalScrollable.value = false;
+  horizontalScrollable.value = false;
+}
+
+function handleManifestScroll(): void {
+  const el = manifestScrollRef.value;
+  if (!el) return;
+
+  const trackInset = 8;
+  const maxScrollY = el.scrollHeight - el.clientHeight;
+  const maxScrollX = el.scrollWidth - el.clientWidth;
+  const canScrollY = maxScrollY > 1 && el.clientHeight > trackInset;
+  const canScrollX = maxScrollX > 1 && el.clientWidth > trackInset;
+  verticalScrollable.value = canScrollY;
+  horizontalScrollable.value = canScrollX;
+
+  if (!canScrollY && !canScrollX) {
+    resetScrollbar();
+    return;
+  }
+
+  if (canScrollY) {
+    const trackH = Math.max(0, el.clientHeight - trackInset - (canScrollX ? 4 : 0));
+    const thumbH = Math.min(trackH, Math.max(28, (el.clientHeight / el.scrollHeight) * trackH));
+    verticalThumbHeight.value = thumbH;
+    verticalThumbTop.value =
+      Math.max(0, trackH - thumbH) * Math.min(1, Math.max(0, el.scrollTop / maxScrollY));
+  }
+
+  if (canScrollX) {
+    const trackW = Math.max(0, el.clientWidth - trackInset - (canScrollY ? 4 : 0));
+    const thumbW = Math.min(trackW, Math.max(28, (el.clientWidth / el.scrollWidth) * trackW));
+    horizontalThumbWidth.value = thumbW;
+    horizontalThumbLeft.value =
+      Math.max(0, trackW - thumbW) * Math.min(1, Math.max(0, el.scrollLeft / maxScrollX));
+  }
+
+  scrollbarVisible.value = true;
+  clearScrollbarTimer();
+  scrollbarHideTimer = setTimeout(() => {
+    scrollbarVisible.value = false;
+    scrollbarHideTimer = null;
+  }, 2000);
 }
 
 watch(
@@ -123,6 +221,7 @@ watch(
   (isOpen) => {
     if (!isOpen) {
       loadGeneration += 1;
+      resetScrollbar();
       return;
     }
     void loadManifest();
@@ -130,14 +229,19 @@ watch(
   { immediate: true },
 );
 
+watch(manifestDocument, () => {
+  resetScrollbar();
+});
+
 onBeforeUnmount(() => {
   loadGeneration += 1;
+  resetScrollbar();
 });
 </script>
 
 <template>
   <section class="flex min-h-0 flex-1 flex-col" aria-label="VCP CLI Manifest">
-    <div class="min-h-0 flex-1 overflow-y-auto px-3 py-3 no-rubber-band">
+    <div class="flex min-h-0 flex-1 flex-col px-3 py-3">
       <div
         v-if="loading && !manifestDocument"
         class="flex min-h-48 items-center justify-center gap-2 text-[12px] font-semibold opacity-55"
@@ -168,7 +272,7 @@ onBeforeUnmount(() => {
 
       <template v-else-if="manifestDocument && manifest">
         <section
-          class="overflow-hidden rounded-xl border border-black/10 dark:border-white/10"
+          class="shrink-0 overflow-hidden rounded-xl border border-black/10 dark:border-white/10"
         >
           <div
             class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 px-3 py-3 text-[10px]"
@@ -191,16 +295,15 @@ onBeforeUnmount(() => {
           <p
             class="border-t border-black/10 px-3 py-2 text-[10px] leading-5 opacity-55 dark:border-white/10"
           >
-            规范 JSON 只描述工具协议；当前可用性与 Job 状态以运行页的 Rust
-            Runtime 为准。
+            用于 VCPToolBox 侧导入与识别本地 CLI 工具的清单定义。
           </p>
         </section>
 
         <section
-          class="mt-3 overflow-hidden rounded-xl border border-black/10 dark:border-white/10"
+          class="mt-3 flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-black/10 dark:border-white/10"
         >
           <div
-            class="flex min-h-11 items-center justify-between gap-3 border-b border-black/10 px-3 dark:border-white/10"
+            class="flex min-h-11 shrink-0 items-center justify-between gap-3 border-b border-black/10 px-3 dark:border-white/10"
           >
             <div>
               <h2 class="text-[11px] font-bold">规范 JSON</h2>
@@ -218,10 +321,48 @@ onBeforeUnmount(() => {
               @refresh="loadManifest"
             />
           </div>
-          <pre
-            class="no-swipe max-h-[42vh] overflow-auto bg-black/[0.03] px-3 py-3 font-mono text-[9px] leading-[1.55] text-[var(--primary-text)] dark:bg-white/[0.03]"
-            data-vcp-cli-role="manifest-json"
-          ><code>{{ manifestDocument.rawJson }}</code></pre>
+          <div class="relative flex min-h-0 flex-1 flex-col">
+            <pre
+              ref="manifestScrollRef"
+              class="manifest-json-scroll no-swipe min-h-0 flex-1 overflow-auto bg-black/[0.03] px-3 py-3 font-mono text-[10px] leading-[1.55] select-text text-[var(--primary-text)] dark:bg-white/[0.03]"
+              data-vcp-cli-role="manifest-json"
+              @scroll="handleManifestScroll"
+            ><code>{{ manifestDocument.rawJson }}</code></pre>
+            <div
+              v-if="verticalScrollable"
+              aria-hidden="true"
+              class="pointer-events-none absolute right-1 top-1 w-[3px] transition-opacity duration-300 ease-out"
+              :class="[
+                horizontalScrollable ? 'bottom-2' : 'bottom-1',
+                scrollbarVisible ? 'opacity-100' : 'opacity-0',
+              ]"
+            >
+              <div
+                class="w-full rounded-full bg-black/25 dark:bg-white/30"
+                :style="{
+                  height: `${verticalThumbHeight}px`,
+                  transform: `translate3d(0, ${verticalThumbTop}px, 0)`,
+                }"
+              />
+            </div>
+            <div
+              v-if="horizontalScrollable"
+              aria-hidden="true"
+              class="pointer-events-none absolute bottom-1 left-1 h-[3px] transition-opacity duration-300 ease-out"
+              :class="[
+                verticalScrollable ? 'right-2' : 'right-1',
+                scrollbarVisible ? 'opacity-100' : 'opacity-0',
+              ]"
+            >
+              <div
+                class="h-full rounded-full bg-black/25 dark:bg-white/30"
+                :style="{
+                  width: `${horizontalThumbWidth}px`,
+                  transform: `translate3d(${horizontalThumbLeft}px, 0, 0)`,
+                }"
+              />
+            </div>
+          </div>
         </section>
       </template>
     </div>
@@ -277,14 +418,17 @@ onBeforeUnmount(() => {
           {{ shareBusy ? "分享中" : "系统分享" }}
         </button>
       </div>
-      <p class="mt-2 text-[9px] leading-4 opacity-45">
-        导出会创建应用缓存内的临时 JSON 并交给系统应用打开；
-        <template v-if="!canUseSystemShare">
-          当前 WebView 未提供系统分享，Android
-          <code class="font-mono">ACTION_SEND</code> 原生接口尚未接入。
-        </template>
-        <template v-else>系统分享发送的是同一份规范文本。</template>
-      </p>
     </footer>
   </section>
 </template>
+
+<style scoped>
+.manifest-json-scroll {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.manifest-json-scroll::-webkit-scrollbar {
+  display: none;
+}
+</style>
