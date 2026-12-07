@@ -1,7 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
+import { SETTINGS_DEFAULTS } from "../../core/config/generated/defaults";
 import { parseLocalPreferenceObject } from "../../core/preferences/localPreference";
+import { useSettingsStore } from "../../core/stores/settings";
 import type {
   DiaryBatchOutcome,
   DiaryComposerDraft,
@@ -52,9 +54,9 @@ function cloneComposer(value: DiaryComposerDraft): DiaryComposerDraft {
   return { ...value };
 }
 
-function makeComposer(folder = ""): DiaryComposerDraft {
+function makeComposer(folder = "", maid = ""): DiaryComposerDraft {
   return {
-    maid: "",
+    maid,
     date: localDateValue(),
     folder,
     fileNameSuffix: "",
@@ -199,6 +201,12 @@ export const useDiaryStore = defineStore("diary", () => {
     return displayedNotes.value
       .filter((note) => selected.has(noteKeyId(note)))
       .map(cloneKey);
+  });
+
+  const allDisplayedSelected = computed(() => {
+    if (displayedNotes.value.length === 0) return false;
+    const selected = new Set(selectedKeyIds.value);
+    return displayedNotes.value.every((note) => selected.has(noteKeyId(note)));
   });
 
   const hasInternalState = computed(() =>
@@ -449,7 +457,7 @@ export const useDiaryStore = defineStore("diary", () => {
     }
   }
 
-  async function runSemanticSearch(query = searchQuery.value, k = 5): Promise<void> {
+  async function runSemanticSearch(query = searchQuery.value, k = 10, tagBoost = 0.6): Promise<void> {
     searchQuery.value = query;
     const term = query.trim();
     if (!term) {
@@ -474,6 +482,7 @@ export const useDiaryStore = defineStore("diary", () => {
           folder: searchScope.value === "folder" ? selectedFolder.value : null,
           searchAll: searchScope.value === "all",
           k: Math.min(Math.max(Math.trunc(k), 1), SEMANTIC_RESULT_LIMIT),
+          tagBoost,
         },
       });
       if (
@@ -693,8 +702,13 @@ export const useDiaryStore = defineStore("diary", () => {
     }
   }
 
+  function resolveDefaultDiaryMaid(): string {
+    const settingsStore = useSettingsStore();
+    return settingsStore.settings?.identity.userName?.trim() || SETTINGS_DEFAULTS.identity.userName;
+  }
+
   function startComposer(): void {
-    const initial = makeComposer(selectedFolder.value);
+    const initial = makeComposer(selectedFolder.value, resolveDefaultDiaryMaid());
     composerDraft.value = initial;
     composerBaseline.value = cloneComposer(initial);
     composerError.value = null;
@@ -767,6 +781,19 @@ export const useDiaryStore = defineStore("diary", () => {
       selectedKeyIds.value = selectedKeyIds.value.filter((item) => item !== id);
     } else {
       selectedKeyIds.value.push(id);
+    }
+  }
+
+  function toggleSelectAllDisplayed(): void {
+    const displayedIds = displayedNotes.value.map(noteKeyId);
+    if (displayedIds.length === 0) return;
+    if (allDisplayedSelected.value) {
+      const displayedSet = new Set(displayedIds);
+      selectedKeyIds.value = selectedKeyIds.value.filter((id) => !displayedSet.has(id));
+    } else {
+      const merged = new Set(selectedKeyIds.value);
+      displayedIds.forEach((id) => merged.add(id));
+      selectedKeyIds.value = [...merged];
     }
   }
 
@@ -961,6 +988,7 @@ export const useDiaryStore = defineStore("diary", () => {
     visibleFolders,
     displayedNotes,
     selectedKeys,
+    allDisplayedSelected,
     draftDirty,
     composerDirty,
     isSaving,
@@ -992,6 +1020,7 @@ export const useDiaryStore = defineStore("diary", () => {
     createNote,
     enterSelection,
     toggleSelection,
+    toggleSelectAllDisplayed,
     clearSelection,
     moveNotes,
     deleteNotes,

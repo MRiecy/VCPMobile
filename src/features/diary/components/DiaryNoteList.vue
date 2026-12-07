@@ -42,8 +42,8 @@ const { list, containerProps, wrapperProps } = useVirtualList(source, {
   overscan: 10,
 });
 
+const selectedIdSet = computed(() => new Set(props.selectedIds));
 const container = ref<HTMLElement | null>(null);
-let swallowNextClick = false;
 
 function bindContainerRef(element: unknown): void {
   const htmlElement = element as HTMLElement | null;
@@ -52,15 +52,11 @@ function bindContainerRef(element: unknown): void {
 }
 
 function handleLongPress(key: DiaryNoteKey): void {
-  swallowNextClick = true;
+  if (props.selectionMode) return;
   emit("longpress", key);
 }
 
 function handleClick(key: DiaryNoteKey): void {
-  if (swallowNextClick) {
-    swallowNextClick = false;
-    return;
-  }
   if (props.selectionMode) emit("select", key);
   else emit("open", key);
 }
@@ -114,6 +110,7 @@ defineExpose({ getScrollTop, restoreScrollTop });
     :ref="bindContainerRef"
     :style="containerProps.style"
     class="diary-note-scroll relative flex-1 overflow-y-auto vcp-scrollable no-rubber-band no-swipe"
+    :class="selectionMode ? 'diary-selection-mode' : ''"
     data-diary-role="note-list"
     @scroll="containerProps.onScroll"
   >
@@ -131,12 +128,12 @@ defineExpose({ getScrollTop, restoreScrollTop });
       <button
         v-for="item in list"
         :key="item.data.id"
-        v-longpress="() => handleLongPress(item.data.note)"
+        v-longpress.suppress-click="() => handleLongPress(item.data.note)"
         v-guide="'diary-note-row'"
         type="button"
         class="diary-note-slot"
-        :class="selectedIds.includes(item.data.id) ? 'diary-row-selected' : ''"
-        :aria-pressed="selectionMode ? selectedIds.includes(item.data.id) : undefined"
+        :class="selectedIdSet.has(item.data.id) ? 'diary-row-selected' : ''"
+        :aria-pressed="selectionMode ? selectedIdSet.has(item.data.id) : undefined"
         @click="handleClick(item.data.note)"
       >
         <span class="diary-note-surface" data-diary-role="note-row">
@@ -153,11 +150,12 @@ defineExpose({ getScrollTop, restoreScrollTop });
             </span>
           </span>
           <span
-            v-if="selectedIds.includes(item.data.id)"
+            v-if="selectionMode"
             class="diary-selection-mark"
+            :class="selectedIdSet.has(item.data.id) ? 'checked' : ''"
             aria-hidden="true"
           >
-            <Check :size="15" />
+            <Check v-if="selectedIdSet.has(item.data.id)" :size="14" />
           </span>
         </span>
       </button>
@@ -283,6 +281,9 @@ defineExpose({ getScrollTop, restoreScrollTop });
   background: transparent;
   color: var(--primary-text);
   text-align: left;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  user-select: none;
 }
 
 .diary-note-slot:focus-visible {
@@ -304,7 +305,7 @@ defineExpose({ getScrollTop, restoreScrollTop });
   background: var(--diary-surface-soft);
 }
 
-.diary-note-slot:active .diary-note-surface {
+.diary-note-scroll:not(.diary-selection-mode) .diary-note-slot:active .diary-note-surface {
   background: var(--diary-surface);
 }
 
@@ -390,13 +391,20 @@ defineExpose({ getScrollTop, restoreScrollTop });
   position: absolute;
   right: 9px;
   bottom: 9px;
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border: 1px solid var(--highlight-text);
+  border: 1px solid var(--diary-line);
   border-radius: 999px;
+  background: var(--diary-surface-soft);
+  color: transparent;
+}
+
+.diary-selection-mark.checked {
+  border-color: var(--highlight-text);
   background: var(--diary-surface);
   color: var(--highlight-text);
 }

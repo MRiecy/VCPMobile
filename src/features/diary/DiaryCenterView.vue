@@ -457,13 +457,54 @@ async function copyDraft(): Promise<void> {
   }
 }
 
+async function saveEditorDraft(force = false): Promise<void> {
+  const targetFile = diaryStore.document?.key.file || "当前日记";
+  const outcome = await diaryStore.saveDraft(force);
+  if (outcome) {
+    toast(
+      "success",
+      force ? "已覆盖保存" : "日记已保存",
+      `${targetFile} 已核验写入，语义索引稍后追平。`,
+    );
+    return;
+  }
+
+  if (diaryStore.saveState === "conflict") {
+    toast("warning", "远端内容已变化", diaryStore.saveError?.message || "请先核对远端内容或选择明确覆盖。");
+  } else if (diaryStore.saveState === "uncertain") {
+    toast("warning", "保存结果待确认", diaryStore.saveError?.message || "建议先复制草稿并重新加载远端核对。");
+  } else if (diaryStore.saveError) {
+    toast("error", "保存失败", diaryStore.saveError.message);
+  }
+}
+
+async function submitComposer(): Promise<void> {
+  const outcome = await diaryStore.createNote();
+  if (outcome) {
+    toast("success", "日记已创建", `${outcome.key.folder}/${outcome.key.file}`);
+    return;
+  }
+
+  if (diaryStore.composerError?.code === "DIARY_CREATE_UNCERTAIN") {
+    toast("warning", "创建结果待确认", diaryStore.composerError.message);
+  } else if (diaryStore.composerError) {
+    toast("error", "创建失败", diaryStore.composerError.message);
+  }
+}
+
 async function loadRemoteAfterConfirm(): Promise<void> {
   const confirmed = await overlayStore.showConfirm({
     title: "加载远端内容？",
     message: "当前草稿会被远端版本替换。建议先复制草稿。",
     isDanger: true,
   });
-  if (confirmed) await diaryStore.loadRemoteDraft();
+  if (!confirmed) return;
+  const loaded = await diaryStore.loadRemoteDraft();
+  if (loaded) {
+    toast("success", "已加载远端内容", "编辑器已同步为远端最新版本。");
+  } else {
+    toast("error", "加载远端失败", diaryStore.saveError?.message || "当前草稿仍保留。");
+  }
 }
 
 async function forceSaveAfterConfirm(): Promise<void> {
@@ -472,7 +513,7 @@ async function forceSaveAfterConfirm(): Promise<void> {
     message: "这会忽略当前基线冲突并以本机草稿覆盖远端全文。",
     isDanger: true,
   });
-  if (confirmed) await diaryStore.saveDraft(true);
+  if (confirmed) await saveEditorDraft(true);
 }
 
 async function handleReaderAction(id: string): Promise<void> {
@@ -526,7 +567,7 @@ async function moveToFolder(folder: string): Promise<void> {
   if (outcome.errors.length > 0) {
     toast("warning", "部分文件未移动", `成功 ${outcome.succeeded.length}，失败 ${outcome.errors.length}。`);
   } else {
-    toast("success", "移动完成", `已移动 ${outcome.succeeded.length} 个文件。`);
+    toast("success", "移动完成", `已移动 ${outcome.succeeded.length} 个文件到“${folder}”。`);
   }
 }
 
@@ -566,6 +607,16 @@ async function requestDeleteFolder(folder: string): Promise<void> {
   else if (diaryStore.mutationError) toast("error", "删除失败", diaryStore.mutationError.message);
 }
 
+function hideFolderWithNotice(folder: string): void {
+  diaryStore.hideFolder(folder);
+  toast("info", "已隐藏文件夹", `“${folder}”仅在本机隐藏，可在文件夹管理中恢复。`);
+}
+
+function restoreFolderWithNotice(folder: string): void {
+  diaryStore.restoreFolder(folder);
+  toast("success", "已恢复显示", `“${folder}”已恢复显示。`);
+}
+
 function openSettings(): void {
   overlayStore.openSettings();
 }
@@ -593,6 +644,7 @@ onBeforeUnmount(() => {
         @refresh="refreshCurrent"
         @edit="diaryStore.startEditing()"
         @more="openSheet('actions')"
+        @body-error="(message) => toast('error', '打开失败', message)"
       />
 
       <DiaryEditor
@@ -608,10 +660,11 @@ onBeforeUnmount(() => {
         @update="diaryStore.setDraft"
         @preview="diaryStore.showPreview()"
         @edit="diaryStore.returnToEditor()"
-        @save="diaryStore.saveDraft(false)"
+        @save="saveEditorDraft(false)"
         @copy="copyDraft"
         @reload="loadRemoteAfterConfirm"
         @force="forceSaveAfterConfirm"
+        @body-error="(message) => toast('error', '打开失败', message)"
       />
 
       <DiaryComposer
@@ -623,7 +676,7 @@ onBeforeUnmount(() => {
         :keyboard-height="keyboardHeight"
         @back="requestClose"
         @update="Object.assign(diaryStore.composerDraft, $event)"
-        @submit="diaryStore.createNote()"
+        @submit="submitComposer"
       />
 
       <section v-else class="h-full min-h-0 flex flex-col">
@@ -638,6 +691,14 @@ onBeforeUnmount(() => {
                 <span class="diary-eyebrow">BATCH SELECT</span>
                 <strong class="block mt-0.5 text-[15px]">已选 {{ diaryStore.selectedKeyIds.length }} 项</strong>
               </div>
+              <button
+                v-if="diaryStore.displayedNotes.length > 0"
+                type="button"
+                class="diary-header-text-button muted"
+                @click="diaryStore.toggleSelectAllDisplayed()"
+              >
+                {{ diaryStore.allDisplayedSelected ? "全不选" : "全选" }}
+              </button>
               <button type="button" class="diary-header-text-button" @click="diaryStore.clearSelection()">完成</button>
             </template>
 
@@ -801,8 +862,8 @@ onBeforeUnmount(() => {
         @close="closeSheet"
         @select="(folder) => { closeSheet(); diaryStore.selectFolder(folder); }"
         @move="moveToFolder"
-        @hide="diaryStore.hideFolder"
-        @restore="diaryStore.restoreFolder"
+        @hide="hideFolderWithNotice"
+        @restore="restoreFolderWithNotice"
         @toggle-category="diaryStore.toggleCategoryCollapsed"
         @reorder="diaryStore.setFolderOrder"
         @delete-folder="requestDeleteFolder"
@@ -954,6 +1015,10 @@ onBeforeUnmount(() => {
   background: transparent;
   color: var(--highlight-text);
   font-weight: 600;
+}
+
+.diary-header-text-button.muted {
+  color: var(--diary-muted-text);
 }
 
 .diary-search-panel {

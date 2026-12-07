@@ -125,7 +125,7 @@ pub struct DiaryCancelRequest {
     pub request_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DiarySemanticSearchRequest {
     pub request_id: String,
@@ -133,6 +133,8 @@ pub struct DiarySemanticSearchRequest {
     pub folder: Option<String>,
     pub search_all: bool,
     pub k: u32,
+    #[serde(default)]
+    pub tag_boost: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

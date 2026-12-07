@@ -217,4 +217,62 @@ describe("diary store ownership and mutation guards", () => {
     expect(invokeMock.mock.calls.filter(([command]) => command === "diary_create_note"))
       .toHaveLength(1);
   });
+
+  it("prefills composer maid with current user name without marking draft dirty", async () => {
+    const { useSettingsStore } = await import("@/core/stores/settings");
+    const settingsStore = useSettingsStore();
+    const store = useDiaryStore();
+
+    store.selectedFolder = "日常";
+    store.startComposer();
+    expect(store.composerDraft.maid).toBe("用户");
+    expect(store.composerDirty).toBe(false);
+
+    settingsStore.snapshot = {
+      domains: {} as never,
+      data: {
+        identity: { userName: "  林夕  " },
+      } as never,
+    };
+    store.startComposer();
+    expect(store.composerDraft.maid).toBe("林夕");
+    expect(store.composerDraft.folder).toBe("日常");
+    expect(store.composerDirty).toBe(false);
+  });
+
+  it("sends VCPChat-aligned k=10 and tagBoost=0.6 defaults for semantic search", async () => {
+    mockInvoke("diary_semantic_search", () => ({
+      hits: [],
+      indexMayBeCatchingUp: false,
+    }));
+    const store = useDiaryStore();
+    store.selectedFolder = "F";
+
+    await store.runSemanticSearch("回忆");
+    const call = [...invokeMock.mock.calls]
+      .reverse()
+      .find(([command]) => command === "diary_semantic_search");
+    expect(call?.[1]?.request).toMatchObject({
+      query: "回忆",
+      folder: "F",
+      searchAll: false,
+      k: 10,
+      tagBoost: 0.6,
+    });
+  });
+
+  it("toggles select-all across displayed notes only", () => {
+    const store = useDiaryStore();
+    store.notes = [note("F", "a.txt"), note("F", "b.txt")];
+    store.enterSelection({ folder: "F", file: "a.txt" });
+    expect(store.allDisplayedSelected).toBe(false);
+
+    store.toggleSelectAllDisplayed();
+    expect(store.allDisplayedSelected).toBe(true);
+    expect(store.selectedKeys).toHaveLength(2);
+
+    store.toggleSelectAllDisplayed();
+    expect(store.allDisplayedSelected).toBe(false);
+    expect(store.selectedKeys).toHaveLength(0);
+  });
 });

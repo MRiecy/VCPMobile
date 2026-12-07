@@ -32,6 +32,8 @@ fn test_settings(base: &str) -> Settings {
         server: crate::vcp_modules::settings_manager::ServerConfig {
             url: format!("{base}/proxy/v1/chat/completions"),
             api_key: "test-bearer".to_string(),
+            human_tool_token: "test-human-token".to_string(),
+            human_tool_url: format!("{base}/proxy/v1/human/tool"),
             admin_username: "user".to_string(),
             admin_password: "pass".to_string(),
             ..Default::default()
@@ -186,10 +188,10 @@ async fn admin_and_human_tool_requests_preserve_proxy_prefix_and_auth() {
         async move {
             *captured_body.lock().expect("capture body") = body;
             *captured_path.lock().expect("capture path") = uri.path().to_string();
-            let authorized = headers
+            let auth = headers
                 .get(reqwest::header::AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                == Some("Bearer test-bearer")
+                .and_then(|value| value.to_str().ok());
+            let authorized = matches!(auth, Some("Bearer test-bearer" | "Bearer test-human-token"))
                 && headers
                     .get_all(reqwest::header::AUTHORIZATION)
                     .iter()
@@ -218,7 +220,9 @@ async fn admin_and_human_tool_requests_preserve_proxy_prefix_and_auth() {
         .route("/proxy/v1/human/tool", tool_route);
     let (base, server) = spawn_test_server(router).await;
     let service = DiaryServiceState::new().expect("service");
-    for (settings, expected_prefix) in service_endpoint_settings(&base) {
+    for (mut settings, expected_prefix) in service_endpoint_settings(&base) {
+        // Legacy compatibility preserves prefix derivation against main server + main API key.
+        settings.server.human_tool_legacy_compat = true;
         let response = service
             .semantic_search(
                 &settings,
@@ -227,7 +231,8 @@ async fn admin_and_human_tool_requests_preserve_proxy_prefix_and_auth() {
                     query: "温柔".to_string(),
                     folder: Some("Nova 的知识".to_string()),
                     search_all: false,
-                    k: 5,
+                    k: 10,
+                    tag_boost: Some(0.6),
                 },
             )
             .await
@@ -241,8 +246,46 @@ async fn admin_and_human_tool_requests_preserve_proxy_prefix_and_auth() {
         let request_body = captured_body.lock().expect("captured body");
         assert!(request_body.starts_with(TOOL_REQUEST_START));
         assert!(request_body.contains("tool_name:「始ESCAPE」LightMemo「末ESCAPE」"));
+        assert!(request_body.contains("k:「始ESCAPE」10「末ESCAPE」"));
+        assert!(request_body.contains("tag_boost:「始ESCAPE」0.6「末ESCAPE」"));
         assert!(request_body.contains("folder:「始ESCAPE」Nova 的知识「末ESCAPE」"));
     }
+
+    // Default isolated mode uses independent human_tool_token and never falls back to api_key.
+    let isolated_settings = test_settings(&base);
+    let isolated_response = service
+        .semantic_search(
+            &isolated_settings,
+            &DiarySemanticSearchRequest {
+                request_id: "semantic-isolated".to_string(),
+                query: "温柔".to_string(),
+                folder: Some("Nova 的知识".to_string()),
+                search_all: false,
+                k: 10,
+                tag_boost: Some(0.6),
+            },
+        )
+        .await
+        .expect("isolated human_tool request");
+    assert_eq!(isolated_response.hits.len(), 1);
+
+    let mut missing_token = isolated_settings.clone();
+    missing_token.server.human_tool_token.clear();
+    let missing_err = service
+        .semantic_search(
+            &missing_token,
+            &DiarySemanticSearchRequest {
+                request_id: "semantic-missing-token".to_string(),
+                query: "温柔".to_string(),
+                folder: Some("Nova 的知识".to_string()),
+                search_all: false,
+                k: 10,
+                tag_boost: Some(0.6),
+            },
+        )
+        .await
+        .expect_err("missing human_tool_token must fail closed");
+    assert_eq!(missing_err.code, DiaryErrorCode::ConfigMissing);
     server.abort();
     }
 }
@@ -279,6 +322,7 @@ async fn invalid_config_and_endpoint_errors_fail_closed_with_categories() {
 
     let mut settings = test_settings(&base);
     settings.server.url = format!("{base}/custom-chat-endpoint");
+    settings.server.human_tool_url.clear();
     settings.server.endpoint_mode = crate::vcp_modules::settings_manager::ChatEndpointMode::Raw;
     let admin_error = service
         .list_folders(&settings)
@@ -307,8 +351,15 @@ async fn invalid_config_and_endpoint_errors_fail_closed_with_categories() {
     ] {
         let mut settings = test_settings("https://example.invalid");
         settings.server.url = address.into();
+        settings.server.human_tool_url.clear();
         assert_eq!(ensure_admin_config(&settings).unwrap_err().code, code);
-        assert_eq!(ensure_bearer_config(&settings).unwrap_err().code, code);
+        assert_eq!(
+            human_tool::resolve_human_tool_target(&settings, "test")
+                .map_err(human_tool_error)
+                .unwrap_err()
+                .code,
+            code
+        );
     }
 }
 
@@ -805,7 +856,7 @@ async fn create_move_delete_and_folder_delete_keep_wire_contracts_and_partial_re
                     headers
                         .get(reqwest::header::AUTHORIZATION)
                         .and_then(|value| value.to_str().ok()),
-                    Some("Bearer test-bearer")
+                    Some("Bearer test-human-token")
                 );
                 assert!(body.contains("tool_name:「始ESCAPE」DailyNote「末ESCAPE」"));
                 Json(json!({
@@ -1000,7 +1051,8 @@ async fn new_search_cancels_previous_in_flight_text_and_semantic_search() {
                     query: "slow".to_string(),
                     folder: Some("F".to_string()),
                     search_all: false,
-                    k: 5,
+                    k: 10,
+                    tag_boost: Some(0.6),
                 },
             )
             .await
@@ -1015,7 +1067,8 @@ async fn new_search_cancels_previous_in_flight_text_and_semantic_search() {
                 query: "latest".to_string(),
                 folder: Some("F".to_string()),
                 search_all: false,
-                k: 5,
+                k: 10,
+                tag_boost: Some(0.6),
             },
         )
         .await

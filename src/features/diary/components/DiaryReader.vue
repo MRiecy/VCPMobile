@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { ChevronLeft, MoreHorizontal, Pencil } from "@lucide/vue";
 import RefreshButton from "../../../components/ui/RefreshButton.vue";
 import type { DiaryDocument, DiaryUiError } from "../types";
 import { parseDiaryFileName } from "../types";
+import { handleDiaryBodyClick } from "../diaryBodyInteractions";
 import { renderDiaryMarkdownWithHighlight } from "../diaryMarkdown";
 
 const props = defineProps<{
@@ -19,8 +20,10 @@ const emit = defineEmits<{
   refresh: [];
   edit: [];
   more: [];
+  bodyError: [message: string];
 }>();
 
+const articleRef = ref<HTMLElement | null>(null);
 const presentation = computed(() =>
   props.document ? parseDiaryFileName(props.document.key.file) : null,
 );
@@ -29,6 +32,13 @@ const renderedContent = computed(() =>
     ? renderDiaryMarkdownWithHighlight(props.document.content, props.highlightTerm)
     : "",
 );
+
+function onArticleClick(event: MouseEvent): void {
+  void handleDiaryBodyClick(event, articleRef.value, {
+    sourceLabel: presentation.value?.title || "日记图片",
+    onError: (message) => emit("bodyError", message),
+  });
+}
 </script>
 
 <template>
@@ -97,7 +107,9 @@ const renderedContent = computed(() =>
         </div>
         <!-- eslint-disable vue/no-v-html -- diaryMarkdown owns the product's trusted server-body boundary; search highlights modify text nodes only. -->
         <article
+          ref="articleRef"
           class="diary-reader-content vcp-markdown-block text-[16px] leading-[1.68]"
+          @click="onArticleClick"
           v-html="renderedContent"
         />
         <!-- eslint-enable vue/no-v-html -->
@@ -299,7 +311,8 @@ const renderedContent = computed(() =>
 }
 
 .diary-reader-content :deep(pre),
-.diary-reader-content :deep(table) {
+.diary-reader-content :deep(table),
+.diary-reader-content :deep(.katex-display) {
   max-width: 100%;
   overflow-x: auto;
 }
@@ -307,6 +320,7 @@ const renderedContent = computed(() =>
 .diary-reader-content :deep(img) {
   max-width: 100%;
   height: auto;
+  cursor: pointer;
 }
 
 .diary-reader-content :deep(mark.diary-search-mark) {

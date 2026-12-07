@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { ChevronLeft, Copy, Eye, FileEdit, RefreshCw, Save } from "@lucide/vue";
 import type { DiaryDocument, DiarySaveState, DiaryUiError } from "../types";
 import { parseDiaryFileName } from "../types";
+import { handleDiaryBodyClick } from "../diaryBodyInteractions";
 import { renderDiaryMarkdown } from "../diaryMarkdown";
 
 const props = defineProps<{
@@ -24,10 +25,13 @@ const emit = defineEmits<{
   copy: [];
   reload: [];
   force: [];
+  bodyError: [message: string];
 }>();
 
+const previewRef = ref<HTMLElement | null>(null);
 const renderedDraft = computed(() => renderDiaryMarkdown(props.draft));
 const presentation = computed(() => parseDiaryFileName(props.document.key.file));
+const charCount = computed(() => props.draft.trim().length);
 const statusLabel = computed(() => {
   switch (props.saveState) {
     case "dirty": return "有未保存修改";
@@ -42,6 +46,13 @@ const statusLabel = computed(() => {
 
 function handleInput(event: Event): void {
   emit("update", (event.target as HTMLTextAreaElement).value);
+}
+
+function onPreviewClick(event: MouseEvent): void {
+  void handleDiaryBodyClick(event, previewRef.value, {
+    sourceLabel: presentation.value.title || "日记图片",
+    onError: (message) => emit("bodyError", message),
+  });
 }
 </script>
 
@@ -70,7 +81,9 @@ function handleInput(event: Event): void {
         </div>
         <!-- eslint-disable vue/no-v-html -- diaryMarkdown renders user-edited trusted diary bodies under the same contract as the reader. -->
         <article
+          ref="previewRef"
           class="diary-editor-preview vcp-markdown-block text-[16px] leading-[1.68]"
+          @click="onPreviewClick"
           v-html="renderedDraft"
         />
         <!-- eslint-enable vue/no-v-html -->
@@ -117,7 +130,8 @@ function handleInput(event: Event): void {
             : 'text-[var(--diary-muted-text)]'"
           aria-live="polite"
         >
-          {{ statusLabel }}
+          <span class="block truncate">{{ statusLabel }}</span>
+          <span class="block font-mono text-[10px] opacity-75">{{ charCount }} 字</span>
         </div>
         <button
           type="button"
@@ -306,8 +320,15 @@ function handleInput(event: Event): void {
 }
 
 .diary-editor-preview :deep(pre),
-.diary-editor-preview :deep(table) {
+.diary-editor-preview :deep(table),
+.diary-editor-preview :deep(.katex-display) {
   max-width: 100%;
   overflow-x: auto;
+}
+
+.diary-editor-preview :deep(img) {
+  max-width: 100%;
+  height: auto;
+  cursor: pointer;
 }
 </style>

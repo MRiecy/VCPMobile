@@ -1,4 +1,5 @@
 use super::diary_types::*;
+use crate::vcp_modules::infra::human_tool::{self, HumanToolError, HumanToolErrorKind};
 use crate::vcp_modules::infra::vcp_http_endpoint::{
     append_url_segments, resolve_service_base, HttpEndpointError,
 };
@@ -312,6 +313,9 @@ impl DiaryServiceState {
                 ("k", request.k.clamp(1, 50).to_string()),
                 ("search_all_knowledge_bases", request.search_all.to_string()),
             ];
+            if let Some(tag_boost) = request.tag_boost {
+                fields.push(("tag_boost", tag_boost.to_string()));
+            }
             if !request.search_all {
                 if let Some(folder) = request.folder.as_ref() {
                     fields.push(("folder", folder.clone()));
@@ -674,34 +678,22 @@ impl DiaryServiceState {
         Ok(url)
     }
 
-    fn human_tool_url(&self, settings: &Settings) -> Result<Url, DiaryError> {
-        let mut url = resolve_service_base(&settings.server.url, settings.server.endpoint_mode)
-            .map_err(endpoint_error)?;
-        append_url_segments(&mut url, &["v1", "human", "tool"]).map_err(endpoint_error)?;
-        Ok(url)
-    }
-
     async fn request_human_tool(
         &self,
         settings: &Settings,
         body: String,
         cancel: Option<&CancellationToken>,
     ) -> Result<Value, DiaryError> {
-        ensure_bearer_config(settings)?;
-        let url = self.human_tool_url(settings)?;
-        let request = self
-            .client
-            .post(url)
-            .bearer_auth(&settings.server.api_key)
-            .header(reqwest::header::CONTENT_TYPE, "text/plain;charset=UTF-8")
-            .header(reqwest::header::ACCEPT, "application/json")
-            .body(body);
+        let target = human_tool::resolve_human_tool_target(settings, "日记新建与语义搜索")
+            .map_err(human_tool_error)?;
+        let request = human_tool::build_tool_request(&self.client, &target, body);
         let bytes = self
-            .request_bytes(
+            .request_bytes_inner(
                 request,
                 MAX_TOOL_RESPONSE_BYTES,
                 SEARCH_TOTAL_TIMEOUT,
                 cancel,
+                Some(&target),
             )
             .await?;
         let text = std::str::from_utf8(&bytes).map_err(|_| {
@@ -738,8 +730,26 @@ impl DiaryServiceState {
         total_timeout: Duration,
         cancel: Option<&CancellationToken>,
     ) -> Result<Vec<u8>, DiaryError> {
+        self.request_bytes_inner(request, success_budget, total_timeout, cancel, None)
+            .await
+    }
+
+    async fn request_bytes_inner(
+        &self,
+        request: RequestBuilder,
+        success_budget: usize,
+        total_timeout: Duration,
+        cancel: Option<&CancellationToken>,
+        human_tool_target: Option<&human_tool::HumanToolTarget>,
+    ) -> Result<Vec<u8>, DiaryError> {
         let operation = async {
-            let response = request.send().await.map_err(map_transport_error)?;
+            let response = request.send().await.map_err(|error| {
+                if let Some(target) = human_tool_target {
+                    map_human_tool_transport_error(target, &error)
+                } else {
+                    map_transport_error(error)
+                }
+            })?;
             let status = response.status();
             let budget = if status.is_success() {
                 success_budget
@@ -754,18 +764,18 @@ impl DiaryServiceState {
                 if status.is_success() {
                     return Err(response_too_large_error());
                 }
-                return Err(map_http_status(status, None));
+                return Err(map_status_for_target(status, None, human_tool_target));
             }
 
             let body = match read_bounded_body(response, budget).await {
                 Ok(body) => body,
                 Err(_error) if !status.is_success() => {
-                    return Err(map_http_status(status, None));
+                    return Err(map_status_for_target(status, None, human_tool_target));
                 }
                 Err(error) => return Err(error),
             };
             if !status.is_success() {
-                return Err(map_http_status(status, Some(&body)));
+                return Err(map_status_for_target(status, Some(&body), human_tool_target));
             }
             Ok(body)
         };
@@ -922,6 +932,47 @@ fn endpoint_error(error: HttpEndpointError) -> DiaryError {
     DiaryError::new(code, error.to_string())
 }
 
+fn map_human_tool_transport_error(
+    target: &human_tool::HumanToolTarget,
+    error: &reqwest::Error,
+) -> DiaryError {
+    let code = if error.is_timeout() {
+        DiaryErrorCode::Timeout
+    } else {
+        DiaryErrorCode::Transport
+    };
+    DiaryError::new(
+        code,
+        human_tool::describe_transport_error(&target.url, error.is_timeout(), target.legacy_compat),
+    )
+}
+
+fn map_status_for_target(
+    status: StatusCode,
+    body: Option<&[u8]>,
+    human_tool_target: Option<&human_tool::HumanToolTarget>,
+) -> DiaryError {
+    let base = map_http_status(status, body);
+    if let Some(target) = human_tool_target {
+        DiaryError::new(
+            base.code,
+            human_tool::describe_http_status_error(status, body, target.legacy_compat),
+        )
+    } else {
+        base
+    }
+}
+
+fn human_tool_error(error: HumanToolError) -> DiaryError {
+    let code = match error.kind {
+        HumanToolErrorKind::ConfigMissing => DiaryErrorCode::ConfigMissing,
+        HumanToolErrorKind::InvalidUrl | HumanToolErrorKind::InvalidCredential => {
+            DiaryErrorCode::InvalidRequest
+        }
+    };
+    DiaryError::new(code, error.message)
+}
+
 fn ensure_admin_config(settings: &Settings) -> Result<(), DiaryError> {
     resolve_service_base(&settings.server.url, settings.server.endpoint_mode)
         .map_err(endpoint_error)?;
@@ -930,18 +981,6 @@ fn ensure_admin_config(settings: &Settings) -> Result<(), DiaryError> {
         return Err(DiaryError::new(
             DiaryErrorCode::ConfigMissing,
             "日记管理需要管理员用户名与密码",
-        ));
-    }
-    Ok(())
-}
-
-fn ensure_bearer_config(settings: &Settings) -> Result<(), DiaryError> {
-    resolve_service_base(&settings.server.url, settings.server.endpoint_mode)
-        .map_err(endpoint_error)?;
-    if settings.server.api_key.trim().is_empty() {
-        return Err(DiaryError::new(
-            DiaryErrorCode::ConfigMissing,
-            "DailyNote 与 LightMemo 需要 VCP API Key",
         ));
     }
     Ok(())
@@ -1027,6 +1066,14 @@ fn validate_semantic_request(request: &DiarySemanticSearchRequest) -> Result<(),
             DiaryErrorCode::InvalidRequest,
             "LightMemo k 必须在 1 至 50 之间",
         ));
+    }
+    if let Some(tag_boost) = request.tag_boost {
+        if !tag_boost.is_finite() || !(0.0..=5.0).contains(&tag_boost) {
+            return Err(DiaryError::new(
+                DiaryErrorCode::InvalidRequest,
+                "LightMemo tag_boost 必须在 0 至 5 之间",
+            ));
+        }
     }
     if request.search_all {
         if request.folder.is_some() {
