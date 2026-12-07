@@ -289,11 +289,11 @@ watch(
               v-for="tool in availableTools"
               :key="tool.id"
               type="button"
-              class="min-w-0 min-h-11 px-3 rounded-full border border-black/10 dark:border-white/10 bg-[var(--secondary-bg)] text-[var(--primary-text)] text-[11px] font-bold flex items-center justify-center gap-2 transition-all hover:border-[var(--highlight-text)] active:opacity-80 active:scale-[0.98]"
+              class="min-w-0 min-h-11 px-3.5 rounded-full border border-black/10 dark:border-white/10 bg-[var(--secondary-bg)] text-[var(--primary-text)] text-[11px] font-bold flex items-center justify-start gap-2 transition-all hover:border-[var(--highlight-text)] active:opacity-80 active:scale-[0.98]"
               @click="openMoreTool(tool.open)"
             >
-              <component :is="tool.icon" :size="15" />
-              <span>{{ tool.label }}</span>
+              <component :is="tool.icon" :size="15" class="shrink-0" />
+              <span class="truncate leading-none">{{ tool.label }}</span>
             </button>
           </div>
         </section>
