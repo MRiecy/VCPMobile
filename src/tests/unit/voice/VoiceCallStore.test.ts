@@ -219,34 +219,28 @@ describe('voice call lifecycle', () => {
     expect(context.endCall).not.toHaveBeenCalled();
   });
 
-  it('exposes optimistic entering state before first snapshot, resets on failure, and streams meter updates', async () => {
+  it('distinguishes opening from closing microphone states and streams meter updates to subscribers', async () => {
     context.autoPublishOnOpen = false;
     const store = useVoiceCallStore();
-    const failedStart = deferred<{ configured: boolean }>();
+    const pending = deferred<{ configured: boolean }>();
     const samples: Array<{ level: number; length: number }> = [];
     const unsubscribe = store.subscribeAudioMeter(sample => {
       samples.push({ level: sample.level, length: sample.bands.length });
     });
 
-    context.start.mockReturnValueOnce(failedStart.promise);
-    store.start();
-    expect(store.entering).toBe(true);
-    expect(store.active).toBe(false);
-
-    failedStart.reject(new Error('stale_navigation'));
-    await flushPromises();
-    expect(store.entering).toBe(false);
-    expect(store.active).toBe(false);
-
-    const pending = deferred<{ configured: boolean }>();
     context.start.mockReturnValueOnce(pending.promise);
     store.start();
-    expect(store.entering).toBe(true);
-    expect(store.active).toBe(false);
+    expect(store.microphoneState).toBe('requesting');
+    expect(store.microphoneStarting).toBe(true);
+
+    publishCapture('starting');
+    expect(store.active).toBe(true);
+    expect(store.microphoneState).toBe('requesting');
+    expect(store.microphoneStarting).toBe(true);
 
     publishCapture('listening');
-    expect(store.entering).toBe(false);
-    expect(store.active).toBe(true);
+    expect(store.microphoneState).toBe('on');
+    expect(store.microphoneStarting).toBe(false);
 
     context.onLevel!(0.65, [0.1, 0.5, 0.9]);
     expect(samples[samples.length - 1]).toEqual({ level: 0.65, length: 3 });
@@ -255,12 +249,16 @@ describe('voice call lifecycle', () => {
     context.onLevel!(0.2, [0.2]);
     expect(samples[samples.length - 1]).toEqual({ level: 0.65, length: 3 });
 
+    publishCapture('stopping');
+    expect(store.microphoneState).toBe('requesting');
+    expect(store.microphoneStarting).toBe(false);
+
     pending.resolve({ configured: true });
     await flushPromises();
     store.end();
     await flushPromises();
-    expect(store.entering).toBe(false);
     expect(store.active).toBe(false);
+    expect(store.microphoneStarting).toBe(false);
   });
 
   it('maps native errors without leaking diagnostics and keeps normal closure silent', () => {

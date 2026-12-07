@@ -280,11 +280,8 @@ html[data-vcp-platform="ios"] :is(button, a, input, textarea, select, [tabindex]
 }
 
 /* During a call, one continuous surface owns the reading tint through the
- * controls and safe area. The list must not composite a second translucent fill. */
-.chat-conversation-surface {
-  transition: background-color 200ms ease;
-}
-
+ * controls and safe area. Keep background handoff atomic (no transition) so
+ * switching off the inner container tint never flashes the wallpaper behind it. */
 .chat-view-container[data-presentation-mode="panel"] > .chat-conversation-surface[data-voice-active="true"],
 .chat-view-container[data-presentation-mode="immersive"] > .chat-conversation-surface[data-voice-active="true"] {
   background-color: var(--vcp-panel-bg-90);

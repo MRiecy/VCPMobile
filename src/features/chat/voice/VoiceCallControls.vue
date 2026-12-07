@@ -8,6 +8,7 @@ import VoiceInputPicker from './VoiceInputPicker.vue';
 
 const props = defineProps<{
   microphoneState: 'off' | 'requesting' | 'on' | 'error';
+  microphoneStarting?: boolean;
   serviceState?: VoiceServiceView['state'];
   serviceMessage?: string;
   partialText?: string;
@@ -33,6 +34,29 @@ const voiceCall = useVoiceCallStore();
 
 const microphoneOn = computed(() => props.microphoneState === 'on');
 const requestingMicrophone = computed(() => props.microphoneState === 'requesting');
+const microphoneVisualOn = computed(() => microphoneOn.value || Boolean(props.microphoneStarting));
+const slowStarting = ref(false);
+let slowStartTimer: ReturnType<typeof setTimeout> | null = null;
+
+const clearSlowStartTimer = () => {
+  if (slowStartTimer !== null) {
+    clearTimeout(slowStartTimer);
+    slowStartTimer = null;
+  }
+};
+
+watch(() => Boolean(props.microphoneStarting) && !microphoneOn.value, starting => {
+  clearSlowStartTimer();
+  if (!starting) {
+    slowStarting.value = false;
+    return;
+  }
+  slowStartTimer = setTimeout(() => {
+    slowStartTimer = null;
+    if (props.microphoneStarting && !microphoneOn.value) slowStarting.value = true;
+  }, 350);
+}, { immediate: true });
+
 const status = computed(() => {
   // One presentation owner: errors stay visible, then transcript/service progress.
   // Capture transitions and VAD frames only affect the controls and waveform.
@@ -43,7 +67,7 @@ const status = computed(() => {
     return { text: props.serviceMessage?.trim() || '语音服务暂不可用，请重试', error: true };
   }
   return {
-    text: props.partialText || props.serviceMessage?.trim() || (microphoneOn.value ? '正在聆听' : ''),
+    text: props.partialText || props.serviceMessage?.trim() || (microphoneOn.value ? '正在聆听' : slowStarting.value ? '正在开启麦克风…' : ''),
     error: false,
   };
 });
@@ -130,13 +154,14 @@ const stopAnimation = () => {
 const stepWave = (now: number) => {
   rafId = null;
   const on = microphoneOn.value;
+  const engaged = microphoneVisualOn.value;
   const goalLevel = on ? targetLevel : 0;
-  const goalOpacity = on ? 0.65 + displayLevel * 0.35 : 0.3;
+  const goalOpacity = engaged ? 0.65 + displayLevel * 0.35 : 0.3;
 
   if (reducedMotion || lastFrameTime === 0) {
     if (reducedMotion) {
       displayLevel = goalLevel;
-      displayOpacity = on ? 0.65 + goalLevel * 0.35 : 0.3;
+      displayOpacity = engaged ? 0.65 + goalLevel * 0.35 : 0.3;
       for (let i = 0; i < BAR_COUNT; i += 1) {
         displayBands[i] = on ? targetBands[i] : 0;
       }
@@ -155,7 +180,7 @@ const stepWave = (now: number) => {
 
   const levelDiff = goalLevel - displayLevel;
   displayLevel += levelDiff * (levelDiff > 0 ? attack : release);
-  const nextGoalOpacity = on ? 0.65 + displayLevel * 0.35 : 0.3;
+  const nextGoalOpacity = engaged ? 0.65 + displayLevel * 0.35 : 0.3;
   const opacityDiff = nextGoalOpacity - displayOpacity;
   displayOpacity += opacityDiff * opacityEase;
 
@@ -174,7 +199,7 @@ const stepWave = (now: number) => {
     rafId = requestAnimationFrame(stepWave);
   } else {
     displayLevel = goalLevel;
-    displayOpacity = on ? 0.65 + goalLevel * 0.35 : 0.3;
+    displayOpacity = engaged ? 0.65 + goalLevel * 0.35 : 0.3;
     for (let i = 0; i < BAR_COUNT; i += 1) {
       displayBands[i] = on ? targetBands[i] : 0;
     }
@@ -225,7 +250,7 @@ const onReducedMotionChange = (event: MediaQueryListEvent) => {
   reducedMotion = event.matches;
 };
 
-watch(microphoneOn, on => {
+watch([microphoneOn, microphoneVisualOn], ([on]) => {
   if (!on) {
     targetLevel = 0;
     targetBands.fill(0);
@@ -246,8 +271,8 @@ onMounted(() => {
   const canvas = waveCanvasRef.value;
   if (canvas) {
     ctx = canvas.getContext('2d');
+    displayOpacity = microphoneVisualOn.value ? 0.65 : 0.3;
     syncCanvasMetrics();
-    displayOpacity = microphoneOn.value ? 0.65 : 0.3;
     drawWave();
   }
   if (waveHostRef.value && typeof ResizeObserver !== 'undefined') {
@@ -261,6 +286,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  clearSlowStartTimer();
   stopAnimation();
   unsubscribeMeter?.();
   unsubscribeMeter = null;
@@ -289,12 +315,12 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="voice-control-button voice-microphone-button"
-          :class="{ 'is-on': microphoneOn }"
+          :class="{ 'is-on': microphoneVisualOn }"
           :aria-label="microphoneLabel"
           :aria-pressed="microphoneOn"
           @click="emit('toggleMicrophone')"
         >
-          <Mic v-if="microphoneOn || requestingMicrophone" :size="24" :stroke-width="1.8" aria-hidden="true" />
+          <Mic v-if="microphoneVisualOn" :size="24" :stroke-width="1.8" aria-hidden="true" />
           <MicOff v-else :size="24" :stroke-width="1.8" aria-hidden="true" />
         </button>
         <VoiceInputPicker />

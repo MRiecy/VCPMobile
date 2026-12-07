@@ -65,7 +65,6 @@ export const useVoiceCallStore = defineStore('voiceCall', () => {
   const lifecycle = useAppLifecycleStore();
   const document = useVoiceDocumentStore();
   const active = ref(false);
-  const entering = ref(false);
   const notifications = useNotificationStore();
   const captureState = ref<VoiceCallSnapshot['micState']>('closed');
   const inputDeviceId = ref<string | null>(null);
@@ -95,6 +94,11 @@ export const useVoiceCallStore = defineStore('voiceCall', () => {
     if (captureState.value === 'starting' || captureState.value === 'stopping' || microphonePending.value) return 'requesting';
     return errorMessage.value ? 'error' : 'off';
   });
+  // Distinguish opening from closing so the mic button stays engaged during ~100ms
+  // hardware startup instead of flashing off-white then snapping to black.
+  const microphoneStarting = computed(() =>
+    captureState.value === 'starting' || (microphonePending.value && captureState.value === 'closed'),
+  );
   const serviceState = ref<VoiceServiceView['state']>('off');
   const serviceMessage = ref('');
   const partialText = ref('');
@@ -121,7 +125,6 @@ export const useVoiceCallStore = defineStore('voiceCall', () => {
     },
     onSnapshot: snapshot => {
       monitor.observe(snapshot?.active && snapshot.micState !== 'closed' ? snapshot.inputSessionId : null);
-      entering.value = false;
       active.value = snapshot?.active ?? false;
       ttsState.value = snapshot?.ttsState ?? 'idle';
       speakingMessageId.value = snapshot?.active && snapshot.ttsState === 'speaking'
@@ -194,21 +197,16 @@ export const useVoiceCallStore = defineStore('voiceCall', () => {
       syncPlaybackState();
       errorMessage.value = audioErrorMessage(error, '麦克风启动失败，请重试。');
     } finally {
-      if (generation === microphoneGeneration) {
-        microphonePending.value = false;
-        if (startingCall) entering.value = false;
-      }
+      if (generation === microphoneGeneration) microphonePending.value = false;
     }
   };
 
   const start = () => {
-    if (active.value || entering.value || microphonePending.value || !session.currentConversationKey || lifecycle.isBackground) return;
-    entering.value = true;
+    if (active.value || microphonePending.value || !session.currentConversationKey || lifecycle.isBackground) return;
     void enableMicrophone(true);
   };
 
   const end = () => {
-    entering.value = false;
     void voiceConversation.stop().catch(error => {
       notifications.addNotification({ type: 'error', title: '挂断通话时出错',
         message: audioErrorMessage(error, '音频清理未完成，请检查当前通话状态。'), toastOnly: true });
@@ -233,7 +231,6 @@ export const useVoiceCallStore = defineStore('voiceCall', () => {
   // Native lifecycle facts stop capture even when this document is suspended.
   // Foreground recovery only projects the snapshot; it never reopens the mic.
   onScopeDispose(() => {
-    entering.value = false;
     microphoneGeneration += 1;
     meterListeners.clear();
     monitor.detach();
@@ -241,7 +238,7 @@ export const useVoiceCallStore = defineStore('voiceCall', () => {
   });
 
   return {
-    active, entering, microphoneState, inputDeviceId, listInputs: voiceConversation.listInputs, selectInput,
+    active, microphoneState, microphoneStarting, inputDeviceId, listInputs: voiceConversation.listInputs, selectInput,
     level, bands, subscribeAudioMeter, getAudioMeter,
     playbackActive, errorMessage, serviceState, serviceMessage, partialText,
     ttsState, speakingMessageId,
