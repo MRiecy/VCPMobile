@@ -53,7 +53,7 @@ impl TarvenRule {
         };
         let preset = match id {
             "system_meta_injection" => Some(("系统元数据注入", true,
-                "包含当前系统时间、运行环境及话题创建时间元数据注入系统提示词。")),
+                "将运行环境及话题创建时间元数据注入系统提示词末尾。")),
             "time_anchoring_v2" => Some(("消息时间线感知 V2", false,
                 "为上下文中每条消息注入伪系统发送时间戳，使大模型具备精确的时间线感知，防止其对物理时间产生幻觉。")),
             _ => None,
@@ -274,12 +274,10 @@ pub async fn fetch_active_rules(db: &DbState, scope: &str) -> Result<Vec<TarvenR
         .collect())
 }
 
-fn format_system_metadata(now_str: &str, created_at_str: Option<&str>, system_prompt: &mut String) {
+fn format_system_metadata(created_at_str: Option<&str>, system_prompt: &mut String) {
     let mut metadata = format!(
         "<system_metadata>\n\
-         - 当前系统时间: {}\n\
          - 运行环境: VCPMobile v{} (Android 移动端)\n",
-        now_str,
         env!("CARGO_PKG_VERSION")
     );
 
@@ -287,10 +285,13 @@ fn format_system_metadata(now_str: &str, created_at_str: Option<&str>, system_pr
         metadata.push_str(&format!("- 当前话题创建于: {}\n", created_at));
     }
 
-    metadata.push_str("</system_metadata>\n\n");
+    metadata.push_str("</system_metadata>");
 
-    let original_prompt = std::mem::take(system_prompt);
-    *system_prompt = format!("{}{}", metadata, original_prompt);
+    if system_prompt.is_empty() {
+        *system_prompt = metadata;
+    } else {
+        *system_prompt = format!("{}\n\n{}", system_prompt, metadata);
+    }
 }
 
 async fn inject_base_environment(
@@ -298,7 +299,6 @@ async fn inject_base_environment(
     topic: &TopicKey,
     system_prompt: &mut String,
 ) {
-    let now = Local::now().format("%Y-%m-%d %H:%M:%S %Z").to_string();
     let mut created_at_str = None;
 
     match sqlx::query(
@@ -327,7 +327,7 @@ async fn inject_base_environment(
         }
     }
 
-    format_system_metadata(&now, created_at_str.as_deref(), system_prompt);
+    format_system_metadata(created_at_str.as_deref(), system_prompt);
 }
 
 // 核心流水线：将 VCP 待发送消息列表进行就地拦截与多方位注入
@@ -348,12 +348,6 @@ pub async fn apply_tarven_pipeline(
     } else {
         "".to_string()
     };
-
-    // 检查是否启用了系统环境元数据注入
-    if rules.iter().any(|r| r.id == "system_meta_injection") {
-        // 注入基础环境真理
-        inject_base_environment(pool, topic, &mut system_content).await;
-    }
 
     // 过滤 system_suffix 规则并按位置拼接
     let system_rules: Vec<&TarvenRule> = rules
@@ -389,6 +383,11 @@ pub async fn apply_tarven_pipeline(
         } else {
             system_content = append_str;
         }
+    }
+
+    // 检查是否启用了系统环境元数据注入（固定置于系统提示词最末尾，避免击穿 KV 缓存）
+    if rules.iter().any(|r| r.id == "system_meta_injection") {
+        inject_base_environment(pool, topic, &mut system_content).await;
     }
 
     // 替换占位符
@@ -612,16 +611,6 @@ pub async fn preview_tarven_injection(
         "".to_string()
     };
 
-    // 检查是否启用了系统环境元数据注入
-    if rules
-        .iter()
-        .any(|r| r.id == "system_meta_injection" && r.is_enabled)
-    {
-        // 模拟环境注入
-        let mock_now = Local::now().format("%Y-%m-%d %H:%M:%S %Z").to_string();
-        format_system_metadata(&mock_now, Some(&mock_now), &mut system_content);
-    }
-
     // 过滤 system_suffix 规则并按位置拼接
     let system_rules: Vec<&TarvenRule> = rules
         .iter()
@@ -656,6 +645,15 @@ pub async fn preview_tarven_injection(
         } else {
             system_content = append_str;
         }
+    }
+
+    // 检查是否启用了系统环境元数据注入（固定置于系统提示词最末尾，避免击穿 KV 缓存）
+    if rules
+        .iter()
+        .any(|r| r.id == "system_meta_injection" && r.is_enabled)
+    {
+        let mock_created_at = Local::now().format("%Y-%m-%d %H:%M:%S %Z").to_string();
+        format_system_metadata(Some(&mock_created_at), &mut system_content);
     }
 
     system_content = system_content
@@ -1077,7 +1075,8 @@ mod default_recovery_tests {
             assert_eq!(is_enabled, 0);
             assert_eq!(name, "系统元数据注入");
             assert_ne!(content, "HACKED MALICIOUS PROMPT");
-            assert!(content.contains("当前系统时间"));
+            assert!(content.contains("运行环境"));
+            assert!(!content.contains("当前系统时间"));
 
             let (custom_name, custom_content): (String, String) = sqlx::query_as(
                 "SELECT name, content FROM tarven_rules WHERE id = 'custom_rule_1'",
@@ -1088,5 +1087,82 @@ mod default_recovery_tests {
             assert_eq!(custom_name, "硬汉侦探");
             assert_eq!(custom_content, "第一人称叙事");
         }
+    }
+
+    #[tokio::test]
+    async fn system_metadata_appends_at_end_without_current_time() {
+        let db = database().await;
+        sqlx::query(
+            "INSERT INTO topics (owner_type, owner_id, topic_id, title, created_at, updated_at)
+             VALUES ('agent', 'agent-1', 'topic-1', 'T', 1700000000000, 1700000000000)",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let rules = vec![
+            TarvenRule::defaults_for_id("system_meta_injection"),
+            TarvenRule {
+                id: "sys_pre".into(),
+                rule_type: "system_suffix".into(),
+                content: "PREPEND_RULE".into(),
+                position: Some("prepend".into()),
+                wrap: false,
+                ..TarvenRule::default()
+            },
+            TarvenRule {
+                id: "sys_app".into(),
+                rule_type: "system_suffix".into(),
+                content: "APPEND_RULE".into(),
+                position: Some("append".into()),
+                wrap: false,
+                ..TarvenRule::default()
+            },
+        ];
+
+        let mut messages = vec![
+            serde_json::json!({ "role": "system", "content": "BASE_SYSTEM" }),
+            serde_json::json!({ "role": "user", "content": "hello" }),
+        ];
+
+        apply_tarven_pipeline(
+            &db.pool,
+            &TopicKey::new("agent", "agent-1", "topic-1"),
+            "Agent",
+            &rules,
+            &mut messages,
+        )
+        .await
+        .unwrap();
+
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(
+            system.starts_with("PREPEND_RULE\n\nBASE_SYSTEM\n\nAPPEND_RULE\n\n<system_metadata>\n")
+        );
+        assert!(system.ends_with("</system_metadata>"));
+        assert!(system.contains("- 运行环境: VCPMobile v"));
+        assert!(system.contains("- 当前话题创建于: "));
+        assert!(!system.contains("当前系统时间"));
+
+        let preview = preview_tarven_injection(
+            rules,
+            Some(vec![
+                serde_json::json!({ "role": "system", "content": "BASE_SYSTEM" }),
+                serde_json::json!({ "role": "user", "content": "hello" }),
+            ]),
+        )
+        .await
+        .unwrap();
+        let preview_system = preview[0]["content"].as_str().unwrap();
+        assert!(preview_system
+            .starts_with("PREPEND_RULE\n\nBASE_SYSTEM\n\nAPPEND_RULE\n\n<system_metadata>\n"));
+        assert!(preview_system.ends_with("</system_metadata>"));
+        assert!(!preview_system.contains("当前系统时间"));
+
+        let mut empty_prompt = String::new();
+        format_system_metadata(None, &mut empty_prompt);
+        assert!(empty_prompt.starts_with("<system_metadata>\n"));
+        assert!(empty_prompt.ends_with("</system_metadata>"));
+        assert!(!empty_prompt.contains("当前系统时间"));
     }
 }

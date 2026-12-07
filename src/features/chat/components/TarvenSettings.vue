@@ -290,7 +290,7 @@ watch(() => props.isOpen, (val) => {
               <div class="flex flex-col min-w-0 pr-4">
                 <span class="text-[13px] font-bold text-[var(--primary-text)]">系统环境元数据注入</span>
                 <span class="text-[10.5px] text-[var(--secondary-text)] mt-0.5 leading-normal font-medium">
-                  流式请求时在 System Prompt 顶部自动注入系统时间、运行环境及话题创建时间。
+                  流式请求时在 System Prompt 末尾自动注入运行环境及话题创建时间。
                 </span>
               </div>
               <SettingsSwitch v-model="enableSystemMetadata" class="shrink-0" />
