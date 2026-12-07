@@ -37,7 +37,12 @@ pub fn run() {
             app.manage(vcp_modules::chat::voice_service::VoiceDocumentState::default());
             app.manage(vcp_modules::chat::voice_service::TtsServiceState::default());
             app.manage(vcp_modules::infra::share_inbox::ShareInboxState::default());
-            app.manage(distributed::DistributedState::new());
+            app.manage(vcp_modules::host_api::HostApiState::new());
+            let plugin_host = vcp_modules::plugin_host::PluginHostState::new();
+            app.manage(plugin_host.clone());
+            app.manage(distributed::DistributedState::with_plugin_host(
+                std::sync::Arc::new(plugin_host),
+            ));
 
             // 提前注册纯内存状态，防范前端在 bootstrap 完成前调用 command 导致 state() panic
             app.manage(vcp_modules::agent_service::AgentConfigState::new());
@@ -74,6 +79,11 @@ pub fn run() {
                 if let Err(e) = bootstrap(&handle).await {
                     log::error!("[VCPCore] Bootstrap failed: {}", e);
                 } else {
+                    if let Err(e) =
+                        vcp_modules::host_api::ensure_cli_bridge_installed(&handle).await
+                    {
+                        log::warn!("[HostApi] Failed to install CLI native bridge: {}", e);
+                    }
                     // 在核心引导成功后，安全地执行自动系统维护 (此时 DbState 保证已由 handle.manage 托管)
                     let h_maintenance = handle.clone();
                     tauri::async_runtime::spawn(async move {

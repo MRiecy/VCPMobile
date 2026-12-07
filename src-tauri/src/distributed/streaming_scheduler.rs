@@ -1,122 +1,69 @@
+//! Session-scoped scheduler for enabled `static` placeholder plugins.
+//!
+//! Authorization and plugin list are frozen when a Distributed WebSocket session starts;
+//! changing enabled plugins closes the old session and reconnects with a fresh plan.
+//! When zero `static` plugins are enabled, `StreamingScheduler::new` returns `None`
+//! so no background timer or foreground lease is created.
+
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
 use std::time::Duration;
 
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
-use super::tool_registry::StreamingTool;
-use super::DistributedState;
+use crate::vcp_modules::plugin_host::PluginHostState;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SensorDemand {
-    pub location: bool,
-    pub motion: bool,
-    pub ambient: bool,
-}
-
-impl SensorDemand {
-    pub const LOCATION: Self = Self {
-        location: true,
-        motion: false,
-        ambient: false,
-    };
-    pub const MOTION: Self = Self {
-        location: false,
-        motion: true,
-        ambient: false,
-    };
-    pub const AMBIENT: Self = Self {
-        location: false,
-        motion: false,
-        ambient: true,
-    };
-
-    pub fn union(self, other: Self) -> Self {
-        Self {
-            location: self.location || other.location,
-            motion: self.motion || other.motion,
-            ambient: self.ambient || other.ambient,
-        }
-    }
-
-    pub fn is_empty(self) -> bool {
-        !self.location && !self.motion && !self.ambient
-    }
-}
-
-/// Both an explicit sample and a scheduled batch refresh the same telemetry
-/// owner. A failed sample replaces the requested fields with its actual error,
-/// rather than publishing a previous success as a fresh observation.
-pub(super) async fn sample_sensors(app: &AppHandle, demand: SensorDemand) {
-    if demand.is_empty() {
-        return;
-    }
-    let state = app.state::<DistributedState>();
-    let _sample_owner = state.telemetry.sensor_sampling.lock().await;
-    let mut snapshot = match tauri_plugin_vcp_mobile::system::sample_sensor_data(
-        app.clone(),
-        demand.location,
-        demand.motion,
-        demand.ambient,
-    )
-    .await
-    {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let unavailable = format!("本次采样不可用: {error}");
-            tauri_plugin_vcp_mobile::system::SensorSample {
-                location: demand.location.then(|| unavailable.clone()),
-                motion: demand.motion.then(|| unavailable.clone()),
-                ambient: demand.ambient.then_some(unavailable),
-            }
-        }
-    };
-    if demand.location && snapshot.location.is_none() {
-        snapshot.location = Some("本次定位采样未返回结果".to_string());
-    }
-    if demand.motion && snapshot.motion.is_none() {
-        snapshot.motion = Some("本次运动采样未返回结果".to_string());
-    }
-    if demand.ambient && snapshot.ambient.is_none() {
-        snapshot.ambient = Some("本次环境采样未返回结果".to_string());
-    }
-    state.telemetry.update_sensor_snapshot(&snapshot);
-}
+const DEFAULT_STATIC_POLL_SECS: u64 = 30;
+const MIN_STATIC_POLL_SECS: u64 = 5;
 
 #[derive(Clone)]
-pub struct StreamingToolSpec {
+pub struct StreamingPluginSpec {
     pub name: String,
-    pub placeholder: String,
+    pub placeholders: Vec<String>,
     pub interval: Duration,
-    pub sensor_demand: SensorDemand,
-    pub tool: Arc<dyn StreamingTool>,
+    pub plugin_host: PluginHostState,
+}
+
+impl StreamingPluginSpec {
+    pub fn from_manifest(
+        name: String,
+        placeholders: Vec<String>,
+        poll_interval_secs: Option<u64>,
+        plugin_host: PluginHostState,
+    ) -> Self {
+        let secs = poll_interval_secs
+            .unwrap_or(DEFAULT_STATIC_POLL_SECS)
+            .max(MIN_STATIC_POLL_SECS);
+        Self {
+            name,
+            placeholders,
+            interval: Duration::from_secs(secs),
+            plugin_host,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct StreamingPlan {
-    pub tools: Vec<StreamingToolSpec>,
+    pub plugins: Vec<StreamingPluginSpec>,
 }
 
 impl StreamingPlan {
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
+        self.plugins.is_empty()
     }
 }
 
-struct ScheduledTool {
-    spec: StreamingToolSpec,
+struct ScheduledPlugin {
+    spec: StreamingPluginSpec,
     next_due: Instant,
 }
 
-/// 单个连接会话内的流式工具调度器。
-///
-/// 授权计划在会话建立时冻结；工具配置变化会结束旧会话并以新计划重连。因此这里不监听
-/// 可变注册表，也不会在零 streaming tool 时创建空转定时器。
 pub struct StreamingScheduler {
-    tools: Vec<ScheduledTool>,
+    plugins: Vec<ScheduledPlugin>,
 }
 
 impl StreamingScheduler {
@@ -126,10 +73,10 @@ impl StreamingScheduler {
         }
         let now = Instant::now();
         Some(Self {
-            tools: plan
-                .tools
+            plugins: plan
+                .plugins
                 .into_iter()
-                .map(|spec| ScheduledTool {
+                .map(|spec| ScheduledPlugin {
                     spec,
                     next_due: now,
                 })
@@ -138,21 +85,24 @@ impl StreamingScheduler {
     }
 
     fn next_deadline(&self) -> Instant {
-        self.tools
+        self.plugins
             .iter()
-            .map(|tool| tool.next_due)
+            .map(|item| item.next_due)
             .min()
             .unwrap_or_else(Instant::now)
     }
 
-    fn take_due(&mut self, now: Instant) -> Vec<StreamingToolSpec> {
+    fn take_due(&mut self, now: Instant) -> Vec<StreamingPluginSpec> {
         let mut due = Vec::new();
-        for scheduled in &mut self.tools {
+        for scheduled in &mut self.plugins {
             if scheduled.next_due > now {
                 continue;
             }
             due.push(scheduled.spec.clone());
-            let interval = scheduled.spec.interval.max(Duration::from_secs(1));
+            let interval = scheduled
+                .spec
+                .interval
+                .max(Duration::from_secs(MIN_STATIC_POLL_SECS));
             while scheduled.next_due <= now {
                 scheduled.next_due += interval;
             }
@@ -181,48 +131,35 @@ impl StreamingScheduler {
                 continue;
             }
 
-            let demand = due.iter().fold(SensorDemand::default(), |demand, tool| {
-                demand.union(tool.sensor_demand)
-            });
-            let tag = format!("distributed:telemetry:{}", uuid::Uuid::new_v4());
+            let tag = format!("distributed:static-poll:{}", Uuid::new_v4());
             let _lease = StreamingForegroundLease::acquire(&app, tag);
 
-            sample_sensors(&app, demand).await;
-
-            let render_app = app.clone();
-            let placeholders = match tauri::async_runtime::spawn_blocking(move || {
-                let mut values = HashMap::with_capacity(due.len());
-                for spec in due {
-                    match spec.tool.read_current(&render_app) {
-                        Ok(value) => {
-                            values.insert(spec.placeholder, value);
+            let mut placeholders = HashMap::new();
+            for spec in due {
+                match spec.plugin_host.poll_static_plugin(&app, &spec.name).await {
+                    Ok(map) => {
+                        for (k, v) in map {
+                            placeholders.insert(k, v);
                         }
-                        Err(error) => {
-                            log::warn!(
-                                "[Distributed] Streaming tool '{}' sample failed: {}",
-                                spec.name,
-                                error
-                            );
-                            values.insert(spec.placeholder, format!("本次采样不可用: {error}"));
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "[Distributed] Static plugin '{}' poll failed: {}",
+                            spec.name,
+                            error
+                        );
+                        for key in spec.placeholders {
+                            placeholders.insert(key, format!("本次采样不可用: {error}"));
                         }
                     }
                 }
-                values
-            })
-            .await
-            {
-                Ok(values) => values,
-                Err(error) => {
-                    log::warn!("[Distributed] Streaming batch task failed: {error}");
-                    continue;
-                }
-            };
+            }
 
             if placeholders.is_empty() {
                 continue;
             }
             if let Err(error) = publish(placeholders).await {
-                log::warn!("[Distributed] Streaming placeholder publish failed: {error}");
+                log::warn!("[Distributed] Static placeholder publish failed: {error}");
                 break;
             }
         }
@@ -259,7 +196,7 @@ fn acquire_foreground(app: &AppHandle, tag: &str) {
         "distributed",
         false,
     ) {
-        log::warn!("[Distributed] Failed to acquire telemetry foreground lease: {error}");
+        log::warn!("[Distributed] Failed to acquire static-poll foreground lease: {error}");
     }
 }
 
@@ -269,7 +206,7 @@ fn acquire_foreground(_app: &AppHandle, _tag: &str) {}
 #[cfg(target_os = "android")]
 fn release_foreground(app: &AppHandle, tag: &str) {
     if let Err(error) = tauri_plugin_vcp_mobile::stream::release_foreground_inner(app, tag) {
-        log::warn!("[Distributed] Failed to release telemetry foreground lease: {error}");
+        log::warn!("[Distributed] Failed to release static-poll foreground lease: {error}");
     }
 }
 

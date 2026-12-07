@@ -65,6 +65,20 @@ import com.vcp.mobile.voice.VoiceAudioSession
 import com.vcp.mobile.webview.CompleteWebViewResumeArgs
 import com.vcp.mobile.webview.ConnectWebViewResumeArgs
 import com.vcp.mobile.webview.KeyboardInsetsManager
+import com.vcp.mobile.accessibility.AccessibilityActionArgs
+import com.vcp.mobile.accessibility.AccessibilityDumpArgs
+import com.vcp.mobile.accessibility.AccessibilityGestureArgs
+import com.vcp.mobile.accessibility.VcpAccessibilityService
+import com.vcp.mobile.service.DismissNotificationArgs
+import com.vcp.mobile.service.ListNotificationsArgs
+import com.vcp.mobile.service.ReplyNotificationArgs
+import com.vcp.mobile.service.VcpNotificationListenerService
+import com.vcp.mobile.shizuku.NativeShizukuBridge
+import com.vcp.mobile.system.CustomIntentArgs
+import com.vcp.mobile.system.LaunchAppIntentArgs
+import com.vcp.mobile.system.NativeIntentLauncher
+import com.vcp.mobile.system.OpenTakeoverSettingsArgs
+import com.vcp.mobile.system.OpenUrlIntentArgs
 import com.vcp.mobile.webview.NativeWebViewResume
 import com.vcp.mobile.webview.WindowSnapshot
 
@@ -144,6 +158,8 @@ class VcpMobilePlugin(private val activity: Activity) : Plugin(activity) {
     private val fileExports = NativeFileExports(activity, runtime, ::requestPermissionForAlias)
     private val outgoingFiles = NativeOutgoingFiles(activity, runtime)
     private val rootAccess = NativeRootAccess(activity, runtime)
+    private val shizukuBridge = NativeShizukuBridge(activity)
+    private val intentLauncher = NativeIntentLauncher(activity)
     private val notifications = NativeNotifications(activity, ::emitWebViewEvent)
     private val clipboard = NativeClipboard(activity)
     private val haptics = NativeHaptics(activity, runtime)
@@ -629,6 +645,7 @@ class VcpMobilePlugin(private val activity: Activity) : Plugin(activity) {
         release("file exports", fileExports::destroy)
         release("native events", nativeEvents::destroy)
         release("root work", rootAccess::destroy)
+        release("shizuku bridge", shizukuBridge::destroy)
         release("sensors", sensorStatusManager::shutdown)
         release("plugin tasks", runtime::shutdown)
         release("Activity callbacks") { activity.application.unregisterActivityLifecycleCallbacks(activityLifecycleCallbacks) }
@@ -908,4 +925,263 @@ class VcpMobilePlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun triggerHapticFeedback(invoke: Invoke) = haptics.triggerHapticFeedback(invoke)
+
+    // ==================================================================
+    // Host API & System Takeover (Device Info, Intent, Accessibility,
+    // NotificationListener Active Ops, Shizuku Bridge)
+    // ==================================================================
+
+    @Command
+    fun getAndroidDeviceInfo(invoke: Invoke) {
+        try {
+            invoke.resolve(intentLauncher.getAndroidDeviceInfo())
+        } catch (e: Throwable) {
+            invoke.reject(e.message ?: "getAndroidDeviceInfo failed")
+        }
+    }
+
+    @Command
+    fun openUrlIntent(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(OpenUrlIntentArgs::class.java)
+        } catch (e: Throwable) {
+            invoke.reject("invalid_request: ${e.message}")
+            return
+        }
+        activity.runOnUiThread {
+            try {
+                invoke.resolve(intentLauncher.openUrl(args.url))
+            } catch (e: Throwable) {
+                invoke.reject(e.message ?: "openUrlIntent failed")
+            }
+        }
+    }
+
+    @Command
+    fun launchAppIntent(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(LaunchAppIntentArgs::class.java)
+        } catch (e: Throwable) {
+            invoke.reject("invalid_request: ${e.message}")
+            return
+        }
+        activity.runOnUiThread {
+            try {
+                invoke.resolve(intentLauncher.launchApp(args.packageName))
+            } catch (e: Throwable) {
+                invoke.reject(e.message ?: "launchAppIntent failed")
+            }
+        }
+    }
+
+    @Command
+    fun launchCustomIntent(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(CustomIntentArgs::class.java)
+        } catch (e: Throwable) {
+            invoke.reject("invalid_request: ${e.message}")
+            return
+        }
+        activity.runOnUiThread {
+            try {
+                invoke.resolve(
+                    intentLauncher.launchCustomIntent(
+                        action = args.action,
+                        dataUri = args.dataUri,
+                        packageName = args.packageName,
+                        mimeType = args.mimeType,
+                        extrasJson = args.extrasJson,
+                    )
+                )
+            } catch (e: Throwable) {
+                invoke.reject(e.message ?: "launchCustomIntent failed")
+            }
+        }
+    }
+
+    @Command
+    fun openTakeoverSettings(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(OpenTakeoverSettingsArgs::class.java)
+        } catch (e: Throwable) {
+            invoke.reject("invalid_request: ${e.message}")
+            return
+        }
+        activity.runOnUiThread {
+            try {
+                val res = intentLauncher.openTakeoverSettings(args.target, shizukuBridge) {
+                    val managers = listOf(
+                        "com.topjohnwu.magisk",
+                        "me.weishu.kernelsu",
+                        "me.tool.apatch",
+                    )
+                    var launched = false
+                    for (pkg in managers) {
+                        val intent = activity.packageManager.getLaunchIntentForPackage(pkg)
+                        if (intent != null) {
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            activity.startActivity(intent)
+                            launched = true
+                            break
+                        }
+                    }
+                    launched
+                }
+                invoke.resolve(res)
+            } catch (e: Throwable) {
+                invoke.reject(e.message ?: "openTakeoverSettings failed")
+            }
+        }
+    }
+
+    @Command
+    fun getAccessibilityStatus(invoke: Invoke) {
+        try {
+            invoke.resolve(VcpAccessibilityService.getStatus(activity.applicationContext))
+        } catch (e: Throwable) {
+            invoke.reject(e.message ?: "getAccessibilityStatus failed")
+        }
+    }
+
+    @Command
+    fun openAccessibilitySettings(invoke: Invoke) {
+        activity.runOnUiThread {
+            try {
+                VcpAccessibilityService.openSettings(activity)
+                invoke.resolve(JSObject().apply { put("opened", true) })
+            } catch (e: Throwable) {
+                invoke.reject(e.message ?: "openAccessibilitySettings failed")
+            }
+        }
+    }
+
+    @Command
+    fun dumpAccessibilityTree(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(AccessibilityDumpArgs::class.java)
+        } catch (e: Throwable) {
+            invoke.reject("invalid_request: ${e.message}")
+            return
+        }
+        runtime.execute(runtime.domains.fileIoExecutor, invoke, "dumpAccessibilityTree") {
+            val result = VcpAccessibilityService.dumpTree(
+                maxDepth = args.maxDepth ?: 12,
+                maxNodes = args.maxNodes ?: 200,
+                interactiveOnly = args.interactiveOnly ?: false,
+            )
+            invoke.resolve(result)
+        }
+    }
+
+    @Command
+    fun performAccessibilityAction(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(AccessibilityActionArgs::class.java)
+        } catch (e: Throwable) {
+            invoke.reject("invalid_request: ${e.message}")
+            return
+        }
+        runtime.execute(runtime.domains.fileIoExecutor, invoke, "performAccessibilityAction") {
+            val result = VcpAccessibilityService.performNodeAction(
+                viewId = args.selector?.viewId,
+                text = args.selector?.text,
+                index = args.selector?.index,
+                action = args.action,
+                argumentText = args.argumentText,
+            )
+            invoke.resolve(result)
+        }
+    }
+
+    @Command
+    fun dispatchAccessibilityGesture(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(AccessibilityGestureArgs::class.java)
+        } catch (e: Throwable) {
+            invoke.reject("invalid_request: ${e.message}")
+            return
+        }
+        VcpAccessibilityService.dispatchGestureAction(
+            kind = args.kind,
+            x = args.x,
+            y = args.y,
+            endX = args.endX,
+            endY = args.endY,
+            durationMs = args.durationMs ?: 0L,
+        ) { outcome ->
+            outcome
+                .onSuccess { invoke.resolve(it) }
+                .onFailure { invoke.reject(it.message ?: "dispatchAccessibilityGesture failed") }
+        }
+    }
+
+    @Command
+    fun getNotificationListenerStatus(invoke: Invoke) {
+        try {
+            invoke.resolve(VcpNotificationListenerService.getStatus(activity.applicationContext))
+        } catch (e: Throwable) {
+            invoke.reject(e.message ?: "getNotificationListenerStatus failed")
+        }
+    }
+
+    @Command
+    fun openNotificationListenerSettings(invoke: Invoke) {
+        activity.runOnUiThread {
+            try {
+                VcpNotificationListenerService.openSettings(activity)
+                invoke.resolve(JSObject().apply { put("opened", true) })
+            } catch (e: Throwable) {
+                invoke.reject(e.message ?: "openNotificationListenerSettings failed")
+            }
+        }
+    }
+
+    @Command
+    fun listActiveNotifications(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(ListNotificationsArgs::class.java)
+        } catch (e: Throwable) {
+            invoke.reject("invalid_request: ${e.message}")
+            return
+        }
+        runtime.execute(runtime.domains.fileIoExecutor, invoke, "listActiveNotifications") {
+            invoke.resolve(
+                VcpNotificationListenerService.listActiveNotificationsSnapshot(args.limit ?: 30)
+            )
+        }
+    }
+
+    @Command
+    fun dismissNotification(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(DismissNotificationArgs::class.java)
+        } catch (e: Throwable) {
+            invoke.reject("invalid_request: ${e.message}")
+            return
+        }
+        runtime.execute(runtime.domains.fileIoExecutor, invoke, "dismissNotification") {
+            invoke.resolve(VcpNotificationListenerService.dismissNotificationByKey(args.key))
+        }
+    }
+
+    @Command
+    fun replyToNotification(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(ReplyNotificationArgs::class.java)
+        } catch (e: Throwable) {
+            invoke.reject("invalid_request: ${e.message}")
+            return
+        }
+        runtime.execute(runtime.domains.fileIoExecutor, invoke, "replyToNotification") {
+            invoke.resolve(
+                VcpNotificationListenerService.replyToNotification(args.key, args.replyText)
+            )
+        }
+    }
+
+    @Command
+    fun getShizukuStatus(invoke: Invoke) = shizukuBridge.checkStatus(invoke)
+
+    @Command
+    fun execShizukuCommand(invoke: Invoke) = shizukuBridge.exec(invoke)
 }

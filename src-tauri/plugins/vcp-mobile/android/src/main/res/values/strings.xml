@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="vcp_accessibility_service_label">VCP 无障碍自动化助手</string>
+    <string name="vcp_accessibility_service_description">供 VCP 智能体与本地插件按需读取当前界面控件树、执行点击输入与手势自动化。仅在显式调用相关工具时触发，不在后台静默采集屏幕内容。</string>
+</resources>

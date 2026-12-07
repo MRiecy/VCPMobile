@@ -2,6 +2,8 @@ import { flushPromises } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import DistributedView from "@/features/distributed/DistributedView.vue";
+import TarvenSettings from "@/features/chat/components/TarvenSettings.vue";
+import { useTarvenStore, type TarvenRule } from "@/core/stores/tarvenStore";
 import {
   useDistributed,
   type DistributedStatus,
@@ -291,6 +293,224 @@ describe("DistributedView explicit tool authorization", () => {
       await flushPromises();
       expect(wrapper.text()).not.toContain("late sensor success");
       expect(wrapper.text()).toContain("授权后可读取样本");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("executes synchronous user plugins with interactive JSON args and installs via PluginEditorSheet", async () => {
+    const installedPlugins: Array<Record<string, unknown>> = [
+      {
+        name: "VCPMobileCLI",
+        displayName: "VCP 移动端 CLI",
+        version: "1.0.0",
+        description: "内置 PRoot CLI 工具套件",
+        author: "VCP",
+        pluginType: "synchronous",
+        runtimeKind: "builtin",
+        protocol: "direct",
+        source: "builtin",
+        enabled: true,
+        publishable: true,
+        placeholders: [],
+        commands: [
+          {
+            commandIdentifier: "exec",
+            description: "执行命令",
+            example: '{"command":"exec","cmd":"pwd"}',
+            parameters: [{ name: "cmd", type: "string", required: true, description: "Shell", default: "pwd" }],
+          },
+        ],
+        permissions: [],
+        configSchema: {},
+        configValues: {},
+        editable: false,
+      },
+    ];
+    installBaseMocks([]);
+    mockInvoke("get_registered_tools_metadata", () => installedPlugins);
+    mockInvoke("execute_distributed_tool", (payload) =>
+      JSON.stringify({ echoed: payload }),
+    );
+    mockInvoke("upsert_user_plugin", (payload) => {
+      const req = (payload as { request: { manifestJson: string } }).request;
+      const manifest = JSON.parse(req.manifestJson) as { name: string; displayName: string };
+      const created = {
+        name: manifest.name,
+        displayName: manifest.displayName,
+        version: "1.0.0",
+        description: "custom user plugin",
+        author: "User",
+        pluginType: "synchronous",
+        runtimeKind: "js",
+        protocol: "direct",
+        source: "user",
+        enabled: false,
+        publishable: true,
+        placeholders: [],
+        commands: [],
+        permissions: ["device.battery.get"],
+        configSchema: {},
+        configValues: {},
+        editable: true,
+      };
+      installedPlugins.push(created);
+      return created;
+    });
+
+    const wrapper = await mountOpenView();
+    try {
+      // Guidance hint appears when only built-in plugins exist
+      expect(wrapper.text()).toContain("可编程插件宿主工作台");
+
+      // Expand VCPMobileCLI and run JSON args debugger
+      await wrapper.get('[data-tool-details="VCPMobileCLI"]').trigger("click");
+      const argsBox = wrapper.get('[data-tool-args="VCPMobileCLI"]');
+      await argsBox.setValue('{"command":"exec","cmd":"uname -a"}');
+      await wrapper.get('[data-tool-read="VCPMobileCLI"]').trigger("click");
+      await flushPromises();
+
+      expect(invokeMock).toHaveBeenCalledWith("execute_distributed_tool", {
+        name: "VCPMobileCLI",
+        args: { command: "exec", cmd: "uname -a" },
+      });
+      expect(wrapper.text()).toContain("uname -a");
+
+      // Open PluginEditorSheet and install starter JS plugin
+      await wrapper.get("[data-plugin-create]").trigger("click");
+      await flushPromises();
+      const saveBtn = document.querySelector("[data-plugin-editor-save]") as HTMLButtonElement | null;
+      expect(saveBtn).not.toBeNull();
+      saveBtn!.click();
+      await flushPromises();
+
+      expect(
+        invokeMock.mock.calls.some(([command]) => command === "upsert_user_plugin"),
+      ).toBe(true);
+      expect(wrapper.find('[data-tool-row="DeviceQuickInspect"]').exists()).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("filters Host API Reference catalog and runs Live API Try-It", async () => {
+    installBaseMocks([]);
+    mockInvoke("get_host_api_catalog", () => [
+      {
+        id: "device.battery.get",
+        domain: "device",
+        category: "battery",
+        title: "读取电池与省电状态",
+        summary: "返回当前电量与充电状态。",
+        tier: "l0_sandbox",
+        platforms: ["android", "ios"],
+        permissions: ["device.battery"],
+        params: [],
+        returnsSchema: { type: "object" },
+        jsExample: 'const res = await vcp.call("device.battery.get", {});',
+        cliExample: "curl -X POST $VCP_BRIDGE_ADDR ...",
+      },
+      {
+        id: "android.accessibility.dump_tree",
+        domain: "android",
+        category: "accessibility",
+        title: "抓取当前窗口无障碍语义树",
+        summary: "提取活动窗口 UI 节点树。",
+        tier: "l1_system",
+        platforms: ["android"],
+        permissions: ["android.accessibility"],
+        params: [
+          {
+            name: "maxDepth",
+            type: "integer",
+            required: false,
+            description: "最大遍历深度",
+            defaultValue: 12,
+          },
+        ],
+        returnsSchema: { type: "object" },
+        jsExample: 'const tree = await vcp.call("android.accessibility.dump_tree", {"maxDepth":12});',
+        cliExample: "curl -X POST $VCP_BRIDGE_ADDR -d '{\"method\":\"android.accessibility.dump_tree\"}'",
+      },
+    ]);
+    mockInvoke("call_host_api", (payload) => ({
+      ok: true,
+      data: { nodeCount: 42, echoedRequest: payload },
+      durationMs: 17,
+    }));
+
+    const wrapper = mountWithPinia(DistributedView, { props: { isOpen: true } });
+    try {
+      await wrapper.get('[data-distributed-tab="api"]').trigger("click");
+      await flushPromises();
+
+      expect(wrapper.find('[data-api-row="device.battery.get"]').exists()).toBe(true);
+      expect(wrapper.find('[data-api-row="android.accessibility.dump_tree"]').exists()).toBe(true);
+
+      // Domain filter to 'android'
+      await wrapper.get('[data-api-domain="android"]').trigger("click");
+      expect(wrapper.find('[data-api-row="device.battery.get"]').exists()).toBe(false);
+      expect(wrapper.find('[data-api-row="android.accessibility.dump_tree"]').exists()).toBe(true);
+
+      // Expand & run Live Try-It
+      await wrapper.get('[data-api-toggle="android.accessibility.dump_tree"]').trigger("click");
+      await wrapper.get('[data-api-try-toggle="android.accessibility.dump_tree"]').trigger("click");
+      await wrapper.get('[data-api-try-run="android.accessibility.dump_tree"]').trigger("click");
+      await flushPromises();
+
+      expect(invokeMock).toHaveBeenCalledWith("call_host_api", {
+        request: {
+          method: "android.accessibility.dump_tree",
+          params: { maxDepth: 12 },
+        },
+      });
+      expect(wrapper.text()).toContain("17ms");
+      expect(wrapper.text()).toContain('"nodeCount": 42');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+});
+
+describe("Tarven pure-text preset rule authoring", () => {
+  it("saves pure-text prompt presets with <vcp_injection> wrap disabled by default", async () => {
+    const savedRules: TarvenRule[] = [];
+    mockInvoke("get_tarven_rules", () => savedRules);
+    mockInvoke("preview_tarven_injection", () => []);
+    mockInvoke("save_tarven_rule", (payload) => {
+      const rule = (payload as { rule: TarvenRule }).rule;
+      savedRules.splice(0, savedRules.length, rule);
+    });
+
+    const wrapper = mountWithPinia(TarvenSettings, { props: { isOpen: true } });
+    try {
+      await flushPromises();
+      const createBtn = wrapper.findAll("button").find((b) => b.text().includes("创建自定义注入规则"));
+      expect(createBtn).toBeDefined();
+      await createBtn!.trigger("click");
+      await flushPromises();
+
+      const nameInput = wrapper.get('input[type="text"]');
+      await nameInput.setValue("终端协同预制词");
+
+      const saveBtn = wrapper.get("[data-tarven-save-rule]");
+      expect(saveBtn.attributes("disabled")).toBeDefined();
+
+      const contentInput = wrapper.get("textarea");
+      await contentInput.setValue("你可使用 {{VCPVCPMobileCLI}} 在本地沙箱执行命令。");
+      await flushPromises();
+      expect(saveBtn.attributes("disabled")).toBeUndefined();
+
+      await saveBtn.trigger("click");
+      await flushPromises();
+
+      expect(savedRules).toHaveLength(1);
+      expect(savedRules[0].content).toBe("你可使用 {{VCPVCPMobileCLI}} 在本地沙箱执行命令。");
+      expect(savedRules[0].wrap).toBe(false);
+
+      const store = useTarvenStore();
+      expect(store.customRules).toHaveLength(1);
+      expect(store.hasActiveCustomRules).toBe(true);
     } finally {
       wrapper.unmount();
     }

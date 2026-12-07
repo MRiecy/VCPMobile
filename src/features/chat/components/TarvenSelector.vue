@@ -75,8 +75,8 @@ onUnmounted(() => unregisterModal(modalId));
 
         <!-- 内容区域 -->
         <div class="flex flex-col max-h-[300px] overflow-y-auto px-1 gap-2 scrollbar-none">
-          <template v-if="tarvenStore.rules.length > 0">
-            <div v-for="rule in tarvenStore.rules" :key="rule.id"
+          <template v-if="tarvenStore.customRules.length > 0">
+            <div v-for="rule in tarvenStore.customRules" :key="rule.id"
               class="flex items-center justify-between p-3.5 rounded-2xl bg-zinc-50 dark:bg-zinc-800/40 border border-zinc-100 dark:border-zinc-800 transition-all select-none cursor-pointer"
               :class="{ 'border-emerald-500/40 dark:border-emerald-500/35 bg-emerald-500/[0.04] dark:bg-emerald-500/[0.02]': rule.isEnabled, 'opacity-70': !rule.isEnabled }"
               @click="toggleRuleState(rule.id)"

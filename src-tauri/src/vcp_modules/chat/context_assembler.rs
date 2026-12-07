@@ -1,8 +1,14 @@
+use crate::vcp_modules::chat::context_injection::{
+    ResolvedLocalPluginPrompt, TarvenPluginMode, TarvenRule,
+};
 use crate::vcp_modules::chat::voice_service::VoiceReplyPolicy;
 use crate::vcp_modules::chat_manager::ChatMessage;
 use crate::vcp_modules::db_manager::DbState;
+use crate::vcp_modules::settings_manager::ChatEndpointMode;
 use crate::vcp_modules::topic_types::TopicKey;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use tauri::Manager;
 
 // =================================================================
 // vcp_modules/chat/context_assembler.rs - 上下文级联装配中枢
@@ -14,6 +20,127 @@ use serde_json::{json, Value};
 //    进行 System Metadata 环境真理注入、System/User Tavern 规则终极前后拼接拼接与虚拟节点插入。
 // 3. 【统一装配外观】(orchestrate_chat_context)：向单聊与群聊业务模块提供极度纯净的 Facade 入口。
 
+pub(crate) struct OrchestratedChatContext {
+    pub messages: Vec<Value>,
+    pub active_local_plugins: Vec<String>,
+}
+
+fn text_references_placeholder(corpus: &str, raw_placeholder: &str) -> bool {
+    let clean = raw_placeholder
+        .trim()
+        .trim_start_matches("{{")
+        .trim_end_matches("}}")
+        .trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let token = format!("{{{{{clean}}}}}");
+    corpus.contains(&token)
+}
+
+async fn resolve_local_plugin_prompts(
+    app: &tauri::AppHandle,
+    prompt_corpus: &str,
+) -> (TarvenPluginMode, Vec<String>) {
+    let Some(plugin_host) = app.try_state::<crate::vcp_modules::plugin_host::PluginHostState>()
+    else {
+        return (
+            TarvenPluginMode::LocalIsomorphic {
+                plugins: HashMap::new(),
+            },
+            Vec::new(),
+        );
+    };
+
+    let summaries = match plugin_host.list_plugins(app).await {
+        Ok(list) => list,
+        Err(err) => {
+            log::warn!(
+                "[ContextAssembler] Failed to list local plugins for direct mode: {}",
+                err
+            );
+            return (
+                TarvenPluginMode::LocalIsomorphic {
+                    plugins: HashMap::new(),
+                },
+                Vec::new(),
+            );
+        }
+    };
+
+    let mut resolved_plugins = HashMap::new();
+    let mut callable_plugins = Vec::new();
+
+    for summary in summaries.into_iter().filter(|item| item.enabled) {
+        if summary.plugin_type != "static" && summary.publishable {
+            callable_plugins.push(summary.name.clone());
+        }
+
+        let vcp_token = format!("{{{{VCP{}}}}}", summary.name);
+        let references_vcp_token = prompt_corpus.contains(&vcp_token);
+        let references_static_placeholder = summary
+            .placeholders
+            .iter()
+            .any(|spec| text_references_placeholder(prompt_corpus, &spec.placeholder));
+
+        if !references_vcp_token && !references_static_placeholder {
+            continue;
+        }
+
+        let has_placeholders = summary.plugin_type == "static" || !summary.placeholders.is_empty();
+        let static_placeholders = if has_placeholders {
+            match plugin_host.poll_static_plugin(app, &summary.name).await {
+                Ok(values) => values,
+                Err(err) => {
+                    log::warn!(
+                        "[ContextAssembler] Failed to poll static placeholders for {}: {}",
+                        summary.name,
+                        err
+                    );
+                    HashMap::new()
+                }
+            }
+        } else {
+            HashMap::new()
+        };
+
+        let vcp_prompt = if references_vcp_token
+            && (!summary.commands.is_empty() || summary.plugin_type != "static")
+        {
+            match plugin_host.render_plugin_vcp_prompt(app, &summary.name).await {
+                Ok(prompt) => prompt,
+                Err(err) => {
+                    log::warn!(
+                        "[ContextAssembler] Failed to render local prompt for {}: {}",
+                        summary.name,
+                        err
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if vcp_prompt.is_some() || !static_placeholders.is_empty() {
+            resolved_plugins.insert(
+                summary.name,
+                ResolvedLocalPluginPrompt {
+                    vcp_prompt,
+                    static_placeholders,
+                },
+            );
+        }
+    }
+
+    (
+        TarvenPluginMode::LocalIsomorphic {
+            plugins: resolved_plugins,
+        },
+        callable_plugins,
+    )
+}
+
 /// 统一上下文级联装配外观入口 (Facade Orchestrator)
 pub(crate) async fn orchestrate_chat_context(
     db: &DbState,
@@ -24,10 +151,59 @@ pub(crate) async fn orchestrate_chat_context(
     invite_prompt: Option<String>,
     reply_policy: Option<&VoiceReplyPolicy>,
 ) -> Result<Vec<Value>, String> {
+    Ok(orchestrate_chat_context_with_plugins(
+        None,
+        ChatEndpointMode::VcpTools,
+        db,
+        history,
+        topic,
+        agent_name,
+        base_system_prompt,
+        invite_prompt,
+        reply_policy,
+    )
+    .await?
+    .messages)
+}
+
+/// 双模感知的上下文级联装配入口：
+/// - `ChatEndpointMode::VcpTools`: 保留用户手写的 `{{VCP<PluginName>}}` / `{{<Placeholder>}}` 交由 `VCPToolBox` 服务端统一展开与执行循环；
+/// - `ChatEndpointMode::Standard` | `Raw`: 本地经 `PluginHostState` 按需展开提示词中引用的占位符，并返回本机已启用的可调用插件列表。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn orchestrate_chat_context_with_plugins(
+    app: Option<&tauri::AppHandle>,
+    endpoint_mode: ChatEndpointMode,
+    db: &DbState,
+    history: &[ChatMessage],
+    topic: &TopicKey,
+    agent_name: &str,
+    base_system_prompt: String,
+    invite_prompt: Option<String>,
+    reply_policy: Option<&VoiceReplyPolicy>,
+) -> Result<OrchestratedChatContext, String> {
     // One normalized snapshot drives both time anchoring and rule injection.
     let scope = topic.owner_type.as_str();
     let rules = crate::vcp_modules::chat::context_injection::fetch_active_rules(db, scope).await?;
     let enable_time_anchoring = rules.iter().any(|rule| rule.id == "time_anchoring_v2");
+
+    let (plugin_mode, active_local_plugins) = if endpoint_mode == ChatEndpointMode::VcpTools {
+        (TarvenPluginMode::VcpToolsServer, Vec::new())
+    } else if let Some(app_handle) = app {
+        let corpus = build_placeholder_scan_corpus(
+            &base_system_prompt,
+            invite_prompt.as_deref(),
+            history,
+            &rules,
+        );
+        resolve_local_plugin_prompts(app_handle, &corpus).await
+    } else {
+        (
+            TarvenPluginMode::LocalIsomorphic {
+                plugins: HashMap::new(),
+            },
+            Vec::new(),
+        )
+    };
 
     // 2. 第一阶段：微观编织。进行强类型的发言人前缀及物理 Token 换行符时间隔离注入
     let is_group = scope == "group";
@@ -55,12 +231,13 @@ pub(crate) async fn orchestrate_chat_context(
     }
 
     // 5. 第二阶段：宏观拦截。调用 Tavern 拦截器流水线进行环境真理及 System/User 规则的终极拼装
-    crate::vcp_modules::chat::context_injection::apply_tarven_pipeline(
+    crate::vcp_modules::chat::context_injection::apply_tarven_pipeline_with_mode(
         &db.pool,
         topic,
         agent_name,
         &rules,
         &mut messages,
+        &plugin_mode,
     )
     .await?;
 
@@ -70,7 +247,33 @@ pub(crate) async fn orchestrate_chat_context(
         messages.push(json!({ "role": "user", "content": policy.guidance_rules }));
     }
 
-    Ok(messages)
+    Ok(OrchestratedChatContext {
+        messages,
+        active_local_plugins,
+    })
+}
+
+fn build_placeholder_scan_corpus(
+    base_system_prompt: &str,
+    invite_prompt: Option<&str>,
+    history: &[ChatMessage],
+    rules: &[TarvenRule],
+) -> String {
+    let mut corpus = String::with_capacity(base_system_prompt.len() + 512);
+    corpus.push_str(base_system_prompt);
+    if let Some(invite) = invite_prompt {
+        corpus.push('\n');
+        corpus.push_str(invite);
+    }
+    if let Some(last_user) = history.iter().rev().find(|msg| msg.role == "user") {
+        corpus.push('\n');
+        corpus.push_str(&last_user.content);
+    }
+    for rule in rules {
+        corpus.push('\n');
+        corpus.push_str(&rule.content);
+    }
+    corpus
 }
 
 fn bounded_attachment_name(value: &str) -> String {

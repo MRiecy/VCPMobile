@@ -57,6 +57,20 @@ const contextRules = computed(() =>
   tarvenStore.rules.filter(r => r.ruleType === 'context_inject').sort((a, b) => a.sortOrder - b.sortOrder)
 );
 
+const canSaveRule = computed(
+  () =>
+    Boolean(editingRule.value.name?.trim()) &&
+    Boolean(editingRule.value.ruleType) &&
+    Boolean(editingRule.value.content?.trim()),
+);
+
+const editingWrapModel = computed({
+  get: () => editingRule.value.wrap === true,
+  set: (val: boolean) => {
+    editingRule.value.wrap = val;
+  },
+});
+
 // ---------------------------------------------------------
 // 注入实时预览机制 (WYSIWYG)
 // ---------------------------------------------------------
@@ -64,7 +78,7 @@ const previewMessages = ref<TarvenPreviewMessage[]>([]);
 const showPreview = ref(true);
 
 const updatePreview = async () => {
-  if (!editingRule.value.name || !editingRule.value.content) {
+  if (!editingRule.value.name || !editingRule.value.content?.trim()) {
     previewMessages.value = [];
     return;
   }
@@ -77,7 +91,7 @@ const updatePreview = async () => {
       isEnabled: true,
       content: editingRule.value.content || '',
       scope: editingRule.value.scope || 'global',
-      wrap: editingRule.value.wrap !== false,
+      wrap: editingRule.value.wrap === true,
       role: editingRule.value.role || 'user',
       depth: editingRule.value.depth ?? 0,
       position: editingRule.value.position || 'append',
@@ -124,11 +138,11 @@ const openForm = (rule?: TarvenRule) => {
       content: '', 
       isEnabled: true,
       scope: 'global',
-      wrap: true,
+      wrap: false,
       role: 'user',
       depth: 0,
       position: 'append',
-      sortOrder: tarvenStore.rules.length
+      sortOrder: tarvenStore.rules.length,
     };
   }
   currentView.value = 'form';
@@ -142,17 +156,31 @@ const closeForm = () => {
 };
 
 const handleSave = async () => {
-  const { id, name, ruleType, content, isEnabled, scope, wrap, role, depth, position, sortOrder } = editingRule.value;
-  if (!name || !content || !ruleType) return;
+  const {
+    id,
+    name,
+    ruleType,
+    content,
+    isEnabled,
+    scope,
+    wrap,
+    role,
+    depth,
+    position,
+    sortOrder,
+  } = editingRule.value;
+  if (!name?.trim() || !ruleType || !content?.trim()) {
+    return;
+  }
 
   const ruleData: TarvenRule = {
     id: id || `rule_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-    name,
+    name: name.trim(),
     ruleType,
     content,
     isEnabled: isEnabled !== false,
     scope: scope || 'global',
-    wrap: wrap !== false,
+    wrap: wrap === true,
     role: role || 'user',
     depth: depth ?? 0,
     position: position || 'append',
@@ -592,15 +620,17 @@ watch(() => props.isOpen, (val) => {
               </div>
             </div>
 
-            <!-- 包裹配置与位置动态项 -->
-            <div class="flex flex-wrap items-center justify-between gap-4 border-t border-black/10 dark:border-white/10 pt-3">
-              <div class="flex items-center gap-2">
-                <input type="checkbox" v-model="editingRule.wrap" id="chk-wrap"
-                  class="rounded border-black/15 dark:border-white/15 text-primary focus:ring-primary/20 w-4.5 h-4.5 bg-transparent cursor-pointer accent-primary" />
-                <label for="chk-wrap" class="text-[12px] font-bold text-[var(--primary-text)] cursor-pointer">
-                  使用 XML 标签包裹注入内容（提升模型兼容性）
-                </label>
+            <!-- <vcp_injection> 边界隔离标签开关（对齐桌面端语义，默认关闭纯文本直注） -->
+            <div class="flex items-center justify-between gap-3 border-t border-black/10 dark:border-white/10 pt-3">
+              <div class="flex flex-col min-w-0 pr-2">
+                <span class="text-[12.5px] font-bold text-[var(--primary-text)]">
+                  附加 <code class="font-mono text-[11px]">&lt;vcp_injection&gt;</code> 边界隔离标签
+                </span>
+                <span class="text-[10.5px] text-[var(--secondary-text)] mt-0.5 leading-relaxed">
+                  默认关闭，按纯文本原样拼接（推荐用于预制提示词与 <code class="font-mono">&#123;&#123;VCP...&#125;&#125;</code> 宏）；开启后在外层套入 <code class="font-mono">&lt;vcp_injection&gt;</code> 标签，用于向模型明确区分附加指令与对话正文。
+                </span>
               </div>
+              <SettingsSwitch v-model="editingWrapModel" class="shrink-0" />
             </div>
 
             <!-- SYSTEM_SUFFIX / USER_SUFFIX 位置配置 -->
@@ -665,11 +695,11 @@ watch(() => props.isOpen, (val) => {
             </div>
           </div>
 
-          <!-- 规则内容输入框 -->
+          <!-- 规则内容输入框（纯自由文本提示词注入） -->
           <div class="flex flex-col gap-2 p-4.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10">
-            <label class="text-[11px] font-bold uppercase tracking-wider text-[var(--secondary-text)]">规则内容</label>
-            <textarea v-model="editingRule.content" rows="6" placeholder="输入规则"
-              class="w-full px-3.5 py-3 rounded-xl bg-black/5 dark:bg-black/20 border border-black/10 dark:border-white/10 focus:outline-none focus:border-primary/50 focus:ring-2 focus:ring-primary/10 text-[12px] font-medium text-[var(--primary-text)] leading-relaxed resize-none scrollbar-none"></textarea>
+            <label class="text-[11px] font-bold uppercase tracking-wider text-[var(--secondary-text)]">预制提示词内容</label>
+            <textarea v-model="editingRule.content" rows="8" placeholder="自由输入预制提示词文本（可直接手写指令、工具说明或粘贴 {{VCP...}} 占位符）"
+              class="w-full px-3.5 py-3 rounded-xl bg-black/5 dark:bg-black/20 border border-black/10 dark:border-white/10 focus:outline-none focus:border-primary/50 focus:ring-2 focus:ring-primary/10 text-[12px] font-medium text-[var(--primary-text)] leading-relaxed resize-y scrollbar-none"></textarea>
           </div>
 
           <!-- 所见即所得“注入预览”区域 -->
@@ -706,8 +736,12 @@ watch(() => props.isOpen, (val) => {
           </div>
 
           <!-- 保存按钮 -->
-          <button @click="handleSave" :disabled="!editingRule.name || !editingRule.content"
-            class="w-full mt-2 py-3.5 rounded-xl bg-primary disabled:bg-black/10 dark:disabled:bg-white/5 text-white disabled:text-[var(--secondary-text)] text-[13px] font-bold shadow-lg shadow-primary/10 active:scale-[0.98] transition-all flex items-center justify-center">
+          <button
+            data-tarven-save-rule
+            @click="handleSave"
+            :disabled="!canSaveRule"
+            class="w-full mt-2 py-3.5 rounded-xl bg-primary disabled:bg-black/10 dark:disabled:bg-white/5 text-white disabled:text-[var(--secondary-text)] text-[13px] font-bold shadow-lg shadow-primary/10 active:scale-[0.98] transition-all flex items-center justify-center"
+          >
             保存规则并应用到数据库
           </button>
         </div>

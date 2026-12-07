@@ -97,6 +97,14 @@ macro_rules! app_command_handler {
             update_group_config,
         };
         use crate::vcp_modules::boot_trace::{get_boot_trace, save_boot_trace};
+        use crate::vcp_modules::host_api::{
+            call_host_api, get_android_takeover_status, get_host_api_catalog,
+            open_android_takeover_settings,
+        };
+        use crate::vcp_modules::plugin_host::{
+            delete_user_plugin, import_user_plugin_zip, list_installed_plugins,
+            read_user_plugin_sources, update_plugin_config, upsert_user_plugin,
+        };
         use crate::vcp_modules::lifecycle_manager::{
             get_core_status, get_last_error, get_system_snapshot, reconcile_distributed_node_cmd,
             restart_or_exit_app,
@@ -432,6 +440,16 @@ macro_rules! app_command_handler {
                 distributed::reset_distributed_tools_disabled,
                 distributed::update_enabled_tools,
                 reconcile_distributed_node_cmd,
+                call_host_api,
+                delete_user_plugin,
+                get_android_takeover_status,
+                get_host_api_catalog,
+                import_user_plugin_zip,
+                list_installed_plugins,
+                open_android_takeover_settings,
+                read_user_plugin_sources,
+                update_plugin_config,
+                upsert_user_plugin,
                 // ── 更新（update_manager）──
                 cancel_update_download,
                 check_for_update,

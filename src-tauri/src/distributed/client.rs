@@ -12,7 +12,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, oneshot, Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time;
@@ -21,13 +21,13 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 
 use super::streaming_scheduler::StreamingScheduler;
-use super::tool_registry::{SessionToolPlan, ToolExecutionContext, ToolRegistry};
-use super::tools::distributed_operation_id;
+use super::tool_registry::{SessionToolPlan, ToolRegistry};
 use super::types::*;
-use crate::vcp_modules::cli::runtime::MobileCliRuntimeState;
 use crate::vcp_modules::infra::vcp_ws_endpoint::{
     compile_distributed_connection, endpoint_log_label, BaseKind,
 };
+use crate::vcp_modules::plugin_host::builtin_cli::is_builtin_cli_name;
+use crate::vcp_modules::plugin_host::types::PluginExecutionContext;
 
 const WS_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_OUTBOUND_CAPACITY: usize = 64;
@@ -38,7 +38,6 @@ const MAX_TOOL_REQUEST_ID_BYTES: usize = 128;
 const MAX_TOOL_NAME_BYTES: usize = 128;
 const MAX_IN_FLIGHT_TOOL_REQUESTS: usize = 8;
 const REMEMBERED_TOOL_REQUEST_IDS: usize = 1024;
-const VCP_MOBILE_CLI_TOOL_NAME: &str = "VCPMobileCLI";
 
 fn inbound_websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
@@ -161,7 +160,7 @@ impl ToolRequestGate {
             if existing_digest != &request_digest {
                 return Err("requestId replay payload/context conflict".to_string());
             }
-            if tool_name != VCP_MOBILE_CLI_TOOL_NAME {
+            if !is_builtin_cli_name(tool_name) {
                 return Err("duplicate requestId rejected".to_string());
             }
         }
@@ -225,7 +224,7 @@ fn current_tool_execution_context(
     request_id: &str,
     remote_identity: &str,
     vcp_context: Option<Value>,
-) -> Result<ToolExecutionContext, String> {
+) -> Result<PluginExecutionContext, String> {
     if status.session_id != expected_epoch
         || status.state != ConnectionState::Connected
         || !status.connected
@@ -249,13 +248,14 @@ fn current_tool_execution_context(
         .ok_or_else(|| {
             "remote_disconnected: current connection has no client identity".to_string()
         })?;
-    Ok(ToolExecutionContext {
+    Ok(PluginExecutionContext {
         request_id: request_id.to_string(),
         remote_identity: remote_identity.to_string(),
         connection_epoch: expected_epoch,
         server_id: server_id.to_string(),
         client_id: client_id.to_string(),
         vcp_context,
+        is_local_chat: false,
     })
 }
 
@@ -1076,26 +1076,29 @@ impl DistributedClient {
                 let registry_clone = registry.clone();
                 let request_id_clone = request_id.clone();
                 let tool_name_clone = tool_name.clone();
+                let durable_execution = is_builtin_cli_name(&tool_name);
 
-                if tool_name == VCP_MOBILE_CLI_TOOL_NAME {
-                    let result_rx = spawn_durable_tool_execution(async move {
-                        let _request_permit = request_permit;
-                        let tag = format!(
-                            "distributed:tool:{}:{}",
-                            request_id_clone,
-                            uuid::Uuid::new_v4()
-                        );
-                        let _lease = WakeLockLease::acquire(&app_clone, tag);
-                        Self::execute_tool(
-                            &app_clone,
-                            &request_id_clone,
-                            &tool_name_clone,
-                            tool_args,
-                            &registry_clone,
-                            Some(execution_context),
-                        )
-                        .await
-                    });
+                let execution_future = async move {
+                    let _request_permit = request_permit;
+                    let tag = format!(
+                        "distributed:tool:{}:{}",
+                        request_id_clone,
+                        uuid::Uuid::new_v4()
+                    );
+                    let _lease = WakeLockLease::acquire(&app_clone, tag);
+                    Self::execute_tool(
+                        &app_clone,
+                        &request_id_clone,
+                        &tool_name_clone,
+                        tool_args,
+                        &registry_clone,
+                        Some(execution_context),
+                    )
+                    .await
+                };
+
+                if durable_execution {
+                    let result_rx = spawn_durable_tool_execution(execution_future);
                     child_tracker
                         .spawn(async move {
                             if let Ok(response) = result_rx.await {
@@ -1110,32 +1113,16 @@ impl DistributedClient {
                             }
                         })
                         .await;
-                    return Ok(());
-                }
-
-                child_tracker
-                    .spawn(async move {
-                        let _request_permit = request_permit;
-                        let tag = format!(
-                            "distributed:tool:{}:{}",
-                            request_id_clone,
-                            uuid::Uuid::new_v4()
-                        );
-                        let _lease = WakeLockLease::acquire(&app_clone, tag);
-                        let response = Self::execute_tool(
-                            &app_clone,
-                            &request_id_clone,
-                            &tool_name_clone,
-                            tool_args,
-                            &registry_clone,
-                            Some(execution_context),
-                        )
+                } else {
+                    child_tracker
+                        .spawn(async move {
+                            let response = execution_future.await;
+                            if let Err(error) = Self::send_message(&ws_tx_clone, &response).await {
+                                log::warn!("[Distributed] Failed to return tool result: {}", error);
+                            }
+                        })
                         .await;
-                        if let Err(error) = Self::send_message(&ws_tx_clone, &response).await {
-                            log::warn!("[Distributed] Failed to return tool result: {}", error);
-                        }
-                    })
-                    .await;
+                }
             }
 
             IncomingMessage::CancelTool { request_id } => {
@@ -1143,16 +1130,9 @@ impl DistributedClient {
                     "[Distributed] Cancel tool request: (requestId={})",
                     request_id
                 );
-                if let Some(runtime) = app.try_state::<MobileCliRuntimeState>() {
-                    let operation_id = distributed_operation_id(remote_identity, &request_id);
-                    if let Err(error) = runtime.cancel_operation(app, &operation_id).await {
-                        log::warn!(
-                            "[VCPMobileCLI] cancel_tool failed for {}: {}",
-                            request_id,
-                            error
-                        );
-                    }
-                }
+                registry
+                    .cancel_distributed_request(app, remote_identity, &request_id)
+                    .await;
             }
 
             IncomingMessage::Unknown(msg_type) => {
@@ -1301,7 +1281,7 @@ impl DistributedClient {
         tool_name: &str,
         tool_args: Value,
         registry: &Arc<ToolRegistry>,
-        context: Option<ToolExecutionContext>,
+        context: Option<PluginExecutionContext>,
     ) -> OutgoingMessage {
         match registry
             .execute_with_context(tool_name, tool_args, app, context)
@@ -1436,6 +1416,7 @@ fn release_wake_lock_helper(_app: &tauri::AppHandle, _tag: &str) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vcp_modules::cli::manifest::VCP_MOBILE_CLI_TOOL_NAME;
 
     struct DropSignal(Option<oneshot::Sender<()>>);
 
@@ -1451,54 +1432,54 @@ mod tests {
     fn connection_ack_rejects_stale_generation_and_malformed_ids() {
         {
             let mut status = DistributedStatus {
-            state: ConnectionState::Disconnecting,
-            session_id: 2,
-            ..DistributedStatus::default()
-        };
+                state: ConnectionState::Disconnecting,
+                session_id: 2,
+                ..DistributedStatus::default()
+            };
 
-        assert!(!DistributedClient::commit_connection_ack(
-            &mut status,
-            1,
-            "old-server".to_string(),
-            "old-client".to_string(),
-        )
-        .unwrap());
-        assert_eq!(status.state, ConnectionState::Disconnecting);
-        assert!(!status.connected);
-        assert_eq!(status.session_id, 2);
+            assert!(!DistributedClient::commit_connection_ack(
+                &mut status,
+                1,
+                "old-server".to_string(),
+                "old-client".to_string(),
+            )
+            .unwrap());
+            assert_eq!(status.state, ConnectionState::Disconnecting);
+            assert!(!status.connected);
+            assert_eq!(status.session_id, 2);
         }
 
         {
             let mut status = DistributedStatus {
-            state: ConnectionState::Connecting,
-            session_id: 3,
-            ..DistributedStatus::default()
-        };
-        for (server_id, client_id) in [("", "client"), ("server", ""), ("", "")] {
+                state: ConnectionState::Connecting,
+                session_id: 3,
+                ..DistributedStatus::default()
+            };
+            for (server_id, client_id) in [("", "client"), ("server", ""), ("", "")] {
+                assert!(DistributedClient::commit_connection_ack(
+                    &mut status,
+                    3,
+                    server_id.to_string(),
+                    client_id.to_string(),
+                )
+                .is_err());
+                assert_eq!(status.state, ConnectionState::Connecting);
+                assert!(!status.connected);
+                assert_eq!(status.server_id, None);
+                assert_eq!(status.client_id, None);
+                assert_eq!(status.registered_tools, 0);
+            }
             assert!(DistributedClient::commit_connection_ack(
                 &mut status,
                 3,
-                server_id.to_string(),
-                client_id.to_string(),
+                "server".into(),
+                "client".into(),
             )
-            .is_err());
-            assert_eq!(status.state, ConnectionState::Connecting);
-            assert!(!status.connected);
-            assert_eq!(status.server_id, None);
-            assert_eq!(status.client_id, None);
-            assert_eq!(status.registered_tools, 0);
-        }
-        assert!(DistributedClient::commit_connection_ack(
-            &mut status,
-            3,
-            "server".into(),
-            "client".into(),
-        )
-        .unwrap());
-        assert_eq!(status.state, ConnectionState::Connected);
-        assert!(status.connected);
-        assert_eq!(status.server_id.as_deref(), Some("server"));
-        assert_eq!(status.client_id.as_deref(), Some("client"));
+            .unwrap());
+            assert_eq!(status.state, ConnectionState::Connected);
+            assert!(status.connected);
+            assert_eq!(status.server_id.as_deref(), Some("server"));
+            assert_eq!(status.client_id.as_deref(), Some("client"));
         }
     }
 
@@ -1506,57 +1487,57 @@ mod tests {
     async fn session_tracker_cancels_children_while_preserving_durable_cli_execution() {
         {
             let tracker = Arc::new(SessionTaskTracker::new(CancellationToken::new()));
-        let (started_tx, started_rx) = oneshot::channel();
-        let (dropped_tx, dropped_rx) = oneshot::channel();
+            let (started_tx, started_rx) = oneshot::channel();
+            let (dropped_tx, dropped_rx) = oneshot::channel();
 
-        tracker
-            .spawn(async move {
-                let _drop_signal = DropSignal(Some(dropped_tx));
-                let _ = started_tx.send(());
-                std::future::pending::<()>().await;
-            })
-            .await;
-        started_rx.await.expect("child should start");
+            tracker
+                .spawn(async move {
+                    let _drop_signal = DropSignal(Some(dropped_tx));
+                    let _ = started_tx.send(());
+                    std::future::pending::<()>().await;
+                })
+                .await;
+            started_rx.await.expect("child should start");
 
-        time::timeout(Duration::from_secs(1), tracker.close_and_wait())
-            .await
-            .expect("tracker shutdown should be bounded");
-        time::timeout(Duration::from_secs(1), dropped_rx)
-            .await
-            .expect("cancelled child should be dropped")
-            .expect("drop signal should be delivered");
+            time::timeout(Duration::from_secs(1), tracker.close_and_wait())
+                .await
+                .expect("tracker shutdown should be bounded");
+            time::timeout(Duration::from_secs(1), dropped_rx)
+                .await
+                .expect("cancelled child should be dropped")
+                .expect("drop signal should be delivered");
         }
 
         {
             let tracker = Arc::new(SessionTaskTracker::new(CancellationToken::new()));
-        let (release_tx, release_rx) = oneshot::channel();
-        let (completed_tx, completed_rx) = oneshot::channel();
-        let result_rx = spawn_durable_tool_execution(async move {
-            let _ = release_rx.await;
-            let _ = completed_tx.send(());
-            OutgoingMessage::ToolResult {
-                request_id: "request-1".to_string(),
-                status: "success".to_string(),
-                result: Some(Value::Null),
-                error: None,
-            }
-        });
-        tracker
-            .spawn(async move {
-                let _ = result_rx.await;
-            })
-            .await;
+            let (release_tx, release_rx) = oneshot::channel();
+            let (completed_tx, completed_rx) = oneshot::channel();
+            let result_rx = spawn_durable_tool_execution(async move {
+                let _ = release_rx.await;
+                let _ = completed_tx.send(());
+                OutgoingMessage::ToolResult {
+                    request_id: "request-1".to_string(),
+                    status: "success".to_string(),
+                    result: Some(Value::Null),
+                    error: None,
+                }
+            });
+            tracker
+                .spawn(async move {
+                    let _ = result_rx.await;
+                })
+                .await;
 
-        time::timeout(Duration::from_secs(1), tracker.close_and_wait())
-            .await
-            .expect("session waiter shutdown should be bounded");
-        release_tx
-            .send(())
-            .expect("detached execution should still own its receiver");
-        time::timeout(Duration::from_secs(1), completed_rx)
-            .await
-            .expect("durable execution should outlive session waiter")
-            .expect("durable execution completion signal");
+            time::timeout(Duration::from_secs(1), tracker.close_and_wait())
+                .await
+                .expect("session waiter shutdown should be bounded");
+            release_tx
+                .send(())
+                .expect("detached execution should still own its receiver");
+            time::timeout(Duration::from_secs(1), completed_rx)
+                .await
+                .expect("durable execution should outlive session waiter")
+                .expect("durable execution completion signal");
         }
     }
 
@@ -1766,129 +1747,129 @@ mod tests {
     async fn tool_request_gate_limits_duplicates_and_cli_exact_replay() {
         {
             let gate = ToolRequestGate::new();
-        let first = gate
-            .try_claim(
-                "request-1",
-                "test_tool",
-                &serde_json::json!({"value": 1}),
-                None,
-            )
-            .await
-            .expect("first request should be accepted");
-        assert!(gate
-            .try_claim(
-                "request-1",
-                "test_tool",
-                &serde_json::json!({"value": 2}),
-                None,
-            )
-            .await
-            .is_err());
-
-        let oversized = "x".repeat(MAX_TOOL_ARGUMENT_BYTES + 1);
-        assert!(gate
-            .try_claim(
-                "oversized",
-                "test_tool",
-                &serde_json::json!({"value": oversized}),
-                None,
-            )
-            .await
-            .is_err());
-        assert!(gate
-            .try_claim(
-                "bad-tool-name",
-                &"x".repeat(MAX_TOOL_NAME_BYTES + 1),
-                &serde_json::json!({}),
-                None,
-            )
-            .await
-            .is_err());
-
-        let mut permits = vec![first];
-        for index in 2..=MAX_IN_FLIGHT_TOOL_REQUESTS {
-            permits.push(
-                gate.try_claim(
-                    &format!("request-{index}"),
+            let first = gate
+                .try_claim(
+                    "request-1",
                     "test_tool",
-                    &serde_json::json!({"value": index}),
+                    &serde_json::json!({"value": 1}),
                     None,
                 )
                 .await
-                .expect("request within in-flight budget should be accepted"),
-            );
-        }
-        assert!(gate
-            .try_claim(
-                "request-overflow",
-                "test_tool",
-                &serde_json::json!({}),
-                None,
-            )
-            .await
-            .is_err());
+                .expect("first request should be accepted");
+            assert!(gate
+                .try_claim(
+                    "request-1",
+                    "test_tool",
+                    &serde_json::json!({"value": 2}),
+                    None,
+                )
+                .await
+                .is_err());
 
-        drop(permits);
-        assert!(gate
-            .try_claim(
-                "request-after-release",
-                "test_tool",
-                &serde_json::json!({}),
-                None,
-            )
-            .await
-            .is_ok());
+            let oversized = "x".repeat(MAX_TOOL_ARGUMENT_BYTES + 1);
+            assert!(gate
+                .try_claim(
+                    "oversized",
+                    "test_tool",
+                    &serde_json::json!({"value": oversized}),
+                    None,
+                )
+                .await
+                .is_err());
+            assert!(gate
+                .try_claim(
+                    "bad-tool-name",
+                    &"x".repeat(MAX_TOOL_NAME_BYTES + 1),
+                    &serde_json::json!({}),
+                    None,
+                )
+                .await
+                .is_err());
+
+            let mut permits = vec![first];
+            for index in 2..=MAX_IN_FLIGHT_TOOL_REQUESTS {
+                permits.push(
+                    gate.try_claim(
+                        &format!("request-{index}"),
+                        "test_tool",
+                        &serde_json::json!({"value": index}),
+                        None,
+                    )
+                    .await
+                    .expect("request within in-flight budget should be accepted"),
+                );
+            }
+            assert!(gate
+                .try_claim(
+                    "request-overflow",
+                    "test_tool",
+                    &serde_json::json!({}),
+                    None,
+                )
+                .await
+                .is_err());
+
+            drop(permits);
+            assert!(gate
+                .try_claim(
+                    "request-after-release",
+                    "test_tool",
+                    &serde_json::json!({}),
+                    None,
+                )
+                .await
+                .is_ok());
         }
 
         {
             let gate = ToolRequestGate::new();
-        let args = serde_json::json!({"action": "list"});
-        let context = serde_json::json!({"river": "text"});
-        let first = gate
-            .try_claim("request-1", VCP_MOBILE_CLI_TOOL_NAME, &args, Some(&context))
-            .await
-            .expect("first CLI request");
-        let replay = gate
-            .try_claim("request-1", VCP_MOBILE_CLI_TOOL_NAME, &args, Some(&context))
-            .await
-            .expect("exact CLI replay reaches Runtime idempotency");
-        assert!(gate
-            .try_claim(
-                "request-1",
-                VCP_MOBILE_CLI_TOOL_NAME,
-                &serde_json::json!({"action": "run", "command": "true"}),
-                Some(&context),
-            )
-            .await
-            .err()
-            .expect("changed arguments must conflict")
-            .contains("conflict"));
-        assert!(gate
-            .try_claim(
-                "request-1",
-                VCP_MOBILE_CLI_TOOL_NAME,
-                &args,
-                Some(&serde_json::json!({"river": "last:5"})),
-            )
-            .await
-            .err()
-            .expect("changed context must conflict")
-            .contains("conflict"));
-        drop((first, replay));
-
-        let ordinary = ToolRequestGate::new();
-        let _first = ordinary
-            .try_claim("ordinary", "MobileClipboard", &args, None)
-            .await
-            .expect("first ordinary request");
-        assert_eq!(
-            ordinary
-                .try_claim("ordinary", "MobileClipboard", &args, None)
+            let args = serde_json::json!({"action": "list"});
+            let context = serde_json::json!({"river": "text"});
+            let first = gate
+                .try_claim("request-1", VCP_MOBILE_CLI_TOOL_NAME, &args, Some(&context))
+                .await
+                .expect("first CLI request");
+            let replay = gate
+                .try_claim("request-1", VCP_MOBILE_CLI_TOOL_NAME, &args, Some(&context))
+                .await
+                .expect("exact CLI replay reaches Runtime idempotency");
+            assert!(gate
+                .try_claim(
+                    "request-1",
+                    VCP_MOBILE_CLI_TOOL_NAME,
+                    &serde_json::json!({"action": "run", "command": "true"}),
+                    Some(&context),
+                )
                 .await
                 .err()
-                .expect("ordinary duplicate must be rejected"),
-            "duplicate requestId rejected"
-        );
+                .expect("changed arguments must conflict")
+                .contains("conflict"));
+            assert!(gate
+                .try_claim(
+                    "request-1",
+                    VCP_MOBILE_CLI_TOOL_NAME,
+                    &args,
+                    Some(&serde_json::json!({"river": "last:5"})),
+                )
+                .await
+                .err()
+                .expect("changed context must conflict")
+                .contains("conflict"));
+            drop((first, replay));
+
+            let ordinary = ToolRequestGate::new();
+            let _first = ordinary
+                .try_claim("ordinary", "MobileClipboard", &args, None)
+                .await
+                .expect("first ordinary request");
+            assert_eq!(
+                ordinary
+                    .try_claim("ordinary", "MobileClipboard", &args, None)
+                    .await
+                    .err()
+                    .expect("ordinary duplicate must be rejected"),
+                "duplicate requestId rejected"
+            );
         }
     }
 }

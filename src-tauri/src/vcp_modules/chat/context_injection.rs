@@ -4,6 +4,7 @@ use chrono::{Local, TimeZone};
 use log::warn;
 use serde::{Deserialize, Serialize};
 use sqlx::{sqlite::SqliteRow, Pool, Row, Sqlite};
+use std::collections::HashMap;
 use tauri::State;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -36,13 +37,32 @@ impl Default for TarvenRule {
             is_enabled: true,
             content: String::new(),
             scope: "global".into(),
-            wrap: true,
+            wrap: false,
             role: Some("user".into()),
             depth: Some(0),
             position: Some("append".into()),
             sort_order: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedLocalPluginPrompt {
+    pub vcp_prompt: Option<String>,
+    pub static_placeholders: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum TarvenPluginMode {
+    /// Connected to `VCPToolBox` (`/v1/chatvcp/completions`):
+    /// Preserve user-authored `{{VCP<PluginName>}}` / `{{<Placeholder>}}` verbatim for server expansion.
+    #[default]
+    VcpToolsServer,
+    /// Direct Upstream (`ChatEndpointMode::Standard` | `ChatEndpointMode::Raw`):
+    /// Expand static placeholders and local VCP invocation manuals in-process.
+    LocalIsomorphic {
+        plugins: HashMap<String, ResolvedLocalPluginPrompt>,
+    },
 }
 
 impl TarvenRule {
@@ -196,14 +216,72 @@ async fn read_tarven_rules(db: &DbState) -> Result<Vec<TarvenRule>, String> {
 // 注入逻辑内部引擎
 // ---------------------------------------------------------
 
-fn render_rule_content(rule: &TarvenRule) -> String {
+fn canonical_placeholder_token(raw_key: &str) -> Option<String> {
+    let clean = raw_key
+        .trim()
+        .trim_start_matches("{{")
+        .trim_end_matches("}}")
+        .trim();
+    (!clean.is_empty()).then(|| format!("{{{{{clean}}}}}"))
+}
+
+fn expand_local_placeholders_in_text(
+    text: &mut String,
+    plugins: &HashMap<String, ResolvedLocalPluginPrompt>,
+) {
+    let mut plugin_names: Vec<&String> = plugins.keys().collect();
+    plugin_names.sort();
+    for plugin_name in plugin_names {
+        let Some(resolved) = plugins.get(plugin_name) else {
+            continue;
+        };
+        let mut static_entries: Vec<(&String, &String)> =
+            resolved.static_placeholders.iter().collect();
+        static_entries.sort_by_key(|(a, _)| *a);
+        for (raw_key, value) in &static_entries {
+            if let Some(token) = canonical_placeholder_token(raw_key) {
+                if text.contains(&token) {
+                    *text = text.replace(&token, value);
+                }
+            }
+        }
+        let vcp_token = format!("{{{{VCP{plugin_name}}}}}");
+        if text.contains(&vcp_token) {
+            if let Some(prompt) = resolved
+                .vcp_prompt
+                .as_deref()
+                .filter(|prompt| !prompt.trim().is_empty())
+            {
+                *text = text.replace(&vcp_token, prompt);
+            } else if !static_entries.is_empty() {
+                let joined = static_entries
+                    .iter()
+                    .map(|(_, val)| val.as_str())
+                    .filter(|val| !val.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                *text = text.replace(&vcp_token, &joined);
+            }
+        }
+    }
+}
+
+fn render_rule_content_with_mode(
+    rule: &TarvenRule,
+    plugin_mode: &TarvenPluginMode,
+) -> Option<String> {
+    let mut body = rule.content.clone();
+    if let TarvenPluginMode::LocalIsomorphic { plugins } = plugin_mode {
+        expand_local_placeholders_in_text(&mut body, plugins);
+    }
+
     if rule.wrap {
-        format!(
+        Some(format!(
             "<vcp_injection description=\"由 VCPMobile 注入\">\n{}\n</vcp_injection>",
-            rule.content
-        )
+            body
+        ))
     } else {
-        rule.content.clone()
+        Some(body)
     }
 }
 
@@ -223,7 +301,11 @@ fn message_text_content_mut(message: &mut serde_json::Value) -> Option<&mut Stri
     }
 }
 
-fn apply_user_suffix_rules(messages: &mut [serde_json::Value], rules: &[&TarvenRule]) {
+fn apply_user_suffix_rules(
+    messages: &mut [serde_json::Value],
+    rules: &[&TarvenRule],
+    plugin_mode: &TarvenPluginMode,
+) {
     if rules.is_empty() {
         return;
     }
@@ -237,7 +319,9 @@ fn apply_user_suffix_rules(messages: &mut [serde_json::Value], rules: &[&TarvenR
     let mut prepend_parts = Vec::new();
     let mut append_parts = Vec::new();
     for rule in rules {
-        let rendered = render_rule_content(rule);
+        let Some(rendered) = render_rule_content_with_mode(rule, plugin_mode) else {
+            continue;
+        };
         if rule.position.as_deref() == Some("prepend") {
             prepend_parts.push(rendered);
         } else {
@@ -331,12 +415,32 @@ async fn inject_base_environment(
 }
 
 // 核心流水线：将 VCP 待发送消息列表进行就地拦截与多方位注入
+#[cfg(test)]
 pub async fn apply_tarven_pipeline(
     pool: &Pool<Sqlite>,
     topic: &TopicKey,
     agent_name: &str,
     rules: &[TarvenRule],
     messages: &mut Vec<serde_json::Value>,
+) -> Result<(), String> {
+    apply_tarven_pipeline_with_mode(
+        pool,
+        topic,
+        agent_name,
+        rules,
+        messages,
+        &TarvenPluginMode::VcpToolsServer,
+    )
+    .await
+}
+
+pub async fn apply_tarven_pipeline_with_mode(
+    pool: &Pool<Sqlite>,
+    topic: &TopicKey,
+    agent_name: &str,
+    rules: &[TarvenRule],
+    messages: &mut Vec<serde_json::Value>,
+    plugin_mode: &TarvenPluginMode,
 ) -> Result<(), String> {
     // 2. 处理 System Prompt 注入
     let system_index = messages
@@ -349,6 +453,10 @@ pub async fn apply_tarven_pipeline(
         "".to_string()
     };
 
+    if let TarvenPluginMode::LocalIsomorphic { plugins } = plugin_mode {
+        expand_local_placeholders_in_text(&mut system_content, plugins);
+    }
+
     // 过滤 system_suffix 规则并按位置拼接
     let system_rules: Vec<&TarvenRule> = rules
         .iter()
@@ -359,7 +467,9 @@ pub async fn apply_tarven_pipeline(
     let mut system_append_parts = Vec::new();
 
     for rule in system_rules {
-        let rendered = render_rule_content(rule);
+        let Some(rendered) = render_rule_content_with_mode(rule, plugin_mode) else {
+            continue;
+        };
         if rule.position.as_deref() == Some("prepend") {
             system_prepend_parts.push(rendered);
         } else {
@@ -414,7 +524,7 @@ pub async fn apply_tarven_pipeline(
         .filter(|r| r.rule_type == "user_suffix")
         .collect();
 
-    apply_user_suffix_rules(messages, &user_rules);
+    apply_user_suffix_rules(messages, &user_rules, plugin_mode);
 
     // 4. 处理 Context Inject 上下文独立节点插入
     let context_rules: Vec<&TarvenRule> = rules
@@ -443,6 +553,9 @@ pub async fn apply_tarven_pipeline(
         });
 
         for rule in sorted_context_rules {
+            let Some(rendered) = render_rule_content_with_mode(rule, plugin_mode) else {
+                continue;
+            };
             let role = rule.role.as_deref().unwrap_or("user");
             let depth = rule.depth.unwrap_or(0) as usize;
             let insert_index = if non_system_msgs.len() > depth {
@@ -453,7 +566,7 @@ pub async fn apply_tarven_pipeline(
 
             let virtual_msg = serde_json::json!({
                 "role": role,
-                "content": render_rule_content(rule),
+                "content": rendered,
                 "__tavernInjected": true
             });
 
@@ -619,9 +732,12 @@ pub async fn preview_tarven_injection(
 
     let mut system_prepend_parts = Vec::new();
     let mut system_append_parts = Vec::new();
+    let preview_mode = TarvenPluginMode::VcpToolsServer;
 
     for rule in system_rules {
-        let rendered = render_rule_content(rule);
+        let Some(rendered) = render_rule_content_with_mode(rule, &preview_mode) else {
+            continue;
+        };
         if rule.position.as_deref() == Some("prepend") {
             system_prepend_parts.push(rendered);
         } else {
@@ -675,7 +791,7 @@ pub async fn preview_tarven_injection(
         .filter(|r| r.rule_type == "user_suffix" && r.is_enabled)
         .collect();
 
-    apply_user_suffix_rules(&mut messages, &user_rules);
+    apply_user_suffix_rules(&mut messages, &user_rules, &preview_mode);
 
     // 3. 处理 Context Inject
     let context_rules: Vec<&TarvenRule> = rules
@@ -703,6 +819,9 @@ pub async fn preview_tarven_injection(
         });
 
         for rule in sorted_context_rules {
+            let Some(rendered) = render_rule_content_with_mode(rule, &preview_mode) else {
+                continue;
+            };
             let role = rule.role.as_deref().unwrap_or("user");
             let depth = rule.depth.unwrap_or(0) as usize;
             let insert_index = if non_system_msgs.len() > depth {
@@ -713,7 +832,7 @@ pub async fn preview_tarven_injection(
 
             let virtual_msg = serde_json::json!({
                 "role": role,
-                "content": render_rule_content(rule),
+                "content": rendered,
                 "__tavernInjected": true
             });
 
@@ -1078,12 +1197,11 @@ mod default_recovery_tests {
             assert!(content.contains("运行环境"));
             assert!(!content.contains("当前系统时间"));
 
-            let (custom_name, custom_content): (String, String) = sqlx::query_as(
-                "SELECT name, content FROM tarven_rules WHERE id = 'custom_rule_1'",
-            )
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
+            let (custom_name, custom_content): (String, String) =
+                sqlx::query_as("SELECT name, content FROM tarven_rules WHERE id = 'custom_rule_1'")
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
             assert_eq!(custom_name, "硬汉侦探");
             assert_eq!(custom_content, "第一人称叙事");
         }
@@ -1164,5 +1282,70 @@ mod default_recovery_tests {
         assert!(empty_prompt.starts_with("<system_metadata>\n"));
         assert!(empty_prompt.ends_with("</system_metadata>"));
         assert!(!empty_prompt.contains("当前系统时间"));
+    }
+
+    #[tokio::test]
+    async fn text_driven_placeholders_passthrough_on_vcp_and_expand_locally() {
+        let db = database().await;
+        let rules = vec![TarvenRule {
+            id: "preset_1".into(),
+            name: "设备控制".into(),
+            rule_type: "system_suffix".into(),
+            content: "你可调用:\n{{VCPMyPhone}}\n状态: {{VCPBatteryInfo}}".into(),
+            ..TarvenRule::default()
+        }];
+        assert!(!rules[0].wrap, "new rules default to plain-text (wrap = false)");
+
+        let mut vcp_messages = vec![serde_json::json!({ "role": "user", "content": "看下电量" })];
+        apply_tarven_pipeline_with_mode(
+            &db.pool,
+            &TopicKey::new("agent", "a1", "t1"),
+            "Agent",
+            &rules,
+            &mut vcp_messages,
+            &TarvenPluginMode::VcpToolsServer,
+        )
+        .await
+        .unwrap();
+        let sys = vcp_messages[0]["content"].as_str().unwrap();
+        assert!(sys.contains("{{VCPMyPhone}}"));
+        assert!(sys.contains("{{VCPBatteryInfo}}"));
+        assert!(!sys.contains("<vcp_injection"));
+
+        let mut plugins = HashMap::new();
+        plugins.insert(
+            "MyPhone".to_string(),
+            ResolvedLocalPluginPrompt {
+                vcp_prompt: Some("[工具手册: MyPhone]\ntool_name:「始」MyPhone「末」".into()),
+                static_placeholders: HashMap::new(),
+            },
+        );
+        let mut static_map = HashMap::new();
+        static_map.insert(
+            "{{VCPBatteryInfo}}".to_string(),
+            "当前电量: 88%".to_string(),
+        );
+        plugins.insert(
+            "StaticBattery".to_string(),
+            ResolvedLocalPluginPrompt {
+                vcp_prompt: None,
+                static_placeholders: static_map,
+            },
+        );
+        let mut local_messages = vec![serde_json::json!({ "role": "user", "content": "看下电量" })];
+        apply_tarven_pipeline_with_mode(
+            &db.pool,
+            &TopicKey::new("agent", "a1", "t1"),
+            "Agent",
+            &rules,
+            &mut local_messages,
+            &TarvenPluginMode::LocalIsomorphic { plugins },
+        )
+        .await
+        .unwrap();
+        let local_sys = local_messages[0]["content"].as_str().unwrap();
+        assert!(local_sys.contains("[工具手册: MyPhone]"));
+        assert!(local_sys.contains("当前电量: 88%"));
+        assert!(!local_sys.contains("{{VCPMyPhone}}"));
     }
 }

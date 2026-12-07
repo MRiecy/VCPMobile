@@ -1,13 +1,10 @@
 // distributed/mod.rs
-// Distributed transport, catalog and authorization owner.
-// Generic device tools remain self-contained; the VCPMobileCLI entry is an explicit thin adapter
-// to the canonical protocol/runtime in vcp_modules::cli and must not duplicate that state.
+// Distributed WebSocket transport and thin IPC entry points delegating plugin
+// catalog, allowlist, and execution to `vcp_modules::plugin_host::PluginHostState`.
 
 pub mod client;
 mod streaming_scheduler;
-pub mod telemetry_center;
 pub mod tool_registry;
-pub mod tools;
 pub mod types;
 
 use std::sync::Arc;
@@ -16,30 +13,40 @@ use client::DistributedClient;
 use tauri::State;
 use tokio::sync::RwLock;
 
-/// Managed state for the distributed node. Registered via app.manage() in lib.rs.
+use crate::vcp_modules::plugin_host::PluginHostState;
+
+/// Managed state for the distributed node. Registered via `app.manage()` in `lib.rs`.
 pub struct DistributedState {
     /// Serializes settings reconciliation with lifecycle suspension.
     /// Lock order: Settings runtime reconciliation -> this lock -> client lifecycle.
-    pub(crate) reconciliation: tokio::sync::Mutex<()>,
+    pub reconciliation: tokio::sync::Mutex<()>,
     pub client: RwLock<DistributedClient>,
     pub registry: Arc<tool_registry::ToolRegistry>,
-    pub telemetry: Arc<telemetry_center::TelemetryCenter>,
+}
+
+impl Default for DistributedState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DistributedState {
-    pub fn new() -> Self {
-        let registry = Arc::new(tools::build_registry());
+    pub fn with_plugin_host(plugin_host: Arc<PluginHostState>) -> Self {
+        let registry = Arc::new(tool_registry::ToolRegistry::new(plugin_host));
         Self {
             reconciliation: tokio::sync::Mutex::new(()),
             client: RwLock::new(DistributedClient::new()),
             registry,
-            telemetry: Arc::new(telemetry_center::TelemetryCenter::new()),
         }
+    }
+
+    pub fn new() -> Self {
+        Self::with_plugin_host(Arc::new(PluginHostState::new()))
     }
 }
 
 // ============================================================
-// Tauri commands — entry points registered in lib.rs
+// Tauri commands — entry points registered in commands.rs
 // ============================================================
 
 /// Get current distributed node status.
@@ -51,17 +58,16 @@ pub async fn get_distributed_status(
     Ok(client.get_status().await)
 }
 
-/// Get the complete scanned tool catalog for frontend display.
+/// Get the complete installed plugin catalog for Distributed display.
 #[tauri::command]
 pub async fn get_registered_tools_metadata(
     app: tauri::AppHandle,
     state: State<'_, DistributedState>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    state.registry.ensure_enabled_config_loaded(&app).await;
-    Ok(state.registry.get_tools_metadata())
+    state.registry.get_tools_metadata(&app).await
 }
 
-/// Expose authorization load, migration and persistence status.
+/// Expose Distributed plugin allowlist load and persistence status.
 #[tauri::command]
 pub async fn get_distributed_tool_config_status(
     app: tauri::AppHandle,
@@ -70,14 +76,13 @@ pub async fn get_distributed_tool_config_status(
     Ok(state.registry.ensure_enabled_config_loaded(&app).await)
 }
 
-/// Persist the explicit enabled-tool allowlist and re-register if connected.
+/// Persist the explicit enabled-plugin allowlist and re-register if connected.
 #[tauri::command]
 pub async fn update_enabled_tools(
     app: tauri::AppHandle,
     state: State<'_, DistributedState>,
     enabled_names: Vec<String>,
 ) -> Result<(), String> {
-    state.registry.ensure_enabled_config_loaded(&app).await;
     let changed = state
         .registry
         .persist_and_update_enabled(&app, enabled_names)
@@ -106,20 +111,22 @@ pub async fn reset_distributed_tools_disabled(
     Ok(())
 }
 
-/// Execute a distributed tool by name.
+/// Execute an installed plugin locally by name with optional JSON arguments (UI debug test).
 #[tauri::command]
 pub async fn execute_distributed_tool(
     app: tauri::AppHandle,
     state: State<'_, DistributedState>,
     name: String,
+    args: Option<serde_json::Value>,
 ) -> Result<String, String> {
+    let effective_args = args.unwrap_or(serde_json::Value::Null);
     let res = state
         .registry
-        .execute(&name, serde_json::Value::Null, &app)
+        .execute_with_context(&name, effective_args, &app, None)
         .await?;
     match res {
         serde_json::Value::String(s) => Ok(s),
-        other => Ok(other.to_string()),
+        other => serde_json::to_string_pretty(&other).or_else(|_| Ok(other.to_string())),
     }
 }
 

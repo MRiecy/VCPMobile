@@ -501,5 +501,4 @@ mod tests {
         assert_eq!(result.topic_updated_at, activity.updated_at);
         assert_eq!(activity.msg_count, 1);
     }
-
 }

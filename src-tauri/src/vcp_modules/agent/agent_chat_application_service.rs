@@ -5,7 +5,7 @@ use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::infra::vcp_http_endpoint::ChatRequestPurpose;
 use crate::vcp_modules::infra::vcp_ws_activity::ChatActivityGuard;
 use crate::vcp_modules::message_service;
-use crate::vcp_modules::settings_manager::{read_config, SettingsState};
+use crate::vcp_modules::settings_manager::{read_config, ChatEndpointMode, SettingsState};
 use crate::vcp_modules::topic_types::{MessageKey, TopicKey};
 use crate::vcp_modules::vcp_client::{
     freeze_chat_connection, message_transport_request_id, perform_vcp_request_registered,
@@ -14,7 +14,7 @@ use crate::vcp_modules::vcp_client::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tauri::{ipc::Channel, AppHandle, State};
+use tauri::{ipc::Channel, AppHandle, Manager, State};
 use tauri_plugin_vcp_mobile::stream::{ForegroundLease, ForegroundTask};
 use tokio_util::sync::CancellationToken;
 
@@ -86,9 +86,13 @@ pub async fn handle_agent_chat_message(
         CancellationToken::new(),
     )?;
     let settings = read_config(app_handle.clone(), settings_state).await?;
+    let endpoint_mode = settings.server.endpoint_mode;
     let connection = freeze_chat_connection(&settings, ChatRequestPurpose::Interactive)?;
-    process_prepared_agent_chat_message(
+    let wry_app = app_handle.clone();
+    process_prepared_agent_chat_message_inner(
         app_handle,
+        Some(wry_app),
+        Some(endpoint_mode),
         agent_state,
         db_state,
         request,
@@ -121,8 +125,11 @@ pub async fn internal_process_agent_chat_message(
         Some(stream_channel.clone()),
         CancellationToken::new(),
     )?;
-    process_prepared_agent_chat_message(
+    let wry_app = app_handle.clone();
+    process_prepared_agent_chat_message_inner(
         app_handle,
+        Some(wry_app),
+        None,
         agent_state,
         db_state,
         request,
@@ -135,9 +142,54 @@ pub async fn internal_process_agent_chat_message(
     .await
 }
 
+fn infer_endpoint_mode_from_url(endpoint_url: &str) -> ChatEndpointMode {
+    let path_part = endpoint_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(endpoint_url);
+    if path_part
+        .trim_end_matches('/')
+        .ends_with("/v1/chatvcp/completions")
+    {
+        ChatEndpointMode::VcpTools
+    } else {
+        ChatEndpointMode::Standard
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn process_prepared_agent_chat_message(
     app_handle: AppHandle<impl tauri::Runtime>,
+    agent_state: State<'_, AgentConfigState>,
+    db_state: State<'_, DbState>,
+    request: PreparedAgentRequest,
+    payload: AgentChatPayload,
+    connection: ChatConnectionSnapshot,
+    stream_channel: Option<Channel<StreamEvent>>,
+    append_user_msg: bool,
+    reply_policy: Option<Arc<VoiceReplyPolicy>>,
+) -> Result<Value, String> {
+    process_prepared_agent_chat_message_inner(
+        app_handle,
+        None,
+        None,
+        agent_state,
+        db_state,
+        request,
+        payload,
+        connection,
+        stream_channel,
+        append_user_msg,
+        reply_policy,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_prepared_agent_chat_message_inner(
+    app_handle: AppHandle<impl tauri::Runtime>,
+    wry_app: Option<AppHandle>,
+    endpoint_mode_override: Option<ChatEndpointMode>,
     agent_state: State<'_, AgentConfigState>,
     db_state: State<'_, DbState>,
     request: PreparedAgentRequest,
@@ -197,16 +249,33 @@ pub(crate) async fn process_prepared_agent_chat_message(
         agent_config.system_prompt.clone()
     };
 
-    let messages = crate::vcp_modules::context_assembler::orchestrate_chat_context(
-        &db_state,
-        &history,
-        &topic_key,
-        &agent_config.name,
-        effective_prompt,
-        None,
-        reply_policy.as_deref(),
-    )
-    .await?;
+    let endpoint_mode = match endpoint_mode_override {
+        Some(mode) => mode,
+        None => match app_handle.try_state::<SettingsState>() {
+            Some(settings_state) => settings_state
+                .read_config(&db_state)
+                .await
+                .map(|cfg| cfg.server.endpoint_mode)
+                .unwrap_or_else(|_| infer_endpoint_mode_from_url(&connection.endpoint_url)),
+            None => infer_endpoint_mode_from_url(&connection.endpoint_url),
+        },
+    };
+
+    let orchestrated =
+        crate::vcp_modules::context_assembler::orchestrate_chat_context_with_plugins(
+            wry_app.as_ref(),
+            endpoint_mode,
+            &db_state,
+            &history,
+            &topic_key,
+            &agent_config.name,
+            effective_prompt,
+            None,
+            reply_policy.as_deref(),
+        )
+        .await?;
+    let messages = orchestrated.messages;
+    let active_local_plugins = orchestrated.active_local_plugins;
 
     // 6. 构造 VCP 请求载荷
     let mut model_config = json!({
@@ -266,13 +335,32 @@ pub(crate) async fn process_prepared_agent_chat_message(
     let ios_reply = agent_config.stream_output.then(|| {
         crate::vcp_modules::chat::ios_reply_task::ReplyTask::begin(&app_handle, &agent_config.name)
     });
-    let result = perform_vcp_request_registered(
-        &app_handle,
-        request_payload,
-        stream_channel.clone(),
-        cancellation_token,
-    )
-    .await;
+    let use_local_tool_loop = endpoint_mode != ChatEndpointMode::VcpTools
+        && !active_local_plugins.is_empty()
+        && reply_policy.is_none();
+
+    let result = match (use_local_tool_loop, wry_app.as_ref()) {
+        (true, Some(wry_app)) => {
+            crate::vcp_modules::chat::local_tool_loop::execute_local_tool_loop(
+                wry_app,
+                &request_key,
+                request_payload,
+                &active_local_plugins,
+                stream_channel.clone(),
+                cancellation_token,
+            )
+            .await
+        }
+        _ => {
+            perform_vcp_request_registered(
+                &app_handle,
+                request_payload,
+                stream_channel.clone(),
+                cancellation_token,
+            )
+            .await
+        }
+    };
 
     // Keep the native lease through the durable finalizer (including errors).
     // 8. 流式结束后（含中断），将最终内容委派统一的 Finalizer 进行存盘与事件分发

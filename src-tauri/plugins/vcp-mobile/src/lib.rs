@@ -10,6 +10,7 @@ mod ios;
 mod screen;
 pub mod stream;
 pub mod system;
+pub mod takeover;
 pub mod voice;
 mod webview;
 

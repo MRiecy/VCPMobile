@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 
 // 注入规则的完整数据结构，与后端 Rust TarvenRule 严格契合
@@ -22,6 +22,15 @@ export interface TarvenRule {
   sortOrder: number;
 }
 
+export function isSystemPresetRule(rule: Pick<TarvenRule, 'id' | 'ruleType'>): boolean {
+  return (
+    rule.id === 'system_meta_injection' ||
+    rule.id === 'time_anchoring_v2' ||
+    rule.ruleType === 'system_meta_injection' ||
+    rule.ruleType === 'time_anchoring_v2'
+  );
+}
+
 export interface TarvenPreviewMessage {
   role: string;
   content: string;
@@ -32,12 +41,14 @@ export interface TarvenPreviewMessage {
 export const useTarvenStore = defineStore('tarven', () => {
   const rules = ref<TarvenRule[]>([]);
   const isSelectorOpen = ref(false);
+  const customRules = computed(() => rules.value.filter((rule) => !isSystemPresetRule(rule)));
+  const hasActiveCustomRules = computed(() => customRules.value.some((rule) => rule.isEnabled));
 
   // 1. 从 SQLite 获取所有规则
   const fetchRules = async () => {
     try {
       const res = await invoke<TarvenRule[]>('get_tarven_rules');
-      rules.value = res || [];
+      rules.value = Array.isArray(res) ? res : [];
     } catch (e) {
       console.error('Failed to get tarven rules:', e);
     }
@@ -108,6 +119,8 @@ export const useTarvenStore = defineStore('tarven', () => {
 
   return {
     rules,
+    customRules,
+    hasActiveCustomRules,
     isSelectorOpen,
     fetchRules,
     saveRule,
