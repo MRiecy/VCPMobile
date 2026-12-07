@@ -6,6 +6,9 @@ import type { ConnectionFields } from '../editing/fieldSets';
 import type { SettingsSaveResult } from '../editing/useSettingsEditSession';
 import SettingsTextField from '../../../components/settings/SettingsTextField.vue';
 import SettingsActionWithStatus from '../../../components/settings/SettingsActionWithStatus.vue';
+import SettingsInlineStatus from '../../../components/settings/SettingsInlineStatus.vue';
+import SettingsRow from '../../../components/settings/SettingsRow.vue';
+import SettingsSwitch from '../../../components/settings/SettingsSwitch.vue';
 
 const props = defineProps<{
   settings: Readonly<ConnectionFields>;
@@ -19,7 +22,17 @@ const emit = defineEmits<{
   (e: 'blur'): void;
 }>();
 
-const vcpPingStatus = ref<{ type: 'success' | 'error' | 'loading' | 'info' | null; message: string }>({ type: null, message: '' });
+type ProbeStatusType = 'success' | 'error' | 'info';
+
+interface ProbeRow {
+  label: string;
+  type: ProbeStatusType;
+  message: string;
+}
+
+const checkLoading = ref(false);
+const checkError = ref('');
+const checkRows = ref<ProbeRow[]>([]);
 
 const endpointModes: ReadonlyArray<{
   value: ChatEndpointMode;
@@ -36,10 +49,20 @@ interface ChatEndpointPreview {
   modelDiscoveryUrl: string | null;
 }
 
+interface HumanToolEndpointPreview {
+  finalUrl: string;
+  derivedFromMain: boolean;
+  legacyCompat: boolean;
+}
+
 const endpointPreview = ref<ChatEndpointPreview | null>(null);
 const endpointPreviewError = ref('');
+const humanToolPreview = ref<HumanToolEndpointPreview | null>(null);
+const humanToolPreviewError = ref('');
 let previewTimer: ReturnType<typeof setTimeout> | null = null;
+let humanToolPreviewTimer: ReturnType<typeof setTimeout> | null = null;
 let previewGeneration = 0;
+let humanToolPreviewGeneration = 0;
 let testGeneration = 0;
 let disposed = false;
 
@@ -71,24 +94,80 @@ const scheduleEndpointPreview = () => {
   }, 120);
 };
 
+const scheduleHumanToolPreview = () => {
+  if (humanToolPreviewTimer) clearTimeout(humanToolPreviewTimer);
+  const generation = ++humanToolPreviewGeneration;
+  const vcpUrl = props.settings['server.url'];
+  const chatEndpointMode = props.settings['server.endpointMode'];
+  const humanToolUrl = props.settings['server.humanToolUrl'];
+  const humanToolLegacyCompat = props.settings['server.humanToolLegacyCompat'];
+  if (!props.active || disposed) return;
+  humanToolPreviewError.value = '';
+  if (!vcpUrl && (humanToolLegacyCompat || !humanToolUrl)) {
+    humanToolPreview.value = null;
+    return;
+  }
+
+  humanToolPreviewTimer = setTimeout(async () => {
+    try {
+      const preview = await invoke<HumanToolEndpointPreview>('preview_human_tool_endpoint', {
+        vcpUrl,
+        chatEndpointMode,
+        humanToolUrl,
+        humanToolLegacyCompat,
+      });
+      if (generation !== humanToolPreviewGeneration) return;
+      humanToolPreview.value = preview;
+    } catch (error) {
+      if (generation !== humanToolPreviewGeneration) return;
+      humanToolPreview.value = null;
+      humanToolPreviewError.value = String(error);
+    }
+  }, 120);
+};
+
 watch(
   [() => props.settings['server.url'], () => props.settings['server.endpointMode'], () => props.active],
   scheduleEndpointPreview,
   { immediate: true },
 );
 
+watch(
+  [
+    () => props.settings['server.url'],
+    () => props.settings['server.endpointMode'],
+    () => props.settings['server.humanToolUrl'],
+    () => props.settings['server.humanToolLegacyCompat'],
+    () => props.active,
+  ],
+  scheduleHumanToolPreview,
+  { immediate: true },
+);
+
 onUnmounted(() => {
   disposed = true;
   if (previewTimer) clearTimeout(previewTimer);
+  if (humanToolPreviewTimer) clearTimeout(humanToolPreviewTimer);
   previewGeneration += 1;
+  humanToolPreviewGeneration += 1;
   testGeneration += 1;
 });
 
 watch(
-  [() => props.settings['server.url'], () => props.settings['server.apiKey'], () => props.settings['server.endpointMode'], () => props.active],
+  [
+    () => props.settings['server.url'],
+    () => props.settings['server.apiKey'],
+    () => props.settings['server.endpointMode'],
+    () => props.settings['server.humanToolUrl'],
+    () => props.settings['server.humanToolToken'],
+    () => props.settings['server.humanToolLegacyCompat'],
+    () => props.active,
+  ],
   () => {
     testGeneration += 1;
-    vcpPingStatus.value = { type: null, message: '' };
+    checkLoading.value = false;
+    checkError.value = '';
+    checkRows.value = [];
   },
   { flush: 'sync' },
 );
@@ -101,36 +180,89 @@ interface VcpConnectionTestResult {
   modelDiscoveryAvailable: boolean;
 }
 
-const testVcpConnection = async () => {
-  if (disposed || !props.active || props.disabled || vcpPingStatus.value.type === 'loading') return;
+interface HumanToolTestResult {
+  success: boolean;
+  status: number;
+  message: string;
+  resolvedUrl: string;
+}
+
+const toggleHumanToolLegacyCompat = (enabled: boolean) => {
+  emit('edit', { 'server.humanToolLegacyCompat': enabled });
+  emit('blur');
+};
+
+const checkConnections = async () => {
+  if (disposed || !props.active || props.disabled || checkLoading.value) return;
   const generation = ++testGeneration;
-  vcpPingStatus.value = { type: 'loading', message: '正在检查模型列表...' };
+  checkLoading.value = true;
+  checkError.value = '';
+  checkRows.value = [];
+
   try {
     const saved = await props.commit();
     if (disposed || !props.active || generation !== testGeneration) return;
-    if (!saved.ok) throw new Error(saved.error);
-    const snapshot = saved.snapshot;
-    if (!snapshot.server.url) throw new Error('请先输入 Chat 服务器 URL');
-    const res = await invoke<VcpConnectionTestResult>('test_vcp_connection', {
-      vcpUrl: snapshot.server.url,
-      vcpApiKey: snapshot.server.apiKey,
-      chatEndpointMode: snapshot.server.endpointMode,
-    });
-
-    if (disposed || !props.active || generation !== testGeneration) return;
-    if (!res.modelDiscoveryAvailable) {
-      vcpPingStatus.value = {
-        type: 'info',
-        message: '原始 URL 无法安全推导模型列表；已跳过模型发现，主聊天仍会使用原地址。',
-      };
-    } else if (res.success) {
-      vcpPingStatus.value = { type: 'success', message: `连接成功！拉取到 ${res.modelCount} 个可用模型` };
-    } else {
-      vcpPingStatus.value = { type: 'error', message: `验证失败, HTTP 状态码: ${res.status}` };
+    if (!saved.ok) {
+      checkError.value = saved.error;
+      return;
     }
-  } catch (e: any) {
+
+    const { server } = saved.snapshot;
+    const chatProbe = async (): Promise<ProbeRow> => {
+      if (!server.url.trim()) {
+        return { label: 'Chat', type: 'error', message: '未填写服务器地址' };
+      }
+      try {
+        const res = await invoke<VcpConnectionTestResult>('test_vcp_connection', {
+          vcpUrl: server.url,
+          vcpApiKey: server.apiKey,
+          chatEndpointMode: server.endpointMode,
+        });
+        if (!res.modelDiscoveryAvailable) {
+          return { label: 'Chat', type: 'info', message: '原始地址已跳过模型探测' };
+        }
+        if (res.success) {
+          return { label: 'Chat', type: 'success', message: `已连通 · ${res.modelCount} 个模型` };
+        }
+        return { label: 'Chat', type: 'error', message: `验证失败 (HTTP ${res.status})` };
+      } catch (error: unknown) {
+        return { label: 'Chat', type: 'error', message: String(error) };
+      }
+    };
+
+    const humanToolProbe = async (): Promise<ProbeRow> => {
+      if (!server.humanToolLegacyCompat && !server.humanToolToken.trim()) {
+        return { label: 'HumanTool', type: 'info', message: '未配置独立令牌' };
+      }
+      try {
+        const res = await invoke<HumanToolTestResult>('test_human_tool_connection', {
+          vcpUrl: server.url,
+          vcpApiKey: server.apiKey,
+          chatEndpointMode: server.endpointMode,
+          humanToolUrl: server.humanToolUrl,
+          humanToolToken: server.humanToolToken,
+          humanToolLegacyCompat: server.humanToolLegacyCompat,
+        });
+        if (res.success) {
+          const suffix = server.humanToolLegacyCompat ? '旧版兼容' : '令牌有效';
+          return { label: 'HumanTool', type: 'success', message: `已连通 · ${suffix}` };
+        }
+        return { label: 'HumanTool', type: 'error', message: res.message };
+      } catch (error: unknown) {
+        return { label: 'HumanTool', type: 'error', message: String(error) };
+      }
+    };
+
+    const rows = await Promise.all([chatProbe(), humanToolProbe()]);
     if (disposed || !props.active || generation !== testGeneration) return;
-    vcpPingStatus.value = { type: 'error', message: `${e}` };
+    checkRows.value = rows;
+  } catch (error: unknown) {
+    if (disposed || !props.active || generation !== testGeneration) return;
+    checkError.value = String(error);
+  } finally {
+    if (!disposed && generation === testGeneration) {
+      checkLoading.value = false;
+    }
   }
 };
 </script>
@@ -190,6 +322,62 @@ const testVcpConnection = async () => {
       @blur="emit('blur')"
       @update:model-value="emit('edit', { 'server.apiKey': $event })" is-secure label="API Key" placeholder="输入 API Key" />
 
+    <div class="border-t border-black/5 dark:border-white/5 pt-3 space-y-3.5">
+      <SettingsRow
+        title="兼容旧版 HumanTool"
+        description="复用主地址与 API Key"
+        :disabled="disabled"
+      >
+        <template #action>
+          <SettingsSwitch
+            :model-value="settings['server.humanToolLegacyCompat']"
+            :disabled="disabled"
+            aria-label="兼容旧版 HumanTool"
+            @update:model-value="toggleHumanToolLegacyCompat"
+          />
+        </template>
+      </SettingsRow>
+
+      <template v-if="!settings['server.humanToolLegacyCompat']">
+        <SettingsTextField
+          :model-value="settings['server.humanToolToken']"
+          :disabled="disabled"
+          @blur="emit('blur')"
+          @update:model-value="emit('edit', { 'server.humanToolToken': $event })"
+          is-secure
+          mono
+          label="HumanTool 令牌"
+          placeholder="输入独立令牌（非主 API Key）"
+        />
+
+        <SettingsTextField
+          :model-value="settings['server.humanToolUrl']"
+          :disabled="disabled"
+          @blur="emit('blur')"
+          @update:model-value="emit('edit', { 'server.humanToolUrl': $event })"
+          mono
+          label="HumanTool 地址（可选）"
+          placeholder="留空自动推导，反代可填独立 URL"
+        />
+      </template>
+
+      <div class="border-l-2 border-blue-500/70 bg-black/[0.025] dark:bg-white/[0.025] px-3 py-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-[10px] font-black uppercase tracking-[0.12em] opacity-45">HumanTool URL</span>
+          <span v-if="humanToolPreview" class="text-[10px] font-mono opacity-55">
+            {{ humanToolPreview.legacyCompat ? '旧版兼容' : (humanToolPreview.derivedFromMain ? '自动推导' : '自定义') }}
+          </span>
+        </div>
+        <code v-if="humanToolPreview" class="mt-1 block break-all text-[11px] leading-4 opacity-80">
+          {{ humanToolPreview.finalUrl }}
+        </code>
+        <p v-else-if="humanToolPreviewError" class="mt-1 break-all text-[11px] leading-4 text-red-500">
+          {{ humanToolPreviewError }}
+        </p>
+        <p v-else class="mt-1 text-[11px] opacity-35">输入地址后自动解析</p>
+      </div>
+    </div>
+
     <div class="border-t border-black/5 dark:border-white/5 pt-2"></div>
 
     <div class="space-y-1.5">
@@ -209,13 +397,22 @@ const testVcpConnection = async () => {
 
     <SettingsActionWithStatus
       button-variant="primary"
-      button-label="检查模型发现"
-      :button-loading="vcpPingStatus.type === 'loading'"
+      button-label="检查连接"
+      :button-loading="checkLoading"
       :button-disabled="disabled"
-      :status-type="vcpPingStatus.type"
-      :status-message="vcpPingStatus.message"
+      :status-type="checkLoading ? 'loading' : (checkError ? 'error' : (checkRows.length ? 'info' : null))"
+      :status-message="checkLoading ? '正在检测连接...' : checkError"
       status-multiline
-      @action-click="testVcpConnection"
-    />
+      @action-click="checkConnections"
+    >
+      <template v-if="checkRows.length && !checkLoading && !checkError" #status>
+        <div class="space-y-1.5 border-l-2 border-black/10 dark:border-white/10 pl-2.5 py-0.5">
+          <div v-for="row in checkRows" :key="row.label" class="flex items-start gap-2">
+            <span class="w-16 shrink-0 font-mono text-[10px] font-bold opacity-55 leading-relaxed">{{ row.label }}</span>
+            <SettingsInlineStatus :type="row.type" :message="row.message" multiline class="min-w-0 flex-1" />
+          </div>
+        </div>
+      </template>
+    </SettingsActionWithStatus>
   </div>
 </template>

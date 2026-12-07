@@ -17,7 +17,7 @@ export type VoiceVadConfig = { sensitivity: VoiceVadSensitivity, endSilenceMs: n
 
 export type IdentityConfig = { userName: string, };
 
-export type ServerConfig = { url: string, apiKey: string, endpointMode: ChatEndpointMode, adminUsername: string, adminPassword: string, fileKey: string, };
+export type ServerConfig = { url: string, apiKey: string, endpointMode: ChatEndpointMode, humanToolToken: string, humanToolUrl: string, humanToolLegacyCompat: boolean, adminUsername: string, adminPassword: string, fileKey: string, };
 
 export type LogConfig = { url: string, key: string, };
 

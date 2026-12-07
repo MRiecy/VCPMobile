@@ -11,6 +11,9 @@ export const SETTINGS_DEFAULTS: Settings = {
     "url": "",
     "apiKey": "",
     "endpointMode": "standard",
+    "humanToolToken": "",
+    "humanToolUrl": "",
+    "humanToolLegacyCompat": false,
     "adminUsername": "",
     "adminPassword": "",
     "fileKey": ""

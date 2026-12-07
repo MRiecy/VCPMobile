@@ -58,6 +58,10 @@ fn explicit_port_from_raw(raw_url: &str) -> Option<u16> {
     port.parse().ok()
 }
 
+pub fn validate_http_url(raw_url: &str) -> Result<Url, HttpEndpointError> {
+    Ok(validate_http_endpoint(raw_url)?.url)
+}
+
 fn validate_http_endpoint(raw_url: &str) -> Result<ValidatedHttpEndpoint, HttpEndpointError> {
     if raw_url.chars().any(char::is_control) {
         return Err(HttpEndpointError::Invalid("URL 不能包含控制字符".into()));

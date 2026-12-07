@@ -4,6 +4,7 @@ pub mod file_extractor;
 pub mod file_manager;
 pub mod html2md;
 pub mod http_clients;
+pub mod human_tool;
 #[cfg(target_os = "ios")]
 pub mod ios_window;
 pub mod lifecycle_controller;

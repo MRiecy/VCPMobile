@@ -145,6 +145,7 @@ macro_rules! app_command_handler {
             cancel_update_download, check_for_update, get_update_status, install_update,
             start_update_download,
         };
+        use crate::vcp_modules::infra::human_tool::{preview_human_tool_endpoint, test_human_tool_connection};
         use crate::vcp_modules::vcp_client::{
             reconnect_chat_streams, interruptGroupTurn, interruptRequest, preview_chat_endpoint,
             test_vcp_connection,
@@ -240,6 +241,8 @@ macro_rules! app_command_handler {
                 interruptGroupTurn,
                 interruptRequest,
                 preview_chat_endpoint,
+                preview_human_tool_endpoint,
+                test_human_tool_connection,
                 test_vcp_connection,
                 // ── 话题（topic_service）──
                 create_topic,

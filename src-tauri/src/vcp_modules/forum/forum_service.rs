@@ -5,15 +5,14 @@
 //! 帖子 JSON 以 Value 透传（契约解释权在前端 Store 的归一化层）。
 //!
 //! - 浏览、回帖与 REST 发帖走 admin Basic Auth；仅 REST 发帖返回 404 时
-//!   回退 `/v1/human/tool`（Bearer 主 API Key + TOOL_REQUEST 私有文本协议）；
+//!   回退 `/v1/human/tool`（默认走独立 HumanTool 端点与独立令牌，显式开启旧版兼容时复用主端口与主 API Key）；
 //! - 发帖/回帖内容用 `「始ESCAPE」…「末ESCAPE」` 定界——服务端解析器只认
 //!   `「末ESCAPE」` 为字段结束，plain `「末」` 在内容中安全；
 //! - 内容中的字面 ESCAPE 标记会被服务端 `_restoreEscapedLiterals` 折叠还原，
 //!   发送前需先把它们改写为带空格的变体保护。
 
 use crate::vcp_modules::infra::admin_api;
-use crate::vcp_modules::infra::http_clients::{client, HttpProfile};
-use crate::vcp_modules::infra::vcp_http_endpoint::{append_url_segments, resolve_service_base};
+use crate::vcp_modules::infra::human_tool;
 use crate::vcp_modules::settings_manager::{read_config, Settings, SettingsState};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::Value;
@@ -262,9 +261,50 @@ fn build_create_post_body(maid: &str, board: &str, title: &str, content: &str) -
     )
 }
 
+/// HumanTool 回退通道的响应解析：先按状态码返回 HumanTool 语义诊断，再解析成功 JSON。
+async fn send_human_tool_json(
+    request: RequestBuilder,
+    target: &human_tool::HumanToolTarget,
+    timeout: Duration,
+    max_bytes: u64,
+) -> Result<Value, String> {
+    let resp = request
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| human_tool::describe_transport_error(&target.url, e.is_timeout(), target.legacy_compat))?;
+
+    let status = resp.status();
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes {
+            return Err(format!("论坛响应体异常庞大（{len} 字节），已拒绝读取"));
+        }
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取论坛响应失败: {e}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "论坛响应体超过上限（{} 字节），已拒绝解析",
+            bytes.len()
+        ));
+    }
+
+    if !status.is_success() {
+        return Err(human_tool::describe_http_status_error(
+            status,
+            Some(&bytes),
+            target.legacy_compat,
+        ));
+    }
+
+    serde_json::from_slice(&bytes).map_err(|_| "服务器返回了不符合契约的 JSON".to_string())
+}
+
 /// 发帖。优先走补丁新增的 REST 端点 `POST /admin_api/forum/posts`（admin Basic）；
-/// 旧版服务器无此端点（404）时回退 `/v1/human/tool`（Bearer 主 API Key +
-/// TOOL_REQUEST 文本协议）。
+/// 旧版服务器无此端点（404）时回退 `/v1/human/tool`（由 `infra::human_tool`
+/// 按独立令牌或显式旧版兼容策略路由）。
 #[tauri::command]
 pub async fn forum_create_post<R: Runtime>(
     app_handle: AppHandle<R>,
@@ -320,25 +360,12 @@ async fn create_post(
     }
 
     // 2) 404（服务器未打补丁）→ human/tool 回退
-    if settings.server.api_key.trim().is_empty() {
-        return Err(
-            "服务器缺少 REST 发帖端点，且未配置 VCP API Key 作为回退通道，请在 设置 → 服务器连接 中填写"
-                .to_string(),
-        );
-    }
-    let mut url = resolve_service_base(&settings.server.url, settings.server.endpoint_mode)
+    let target = human_tool::resolve_human_tool_target(settings, "论坛发帖回退通道")
         .map_err(|error| error.to_string())?;
-    append_url_segments(&mut url, &["v1", "human", "tool"]).map_err(|error| error.to_string())?;
-
     let tool_body = build_create_post_body(maid, board, title, content);
-    let request = client(HttpProfile::AdminApi)
-        .post(url)
-        .bearer_auth(settings.server.api_key.trim())
-        .header(reqwest::header::ACCEPT, "application/json")
-        .header(reqwest::header::CONTENT_TYPE, "text/plain;charset=UTF-8")
-        .body(tool_body);
+    let request = human_tool::shared_tool_request(&target, tool_body);
 
-    send_json(request, DEFAULT_TIMEOUT, MAX_DETAIL_BYTES).await
+    send_human_tool_json(request, &target, DEFAULT_TIMEOUT, MAX_DETAIL_BYTES).await
 }
 
 #[cfg(test)]
@@ -407,7 +434,9 @@ mod tests {
             server: ServerConfig {
                 url: format!("http://{address}/proxy/v1/chatvcp/completions?chatOnly=secret"),
                 endpoint_mode: ChatEndpointMode::Raw,
-                api_key: "forum-bearer".into(),
+                api_key: "forum-main-bearer".into(),
+                human_tool_token: "forum-human-token".into(),
+                human_tool_url: format!("http://{address}/proxy/v1/human/tool"),
                 admin_username: "user".into(),
                 admin_password: "pass".into(),
                 ..Default::default()
@@ -418,35 +447,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rest_404_falls_back_with_only_bearer_and_shared_service_prefix() {
-        let (settings, requests, server) = test_server(StatusCode::NOT_FOUND).await;
+    async fn rest_404_falls_back_with_independent_human_tool_token_and_never_uses_main_key() {
+        let (mut settings, requests, server) = test_server(StatusCode::NOT_FOUND).await;
         let result = create_post(&settings, "Maid", "Board", "Title", "Body").await;
-        server.abort();
 
         assert_eq!(result.unwrap()["source"], "human");
+        {
+            let requests = requests.lock().await;
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].uri, "/proxy/admin_api/forum/posts");
+            assert_eq!(requests[0].authorization, ["Basic dXNlcjpwYXNz"]);
+            assert_eq!(requests[0].content_type, "application/json");
+            let rest_body: Value = serde_json::from_str(&requests[0].body).unwrap();
+            assert_eq!(
+                rest_body,
+                serde_json::json!({
+                    "maid": "Maid", "board": "Board", "title": "Title", "content": "Body",
+                })
+            );
+            assert_eq!(requests[1].uri, "/proxy/v1/human/tool");
+            assert_eq!(requests[1].authorization, ["Bearer forum-human-token"]);
+            assert_eq!(requests[1].content_type, "text/plain;charset=UTF-8");
+            assert!(requests[1].body.starts_with("<<<[TOOL_REQUEST]>>>\n"));
+            assert!(requests[1]
+                .body
+                .contains("command:「始ESCAPE」CreatePost「末ESCAPE」"));
+            assert!(requests[1]
+                .body
+                .contains("content:「始ESCAPE」Body「末ESCAPE」"));
+            assert!(requests[1].body.ends_with("\n<<<[END_TOOL_REQUEST]>>>"));
+        }
+
+        // Clearing human_tool_token must fail closed instead of falling back to api_key.
+        settings.server.human_tool_token.clear();
+        let err = create_post(&settings, "Maid", "Board", "Title", "Body")
+            .await
+            .expect_err("missing human_tool_token must not fall back to main api_key");
+        assert!(err.contains("VcpToolKey"));
+
+        // Explicit legacy compatibility opt-in uses main api_key + main service base.
+        settings.server.human_tool_legacy_compat = true;
+        let legacy_result = create_post(&settings, "Maid", "Board", "Title", "Body").await;
+        server.abort();
+        assert_eq!(legacy_result.unwrap()["source"], "human");
         let requests = requests.lock().await;
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].uri, "/proxy/admin_api/forum/posts");
-        assert_eq!(requests[0].authorization, ["Basic dXNlcjpwYXNz"]);
-        assert_eq!(requests[0].content_type, "application/json");
-        let rest_body: Value = serde_json::from_str(&requests[0].body).unwrap();
-        assert_eq!(
-            rest_body,
-            serde_json::json!({
-                "maid": "Maid", "board": "Board", "title": "Title", "content": "Body",
-            })
-        );
-        assert_eq!(requests[1].uri, "/proxy/v1/human/tool");
-        assert_eq!(requests[1].authorization, ["Bearer forum-bearer"]);
-        assert_eq!(requests[1].content_type, "text/plain;charset=UTF-8");
-        assert!(requests[1].body.starts_with("<<<[TOOL_REQUEST]>>>\n"));
-        assert!(requests[1]
-            .body
-            .contains("command:「始ESCAPE」CreatePost「末ESCAPE」"));
-        assert!(requests[1]
-            .body
-            .contains("content:「始ESCAPE」Body「末ESCAPE」"));
-        assert!(requests[1].body.ends_with("\n<<<[END_TOOL_REQUEST]>>>"));
+        let last = requests.last().unwrap();
+        assert_eq!(last.uri, "/proxy/v1/human/tool");
+        assert_eq!(last.authorization, ["Bearer forum-main-bearer"]);
     }
 
     #[tokio::test]

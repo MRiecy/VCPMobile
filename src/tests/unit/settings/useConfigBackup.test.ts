@@ -38,7 +38,17 @@ afterEach(() => {
 function makeDomains(): BackupDomains {
   return {
     identity: { userName: "测试用户" },
-    server: { url: "https://vcp.example.com", endpointMode: "vcpTools", apiKey: "api-key-1", adminUsername: "admin", adminPassword: "secret", fileKey: "file-key-1" },
+    server: {
+      url: "https://vcp.example.com",
+      endpointMode: "vcpTools",
+      apiKey: "api-key-1",
+      humanToolToken: "human-tool-token-1",
+      humanToolUrl: "https://vcp.example.com/v1/human/tool",
+      humanToolLegacyCompat: false,
+      adminUsername: "admin",
+      adminPassword: "secret",
+      fileKey: "file-key-1",
+    },
     log: { url: "ws://192.168.1.10:6005", key: "log-key-1" },
     sync: { serverUrl: "ws://192.168.1.10:5975", httpUrl: "http://192.168.1.10:5974", token: "sync-token-1" },
     distributed: { enabled: true, wsUrl: "ws://192.168.1.10:6005", vcpKey: "dist-key", deviceName: "Pixel" },

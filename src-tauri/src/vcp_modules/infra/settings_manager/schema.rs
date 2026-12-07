@@ -95,7 +95,10 @@ fn collect_fields(
             && matches!(prefix, "logLevel" | "prerenderEnabled")),
         secret: matches!(
             (domain, prefix),
-            (ConfigDomain::Server, "apiKey" | "adminPassword" | "fileKey")
+            (
+                ConfigDomain::Server,
+                "apiKey" | "humanToolToken" | "adminPassword" | "fileKey"
+            )
                 | (ConfigDomain::Log, "key")
                 | (ConfigDomain::Sync, "token")
                 | (ConfigDomain::Distributed, "vcpKey")
@@ -214,6 +217,9 @@ fn collect_fields(
         }
         (ConfigDomain::Server, "adminUsername" | "adminPassword") => {
             field.validation_group = "adminCredentials".into();
+        }
+        (ConfigDomain::Server, "humanToolUrl" | "humanToolToken") => {
+            field.validation_group = "humanToolConnection".into();
         }
         _ => {}
     }
@@ -355,7 +361,11 @@ fn source_leaf<'a>(raw: &'a Value, path: &str) -> Result<Option<&'a Value>, ()> 
 fn is_connection_group(group: &str) -> bool {
     matches!(
         group,
-        "connection" | "adminCredentials" | "typesafeConnection" | "openrouterConnection"
+        "connection"
+            | "adminCredentials"
+            | "humanToolConnection"
+            | "typesafeConnection"
+            | "openrouterConnection"
     )
 }
 
@@ -363,6 +373,7 @@ fn is_connection_endpoint(field: &FieldDescriptor) -> bool {
     matches!(
         field.path.as_str(),
         "url"
+            | "humanToolUrl"
             | "serverUrl"
             | "httpUrl"
             | "wsUrl"
