@@ -113,7 +113,11 @@ impl MessageSpeech {
             if let Some(terminal) = terminal {
                 if !matches!(
                     terminal.unclosed_block,
-                    Some(crate::vcp_modules::content_parser::BlockType::ToolBatch)
+                    Some(
+                        crate::vcp_modules::content_parser::BlockType::ToolBatch
+                            | crate::vcp_modules::content_parser::BlockType::DesktopPush
+                            | crate::vcp_modules::content_parser::BlockType::TopicRiver
+                    )
                 ) {
                     let readable = if terminal.unclosed_block.is_some() {
                         readable::project_terminal_contents(&terminal.content)

@@ -363,6 +363,16 @@ export const useAttachmentStore = defineStore("attachment", () => {
   };
 
   /**
+   * 切换指定暂存附件的上下文隐藏状态（小眼睛）
+   */
+  const toggleStagedHidden = (index: number) => {
+    if (index >= 0 && index < stagedAttachments.value.length) {
+      const target = stagedAttachments.value[index];
+      target.hiddenInContext = !target.hiddenInContext;
+    }
+  };
+
+  /**
    * 清空暂存附件
    */
   const clearStaged = () => {
@@ -392,6 +402,7 @@ export const useAttachmentStore = defineStore("attachment", () => {
     handleAttachment,
     attachStagedFile,
     removeStaged,
+    toggleStagedHidden,
     clearStaged,
     replaceStaged,
     discardUnreferencedHash,

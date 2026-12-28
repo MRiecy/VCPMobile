@@ -482,6 +482,25 @@ fn render_content_block(
             out.push_str(&escape_html(content));
             out.push_str("</div>");
         }
+        ContentBlock::DesktopFold {
+            title,
+            summary,
+            content,
+            ..
+        } => {
+            if !options.include_diary_and_meta {
+                return;
+            }
+            out.push_str("<details class=\"vcp-fold\"><summary>");
+            out.push_str(&escape_html(title));
+            if !summary.is_empty() {
+                out.push_str(" · ");
+                out.push_str(&escape_html(summary));
+            }
+            out.push_str("</summary><pre class=\"vcp-raw-pre\">");
+            out.push_str(&escape_html(content));
+            out.push_str("</pre></details>");
+        }
         ContentBlock::ButtonClick { content, .. } => {
             out.push_str("<span class=\"vcp-button-chip\">");
             out.push_str(&escape_html(content));

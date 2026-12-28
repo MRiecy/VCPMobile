@@ -87,6 +87,10 @@ async fn project_history_attachment(
             .and_then(|frames| serde_json::from_str(&frames).ok()),
         thumbnail_path: row.get("thumbnail_path"),
         created_at: Some(row.get::<i64, _>("created_at") as u64),
+        hidden_in_context: row
+            .try_get::<i64, _>("hidden_in_context")
+            .unwrap_or(0)
+            != 0,
     };
     crate::vcp_modules::file_manager::refresh_attachment_paths(app, &mut attachment).await;
     if include_extracted_text && attachment.status.as_deref() == Some("ready") {
@@ -231,7 +235,7 @@ pub(super) async fn history_attachment_rows<'e>(
     };
     let att_query = format!(
             "SELECT a.hash, a.mime_type, a.size, a.internal_path, {} as extracted_text, a.image_frames, a.thumbnail_path, a.created_at,
-                    ma.msg_id, ma.attachment_order, ma.display_name, ma.src, ma.status
+                    ma.msg_id, ma.attachment_order, ma.display_name, ma.src, ma.status, ma.hidden_in_context
              FROM message_attachments ma
              JOIN attachments a ON ma.hash = a.hash
              WHERE ma.owner_type = ? AND ma.owner_id = ? AND ma.topic_id = ?
@@ -706,7 +710,7 @@ pub async fn load_chat_text_history_for_context(
         };
         let att_query = format!(
             "SELECT a.hash, a.mime_type, a.size, a.internal_path, {} as extracted_text, a.image_frames, a.thumbnail_path, a.created_at,
-                    ma.msg_id, ma.attachment_order, ma.display_name, ma.src, ma.status
+                    ma.msg_id, ma.attachment_order, ma.display_name, ma.src, ma.status, ma.hidden_in_context
              FROM message_attachments ma
              JOIN attachments a ON ma.hash = a.hash
              WHERE ma.owner_type = ? AND ma.owner_id = ? AND ma.topic_id = ?
@@ -2159,6 +2163,70 @@ async fn delete_message_attachment_in_db(
     Ok(activity)
 }
 
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn set_message_attachment_hidden(
+    app_handle: tauri::AppHandle,
+    owner_id: String,
+    owner_type: String,
+    topic_id: String,
+    message_id: String,
+    attachment_order: i32,
+    hash: String,
+    hidden: bool,
+) -> Result<TopicActivityDto, String> {
+    use crate::vcp_modules::db_manager::DbState;
+    use tauri::Manager;
+    let db_state = app_handle.state::<DbState>();
+    let key = MessageKey::new(TopicKey::new(owner_type, owner_id, topic_id), message_id);
+    set_message_attachment_hidden_in_db(
+        &db_state,
+        &key.topic,
+        &key.msg_id,
+        attachment_order,
+        &hash,
+        hidden,
+    )
+    .await
+}
+
+async fn set_message_attachment_hidden_in_db(
+    db_state: &DbState,
+    key: &TopicKey,
+    message_id: &str,
+    attachment_order: i32,
+    hash: &str,
+    hidden: bool,
+) -> Result<TopicActivityDto, String> {
+    let mut tx = db_state
+        .write_transaction("message.attachment.hidden")
+        .await?;
+    let updated = sqlx::query(
+        "UPDATE message_attachments
+         SET hidden_in_context = ?
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
+           AND attachment_order = ? AND hash = ?",
+    )
+    .bind(if hidden { 1_i64 } else { 0_i64 })
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .bind(message_id)
+    .bind(attachment_order)
+    .bind(hash)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    if updated.rows_affected() == 0 {
+        return Err(format!(
+            "Message attachment ({message_id}#{attachment_order}) not found"
+        ));
+    }
+    let activity = HashAggregator::load_topic_activity(&mut tx, key).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(activity)
+}
+
 #[cfg(test)]
 mod stream_lifecycle_tests {
     use super::*;
@@ -2225,6 +2293,12 @@ mod stream_lifecycle_tests {
         .execute(&pool)
         .await
         .expect("stream stop intent schema");
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0108_attachment_hidden_in_context.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("attachment hidden schema");
         sqlx::query(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'agent-1', 'Agent', 'test', 1)",
@@ -2510,6 +2584,60 @@ mod stream_lifecycle_tests {
         .await
         .expect("remaining attachment relations");
         assert_eq!(remaining_hashes, vec![hash_b]);
+    }
+
+    #[tokio::test]
+    async fn set_message_attachment_hidden_persists_toggle_and_rejects_missing_row() {
+        let pool = test_pool().await;
+        let db_state = DbState::new(pool.clone(), std::path::PathBuf::new());
+        let hash = "f".repeat(64);
+        sqlx::query(
+            "INSERT INTO messages (
+                owner_type, owner_id, topic_id, msg_id, role, content, timestamp,
+                content_hash, created_at, updated_at
+             ) VALUES ('agent', 'agent-1', 'topic-1', 'msg-eye', 'user', 'hi', 1, 'h', 1, 10)",
+        )
+        .execute(&pool)
+        .await
+        .expect("message fixture");
+        sqlx::query(
+            "INSERT INTO message_attachments (
+                owner_type, owner_id, topic_id, msg_id, hash, attachment_order,
+                display_name, created_at
+             ) VALUES ('agent', 'agent-1', 'topic-1', 'msg-eye', ?, 0, 'pic.png', 1)",
+        )
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .expect("attachment fixture");
+
+        let key = topic_key();
+        set_message_attachment_hidden_in_db(&db_state, &key, "msg-eye", 0, &hash, true)
+            .await
+            .expect("hide attachment");
+        let hidden: i64 = sqlx::query_scalar(
+            "SELECT hidden_in_context FROM message_attachments WHERE msg_id = 'msg-eye'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read hidden flag");
+        assert_eq!(hidden, 1);
+
+        set_message_attachment_hidden_in_db(&db_state, &key, "msg-eye", 0, &hash, false)
+            .await
+            .expect("unhide attachment");
+        let hidden: i64 = sqlx::query_scalar(
+            "SELECT hidden_in_context FROM message_attachments WHERE msg_id = 'msg-eye'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read unhidden flag");
+        assert_eq!(hidden, 0);
+
+        let err = set_message_attachment_hidden_in_db(&db_state, &key, "msg-eye", 9, &hash, true)
+            .await
+            .expect_err("missing attachment should fail");
+        assert!(err.contains("not found"));
     }
 
     #[tokio::test]

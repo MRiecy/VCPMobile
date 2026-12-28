@@ -357,6 +357,7 @@ mod tests {
         for migration in [
             include_str!("../../../migrations/0102_stream_stop_intent.sql"),
             include_str!("../../../migrations/0105_agent_voice_config.sql"),
+            include_str!("../../../migrations/0108_attachment_hidden_in_context.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&db.pool).await.unwrap();
         }

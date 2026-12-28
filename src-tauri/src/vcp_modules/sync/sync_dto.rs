@@ -240,6 +240,7 @@ impl From<MessageSyncDTO> for crate::vcp_modules::chat_manager::ChatMessage {
                         image_frames: a.image_frames,
                         thumbnail_path: None,
                         created_at: a.created_at,
+                        hidden_in_context: false,
                     })
                     .collect()
             }),

@@ -1,30 +1,30 @@
 # 双仓客观代码基线与切面地图
 
-> 维护属性：**活态事实文档**（仅记录已核实的生产代码现状，任务完成后同步更新） · 最近核对：2026-12-25
+> 维护属性：**活态事实文档**（仅记录已核实的生产代码现状，任务完成后同步更新） · 最近核对：2026-12-28
 >
-> 代码基线：VCPMobile `26e65410`；VCPChat `VCPMobileSync` 已完成 Phase 1A 纯 CDS 重构。
+> 代码基线：`E:\VCPChat` 已合并 `origin/main` 至 `0a1e492c`（含 PR `#576` `Rust VCP Chat Core`，本地已重编部署 `vcp_chat_data_service.exe`）；`VCPMobileSync` 已瘦身至 `fc6ccca8`；三仓全量功能差异见 [vchat-gap-inventory.md](./vchat-gap-inventory.md)。
 > 本文只陈述**当前真实存在的代码边界、可复用积木与已发现的源码坑点**，不含分期规划（见 [roadmap.md](./roadmap.md)）。
 
 ---
 
-## 1. VCP-CDS（`E:\VCPChat\rust_chat_data_service\`）
+## 1. VCP-CDS 与 `Rust VCP Chat Core`（`E:\VCPChat\rust_chat_data_service\`）
 
-独立 Rust 二进制守护进程（`vcp_chat_data_service`），当前负责纯 CDS 同步的权威索引，同时是未来 `Rust VCP Chat Core` 的持久化底座。
+独立 Rust 守护进程（`vcp_chat_data_service`，32,648 行），现已成为 VChat **强制必需的聊天核心**（同进程承载 `core/` 聊天核心 + CDS 镜像/搜索 + 老 `sync.rs`）。
 
-### 1.1 现行运行与存储基线
+### 1.1 现行运行与公开契约基线
 
 | 维度 | 源码锚点与已核实事实 |
 | --- | --- |
-| **进程与安全边界** | `src/config.rs`、`src/main.rs`：仅允许绑定回环地址（`127.0.0.1` / `::1` / `localhost`）；通过 `AppData/databases/chat_data_service.lock` 保证单实例独占；启动握手输出一次性 Bearer `auth_token` |
-| **协议与数据库版本** | `PROTOCOL_VERSION = 3`、`SCHEMA_VERSION = 3`；SQLite 位于 `AppData/databases/chat_data.sqlite3`（Node 插件侧严禁直接打开该数据库文件） |
-| **现有 Schema v3 表** | `src/storage.rs`（L28–124）：`owners`、`avatars`、`topics`（含 `content_revision` / `indexed_revision`）、`messages`（含完整 `content_raw` 与 `metadata_json`）、`history_sources`、`service_meta` |
-| **现行 HTTP 端点** | `src/protocol.rs`（L276–323）：<br>• `/v1/*`：`health`、`status`、`ingest/history-path`、`reconcile`、`search/messages`、`search/memories`、`flush`、`shutdown`<br>• `/v3/sync/*`：`version`、`manifest`、`topic-diff`、`message-diff`、`entities/pull`、`entities/delete`、`owners/reconcile`、`avatars/state`、`avatars/commit`、`messages/pull`、`messages/push`、`messages/push-batch` |
-| **当前变更感知短板** | 仅靠 `src/watcher.rs`（OS `notify` 文件监听）异步触发或外部显式调用 `/v1/ingest/history-path` / `/v3/sync/*`；**尚无跨实体单调递增变更事件表（Changefeed）** |
+| **进程与安全边界** | `src/config.rs`、`src/main.rs:175-187`：仅允许绑定回环地址（`127.0.0.1` / `::1` / `localhost`）；握手输出 `auth_token`（服务令牌）、`view_token`（窗口只读令牌）与只增不改的 `CAPABILITIES`（`src/core/mod.rs:46-64`） |
+| **协议与数据库版本** | `PROTOCOL_VERSION = 3`、`SCHEMA_VERSION = 3` **硬锁定不可递增**（`modules/services/chatDataService/lifecycle.js:11-12, 390-396, 405` 校验版本不等于 3 即硬拒绝 `blocked`，能力集走子集包含）；新增字段须通过 `open_and_migrate` 的 `table_has_column` 增量迁移（沿用 `avatars.mtime_ms` 先例）并在 `CAPABILITIES` 追加 `"hub.feed.v1"`；`AppData/databases/chat_data.sqlite3` 开启 WAL 模式（`storage.rs:361`）；`history.json` 仍是磁盘真源，SQLite 与 Tantivy 是镜像 |
+| **已落地的 `ChatCore` 路由** | `src/core/mod.rs:117-143`、`src/protocol.rs:321-330`：<br>• 事务写命令：`POST /v1/chat/{submit,stop,discard,hold,release,import,history,waiting,withdraw,resume,confirm-returned,prepared,runtime,materials}`<br>• 实时视图 SSE：`POST /v1/chat/view`（最多 64 话题、`intervalMs` 控频、变更留 30 秒；Step 1 以 `{ topics: [], intervalMs: 250 }` + `viewToken` 获取全局 `activity`，避开 `host` 的 `sent_given` 副作用与大包）、`POST /v1/chat/host`（全量只读流，含 `sent`/`prepare`/`materials`）<br>• 附件 CAS：`POST /v1/chat/attachments`（64 MiB + 魔数校验）、`GET /v1/chat/attachments/{id}[?thumb=64\|128\|256\|512\|1024]`（`Range`/`ETag`/256 MiB 缓存） |
+| **其他既有 HTTP 端点** | `src/protocol.rs:281-319`：`/v1/{health,status,ingest/history-path,reconcile,search/messages,search/memories,flush,shutdown}` 与老 Wire 1.6 `/v3/sync/*` |
+| **已发现的现存缺陷与置信度分级** | **⚠️ `src/sync.rs`（4,653 行）与 `src/sync_wire.rs`（476 行）标为 `0%` 置信度**（与旧 JS 同步插件同源，Step 1–4 过渡期不依赖、不修补、不为其修测试，**Step 5 由我们彻底清扫删除**）：<br>① `sync.rs:2649/2739` 与 `sync_wire.rs:400` 指向已删 `fixtures/`（过渡期不修，Step 5 整块清除）；<br>② `sync.rs:1697-1755` 会在手机编辑回推时永久擦除桌面 `isLiveReference: true` 附件；<br>③ `sync.rs:1933` 直接 `write_history_atomic` 绕过 `ChatCore` 话题所有者；<br>④ `storage.rs`（5 个哈希辅助函数）与 `ingest.rs`（`mobile_owner_config_hash_from_value`、`mobile_topic_config_hash`、`canonicalize_message`、`message_fingerprint`）仍从 `sync_wire.rs` 导入辅助函数，**Step 5 删除 `sync_wire.rs` 前须先将其解耦为最小本地 ingest 辅助函数**。 |
 
-### 1.2 Changefeed 扩展切面（供 Phase 1B 参考）
+### 1.2 中枢对接约束（D10 单一索引 + 根目录无状态网关原则）
 
-- 在 `src/storage.rs` 新增只追加、带保留窗口裁剪的 `sync_change_log` 表（单调 `seq INTEGER PRIMARY KEY AUTOINCREMENT`），在现有 Owner / Topic / Message / Avatar 提交事务内同事务写入。
-- 在 `src/protocol.rs` 新增 `GET /v4/changes?sinceSeq=<n>&limit=<k>`，返回 `{ latestSeq, truncated, events }`，并补齐实体即时 ingest 与低延迟变更通知机制。
+- **复用唯一 `chat_data.sqlite3`（不建第二套 SQLite/日志表/监听器/搜索库）**：源码实证 `storage.rs:28-115` 已具备 `owners`/`avatars`/`topics`/`messages`（含 `idx_messages_topic_ordinal` 与原始 `metadata_json`），`core/history.rs:201-220` 写入后立即触发 `ingest_path` 刷新镜像，`search.rs` 已建 Tantivy；同时实证 `storage.rs:308` 仅有单个 `Arc<Mutex<Connection>>` 限制了 WAL 并发，且 `storage.rs:756` `upsert_avatar` 尚未包裹写事务。因此保持 `PROTOCOL_VERSION = 3` / `SCHEMA_VERSION = 3` 不变，仅在 `rust_chat_data_service` 通过增量列迁移为既有 4 表增单调 `change_seq` 水位列、`topics` 增 `message_count`/`last_message_at`/`history_reset_seq`/`is_sidechat`/`is_archived`、`owners` 增 `owner_mode`/`metadata_json`、补 `upsert_avatar` 为 `TransactionBehavior::Immediate`、加 WAL 独立只读连接池，并新增 `src/hub_feed.rs` 暴露回环只读 `/v1/hub/*`（目录级增量 + 话题按需分页）；`E:\VCPChat\rust_mobile_hub\` 保持无状态纯对外网关与黑箱投影，并于 Step 5 解耦 `storage.rs`/`ingest.rs` 依赖后彻底清扫 `sync.rs`/`sync_wire.rs`/`/v3/sync/*`。
+- 写命令（`submit`/`stop`/`resume` 等）必须经主进程托管层 `modules/services/mobileHub/` 走 `chatCoreHost.command(...)`，避免绕过 `runtime.watchTopic(topicId)` 丢失 V工程 `projectHome` 与主进程 `materials`/JEV 协作。
 
 ---
 
@@ -34,25 +34,27 @@
 
 ### 2.1 现行物理状态
 
-- **规模与依赖**：32 个 JS 文件 / 7,120 行 / 215.5 KB，最大单文件 644 行（`sync/entityStore.js`），入口 `index.js` ~146 行；**零 `better-sqlite3`、零 `chokidar`**，`BACKEND_MODES = {"cds"}`。
+- **规模与依赖**：已完成非 CDS 大减法与 `fixtures/` + `transport/` 深度瘦身（**零 `better-sqlite3`、零 `chokidar`、零测试夹具目录**，`BACKEND_MODES = {"cds"}`）；`transport/` 仅剩 3 个文件（`routes.js`、`websocket.js`、`ndjson.js`）。
 - **宿主与端口**：`VCPDistributedServer` 运行在 Electron 主进程内，经 `registerRoutes(app, pluginConfig, projectBasePath, services)` 注入服务：
   - HTTP `5974`（`DIST_SERVER_PORT`）：挂载 Express `/api/mobile-sync/*`；
   - WebSocket `5975`（`MobileSyncPort`）：现行路径 `/` 与 `/ws-sync` 走 Wire `1.6`（要求首帧 `VERSION_CHECK`，串行 `messageChain` 处理）。
-- **失败即停与脱敏**：CDS 启动失败时仅开放带 Token 的诊断控制面 WS，HTTP 数据面关闭；所有 HTTP/WS 日志均经 `transport/auth.js` 脱敏，零明文 Token 输出。
+- **失败即停与凭证安全**：CDS 启动失败时仅开放带 Token 的诊断控制面 WS，HTTP 数据面关闭；鉴权与日志只记 `req.path` / `pathname`，结构性杜绝明文 Token 落盘或广播。
 
-### 2.2 中枢阶段可直接复用的 5 个干净积木
+### 2.2 中枢阶段可直接复用的干净积木
 
 | 模块 | 现行职责 | 对后续 `hub/` 的复用方式 |
 | --- | --- | --- |
-| `transport/auth.js` | Token 校验、Bearer/Query 提取、日志脱敏 | `/ws-hub` 与中枢 HTTP 路由直接复用，守住零明文 Token 日志红线 |
-| `sync/cds/rpc.js` | CDS HTTP 调用、错误上下文封装、版本核验与退避重试 | 扩展调用 CDS `/v4/changes` 与新中枢端点 |
-| `sync/archiveFence.js` | 同步/归档互斥栅栏（`main.js` 直接 `require`） | 写操作与历史变更天然共享同一归档互斥边界 |
+| `sync/cds/rpc.js` | 旧 Wire 1.6 的 CDS HTTP 调用、错误上下文封装与版本核验 | 仅维持旧同步过渡期运行，Step 5 随旧同步体系一并清扫退场 |
+| `sync/archiveFence.js` | 同步/归档互斥栅栏（`main.js:1377` 直接 `require`） | 写操作与历史变更天然共享同一归档互斥边界；Step 5 移除旧 `VCPMobileSync` 前须先将该文件迁入 `modules/services/archiveFence.js` 并同步清理 `package.json:235` 打包项 |
 | `utils/fsAtomic.js` | 安全 ID 校验、原子 JSON 写入（异常自动清理 `.tmp_*`） | 安全落盘直接复用，禁止再手写临时文件逻辑 |
 | `error-contract.js` | Wire 1.6 统一 7 字段结构化错误模型 | 中枢错误码体系延续统一可诊断规范 |
 
-### 2.3 `/ws-hub` 共存切面
+### 2.3 为何新中枢脱离 `VCPDistributedServer/Plugin/` 而在 VChat 根目录独立建服务
 
-在 `5975` 端口保留 `/ws-sync`（Wire 1.6 纯 CDS，作冷启动与游标截断兜底），同端口新增 `/ws-hub`：复用 `transport/auth.js` 鉴权，独立握手 `HUB_HELLO`/`HUB_WELCOME`，支持 `reqId` 双向异步多路复用、在线客户端广播 `HUB_CHANGE_NOTIFY`/`HUB_STREAM_EVENT` 与应用层 `PING`/`PONG` 保活。
+- 经源码核实 `E:\VCPChat\main.js:474-500` 与 `VCPDistributedServer.js:169-181`：`VCPDistributedServer` 仅注入 `chatDataService`、`pluginAgentOperationService`、`appDataRoot` 等，**并未接收 `chatCoreHost`**，且受制于 Renderer ready 与分布式服务启动链路；同时 `E:\VCPChat\package.json:235` 将 `VCPDistributedServer/Plugin/VCPMobileSync/**/*` 全量纳入打包列表。
+- VChat 现有全部 7 个 Rust 工程（`rust_chat_data_service`、`rust_audio_engine`、`rust_projectforge_indexer` 等）均位于 **VChat 根目录**，其中 `rust_chat_data_service` 通过 `build-runtime.js` 编译至 `modules/services/chatDataService/bin/<platform>-<arch>/` 并由 `main.js` 直接作为一等服务拉起。
+- 因此新中枢遵循同一规范：源码位于 **`E:\VCPChat\rust_mobile_hub\`**，托管层位于 **`E:\VCPChat\modules\services\mobileHub\`**，仅在 `main.js` 增 ~15 行挂载（原地获取 `chatDataService`、`chatCoreHost`、`pluginAgentOperationService`、`appDataRoot`），与旧 `VCPMobileSync/` 彻底物理脱钩、过渡期互不干扰。
+- **Step 4 宿主 CRUD 实核与移动端归档缺失边界**：`modules/services/pluginAgentOperationService.js` 仅覆盖 `CreateTopic` 与提示词块操作，**不包含** Agent/Group 建改删及 Topic 改名/删除/归档（这些实现位于 `modules/ipc/{agentHandlers,groupChatHandlers,topicLibraryHandlers}.js` 与 `modules/services/topicArchiveHost.js`）；Step 4 由 `modules/services/mobileHub/` 复调上述主进程 handler 与 `topicArchiveHost.js` 封装薄桥。同时已核实 **VCPMobile 当前尚无话题归档/取消归档表列、IPC 与 UI**：Step 1 由 CDS `topics.is_archived` 过滤与 `hub_apply` 隐藏/恢复清理闭环（`0109` 保持干净，不提前建死列），Step 4 统一补齐移动端归档能力（`0110+`、`GET /hub/archived-topics`、归档列表 UI 与 Unified Outbox 语义指令）。
 
 ---
 
@@ -67,8 +69,9 @@
 | [`agent/agent_chat_application_service.rs`](../../../src-tauri/src/vcp_modules/agent/agent_chat_application_service.rs) | 单聊命令入口 `handle_agent_chat_message` / `internal_process_agent_chat_message` | 顶部按 `HubConnectionManager` 状态冻结 Turn 路由；现有逻辑下沉为 `LocalDirectBackend` |
 | [`group/group_chat_application_service.rs`](../../../src-tauri/src/vcp_modules/group/group_chat_application_service.rs) | 群聊（含 JEV）编排入口 `handle_group_chat_message` / `run_group_speakers` | 保持前端 IPC 签名稳定；离线走本地编排，在线转发意图至中枢 |
 | [`infra/vcp_ws_activity.rs`](../../../src-tauri/src/vcp_modules/infra/vcp_ws_activity.rs) | 前台/活跃对话感知的 WS 生命周期、心跳与探活 | 借鉴/复用于 `HubConnectionManager` 长连接保活 |
-| [`persistence/db_manager.rs`](../../../src-tauri/src/vcp_modules/persistence/db_manager.rs) · [`db_write_queue.rs`](../../../src-tauri/src/vcp_modules/persistence/db_write_queue.rs) | WAL SQLite、损坏归档保护、串行写队列与 FTS | 保留为边缘缓存引擎，增量扩展 `hub_cursor` 与 `offline_outbox` 表 |
-| [`sync/sync_version.rs`](../../../src-tauri/src/vcp_modules/sync/sync_version.rs) · [`sync/sync_service.rs`](../../../src-tauri/src/vcp_modules/sync/sync_service.rs) | Wire 1.6 同步客户端（已支持 `DesktopBackendMode::Cds`） | 过渡期保留作冷启动与 `truncated = true` 快照校准兜底 |
+| [`persistence/db_manager.rs`](../../../src-tauri/src/vcp_modules/persistence/db_manager.rs) · [`db_write_queue.rs`](../../../src-tauri/src/vcp_modules/persistence/db_write_queue.rs) | WAL SQLite（已应用至 `0108_attachment_hidden_in_context.sql`，支持 `message_attachments.hidden_in_context`；尚无归档列）、损坏归档保护、串行写队列与 FTS | 保留为边缘缓存引擎，Step 1 增量迁移 `0109` 增 `hub_sync_state` 与 `topics.{remote_msg_count,remote_last_message_at,remote_revision,loaded_ranges_json,remote_change_seq,last_synced_seq}` 等只读水位列（不提前建死归档列；Step 3 增 `offline_outbox`、Step 4 `0110+` 补话题归档列） |
+| [`chat/context_assembler.rs`](../../../src-tauri/src/vcp_modules/chat/context_assembler.rs) · [`chat/content_parser.rs`](../../../src-tauri/src/vcp_modules/chat/content_parser.rs) · [`chat/stream_block_parser.rs`](../../../src-tauri/src/vcp_modules/chat/stream_block_parser.rs) | 已支持跳过 `hidden_in_context` 附件、出站剥离 `[HIDDEN]` 工具结果块、P1 桌面协议（`DESKTOP_PUSH`/`Flowlock`/`vcp-chart`/`VCP_TOPIC_RIVER_V2`）统一折叠为 `DesktopFold` 及剥离 `<!--emo/persona-->`（`RENDERER_SCHEMA_VERSION = 4`） | 同步历史与在线流天然具备桌面协议降噪与附件隐藏能力 |
+| [`sync/sync_version.rs`](../../../src-tauri/src/vcp_modules/sync/sync_version.rs) · [`sync/sync_service.rs`](../../../src-tauri/src/vcp_modules/sync/sync_service.rs) · [`infra/lifecycle_manager.rs`](../../../src-tauri/src/vcp_modules/infra/lifecycle_manager.rs) | Wire 1.6 手动同步客户端（已支持 `DesktopBackendMode::Cds`）；`lifecycle_manager.rs:206-256` 引用 `vcp_modules/sync_executor/delete_executor::DeleteExecutor::cleanup_old_deleted_records`，`hub_apply` 复用 `sync_finalize.rs:126` `invalidate_sync_entity_caches` | 过渡期仅保留旧手动同步并加会话级互斥栅栏；新中枢冷启动与 `truncated = true` 由 `GET /hub/bootstrap` 独立闭环；Step 5 删除 `vcp_modules/{sync,sync_executor}/` 时须同步将 `DeleteExecutor::cleanup_old_deleted_records` 迁入 `maintenance_manager.rs`，并将 `sync_finalize.rs:126` `invalidate_sync_entity_caches` 迁出或内联 |
 | [`chat/voice_service/mod.rs`](../../../src-tauri/src/vcp_modules/chat/voice_service/mod.rs) · [`plugin_host/mod.rs`](../../../src-tauri/src/vcp_modules/plugin_host/mod.rs) · [`cli/mod.rs`](../../../src-tauri/src/vcp_modules/cli/mod.rs) | 原生语音通话、QuickJS-NG 插件宿主、VCPMobileCLI、分布式节点 | 音频 IO 留端侧；离线走本地 `local_tool_loop`；在线联动按 [decisions.md](./decisions.md) D5 在 Phase 4 收口 |
 
 ### 3.2 已核实的 3 个源码级必避坑点
@@ -90,14 +93,12 @@
 
 ---
 
-## 5. 【只读归档参考】旧版 Electron JS 聊天执行链领域行为
+## 5. VChat 官方 `ChatCore` 权威文档与边界速查
 
-> [!WARNING]
-> **严禁基于本节修改旧 Electron JS 聊天代码或编写过渡桥接补丁！**
-> 随着 VChat 全面推进 `Rust VCP Chat Core` 重构，本节仅留存 Phase 0 摸底中确认的**核心产品领域语义**，供后续对接 Rust Core 时核对行为一致性。
+旧版 Electron JS 聊天执行链（`chatStreamLane.js`、`jevGroupSessionOrchestrator.js`、旧群聊模式文件等）已在 PR `#576` 中删除。后续开发一律以 `E:\VCPChat\docs\` 下的官方 `VChat Core` 契约与本目录摸底文档为准：
 
-| 领域行为 | 旧 JS 参考锚点（只读） | Rust Core 对接需保持的语义 |
-| --- | --- | --- |
-| **无焦点干扰的后台入场与租约** | `modules/services/topicMessageAdmissionHost.js`、`topicAdmissionSingleChat.js`、`topicAdmissionGroup.js` | 向任意话题提交消息并触发回复时原子落盘、抢占话题租约，**不切换桌面当前选中的会话或破坏桌面 UI 状态** |
-| **单聊完整原生终态结构** | `modules/ipc/chatHandlers.js`、`modules/services/chatStreamLane.js` | 原生 `terminalMessage` 携带工具回合切分、`assistantSegments`、`contextUsage`、`finishReason`、`vcpchatExtensions`、`agentMood`、`modelTrajectory` 等完整字段 |
-| **群聊多模式与 JEV 编排** | `modules/ipc/groupChatHandlers.js`、`Groupmodules/groupchat.js`、`jevGroupSessionOrchestrator.js` | 支持 `sequential` / `naturerandom` / `invite_only` / `jev`（邀请发言、JEV 启动/继续/插队/停止、重做）；显式排除桌面专属 `game` 模式 |
+- `E:\VCPChat\docs\VChat-Core.md`（总命令面、视图 SSE、附件 CAS、主进程投递、不在核心内的边界）
+- `E:\VCPChat\docs\VChat-Core-Context.md`（单聊请求体组装、运行态与 6 类 `materials`）
+- `E:\VCPChat\docs\VChat-Core-Group.md`（群聊四模式排程、`stop.scope`、JEV 裁决）
+- `E:\VCPChat\docs\VChat-Core-Others.md`（侧聊、语音、划词、独立聊天、监听钩子）
+- [vchat-gap-inventory.md](./vchat-gap-inventory.md)（三仓全量差异、无主窗口压缩源码实证与 P0/P1/P2 边界）

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { ContentBlock } from '../../../core/types/chat';
+import DesktopFoldBlock from '../blocks/DesktopFoldBlock.vue';
 import DiaryBlock from '../blocks/DiaryBlock.vue';
 import HtmlPreviewBlock from '../blocks/HtmlPreviewBlock.vue';
 import ThoughtBlock from '../blocks/ThoughtBlock.vue';
@@ -72,6 +73,11 @@ const emit = defineEmits<{
 
   <ToolSummaryBlock
     v-else-if="block.type === 'tool-call-summary'"
+    :block="block"
+  />
+
+  <DesktopFoldBlock
+    v-else-if="block.type === 'desktop-fold'"
     :block="block"
   />
 </template>

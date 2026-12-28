@@ -1355,7 +1355,18 @@ mod tests {
         expected.push(105);
         expected.push(106);
         expected.push(107);
+        expected.push(108);
         assert_eq!(versions, expected);
+        let hidden_column: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('message_attachments') WHERE name = 'hidden_in_context')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("inspect message_attachments hidden_in_context column");
+        assert!(
+            hidden_column,
+            "fresh install must apply the attachment hidden_in_context migration"
+        );
         let voice_column: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agents') WHERE name = 'voice_config')",
         )

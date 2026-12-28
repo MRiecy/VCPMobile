@@ -20,8 +20,12 @@
 
 | 阶段 / 任务目录 | 范围 | 状态 | 核心交付与验收 |
 | --- | --- | --- | --- |
-| [phase-1a-sync-plugin-refactor/](./phase-1a-sync-plugin-refactor/同步插件史山盘点与大减法重构方案.md) | `VCPMobileSync` 方案 A 大减法 + 纯 CDS 模块 W1–W5 重构 | ✅ 已完成并留档 | 拔除 `better-sqlite3` / `chokidar` / Legacy 模式；32 JS / 7,120 行；`test:mobile-sync` 81/81、耦合 26/26、CDS Rust `sync` 36/36 全绿 |
-| `phase-1b-hub-data-plane/` *(待启动)* | 中枢协议规范、CDS `sync_change_log` + `/v4/changes`、`/ws-hub`、Mobile 双模底座与 Outbox 模型 | ⏭️ 下一步 | 启动 Phase 1B 时创建目录与任务方案 |
-| `phase-2-single-chat-proxy/` *(未启动)* | 对接 `Rust VCP Chat Core` 单聊/流代理 + 附件 CAS 通路 | ⏳ 待 Rust Core 就绪 | 随上游 Runtime 落地时创建 |
-| `phase-3-group-and-config/` *(未启动)* | 群聊 / JEV 接管 + 在线只读配置视图 + 断流续传 | ⏳ 待 Rust Core 就绪 | 随 `Group Runtime` 落地时创建 |
-| `phase-4-offline-outbox-closure/` *(未启动)* | 离线 Outbox 回流合并 + 语音/插件边界对齐 + Wire 1.6 退场评估 | ⏳ 规划中 | 待 Phase 2–3 稳定后创建 |
+| [phase-1a-sync-plugin-refactor/](./phase-1a-sync-plugin-refactor/同步插件史山盘点与大减法重构方案.md) | `VCPMobileSync` 方案 A 大减法 + 纯 CDS 模块 W1–W5 重构 | ✅ 已完成并留档 | 拔除 `better-sqlite3` / `chokidar` / Legacy 模式并清理 `fixtures/` / `transport/` 冗余（`c999f0e7` + `fc6ccca8`） |
+| Step 0（轻量前置增强，直落生产代码） | `E:\VCPMobile` 附件小眼睛隐藏（`0108` + `hiddenInContext`）+ 出站剥离 `[HIDDEN]` + P1 桌面协议轻量折叠（`RENDERER_SCHEMA_VERSION = 4`） | ✅ 已完成 | `pnpm check` + `pnpm test:run`（41/41, 287/287）+ `cargo test --locked --lib`（610/610）全绿；知识已回流至 `guide/` |
+| [step-1-readonly-rust-hub/](./step-1-readonly-rust-hub/01-架构蓝图与源码级详规.md) | CDS 唯一 `chat_data.sqlite3`（保持 `PROTOCOL_VERSION/SCHEMA_VERSION = 3`、实体 `change_seq` 水位 + WAL 读写分离 + `hub_feed.rs` 目录级增量与 `is_archived`/`sidechat`/`game` 过滤）+ VChat 根目录无状态 `rust_mobile_hub` + `modules/services/mobileHub/`（复用 `settings.json`）+ Mobile `0109` / `ConfigDomain::Hub` / 只读增量与连续区间防空洞分页闭环 | 🚀 已拍板·可开工 M1.1 | [01-架构蓝图与源码级详规.md](./step-1-readonly-rust-hub/01-架构蓝图与源码级详规.md) · [02-待讨论与拍板清单.md](./step-1-readonly-rust-hub/02-待讨论与拍板清单.md) |
+| `step-2-attachments-cas/` *(待启动)* | 代理 `ChatCore /v1/chat/attachments`：仅真实发送后后台上传（绝不暂存区预上传）+ 桌面附件纯占位点开按需下载 | ⏳ 待启动 | 启动 Step 2 时创建 |
+| `step-3-online-single-chat/` *(待启动)* | 经 `chatCoreHost` 提交单聊 + `/v1/chat/view` 流式推入 `AuroraBuffer` + 回合级冻结；落地 Unified Outbox 底座 | ⏳ 待启动 | 启动 Step 3 时创建 |
+| `step-4-group-and-entities/` *(待启动)* | 群聊 / JEV 接管（`chatCoreHost.command`）+ Unified Outbox 接管实体/话题 CRUD、`topic.branch` 与移动端缺失的归档/取消归档能力（`0110+`、`GET /hub/archived-topics`、归档 UI），经 `{agentHandlers, groupChatHandlers, topicLibraryHandlers}` + `topicArchiveHost.js` + `pluginAgentOperationService` 薄桥落地 + 离线 `#568` 点名过滤 | ⏳ 待启动 | 启动 Step 4 时创建 |
+| `step-5-offline-outbox-cleanup/` *(规划中)* | `offline_outbox`（`turn.append`）经 `ChatCore /v1/chat/history` 无损合流 + 解耦 `storage.rs`/`ingest.rs` 后彻底清扫 `rust_chat_data_service` 旧 `sync.rs`/`sync_wire.rs`/`/v3/sync/*`、迁移 `archiveFence.js` 至 `modules/services/` 后移除旧 `VCPMobileSync`（含 `package.json:235`）与 Mobile 旧 `vcp_modules/{sync,sync_executor}/`（`DeleteExecutor` 迁入 `maintenance_manager.rs`，并迁出/内联 `sync_finalize.rs:126` `invalidate_sync_entity_caches`） | ⏳ 规划中 | 启动 Step 5 时创建 |
+
+> 注：此前基于 PR `#576` 合入前旧版 VCPChat 编写的 `deep-audit-refactor-report/` 已作废清除；基于真实 `0a1e492c` 代码基线的全量摸底已沉淀至 [../guide/vchat-gap-inventory.md](../guide/vchat-gap-inventory.md)。

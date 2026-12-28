@@ -120,6 +120,7 @@ macro_rules! app_command_handler {
         };
         use crate::vcp_modules::message_service::{
             delete_message_attachment, fetch_raw_message_content, re_render_message,
+            set_message_attachment_hidden,
         };
         use crate::vcp_modules::model_manager::{
             get_cached_models, get_favorite_models, get_hot_models, record_model_usage,
@@ -203,6 +204,7 @@ macro_rules! app_command_handler {
                 chat_sanitize_content,
                 chat_strip_thought_chains,
                 delete_message_attachment,
+                set_message_attachment_hidden,
                 delete_messages,
                 edit_resend_message,
                 fetch_raw_message_content,

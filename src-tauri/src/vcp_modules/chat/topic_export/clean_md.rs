@@ -44,7 +44,8 @@ pub(super) fn sanitize_message_for_export(
             }
             ContentBlock::Diary { .. }
             | ContentBlock::DiaryUpdate { .. }
-            | ContentBlock::VoiceGuidance { .. } => {
+            | ContentBlock::VoiceGuidance { .. }
+            | ContentBlock::DesktopFold { .. } => {
                 if options.include_diary_and_meta {
                     push_section(&mut parts, &segment.raw);
                 }

@@ -5,6 +5,10 @@ use crate::vcp_modules::topic_types::{MessageKey, TopicActivityDto, TopicKey};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct Attachment {
     #[serde(default)]
@@ -38,6 +42,12 @@ pub struct Attachment {
     pub thumbnail_path: Option<String>,
     #[serde(rename = "createdAt", skip_serializing_if = "Option::is_none")]
     pub created_at: Option<u64>,
+    #[serde(
+        rename = "hiddenInContext",
+        default,
+        skip_serializing_if = "is_false"
+    )]
+    pub hidden_in_context: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]

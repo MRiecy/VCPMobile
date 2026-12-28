@@ -262,4 +262,17 @@ describe('native attachment ownership', () => {
     store.$dispose();
   });
 
+  it('toggles hiddenInContext on staged attachments cleanly without removing them', () => {
+    const store = useAttachmentStore();
+    store.stagedAttachments = [
+      { id: 'att-1', type: 'image/png', name: 'a.png', size: 12, src: '/cas/a', hash: 'h1', status: 'done' },
+    ];
+    expect(store.stagedAttachments[0].hiddenInContext).toBeUndefined();
+    store.toggleStagedHidden(0);
+    expect(store.stagedAttachments[0].hiddenInContext).toBe(true);
+    store.toggleStagedHidden(0);
+    expect(store.stagedAttachments[0].hiddenInContext).toBe(false);
+    store.$dispose();
+  });
+
 });

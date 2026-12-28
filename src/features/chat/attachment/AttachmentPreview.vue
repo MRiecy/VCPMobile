@@ -18,14 +18,19 @@ const props = withDefaults(
     messageId?: string;
     topicId?: string;
     removable?: boolean;
+    hideable?: boolean;
   }>(),
   {
     variant: 'message',
     removable: undefined,
+    hideable: undefined,
   },
 );
 
-const emit = defineEmits<{ (e: 'remove', index: number): void }>();
+const emit = defineEmits<{
+  (e: 'remove', index: number): void;
+  (e: 'toggle-hidden', index: number): void;
+}>();
 
 const isViewerOpen = ref(false);
 const activeFile = ref<Attachment | null>(null);
@@ -37,6 +42,12 @@ const notificationStore = useNotificationStore();
 
 const canRemove = () =>
   props.removable ?? (props.variant === 'staged' || !!props.messageId);
+
+const canToggleHidden = (att: Attachment) => {
+  if (props.hideable === false) return false;
+  if (props.variant === 'staged') return true;
+  return Boolean(props.messageId && props.topicId && att.hash);
+};
 
 const openViewer = (att: Attachment) => {
   if (att.status === 'desktop_only' || att.status === 'loading' || att.status === 'processing') return;
@@ -151,6 +162,36 @@ const handleRemove = async (index: number) => {
     });
   }
 };
+const handleToggleHidden = async (index: number) => {
+  if (props.variant === 'staged') {
+    emit('toggle-hidden', index);
+    return;
+  }
+
+  const att = props.attachments[index];
+  if (!att || !att.hash || !props.messageId || !props.topicId) return;
+
+  const historyStore = useChatHistoryStore();
+  const messageKey = historyStore.captureMessageActionKey(props.messageId);
+  if (!messageKey || messageKey.conversation.topicId !== props.topicId) return;
+
+  const nextHidden = !att.hiddenInContext;
+  try {
+    await historyStore.toggleAttachmentHidden(
+      messageKey,
+      att.attachmentOrder ?? index,
+      att.hash,
+      nextHidden,
+    );
+  } catch (err) {
+    console.error('[AttachmentPreview] Failed to toggle attachment hidden state:', err);
+    notificationStore.addNotification({
+      type: 'error',
+      message: '切换附件上下文隐藏状态失败',
+      toastOnly: true,
+    });
+  }
+};
 </script>
 
 <template>
@@ -176,8 +217,10 @@ const handleRemove = async (index: number) => {
       :file="att"
       :variant="variant"
       :show-remove="canRemove()"
+      :show-hide-toggle="canToggleHidden(att)"
       @select="openViewer(att)"
       @remove="handleRemove(index)"
+      @toggle-hidden="handleToggleHidden(index)"
     />
 
     <Teleport to="#vcp-feature-overlays">

@@ -95,6 +95,9 @@ interface RenderBlockFields {
   highlighted_content?: string;
   items?: ToolCallSummaryItem[];
   raw_content?: string;
+  kind?: string;
+  title?: string;
+  summary?: string;
   hash?: string | number;
 }
 
@@ -150,6 +153,14 @@ export type ContentBlock =
       type: "tool-call-summary";
       items: ToolCallSummaryItem[];
       raw_content: string;
+    })
+  | (RenderBlockFields & {
+      type: "desktop-fold";
+      kind: string;
+      title: string;
+      summary?: string;
+      content: string;
+      is_complete: boolean;
     });
 
 /**
@@ -171,6 +182,7 @@ export interface Attachment {
   imageFrames?: string[];
   thumbnailPath?: string;
   createdAt?: number;
+  hiddenInContext?: boolean;
 }
 
 /** register_local_file / store_file 返回的完整本地 CAS 注册结果。 */
@@ -277,6 +289,9 @@ interface StreamBlockFields {
   highlighted_content?: string;
   items?: ToolCallSummaryItem[];
   raw_content?: string;
+  kind?: string;
+  title?: string;
+  summary?: string;
   hash: string;
 }
 
@@ -329,6 +344,14 @@ export type StreamBlock =
       type: "tool-call-summary";
       items: ToolCallSummaryItem[];
       raw_content: string;
+    })
+  | (StreamBlockFields & {
+      type: "desktop-fold";
+      kind: string;
+      title: string;
+      summary?: string;
+      content: string;
+      is_complete: boolean;
     });
 
 export type TailRenderMode = "ast" | "plain";

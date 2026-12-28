@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import {
+  Eye,
+  EyeOff,
   File as FileIcon,
   FileCode,
   FileText,
@@ -25,25 +27,30 @@ const props = withDefaults(
     file: Attachment;
     variant?: 'staged' | 'message';
     showRemove?: boolean;
+    showHideToggle?: boolean;
     interactive?: boolean;
   }>(),
   {
     variant: 'message',
     showRemove: false,
+    showHideToggle: false,
     interactive: true,
   },
 );
 
 const emit = defineEmits<{
   (e: 'remove'): void;
+  (e: 'toggle-hidden'): void;
   (e: 'select'): void;
 }>();
 
 const kind = computed(() => classifyAttachment(props.file.type, props.file.name));
 const isDesktopOnly = computed(() => props.file.status === 'desktop_only');
+const isHidden = computed(() => props.file.hiddenInContext === true);
 const isLoading = computed(() => props.file.status === 'loading');
 const isProcessing = computed(() => props.file.status === 'processing');
 const isPending = computed(() => isLoading.value || isProcessing.value);
+const canShowHideToggle = computed(() => props.showHideToggle && !isPending.value);
 
 const { thumbSrc, handleThumbError } = useAttachmentThumb(
   () => props.file,
@@ -70,9 +77,11 @@ const progressLabel = computed(() => {
 });
 
 const metaLine = computed(() => {
-  if (isDesktopOnly.value) return '桌面专用 · 未同步';
   if (isPending.value) return progressLabel.value;
-  return `${getAttachmentBadge(kind.value, props.file.name)} · ${formatFileSize(props.file.size)}`;
+  const base = isDesktopOnly.value
+    ? '桌面专用 · 未同步'
+    : `${getAttachmentBadge(kind.value, props.file.name)} · ${formatFileSize(props.file.size)}`;
+  return isHidden.value ? `已隐藏上下文 · ${base}` : base;
 });
 
 const iconClass = computed(() => {
@@ -117,7 +126,11 @@ const handleCardClick = () => {
         : [
             'vcp-attachment-card--file flex items-center',
             variant === 'staged' ? 'h-14 min-w-[144px] max-w-[216px]' : 'min-h-[48px] min-w-[152px] max-w-[240px]',
-            isDesktopOnly ? 'border-l-2 border-l-gray-400/75' : '',
+            isHidden
+              ? 'border-l-2 border-l-amber-500/80'
+              : isDesktopOnly
+                ? 'border-l-2 border-l-gray-400/75'
+                : '',
           ],
       canSelect ? 'cursor-pointer active:opacity-80' : 'cursor-default',
     ]"
@@ -130,13 +143,29 @@ const handleCardClick = () => {
         :key="thumbSrc"
         :src="thumbSrc"
         :alt="file.name"
-        class="w-full h-full object-cover block"
+        class="w-full h-full object-cover block transition-opacity"
+        :class="isHidden ? 'opacity-45 grayscale' : ''"
         loading="lazy"
         @error="handleThumbError"
       />
       <div v-else class="w-full h-full flex items-center justify-center opacity-45">
         <ImageIcon :size="18" />
       </div>
+
+      <!-- 左上角上下文显隐开关（小眼睛） -->
+      <button
+        v-if="canShowHideToggle"
+        type="button"
+        data-longpress-native
+        :aria-label="isHidden ? '恢复附件进入上下文' : '从上下文隐藏此附件'"
+        :aria-pressed="isHidden"
+        class="vcp-attachment-visibility absolute top-0.5 left-0.5 z-[2] w-5 h-5 rounded-full flex items-center justify-center border border-white/20 active:opacity-75 transition-opacity"
+        :class="isHidden ? 'bg-amber-600/90 text-white' : 'bg-black/55 text-white/90'"
+        @click.stop="emit('toggle-hidden')"
+      >
+        <EyeOff v-if="isHidden" :size="11" :stroke-width="2.4" />
+        <Eye v-else :size="11" :stroke-width="2.4" />
+      </button>
 
       <!-- 视频角标 -->
       <span
@@ -172,7 +201,31 @@ const handleCardClick = () => {
 
     <!-- 线性文件卡（文档 / 代码 / 音频 / 无封面视频 / 其他 / 桌面专用 / 选取中占位） -->
     <template v-else>
-      <div class="flex items-center gap-2.5 pl-2.5 py-1.5 min-w-0 flex-1" :class="showRemove ? 'pr-1' : 'pr-2.5'">
+      <!-- 左上角上下文显隐开关（小眼睛） -->
+      <button
+        v-if="canShowHideToggle"
+        type="button"
+        data-longpress-native
+        :aria-label="isHidden ? '恢复附件进入上下文' : '从上下文隐藏此附件'"
+        :aria-pressed="isHidden"
+        class="vcp-attachment-visibility absolute top-1 left-1 z-[2] w-5 h-5 rounded flex items-center justify-center active:opacity-75 transition-opacity"
+        :class="isHidden
+          ? 'text-amber-600 dark:text-amber-400 bg-amber-500/15'
+          : 'text-[var(--primary-text)] opacity-50 hover:opacity-100'"
+        @click.stop="emit('toggle-hidden')"
+      >
+        <EyeOff v-if="isHidden" :size="12" :stroke-width="2.2" />
+        <Eye v-else :size="12" :stroke-width="2.2" />
+      </button>
+
+      <div
+        class="flex items-center gap-2.5 py-1.5 min-w-0 flex-1 transition-opacity"
+        :class="[
+          canShowHideToggle ? 'pl-7' : 'pl-2.5',
+          showRemove ? 'pr-1' : 'pr-2.5',
+          isHidden ? 'opacity-55' : '',
+        ]"
+      >
         <div class="w-5 h-5 shrink-0 flex items-center justify-center">
           <div
             v-if="isPending"

@@ -461,10 +461,10 @@ async fn create_topic_branch_in_db(
 
     sqlx::query(
         "INSERT INTO message_attachments (
-            owner_type, owner_id, topic_id, msg_id, hash, attachment_order, display_name, src, status, created_at
+            owner_type, owner_id, topic_id, msg_id, hash, attachment_order, display_name, src, status, created_at, hidden_in_context
          )
          SELECT
-            ma.owner_type, ma.owner_id, ?, ma.msg_id, ma.hash, ma.attachment_order, ma.display_name, ma.src, ma.status, ma.created_at
+            ma.owner_type, ma.owner_id, ?, ma.msg_id, ma.hash, ma.attachment_order, ma.display_name, ma.src, ma.status, ma.created_at, ma.hidden_in_context
          FROM message_attachments ma
          JOIN messages m
            ON m.owner_type = ma.owner_type
@@ -1573,6 +1573,12 @@ mod tests {
             .execute(&pool)
             .await
             .expect("create current baseline schema");
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0108_attachment_hidden_in_context.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("apply attachment hidden schema");
         sqlx::query(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'agent', 'Agent', 'model', 1);

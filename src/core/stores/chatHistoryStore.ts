@@ -606,6 +606,45 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
     }
   };
 
+  const toggleAttachmentHidden = async (
+    messageKey: MessageActionKey,
+    attachmentOrder: number,
+    hash: string,
+    hidden: boolean,
+  ) => {
+    const key = messageKey.conversation;
+    const messageId = messageKey.messageId;
+    if (!isMessageActionCurrent(messageKey)) return;
+
+    const targetIndex = currentChatHistory.value.findIndex(m => m.id === messageId);
+    const targetAttachment = targetIndex !== -1
+      ? currentChatHistory.value[targetIndex].attachments?.find((att, index) =>
+        (att.attachmentOrder ?? index) === attachmentOrder && att.hash === hash,
+      )
+      : undefined;
+    const previousHidden = targetAttachment?.hiddenInContext ?? false;
+    if (targetAttachment) {
+      targetAttachment.hiddenInContext = hidden;
+    }
+
+    try {
+      await invoke<TopicActivityDto>("set_message_attachment_hidden", {
+        ownerId: key.ownerId,
+        ownerType: key.ownerType,
+        topicId: key.topicId,
+        messageId,
+        attachmentOrder,
+        hash,
+        hidden,
+      });
+    } catch (error) {
+      if (targetAttachment) {
+        targetAttachment.hiddenInContext = previousHidden;
+      }
+      throw error;
+    }
+  };
+
   const updateMessageContent = async (messageKey: MessageActionKey, newContent: string) => {
     const key = messageKey.conversation;
     const messageId = messageKey.messageId;
@@ -858,6 +897,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
     mergePersistedVoiceMessage,
     deleteMessage,
     deleteAttachment,
+    toggleAttachmentHidden,
     triggerGeneration,
     makeStreamChannel,
     inviteGroupMember,

@@ -909,6 +909,8 @@ impl AuroraBuffer {
                             | BlockType::ToolBatch
                             | BlockType::ToolResult
                             | BlockType::ToolCallSummary
+                            | BlockType::DesktopPush
+                            | BlockType::TopicRiver
                     )
                 );
                 let nodes = if next_plain_block_type.is_some() {
@@ -939,6 +941,8 @@ impl AuroraBuffer {
                             | BlockType::ToolBatch
                             | BlockType::ToolResult
                             | BlockType::ToolCallSummary
+                            | BlockType::DesktopPush
+                            | BlockType::TopicRiver
                     )
                 ) {
                     // 未闭合协议块 tail：与桌面端 VCPChat 的「封印」语义对齐——转义原文包在

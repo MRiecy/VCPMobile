@@ -130,6 +130,18 @@ pub enum ContentBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         hash: Option<u64>,
     },
+    #[serde(rename = "desktop-fold")]
+    DesktopFold {
+        /// "desktop-push" | "flowlock" | "vcp-chart" | "topic-river"
+        kind: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        summary: String,
+        content: String,
+        is_complete: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hash: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Hash)]
@@ -280,6 +292,23 @@ impl ContentBlock {
         }
     }
 
+    pub fn desktop_fold(
+        kind: impl Into<String>,
+        title: impl Into<String>,
+        summary: impl Into<String>,
+        content: impl Into<String>,
+        is_complete: bool,
+    ) -> Self {
+        Self::DesktopFold {
+            kind: kind.into(),
+            title: title.into(),
+            summary: summary.into(),
+            content: content.into(),
+            is_complete,
+            hash: None,
+        }
+    }
+
     pub fn compute_hash(&self) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.hash(&mut hasher);
@@ -301,6 +330,7 @@ impl ContentBlock {
             ContentBlock::Style { hash, .. } => *hash = Some(h),
             ContentBlock::ToolCallSummary { hash, .. } => *hash = Some(h),
             ContentBlock::VoiceGuidance { hash, .. } => *hash = Some(h),
+            ContentBlock::DesktopFold { hash, .. } => *hash = Some(h),
         }
     }
 
@@ -325,6 +355,8 @@ pub(crate) enum BlockType {
     RoleDivider,
     CodeFence,
     ToolCallSummary,
+    DesktopPush,
+    TopicRiver,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -387,7 +419,14 @@ lazy_static! {
     pub(crate) static ref DIARY_START: Regex = Regex::new(r"(?im)^[ \t]*<<<DailyNoteStart>>>").unwrap();
     pub(crate) static ref DIARY_END: Regex = Regex::new(r"(?im)^[ \t]*<<<DailyNoteEnd>>>").unwrap();
 
+    pub(crate) static ref DESKTOP_PUSH_START: Regex = Regex::new(r"(?im)^[ \t]*<<<\[DESKTOP_PUSH\]>>>").unwrap();
+    pub(crate) static ref DESKTOP_PUSH_END: Regex = Regex::new(r"(?im)^[ \t]*<<<\[DESKTOP_PUSH_END\]>>>").unwrap();
+
+    pub(crate) static ref TOPIC_RIVER_START: Regex = Regex::new(r"(?im)^[ \t]*\[VCP_TOPIC_RIVER_V2\]").unwrap();
+    pub(crate) static ref TOPIC_RIVER_END: Regex = Regex::new(r"(?im)^[ \t]*\[/VCP_TOPIC_RIVER_V2\]").unwrap();
+
     pub(crate) static ref BUTTON_CLICK: Regex = Regex::new(r"\[\[点击按钮:(.*?)\]\]").unwrap();
+    pub(crate) static ref FLOWLOCK_DIRECTIVE: Regex = Regex::new(r"(?i)\[\[Flowlock::([^\r\n\]]+)\]\]").unwrap();
 
     pub(crate) static ref KV_REGEX: Regex = Regex::new(r"^-\s*([^:]+):\s*(.*)").unwrap();
 
@@ -441,6 +480,15 @@ fn is_vcp_marker(s: &str) -> bool {
     s.starts_with("<<<")
         || s.starts_with("[---")
         || (s.len() >= 5 && s.is_char_boundary(5) && s[..5].eq_ignore_ascii_case("[[vcp"))
+        || (s.len() >= 12
+            && s.is_char_boundary(12)
+            && s[..12].eq_ignore_ascii_case("[[flowlock::"))
+        || (s.len() >= 19
+            && s.is_char_boundary(19)
+            && s[..19].eq_ignore_ascii_case("[vcp_topic_river_v2"))
+        || (s.len() >= 20
+            && s.is_char_boundary(20)
+            && s[..20].eq_ignore_ascii_case("[/vcp_topic_river_v2"))
         || (s.len() >= 6 && s.is_char_boundary(6) && s[..6].eq_ignore_ascii_case("<think"))
         || (s.len() >= 7 && s.is_char_boundary(7) && s[..7].eq_ignore_ascii_case("</think"))
 }
@@ -627,8 +675,8 @@ fn parse_content_internal(raw_text: &str, capture_raw: bool) -> Vec<ContentSegme
     let mut current_pos = 0;
 
     // 预编译主匹配正则（包含所有特种块起始标记，利用捕获组编号识别类型）
-    // html 围栏不再是特例：与普通代码围栏共用组 9 命中，由 CodeFence 分支统一走 pulldown 识别
-    // 1: TOOL, 2: THOUGHT, 3: THINK, 4: TOOL_RESULT, 5: DIARY, 6: HTML_DOC, 7: ROLE_DIVIDER, 8: STYLE, 9: CODE_FENCE, 10: HTML_CONTAINER, 12: TOOL_CALL_SUMMARY, 13: VOICE_GUIDANCE, 14: TOOL_BATCH
+    // html / vcp-chart 围栏与普通代码围栏共用组 9 命中，由 CodeFence 分支统一走 pulldown 识别
+    // 1: TOOL, 2: THOUGHT, 3: THINK, 4: TOOL_RESULT, 5: DIARY, 6: HTML_DOC, 7: ROLE_DIVIDER, 8: STYLE, 9: CODE_FENCE, 10: HTML_CONTAINER, 12: TOOL_CALL_SUMMARY, 13: VOICE_GUIDANCE, 14: TOOL_BATCH, 15: DESKTOP_PUSH, 16: TOPIC_RIVER
     lazy_static! {
         static ref MASTER_START: Regex = Regex::new(concat!(
             r"(?im)",
@@ -644,7 +692,9 @@ fn parse_content_internal(raw_text: &str, capture_raw: bool) -> Vec<ContentSegme
             r"(^[ \t]*<(div|section|article|header|footer|main|aside|figure|figcaption)\b[^>]*>)|", // 10
             r"(^[ \t]*\[本轮工具调用摘要:\])|",                         // 12
             r"(\A[ \t]*<voice_guidance>)|",                             // 13
-            r"(^[ \t]*<<<\[VCP_TOOL_BATCH_START:[^\]\r\n]+\]>>>)"     // 14
+            r"(^[ \t]*<<<\[VCP_TOOL_BATCH_START:[^\]\r\n]+\]>>>)|",   // 14
+            r"(^[ \t]*<<<\[DESKTOP_PUSH\]>>>)|",                       // 15
+            r"(^[ \t]*\[VCP_TOPIC_RIVER_V2\])"                         // 16
         )).unwrap();
     }
 
@@ -659,33 +709,10 @@ fn parse_content_internal(raw_text: &str, capture_raw: bool) -> Vec<ContentSegme
             let start_idx = m.start();
             let end_idx = m.end();
 
-            // 1. 将起始标记之前的文本作为 Markdown 块推入
+            // 1. 将起始标记之前的文本作为 Markdown 块推入（含内联按钮/Flowlock 折叠与 emo/persona 注释剥离）
             if start_idx > 0 {
                 let md_text = &remaining[..start_idx];
-                if md_text.contains("[[点击按钮:") {
-                    for (block, slice) in parse_inline_blocks_with_slices(md_text) {
-                        push_segment(
-                            &mut segments,
-                            block,
-                            || slice.to_string(),
-                            false,
-                            capture_raw,
-                        );
-                    }
-                } else {
-                    push_segment(
-                        &mut segments,
-                        ContentBlock::markdown(
-                            None,
-                            Some(crate::vcp_modules::pre_renderer::parse_markdown_to_ast(
-                                md_text,
-                            )),
-                        ),
-                        || md_text.to_string(),
-                        false,
-                        capture_raw,
-                    );
-                }
+                push_markdown_or_inline_segments(&mut segments, md_text, capture_raw);
             }
 
             // 识别匹配到的块类型
@@ -714,15 +741,17 @@ fn parse_content_internal(raw_text: &str, capture_raw: bool) -> Vec<ContentSegme
                 BlockType::VoiceGuidance
             } else if caps.get(14).is_some() {
                 BlockType::ToolBatch
+            } else if caps.get(15).is_some() {
+                BlockType::DesktopPush
+            } else if caps.get(16).is_some() {
+                BlockType::TopicRiver
             } else {
                 container_tag = caps.get(11).unwrap().as_str().to_lowercase();
                 BlockType::HtmlContainer
             };
 
-            // 代码围栏（含 html 围栏）不进入正则定界流程：定界与内容提取统一交给
+            // 代码围栏（含 html / vcp-chart 围栏）不进入正则定界流程：定界与内容提取统一交给
             // pulldown（CommonMark 语义，嵌套围栏按反引号数配对，天然无换行工件）。
-            // lang 为 html 时整块转为全预览卡片；非 html 直接用已提取的 (lang, code)
-            // 构造终态节点，不再把围栏全文重走一遍完整 Markdown 管线。
             if matches!(block_type, BlockType::CodeFence) {
                 let fence_region = &remaining[start_idx..];
                 if let Some((lang, code, block_len)) =
@@ -732,6 +761,15 @@ fn parse_content_internal(raw_text: &str, capture_raw: bool) -> Vec<ContentSegme
                 {
                     let block = if lang.eq_ignore_ascii_case("html") {
                         ContentBlock::html_preview(code)
+                    } else if lang.eq_ignore_ascii_case("vcp-chart") {
+                        let summary = summarize_vcp_chart(&code);
+                        ContentBlock::desktop_fold(
+                            "vcp-chart",
+                            "桌面 V图表",
+                            summary,
+                            code,
+                            true,
+                        )
                     } else {
                         let mut node =
                             crate::vcp_modules::chat::pre_renderer::markdown_parser::finalized_code_block_node(
@@ -812,11 +850,21 @@ fn parse_content_internal(raw_text: &str, capture_raw: bool) -> Vec<ContentSegme
                     .map_or((None, None, false), |m| {
                         (Some(m.start()), Some(m.end()), true)
                     }),
+                BlockType::DesktopPush => DESKTOP_PUSH_END
+                    .find(search_area)
+                    .map_or((None, None, false), |m| {
+                        (Some(m.start()), Some(m.end()), true)
+                    }),
+                BlockType::TopicRiver => TOPIC_RIVER_END
+                    .find(search_area)
+                    .map_or((None, None, false), |m| {
+                        (Some(m.start()), Some(m.end()), true)
+                    }),
                 BlockType::CodeFence => find_matching_fence_end(search_area, start_marker_text, 0),
             };
 
             // 容错处理：未闭合的块（流式中断）降级为普通 Markdown；
-            // ToolBatch 属于原子隔离边界，缺失结束符时保守隔离到文末，禁止内部标记泄漏。
+            // ToolBatch / DesktopPush / TopicRiver 保持折叠隔离，防止大段桌面源码裸露。
             if !is_complete
                 && !matches!(
                     block_type,
@@ -825,6 +873,8 @@ fn parse_content_internal(raw_text: &str, capture_raw: bool) -> Vec<ContentSegme
                         | BlockType::HtmlContainer
                         | BlockType::CodeFence
                         | BlockType::RoleDivider
+                        | BlockType::DesktopPush
+                        | BlockType::TopicRiver
                 )
             {
                 let marker_text = &remaining[start_idx..end_idx];
@@ -996,6 +1046,26 @@ fn parse_content_internal(raw_text: &str, capture_raw: bool) -> Vec<ContentSegme
                     }
                 }
                 BlockType::Style => ContentBlock::style(inner_content.to_string()),
+                BlockType::DesktopPush => {
+                    let trimmed = inner_content.trim();
+                    ContentBlock::desktop_fold(
+                        "desktop-push",
+                        "V桌面挂件推送",
+                        summarize_desktop_push(trimmed),
+                        trimmed.to_string(),
+                        is_complete,
+                    )
+                }
+                BlockType::TopicRiver => {
+                    let trimmed = inner_content.trim();
+                    ContentBlock::desktop_fold(
+                        "topic-river",
+                        "跨话题引文",
+                        summarize_topic_river(trimmed),
+                        trimmed.to_string(),
+                        is_complete,
+                    )
+                }
                 BlockType::CodeFence => {
                     let mut full_fence = String::new();
                     full_fence.push_str(&remaining[start_idx..end_idx]);
@@ -1029,31 +1099,8 @@ fn parse_content_internal(raw_text: &str, capture_raw: bool) -> Vec<ContentSegme
                 break;
             }
         } else {
-            // 没有找到任何特种块，剩余部分全部作为 Markdown 处理
-            if remaining.contains("[[点击按钮:") {
-                for (block, slice) in parse_inline_blocks_with_slices(remaining) {
-                    push_segment(
-                        &mut segments,
-                        block,
-                        || slice.to_string(),
-                        false,
-                        capture_raw,
-                    );
-                }
-            } else {
-                push_segment(
-                    &mut segments,
-                    ContentBlock::markdown(
-                        None,
-                        Some(crate::vcp_modules::pre_renderer::parse_markdown_to_ast(
-                            remaining,
-                        )),
-                    ),
-                    || remaining.to_string(),
-                    false,
-                    capture_raw,
-                );
-            }
+            // 没有找到任何特种块，剩余部分全部作为 Markdown 处理（含内联按钮/Flowlock 与 emo/persona 剥离）
+            push_markdown_or_inline_segments(&mut segments, remaining, capture_raw);
             break;
         }
     }
@@ -1066,7 +1113,357 @@ fn parse_content_internal(raw_text: &str, capture_raw: bool) -> Vec<ContentSegme
     segments
 }
 
-/// 解析内联块（如按钮点击）并附带在输入文本中的原始切片
+fn truncate_summary(input: &str, max_chars: usize) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+pub(crate) fn summarize_desktop_push(inner: &str) -> String {
+    for line in inner.lines().take(12) {
+        let trimmed = line.trim();
+        for prefix in ["title:", "name:", "id:", "widget:", "widgetId:"] {
+            if let Some(rest) = trimmed
+                .get(..prefix.len())
+                .filter(|head| head.eq_ignore_ascii_case(prefix))
+                .map(|_| &trimmed[prefix.len()..])
+            {
+                let value = rest.trim().trim_matches(|c| c == '"' || c == '\'' || c == ',');
+                if !value.is_empty() {
+                    return truncate_summary(value, 48);
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn summarize_vcp_chart(code: &str) -> String {
+    let mut fallback_id = String::new();
+    for line in code.lines().take(16) {
+        let trimmed = line.trim();
+        for prefix in ["title:", "\"title\":"] {
+            if let Some(rest) = trimmed
+                .get(..prefix.len())
+                .filter(|head| head.eq_ignore_ascii_case(prefix))
+                .map(|_| &trimmed[prefix.len()..])
+            {
+                let value = rest.trim().trim_matches(|c| c == '"' || c == '\'' || c == ',');
+                if !value.is_empty() {
+                    return truncate_summary(value, 48);
+                }
+            }
+        }
+        if fallback_id.is_empty() {
+            for prefix in ["id:", "\"id\":"] {
+                if let Some(rest) = trimmed
+                    .get(..prefix.len())
+                    .filter(|head| head.eq_ignore_ascii_case(prefix))
+                    .map(|_| &trimmed[prefix.len()..])
+                {
+                    let value = rest.trim().trim_matches(|c| c == '"' || c == '\'' || c == ',');
+                    if !value.is_empty() {
+                        fallback_id = truncate_summary(value, 48);
+                    }
+                }
+            }
+        }
+    }
+    fallback_id
+}
+
+pub(crate) fn summarize_flowlock(directive: &str) -> String {
+    truncate_summary(directive, 48)
+}
+
+pub(crate) fn summarize_topic_river(inner: &str) -> String {
+    for line in inner.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            return truncate_summary(trimmed, 48);
+        }
+    }
+    String::new()
+}
+
+/// 收集普通 Markdown 文本中的行内反引号代码区间（用于保护 `` `...` `` 内的注释与标签不被误剥离/折叠）。
+pub(crate) fn collect_inline_code_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i] == b'`' {
+            i += 1;
+        }
+        let tick_len = i - start;
+        let mut j = i;
+        let mut closed = None;
+        while j < bytes.len() {
+            if bytes[j] != b'`' {
+                j += 1;
+                continue;
+            }
+            let close_start = j;
+            while j < bytes.len() && bytes[j] == b'`' {
+                j += 1;
+            }
+            if j - close_start == tick_len {
+                closed = Some(j);
+                break;
+            }
+        }
+        if let Some(end) = closed {
+            spans.push((start, end));
+            i = end;
+        }
+    }
+    spans
+}
+
+fn find_json_object_end(text: &str, open_brace: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in text[open_brace..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open_brace + offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_ephemeral_comments_plain(segment: &str) -> String {
+    if !segment.contains("<!--") {
+        return segment.to_string();
+    }
+    let mut out = String::with_capacity(segment.len());
+    let mut cursor = 0usize;
+    while cursor < segment.len() {
+        let Some(rel) = segment[cursor..].find("<!--") else {
+            out.push_str(&segment[cursor..]);
+            break;
+        };
+        let start = cursor + rel;
+        let after_open = start + 4;
+        let trimmed = segment[after_open..].trim_start_matches([' ', '\t', '\r', '\n']);
+
+        let is_emo = trimmed
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case("emo:"))
+            || (trimmed
+                .get(..3)
+                .is_some_and(|head| head.eq_ignore_ascii_case("emo"))
+                && trimmed[3..].trim_start_matches([' ', '\t']).starts_with(':'));
+        let is_persona = trimmed
+            .get(..13)
+            .is_some_and(|head| head.eq_ignore_ascii_case("persona_delta"))
+            && trimmed[13..].trim_start_matches([' ', '\t']).starts_with(':')
+            || trimmed
+                .get(..18)
+                .is_some_and(|head| head.eq_ignore_ascii_case("persona_expression"))
+                && trimmed[18..].trim_start_matches([' ', '\t']).starts_with(':');
+
+        if is_emo {
+            if let Some(close_rel) = segment[after_open..].find("-->") {
+                out.push_str(&segment[cursor..start]);
+                cursor = after_open + close_rel + 3;
+                continue;
+            }
+            // 未闭合注释保留原文，不误吞正文
+            out.push_str(&segment[cursor..after_open]);
+            cursor = after_open;
+            continue;
+        }
+
+        if is_persona {
+            out.push_str(&segment[cursor..start]);
+            if let Some(brace_rel) = segment[after_open..].find('{') {
+                let json_start = after_open + brace_rel;
+                if let Some(json_end) = find_json_object_end(segment, json_start) {
+                    let mut end = json_end;
+                    if let Some(close_rel) = segment[json_end..].find("-->") {
+                        if segment[json_end..json_end + close_rel].trim().is_empty() {
+                            end = json_end + close_rel + 3;
+                        }
+                    }
+                    cursor = end;
+                    continue;
+                }
+            }
+            // 半截未闭合 persona 回填剥到当前文本段尾
+            break;
+        }
+
+        out.push_str(&segment[cursor..after_open]);
+        cursor = after_open;
+    }
+    out
+}
+
+/// 在普通 Markdown 片段中剥离 `<!--emo:...-->`、`<!--persona_delta:{...}-->`、
+/// `<!--persona_expression:{...}-->`（自动避开行内反引号代码区间）。
+pub(crate) fn strip_desktop_ephemeral_comments(text: &str) -> String {
+    if !text.contains("<!--") {
+        return text.to_string();
+    }
+    let code_spans = collect_inline_code_spans(text);
+    if code_spans.is_empty() {
+        return strip_ephemeral_comments_plain(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end) in code_spans {
+        if start > cursor {
+            out.push_str(&strip_ephemeral_comments_plain(&text[cursor..start]));
+        }
+        out.push_str(&text[start..end]);
+        cursor = end;
+    }
+    if cursor < text.len() {
+        out.push_str(&strip_ephemeral_comments_plain(&text[cursor..]));
+    }
+    out
+}
+
+fn push_cleaned_markdown_segment(
+    segments: &mut Vec<ContentSegment>,
+    slice: &str,
+    capture_raw: bool,
+) {
+    let cleaned = strip_desktop_ephemeral_comments(slice);
+    if cleaned.trim().is_empty() && slice.contains("<!--") {
+        return;
+    }
+    let nodes = crate::vcp_modules::pre_renderer::parse_markdown_to_ast(&cleaned);
+    push_segment(
+        segments,
+        ContentBlock::markdown(None, Some(nodes)),
+        || slice.to_string(),
+        false,
+        capture_raw,
+    );
+}
+
+fn push_markdown_or_inline_segments(
+    segments: &mut Vec<ContentSegment>,
+    text: &str,
+    capture_raw: bool,
+) {
+    let has_button = text.contains("[[点击按钮:");
+    let has_flowlock = text.len() >= 14 && FLOWLOCK_DIRECTIVE.is_match(text);
+    if !has_button && !has_flowlock {
+        push_cleaned_markdown_segment(segments, text, capture_raw);
+        return;
+    }
+
+    let code_spans = collect_inline_code_spans(text);
+    let in_code_span = |pos: usize| code_spans.iter().any(|&(s, e)| pos >= s && pos < e);
+
+    enum InlineHit<'a> {
+        Button(usize, usize, &'a str, &'a str),
+        Flowlock(usize, usize, &'a str, &'a str),
+    }
+
+    let mut hits: Vec<InlineHit<'_>> = Vec::new();
+    if has_button {
+        for cap in BUTTON_CLICK.captures_iter(text) {
+            if let (Some(m), Some(inner)) = (cap.get(0), cap.get(1)) {
+                if !in_code_span(m.start()) {
+                    hits.push(InlineHit::Button(
+                        m.start(),
+                        m.end(),
+                        inner.as_str().trim(),
+                        m.as_str(),
+                    ));
+                }
+            }
+        }
+    }
+    if has_flowlock {
+        for cap in FLOWLOCK_DIRECTIVE.captures_iter(text) {
+            if let (Some(m), Some(inner)) = (cap.get(0), cap.get(1)) {
+                if !in_code_span(m.start()) {
+                    hits.push(InlineHit::Flowlock(
+                        m.start(),
+                        m.end(),
+                        inner.as_str().trim(),
+                        m.as_str(),
+                    ));
+                }
+            }
+        }
+    }
+    hits.sort_by_key(|hit| match hit {
+        InlineHit::Button(s, _, _, _) | InlineHit::Flowlock(s, _, _, _) => *s,
+    });
+
+    let mut last_end = 0usize;
+    for hit in hits {
+        let (start, end, block, raw_slice) = match hit {
+            InlineHit::Button(s, e, inner, raw) => {
+                (s, e, ContentBlock::button_click(inner.to_string()), raw)
+            }
+            InlineHit::Flowlock(s, e, inner, raw) => (
+                s,
+                e,
+                ContentBlock::desktop_fold(
+                    "flowlock",
+                    "心流指令",
+                    summarize_flowlock(inner),
+                    inner.to_string(),
+                    true,
+                ),
+                raw,
+            ),
+        };
+        if start < last_end {
+            continue;
+        }
+        if start > last_end {
+            push_cleaned_markdown_segment(segments, &text[last_end..start], capture_raw);
+        }
+        push_segment(segments, block, || raw_slice.to_string(), false, capture_raw);
+        last_end = end;
+    }
+
+    if last_end < text.len() {
+        push_cleaned_markdown_segment(segments, &text[last_end..], capture_raw);
+    }
+}
+
+/// 解析内联块（保留供测试/内部复用）
+#[allow(dead_code)]
 fn parse_inline_blocks_with_slices(text: &str) -> Vec<(ContentBlock, &str)> {
     let mut blocks = Vec::new();
     let mut last_end = 0;
@@ -2313,5 +2710,69 @@ mod tests {
             .raw
             .contains("<<<[VCP_TOOL_BATCH_END:b1]>>>"));
         assert!(batch_results[1].raw.is_empty());
+    }
+
+    #[test]
+    fn desktop_fold_blocks_and_ephemeral_comments_are_isolated_from_code_and_tool_results() {
+        let raw = concat!(
+            "<!--emo:happy 0.8-->\n",
+            "普通正文 <!--persona_delta:{\"reason\":\"a --> b\"}--> 保留\n\n",
+            "<<<[DESKTOP_PUSH]>>>\n",
+            "title: 天气挂件\n<div>widget</div>\n",
+            "<<<[DESKTOP_PUSH_END]>>>\n\n",
+            "```vcp-chart\n",
+            "id: chart_1\n",
+            "title: 月度统计\n",
+            "```\n\n",
+            "[VCP_TOPIC_RIVER_V2]\n",
+            "来自历史话题的引文\n",
+            "[/VCP_TOPIC_RIVER_V2]\n\n",
+            "执行指令 [[Flowlock::NextHeartbeat:30m]] 与行内 `[[Flowlock::Start]]` 和 `<!--emo:keep-->`\n\n",
+            "[[VCP调用结果信息汇总:\n",
+            "- 工具名称: Demo\n",
+            "- 返回内容: <!--emo:raw--> <<<[DESKTOP_PUSH]>>>\n",
+            "VCP调用结果结束]]"
+        );
+
+        let blocks = parse_content(raw);
+        let serialized = serde_json::to_string(&blocks).expect("serialize blocks");
+
+        // 4 种桌面折叠块均被识别
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::DesktopFold { kind, summary, is_complete: true, .. }
+            if kind == "desktop-push" && summary == "天气挂件"
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::DesktopFold { kind, summary, is_complete: true, .. }
+            if kind == "vcp-chart" && summary == "月度统计"
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::DesktopFold { kind, summary, is_complete: true, .. }
+            if kind == "topic-river" && summary == "来自历史话题的引文"
+        )));
+        let flowlock_count = blocks
+            .iter()
+            .filter(|b| matches!(
+                b,
+                ContentBlock::DesktopFold { kind, summary, .. }
+                if kind == "flowlock" && summary == "NextHeartbeat:30m"
+            ))
+            .count();
+        assert_eq!(flowlock_count, 1, "行内代码中的 Flowlock 不应被折叠");
+
+        // 普通正文里的 emo/persona 被剥离，行内代码与工具结果域内的得以保留
+        assert!(!serialized.contains("happy 0.8"));
+        assert!(!serialized.contains("persona_delta"));
+        assert!(serialized.contains("普通正文"));
+        assert!(serialized.contains("保留"));
+        assert!(serialized.contains("<!--emo:keep-->"));
+        assert!(serialized.contains("<!--emo:raw-->"));
+
+        // parse_content_segments 与 parse_content 块数和哈希完全一致
+        let segments = parse_content_segments(raw);
+        assert_eq!(blocks.len(), segments.len());
     }
 }

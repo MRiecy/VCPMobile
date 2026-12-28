@@ -807,6 +807,12 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0108_attachment_hidden_in_context.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::raw_sql("INSERT INTO agents(owner_type,agent_id,name,model,updated_at) VALUES('agent','a','Agent','test',1);
             INSERT INTO topics(owner_type,owner_id,topic_id,title,created_at,updated_at) VALUES('agent','a','t','Topic',1,1);").execute(&pool).await.unwrap();
         (

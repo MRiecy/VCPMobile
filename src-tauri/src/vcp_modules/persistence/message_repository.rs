@@ -9,9 +9,10 @@ use sqlx::Row;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
 
-// v3 derives dedicated JEV tool-use blocks from canonical text. Invalidate
+// v4 folds desktop-only protocol blocks (DESKTOP_PUSH / Flowlock / vcp-chart /
+// VCP_TOPIC_RIVER_V2) and strips ephemeral emo/persona comments. Invalidate
 // only local render caches; message content and sync hashes stay unchanged.
-pub const RENDERER_SCHEMA_VERSION: i64 = 3;
+pub const RENDERER_SCHEMA_VERSION: i64 = 4;
 const MAX_SAFE_JSON_INTEGER: u64 = (1_u64 << 53) - 1;
 
 /// Resolve a stored message's author from its complete identity. A group
@@ -1106,20 +1107,22 @@ impl MessageRepository {
             sqlx::query(
                 "INSERT INTO message_attachments (
                     owner_type, owner_id, topic_id, msg_id, hash, attachment_order,
-                    display_name, src, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    display_name, src, status, created_at, hidden_in_context
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(owner_type, owner_id, topic_id, msg_id, attachment_order)
                  DO UPDATE SET
                     hash = excluded.hash,
                     display_name = excluded.display_name,
                     src = excluded.src,
                     status = excluded.status,
-                    created_at = excluded.created_at
+                    created_at = excluded.created_at,
+                    hidden_in_context = excluded.hidden_in_context
                  WHERE message_attachments.hash IS NOT excluded.hash
                     OR message_attachments.display_name IS NOT excluded.display_name
                     OR message_attachments.src IS NOT excluded.src
                     OR message_attachments.status IS NOT excluded.status
-                    OR message_attachments.created_at IS NOT excluded.created_at",
+                    OR message_attachments.created_at IS NOT excluded.created_at
+                    OR message_attachments.hidden_in_context IS NOT excluded.hidden_in_context",
             )
             .bind(&key.owner_type)
             .bind(&key.owner_id)
@@ -1131,6 +1134,7 @@ impl MessageRepository {
             .bind(&att.src)
             .bind(&att.status)
             .bind(timestamp)
+            .bind(if att.hidden_in_context { 1_i64 } else { 0_i64 })
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
@@ -1175,6 +1179,12 @@ mod tombstone_tests {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0108_attachment_hidden_in_context.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO agents(owner_type,agent_id,name,model,updated_at) VALUES ('agent','owner','Owner','',1); INSERT INTO topics(owner_type,owner_id,topic_id,title,created_at,updated_at) VALUES ('agent','owner','topic','Topic',1,1)")
             .execute(&pool).await.unwrap();
         let key = TopicKey::new("agent", "owner", "topic");

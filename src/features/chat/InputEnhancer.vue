@@ -582,6 +582,11 @@ const removeStagedAttachment = (index: number) => {
   attachmentStore.removeStaged(index);
 };
 
+const toggleStagedAttachmentHidden = (index: number) => {
+  if (historyStore.isSubmitting) return;
+  attachmentStore.toggleStagedHidden(index);
+};
+
 const handleClickOutside = (event: MouseEvent) => {
   if (attachMenuOpen.value && rootRef.value && !rootRef.value.contains(event.target as Node)) {
     attachMenuOpen.value = false;
@@ -691,6 +696,7 @@ onUnmounted(() => {
       variant="staged"
       :attachments="attachmentStore.stagedAttachments"
       @remove="removeStagedAttachment"
+      @toggle-hidden="toggleStagedAttachmentHidden"
     />
 
     <!-- 群组邀请与 JEV 会话控制 -->

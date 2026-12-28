@@ -1,12 +1,15 @@
 use serde::{Deserialize, Serialize};
 
 use crate::vcp_modules::content_parser::{
-    extract_tool_name, find_tool_batch_end, find_tool_request_end, find_tool_result_end,
-    parse_daily_note_tool_request, parse_jev_tool_request, parse_legacy_daily_note,
-    scan_tool_batch_segments, BatchInnerSegment, BlockType, ParsedDailyNote, ToolCallSummaryItem,
-    ToolResultDetail, BUTTON_CLICK, DIARY_END, DIARY_START, GENERIC_CODE_FENCE_START, HTML_DOC_END,
-    HTML_DOC_START, ROLE_DIVIDER, STYLE_TAG_END, STYLE_TAG_START, THINK_END, THINK_START,
-    THOUGHT_END, THOUGHT_START, TOOL_BATCH_START, TOOL_RESULT_START, TOOL_START,
+    collect_inline_code_spans, extract_tool_name, find_tool_batch_end, find_tool_request_end,
+    find_tool_result_end, parse_daily_note_tool_request, parse_jev_tool_request,
+    parse_legacy_daily_note, scan_tool_batch_segments, strip_desktop_ephemeral_comments,
+    summarize_desktop_push, summarize_flowlock, summarize_topic_river, summarize_vcp_chart,
+    BatchInnerSegment, BlockType, ParsedDailyNote, ToolCallSummaryItem, ToolResultDetail,
+    BUTTON_CLICK, DESKTOP_PUSH_END, DESKTOP_PUSH_START, DIARY_END, DIARY_START,
+    FLOWLOCK_DIRECTIVE, GENERIC_CODE_FENCE_START, HTML_DOC_END, HTML_DOC_START, ROLE_DIVIDER,
+    STYLE_TAG_END, STYLE_TAG_START, THINK_END, THINK_START, THOUGHT_END, THOUGHT_START,
+    TOOL_BATCH_START, TOOL_RESULT_START, TOOL_START, TOPIC_RIVER_END, TOPIC_RIVER_START,
     VOICE_GUIDANCE_END, VOICE_GUIDANCE_START,
 };
 use crate::vcp_modules::pre_renderer::MarkdownNode;
@@ -107,6 +110,16 @@ pub enum StreamBlock {
     },
     #[serde(rename = "voice-guidance")]
     VoiceGuidance {
+        content: String,
+        is_complete: bool,
+        hash: String,
+    },
+    #[serde(rename = "desktop-fold")]
+    DesktopFold {
+        kind: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        summary: String,
         content: String,
         is_complete: bool,
         hash: String,
@@ -454,7 +467,9 @@ impl StreamBlockParser {
                             BlockType::CodeFence
                             | BlockType::Thought
                             | BlockType::Diary
-                            | BlockType::ToolCallSummary => line_start_of(remaining, rel),
+                            | BlockType::ToolCallSummary
+                            | BlockType::DesktopPush
+                            | BlockType::TopicRiver => line_start_of(remaining, rel),
                             BlockType::ToolBatch => {
                                 floor_char_boundary(remaining, rel.saturating_sub(p.marker_len))
                             }
@@ -630,7 +645,7 @@ fn find_earliest_start_marker(
     at_message_start: bool,
 ) -> Option<(usize, usize, BlockType)> {
     // 行首锚定、匹配必落在单行内的模式（含 THINK_START）
-    let bounded: [(&regex::Regex, BlockType); 8] = [
+    let bounded: [(&regex::Regex, BlockType); 10] = [
         (&TOOL_START, BlockType::Tool),
         (&TOOL_BATCH_START, BlockType::ToolBatch),
         (&THINK_START, BlockType::Think),
@@ -642,6 +657,8 @@ fn find_earliest_start_marker(
             &crate::vcp_modules::content_parser::TOOL_CALL_SUMMARY_START,
             BlockType::ToolCallSummary,
         ),
+        (&DESKTOP_PUSH_START, BlockType::DesktopPush),
+        (&TOPIC_RIVER_START, BlockType::TopicRiver),
     ];
     // 内部含无界重复（`[^>]*` / `[^\]]*?` / `[\s>]`）、理论上匹配可跨行的模式
     let multiline: [(&regex::Regex, BlockType); 4] = [
@@ -737,6 +754,8 @@ fn find_end_marker(
             return Some((0, 0));
         }
         BlockType::Style => STYLE_TAG_END.find_at(search_area, scan_from),
+        BlockType::DesktopPush => DESKTOP_PUSH_END.find_at(search_area, scan_from),
+        BlockType::TopicRiver => TOPIC_RIVER_END.find_at(search_area, scan_from),
     };
     m.map(|m| (m.start(), m.end()))
 }
@@ -953,6 +972,18 @@ fn build_stream_block(
                     let hash = HashAggregator::compute_content_hash(&code);
                     return StreamBlock::html_preview(code, hash);
                 }
+                if lang.eq_ignore_ascii_case("vcp-chart") {
+                    let summary = summarize_vcp_chart(&code);
+                    let hash = HashAggregator::compute_content_hash(&format!("vcp-chart:{code}"));
+                    return StreamBlock::DesktopFold {
+                        kind: "vcp-chart".to_string(),
+                        title: "桌面 V图表".to_string(),
+                        summary,
+                        content: code,
+                        is_complete: true,
+                        hash,
+                    };
+                }
                 // 非 html：pulldown 已完成定界与提取，直接构造终态节点，
                 // 不再把围栏全文重走一遍完整 Markdown 管线（4 道预处理 + pulldown 重提取）
                 let mut node =
@@ -987,6 +1018,32 @@ fn build_stream_block(
             let hash = HashAggregator::compute_content_hash(inner_content);
             StreamBlock::style(inner_content.to_string(), hash)
         }
+        BlockType::DesktopPush => {
+            let trimmed = inner_content.trim();
+            let summary = summarize_desktop_push(trimmed);
+            let hash = HashAggregator::compute_content_hash(&format!("desktop-push:{trimmed}"));
+            StreamBlock::DesktopFold {
+                kind: "desktop-push".to_string(),
+                title: "V桌面挂件推送".to_string(),
+                summary,
+                content: trimmed.to_string(),
+                is_complete: true,
+                hash,
+            }
+        }
+        BlockType::TopicRiver => {
+            let trimmed = inner_content.trim();
+            let summary = summarize_topic_river(trimmed);
+            let hash = HashAggregator::compute_content_hash(&format!("topic-river:{trimmed}"));
+            StreamBlock::DesktopFold {
+                kind: "topic-river".to_string(),
+                title: "跨话题引文".to_string(),
+                summary,
+                content: trimmed.to_string(),
+                is_complete: true,
+                hash,
+            }
+        }
     }
 }
 
@@ -1008,7 +1065,8 @@ fn split_markdown_paragraphs(text: &str, break_from: usize) -> (Vec<StreamBlock>
 
         let mut blocks = Vec::new();
         for para in stable.split("\n\n") {
-            let trimmed = para.trim();
+            let cleaned = strip_desktop_ephemeral_comments(para);
+            let trimmed = cleaned.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -1030,26 +1088,66 @@ fn split_markdown_paragraphs(text: &str, break_from: usize) -> (Vec<StreamBlock>
     }
 }
 
-/// 从 Markdown 块中提取内联按钮点击
+/// 从 Markdown 块中提取内联按钮点击与 Flowlock 指令折叠
 fn extract_inline_buttons(mut blocks: Vec<StreamBlock>) -> Vec<StreamBlock> {
     let mut result = Vec::new();
 
     for block in blocks.drain(..) {
         match block {
             StreamBlock::Markdown { content, nodes, .. } => {
+                let has_button = content.contains("[[点击按钮:");
+                let has_flowlock = content.len() >= 14 && FLOWLOCK_DIRECTIVE.is_match(&content);
+                if !has_button && !has_flowlock {
+                    let hash = HashAggregator::compute_content_hash(&content);
+                    result.push(StreamBlock::markdown(content, nodes, hash));
+                    continue;
+                }
+
+                let code_spans = collect_inline_code_spans(&content);
+                let in_code_span = |pos: usize| code_spans.iter().any(|&(s, e)| pos >= s && pos < e);
+                let mut hits: Vec<(usize, usize, bool, String)> = Vec::new();
+                if has_button {
+                    for cap in BUTTON_CLICK.captures_iter(&content) {
+                        if let (Some(m), Some(btn)) = (cap.get(0), cap.get(1)) {
+                            if !in_code_span(m.start()) {
+                                hits.push((
+                                    m.start(),
+                                    m.end(),
+                                    true,
+                                    btn.as_str().trim().to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if has_flowlock {
+                    for cap in FLOWLOCK_DIRECTIVE.captures_iter(&content) {
+                        if let (Some(m), Some(dir)) = (cap.get(0), cap.get(1)) {
+                            if !in_code_span(m.start()) {
+                                hits.push((
+                                    m.start(),
+                                    m.end(),
+                                    false,
+                                    dir.as_str().trim().to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if hits.is_empty() {
+                    let hash = HashAggregator::compute_content_hash(&content);
+                    result.push(StreamBlock::markdown(content, nodes, hash));
+                    continue;
+                }
+                hits.sort_by_key(|h| h.0);
+
                 let mut last_end = 0;
-                let mut has_button = false;
-
-                for cap in BUTTON_CLICK.captures_iter(&content) {
-                    has_button = true;
-                    let Some(m) = cap.get(0) else { continue };
-                    let Some(btn_content) = cap.get(1) else {
+                for (start, end, is_button, inner) in hits {
+                    if start < last_end {
                         continue;
-                    };
-
-                    // 按钮前的文本作为 Markdown 块
-                    if m.start() > last_end {
-                        let before = content[last_end..m.start()].trim().to_string();
+                    }
+                    if start > last_end {
+                        let before = content[last_end..start].trim().to_string();
                         if !before.is_empty() {
                             let before_nodes =
                                 crate::vcp_modules::pre_renderer::parse_markdown_to_ast(&before);
@@ -1057,27 +1155,33 @@ fn extract_inline_buttons(mut blocks: Vec<StreamBlock>) -> Vec<StreamBlock> {
                             result.push(StreamBlock::markdown(before, Some(before_nodes), hash));
                         }
                     }
-
-                    let btn_text = btn_content.as_str().trim().to_string();
-                    let hash = HashAggregator::compute_content_hash(&btn_text);
-                    result.push(StreamBlock::button_click(btn_text, hash));
-                    last_end = m.end();
+                    if is_button {
+                        let hash = HashAggregator::compute_content_hash(&inner);
+                        result.push(StreamBlock::button_click(inner, hash));
+                    } else {
+                        let summary = summarize_flowlock(&inner);
+                        let hash =
+                            HashAggregator::compute_content_hash(&format!("flowlock:{inner}"));
+                        result.push(StreamBlock::DesktopFold {
+                            kind: "flowlock".to_string(),
+                            title: "心流指令".to_string(),
+                            summary,
+                            content: inner,
+                            is_complete: true,
+                            hash,
+                        });
+                    }
+                    last_end = end;
                 }
 
-                if has_button {
-                    // 最后一个按钮后的文本
-                    if last_end < content.len() {
-                        let after = content[last_end..].trim().to_string();
-                        if !after.is_empty() {
-                            let after_nodes =
-                                crate::vcp_modules::pre_renderer::parse_markdown_to_ast(&after);
-                            let hash = HashAggregator::compute_content_hash(&after);
-                            result.push(StreamBlock::markdown(after, Some(after_nodes), hash));
-                        }
+                if last_end < content.len() {
+                    let after = content[last_end..].trim().to_string();
+                    if !after.is_empty() {
+                        let after_nodes =
+                            crate::vcp_modules::pre_renderer::parse_markdown_to_ast(&after);
+                        let hash = HashAggregator::compute_content_hash(&after);
+                        result.push(StreamBlock::markdown(after, Some(after_nodes), hash));
                     }
-                } else {
-                    let hash = HashAggregator::compute_content_hash(&content);
-                    result.push(StreamBlock::markdown(content, nodes, hash));
                 }
             }
             other => result.push(other),

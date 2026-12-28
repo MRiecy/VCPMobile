@@ -317,6 +317,296 @@ fn bounded_attachment_name(value: &str) -> String {
 ///    `\n\n[附加文件] (文件名: {name})\n{text}\n[/附加文件结束: {name}]`
 /// 2. 【多模态富资产】：图片、音频或视频只编译为带 CAS hash/MIME 的 `local_file` 描述；
 ///    host path 不进入模型消息。底层 VCP Client 按数据库 CAS 事实解析，River full 则生成 attempt copy。
+const TOOL_RESULT_START_MARKER: &str = "[[VCP调用结果信息汇总:";
+const TOOL_RESULT_END_MARKER: &str = "VCP调用结果结束]]";
+const TOOL_BATCH_START_PREFIX: &str = "<<<[VCP_TOOL_BATCH_START:";
+
+fn is_line_leading_blank_for_tool_result(text: &str, index: usize) -> bool {
+    let line_start = text[..index].rfind('\n').map(|pos| pos + 1).unwrap_or(0);
+    let mut prefix = &text[line_start..index];
+    loop {
+        prefix = prefix.trim_start_matches([' ', '\t', '\r']);
+        if let Some(rest) = prefix.strip_prefix("<!--VCP_THOUGHT_CHAIN_") {
+            if let Some(end) = rest.find("-->") {
+                if !rest[..end].is_empty() && rest[..end].bytes().all(|b| b.is_ascii_digit()) {
+                    prefix = &rest[end + 3..];
+                    continue;
+                }
+            }
+        }
+        if let Some(rest) = prefix.strip_prefix("<<<[") {
+            let after_end = rest.strip_prefix("END_").unwrap_or(rest);
+            if let Some(after_role) = after_end.strip_prefix("ROLE_DIVIDE_") {
+                if let Some(end) = after_role.find("]>>>") {
+                    if !after_role[..end].is_empty()
+                        && after_role[..end]
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase())
+                    {
+                        prefix = &after_role[end + 4..];
+                        continue;
+                    }
+                }
+            }
+        }
+        return prefix.is_empty();
+    }
+}
+
+fn is_line_trailing_blank_for_tool_result(text: &str, after_index: usize) -> bool {
+    for byte in text[after_index..].bytes() {
+        match byte {
+            b'\n' | b'\r' => return true,
+            b' ' | b'\t' => continue,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn find_next_tool_result_start(text: &str, from: usize) -> Option<usize> {
+    let mut cursor = from.min(text.len());
+    while cursor < text.len() {
+        let rel = text[cursor..].find(TOOL_RESULT_START_MARKER)?;
+        let idx = cursor + rel;
+        if is_line_leading_blank_for_tool_result(text, idx) {
+            return Some(idx);
+        }
+        cursor = idx + TOOL_RESULT_START_MARKER.len();
+    }
+    None
+}
+
+fn find_next_tool_result_end(text: &str, from: usize) -> Option<usize> {
+    let mut cursor = from.min(text.len());
+    while cursor <= text.len() {
+        let rel = text[cursor..].find(TOOL_RESULT_END_MARKER)?;
+        let idx = cursor + rel;
+        let after = idx + TOOL_RESULT_END_MARKER.len();
+        if is_line_trailing_blank_for_tool_result(text, after) {
+            return Some(idx);
+        }
+        cursor = after;
+    }
+    None
+}
+
+fn find_nested_tool_result_end(text: &str, start_index: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut cursor = start_index + TOOL_RESULT_START_MARKER.len();
+    let mut next_start = find_next_tool_result_start(text, cursor);
+
+    while cursor <= text.len() && depth > 0 {
+        let next_end = find_next_tool_result_end(text, cursor)?;
+        if let Some(ns) = next_start {
+            if ns < next_end {
+                depth += 1;
+                cursor = ns + TOOL_RESULT_START_MARKER.len();
+                next_start = find_next_tool_result_start(text, cursor);
+                continue;
+            }
+        }
+        depth -= 1;
+        cursor = next_end + TOOL_RESULT_END_MARKER.len();
+        if depth == 0 {
+            return Some(cursor);
+        }
+        if let Some(ns) = next_start {
+            if ns < cursor {
+                next_start = find_next_tool_result_start(text, cursor);
+            }
+        }
+    }
+    None
+}
+
+fn collect_legacy_closed_tool_result_ranges(
+    text: &str,
+    recover_unclosed: bool,
+) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    if !text.contains(TOOL_RESULT_START_MARKER) {
+        return ranges;
+    }
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let Some(start) = find_next_tool_result_start(text, cursor) else {
+            break;
+        };
+        if let Some(end) = find_nested_tool_result_end(text, start) {
+            ranges.push((start, end));
+            cursor = end;
+        } else {
+            if recover_unclosed {
+                if let Some(last_end) = text.rfind(TOOL_RESULT_END_MARKER) {
+                    if last_end >= start {
+                        ranges.push((start, last_end + TOOL_RESULT_END_MARKER.len()));
+                    }
+                }
+            }
+            break;
+        }
+    }
+    ranges
+}
+
+fn collect_closed_tool_result_ranges(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains(TOOL_RESULT_START_MARKER) {
+        return Vec::new();
+    }
+    if !text.contains(TOOL_BATCH_START_PREFIX) {
+        return collect_legacy_closed_tool_result_ranges(text, false);
+    }
+
+    let mut batches = Vec::new();
+    let mut scan = 0usize;
+    while scan < text.len() {
+        let Some(rel) = text[scan..].find(TOOL_BATCH_START_PREFIX) else {
+            break;
+        };
+        let start = scan + rel;
+        let id_start = start + TOOL_BATCH_START_PREFIX.len();
+        let Some(close_rel) = text[id_start..].find("]>>>") else {
+            break;
+        };
+        let batch_id = &text[id_start..id_start + close_rel];
+        if batch_id.is_empty() || batch_id.contains(['\r', '\n', ']']) {
+            scan = id_start;
+            continue;
+        }
+        let content_start = id_start + close_rel + 4;
+        let end_token = format!("<<<[VCP_TOOL_BATCH_END:{batch_id}]>>>");
+        if let Some(end_rel) = text[content_start..].find(&end_token) {
+            let content_end = content_start + end_rel;
+            let end = content_end + end_token.len();
+            batches.push((start, content_start, content_end, end, true));
+            scan = end;
+        } else {
+            batches.push((start, content_start, text.len(), text.len(), false));
+            break;
+        }
+    }
+
+    if batches.is_empty() {
+        return collect_legacy_closed_tool_result_ranges(text, false);
+    }
+
+    let mut ranges = Vec::new();
+    let mut cursor = 0usize;
+    for (start, content_start, content_end, end, closed) in batches {
+        for (s, e) in collect_legacy_closed_tool_result_ranges(&text[cursor..start], false) {
+            ranges.push((cursor + s, cursor + e));
+        }
+        for (s, e) in
+            collect_legacy_closed_tool_result_ranges(&text[content_start..content_end], closed)
+        {
+            ranges.push((content_start + s, content_start + e));
+        }
+        cursor = end;
+    }
+    for (s, e) in collect_legacy_closed_tool_result_ranges(&text[cursor..], false) {
+        ranges.push((cursor + s, cursor + e));
+    }
+    ranges
+}
+
+fn is_tool_result_hidden(raw: &str) -> bool {
+    let Some(after_marker) = raw.strip_prefix(TOOL_RESULT_START_MARKER) else {
+        return false;
+    };
+    let trimmed = after_marker.trim_start_matches([' ', '\t']);
+    if trimmed
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("[hidden]"))
+        || trimmed
+            .get(..13)
+            .is_some_and(|s| s.eq_ignore_ascii_case("<!--hidden-->"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("(hidden)"))
+    {
+        return true;
+    }
+
+    let mut limit = raw.len().min(300);
+    while limit > 0 && !raw.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    for line in raw[..limit].lines() {
+        let trimmed_line = line.trim_start_matches([' ', '\t']);
+        let Some(after_dash) = trimmed_line.strip_prefix('-') else {
+            continue;
+        };
+        let rest = after_dash.trim_start_matches([' ', '\t']);
+        let value = rest
+            .strip_prefix("注入上下文:")
+            .or_else(|| rest.strip_prefix("上下文注入:"))
+            .or_else(|| rest.strip_prefix("上下文状态:"))
+            .or_else(|| {
+                rest.get(..8)
+                    .filter(|k| k.eq_ignore_ascii_case("context:"))
+                    .map(|_| &rest[8..])
+            });
+        if let Some(val) = value {
+            let v = val.trim_start_matches([' ', '\t']);
+            if v.starts_with("隐藏")
+                || v.starts_with("否")
+                || v.get(..6)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("hidden"))
+                || v.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("false"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 剥离消息中已标记为隐藏（`[HIDDEN]` / `注入上下文: 隐藏`）的已闭合 VCP 工具结果块，
+/// 与 VCPChat 桌面端 `stripHiddenToolResults` 保持一致。
+pub fn strip_hidden_tool_results(text: &str) -> String {
+    if !text.contains(TOOL_RESULT_START_MARKER) {
+        return text.to_string();
+    }
+    let ranges = collect_closed_tool_result_ranges(text);
+    if ranges.is_empty() {
+        return text.to_string();
+    }
+    let hidden: Vec<(usize, usize)> = ranges
+        .into_iter()
+        .filter(|&(start, end)| is_tool_result_hidden(&text[start..end]))
+        .collect();
+    if hidden.is_empty() {
+        return text.to_string();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end) in hidden {
+        if start > cursor {
+            out.push_str(&text[cursor..start]);
+        }
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+
+    // 收拢因剔除块留下的连续 3 个及以上换行
+    let mut collapsed = String::with_capacity(out.len());
+    let mut newline_run = 0usize;
+    for ch in out.chars() {
+        if ch == '\n' {
+            newline_run += 1;
+            if newline_run <= 2 {
+                collapsed.push(ch);
+            }
+        } else {
+            newline_run = 0;
+            collapsed.push(ch);
+        }
+    }
+    collapsed
+}
+
 pub fn assemble_history_for_vcp(
     history: &[ChatMessage],
     is_group: bool,
@@ -357,13 +647,21 @@ pub fn assemble_history_for_vcp(
             combined_text.push_str(&format!("[{}的发言]:\n", speaker_name));
         }
 
-        // 3. 核心消息正文
-        combined_text.push_str(&msg.content);
+        // 3. 核心消息正文（剥离已标记为 [HIDDEN] 的隐藏工具结果块）
+        let effective_content = strip_hidden_tool_results(&msg.content);
+        combined_text.push_str(&effective_content);
 
         let mut content_parts = Vec::new();
+        let mut has_any_attachment = false;
+        let mut has_visible_attachment = false;
 
         if let Some(attachments) = &msg.attachments {
             for att in attachments {
+                has_any_attachment = true;
+                if att.hidden_in_context {
+                    continue;
+                }
+                has_visible_attachment = true;
                 let attachment_name = bounded_attachment_name(&att.name);
                 let is_desktop_only = att.status.as_deref() == Some("desktop_only");
                 let valid_hash = att
@@ -447,6 +745,15 @@ pub fn assemble_history_for_vcp(
                     ));
                 }
             }
+        }
+
+        if msg.role == "user"
+            && has_any_attachment
+            && !has_visible_attachment
+            && content_parts.is_empty()
+            && effective_content.trim().is_empty()
+        {
+            combined_text.push_str("(用户消息中的附件已从上下文隐藏)");
         }
 
         // 4. 新版时间锚定机制 (元数据 A - 伪系统/user内联块格式)
@@ -761,5 +1068,89 @@ mod desktop_only_tests {
                 .expect("serialize desktop pdf");
         assert!(desktop_json.contains("桌面附件文本"));
         assert!(!desktop_json.contains("local_file"));
+    }
+
+    #[test]
+    fn hidden_attachments_are_excluded_from_outbound_context() {
+        let hidden_only = ChatMessage {
+            id: "m1".into(),
+            role: "user".into(),
+            content: String::new(),
+            timestamp: 1,
+            attachments: Some(vec![Attachment {
+                r#type: "image/png".into(),
+                name: "secret.png".into(),
+                hash: Some("e".repeat(64)),
+                status: Some("ready".into()),
+                hidden_in_context: true,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let assembled = assemble_history_for_vcp(&[hidden_only], false, false);
+        assert_eq!(assembled[0]["content"], "(用户消息中的附件已从上下文隐藏)");
+
+        let mixed = ChatMessage {
+            id: "m2".into(),
+            role: "user".into(),
+            content: "看看附件".into(),
+            timestamp: 2,
+            attachments: Some(vec![
+                Attachment {
+                    r#type: "text/plain".into(),
+                    name: "hidden.txt".into(),
+                    hash: Some("a".repeat(64)),
+                    status: Some("desktop_only".into()),
+                    extracted_text: Some("绝密文本".into()),
+                    hidden_in_context: true,
+                    ..Default::default()
+                },
+                Attachment {
+                    r#type: "text/plain".into(),
+                    name: "visible.txt".into(),
+                    hash: Some("b".repeat(64)),
+                    status: Some("ready".into()),
+                    extracted_text: Some("公开文本".into()),
+                    hidden_in_context: false,
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let mixed_json = serde_json::to_string(&assemble_history_for_vcp(&[mixed], false, false))
+            .expect("serialize mixed");
+        assert!(!mixed_json.contains("绝密文本"));
+        assert!(!mixed_json.contains("hidden.txt"));
+        assert!(mixed_json.contains("公开文本"));
+        assert!(mixed_json.contains("visible.txt"));
+    }
+
+    #[test]
+    fn hidden_tool_results_are_stripped_while_preserving_visible_and_batch_markers() {
+        let content = concat!(
+            "前半段\n\n",
+            "<<<[VCP_TOOL_BATCH_START:2026-12-28T16:00:00+08:00]>>>\n",
+            "[[VCP调用结果信息汇总: [HIDDEN]\n- 工具名称: SecretTool\n- 状态: SUCCESS\nVCP调用结果结束]]\n\n",
+            "[[VCP调用结果信息汇总:\n- 工具名称: VisibleTool\n- 状态: SUCCESS\nVCP调用结果结束]]\n",
+            "<<<[VCP_TOOL_BATCH_END:2026-12-28T16:00:00+08:00]>>>\n\n",
+            "[[VCP调用结果信息汇总:\n- 工具名称: MetaHidden\n- 注入上下文: 隐藏\nVCP调用结果结束]]\n\n",
+            "后半段"
+        );
+        let msg = ChatMessage {
+            id: "m3".into(),
+            role: "assistant".into(),
+            content: content.into(),
+            timestamp: 3,
+            ..Default::default()
+        };
+        let assembled = assemble_history_for_vcp(&[msg], false, false);
+        let out = assembled[0]["content"].as_str().expect("string content");
+        assert!(out.contains("前半段"));
+        assert!(out.contains("VisibleTool"));
+        assert!(out.contains("<<<[VCP_TOOL_BATCH_START:2026-12-28T16:00:00+08:00]>>>"));
+        assert!(out.contains("<<<[VCP_TOOL_BATCH_END:2026-12-28T16:00:00+08:00]>>>"));
+        assert!(out.contains("后半段"));
+        assert!(!out.contains("SecretTool"));
+        assert!(!out.contains("MetaHidden"));
     }
 }
