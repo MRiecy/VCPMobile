@@ -5,10 +5,9 @@
  * 职责：作为所有全局业务 Feature 视图的统一挂载点。
  *
  * 架构说明：
- * 1. Settings/Agent/Group 等低频页面首次打开时才挂载，挂载后保持常驻 DOM，
- *    以保留组件本地状态（表单草稿等）并确保 SlidePage 的 leave 动画正常完成。
- * 2. SyncSessionView 使用 v-if 按需渲染，因其状态完全由 syncSessionStore 管理，
- *    且已纳入 OverlayStore pageStack 统一管控。
+ * 1. Settings/Agent/Group/HubSyncCenter 等低频页面首次打开时才挂载，挂载后保持常驻 DOM，
+ *    以保留组件本地状态并确保 SlidePage 的 leave 动画正常完成。
+ * 2. 所有视图均纳入 OverlayStore pageStack 统一管控。
  *
  * 注意：此组件内的视图通过 SlidePage 管理滑入/滑出动画，
  * 物理上它们会渲染在 GlobalOverlayManager 提供的容器中。
@@ -24,7 +23,7 @@ const AgentSettingsView = defineAsyncComponent(() => import('../features/agent/A
 const GroupSettingsView = defineAsyncComponent(() => import('../features/agent/GroupSettingsView.vue'));
 
 // 其余页面同样按需异步加载，状态由 Store 完全托管
-const SyncSessionView = defineAsyncComponent(() => import('../features/sync/SyncSessionView.vue'));
+const HubSyncCenterView = defineAsyncComponent(() => import('../features/hub/HubSyncCenterView.vue'));
 const RebuildSessionView = defineAsyncComponent(() => import('../features/settings/components/RebuildSessionView.vue'));
 const DistributedView = defineAsyncComponent(() => import('../features/distributed/DistributedView.vue'));
 const SettingsView = defineAsyncComponent(() => import('../features/settings/SettingsView.vue'));
@@ -56,6 +55,7 @@ const createFirstOpenLatch = (isOpen: () => boolean) => {
 const settingsMounted = createFirstOpenLatch(() => overlayStore.isSettingsOpen);
 const agentSettingsMounted = createFirstOpenLatch(() => overlayStore.isAgentSettingsOpen);
 const groupSettingsMounted = createFirstOpenLatch(() => overlayStore.isGroupSettingsOpen);
+const hubSyncCenterMounted = createFirstOpenLatch(() => overlayStore.isHubSyncCenterOpen);
 const tarvenSettingsMounted = createFirstOpenLatch(() => overlayStore.isTarvenSettingsOpen);
 const voiceSettingsMounted = createFirstOpenLatch(() => overlayStore.isVoiceSettingsOpen);
 const voiceStyleGuidanceMounted = createFirstOpenLatch(() => overlayStore.isVoiceStyleGuidanceOpen);
@@ -109,10 +109,12 @@ const globalSearchMounted = createFirstOpenLatch(() => overlayStore.isGlobalSear
       @close="overlayStore.closeTarvenSettings()"
     />
 
-    <SyncSessionView
-      :data-vcp-modal-id="pageModalId('syncSession')"
-      v-if="overlayStore.isSyncSessionOpen"
-      :z-index="overlayStore.getPageZIndex('syncSession')"
+    <HubSyncCenterView
+      :data-vcp-modal-id="pageModalId('hubSyncCenter')"
+      v-if="hubSyncCenterMounted"
+      :is-open="overlayStore.isHubSyncCenterOpen"
+      :z-index="overlayStore.getPageZIndex('hubSyncCenter')"
+      @close="overlayStore.closeHubSyncCenter()"
     />
     <VoiceOptionsView
       v-if="voiceSettingsMounted"

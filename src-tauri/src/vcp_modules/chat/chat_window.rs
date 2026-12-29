@@ -27,6 +27,7 @@ struct Member {
     id: String,
     timestamp: i64,
     remote_ordinal: Option<i64>,
+    sync_origin: String,
     content_hash: String,
     finish_reason: Option<String>,
     updated_at: i64,
@@ -119,6 +120,8 @@ pub struct KnownWindowRow {
     updated_at: Option<i64>,
     #[serde(default)]
     remote_ordinal: Option<i64>,
+    #[serde(default)]
+    sync_origin: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -173,7 +176,7 @@ async fn select_members(
     limit: usize,
 ) -> Result<Vec<Member>, sqlx::Error> {
     let mut q = QueryBuilder::<Sqlite>::new(
-        "SELECT msg_id AS id, timestamp, remote_ordinal, content_hash, finish_reason, updated_at FROM messages WHERE owner_type = ",
+        "SELECT msg_id AS id, timestamp, remote_ordinal, sync_origin, content_hash, finish_reason, updated_at FROM messages WHERE owner_type = ",
     );
     q.push_bind(&key.owner_type)
         .push(" AND owner_id = ")
@@ -776,6 +779,9 @@ async fn changed_rows(
                     && k.finish_reason == m.finish_reason
                     && k.updated_at == Some(m.updated_at)
                     && k.remote_ordinal == m.remote_ordinal
+                    && k.sync_origin
+                        .as_deref()
+                        .is_none_or(|origin| origin == m.sync_origin.as_str())
             })
         })
         .map(|m| m.id.as_str())

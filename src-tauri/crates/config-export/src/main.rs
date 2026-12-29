@@ -38,7 +38,6 @@ fn outputs() -> Result<Vec<(&'static str, String)>, String> {
         IdentityConfig,
         ServerConfig,
         LogConfig,
-        SyncConfig,
         HubConfig,
         DistributedConfig,
         ConversationConfig,

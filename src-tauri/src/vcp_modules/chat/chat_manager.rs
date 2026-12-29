@@ -1,6 +1,4 @@
 use crate::vcp_modules::message_service;
-use crate::vcp_modules::sync_service::{SyncCommand, SyncState};
-use crate::vcp_modules::sync_types::DeleteTarget;
 use crate::vcp_modules::topic_types::{MessageKey, TopicActivityDto, TopicKey};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
@@ -105,6 +103,13 @@ pub struct ChatMessage {
         skip_serializing_if = "Option::is_none"
     )]
     pub remote_ordinal: Option<i64>,
+
+    #[serde(
+        rename = "syncOrigin",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sync_origin: Option<String>,
 
     #[serde(
         rename = "liveReferences",
@@ -291,11 +296,11 @@ pub async fn delete_messages(
     msg_ids: Vec<String>,
 ) -> Result<TopicActivityDto, String> {
     let key = TopicKey::new(owner_type, owner_id, &topic_id);
-    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
     let result =
-        message_service::delete_messages_with_outbox(&db_state, &key, msg_ids, None, hub_enabled)
+        message_service::delete_messages_with_outbox(&db_state, &key, msg_ids, None, hub_tracking)
             .await?;
-    if hub_enabled {
+    if hub_tracking {
         crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
     }
     if let Err(error) = crate::vcp_modules::chat::voice_service::stop_bubble_for_messages(
@@ -321,26 +326,10 @@ pub async fn delete_messages(
         )
         .await;
     }
-    notify_message_deletions(&app_handle, &key, &result);
     Ok(TopicActivityDto {
         msg_count: result.msg_count,
         updated_at: result.topic_updated_at,
     })
-}
-
-pub fn notify_message_deletions<R: tauri::Runtime>(
-    app_handle: &tauri::AppHandle<R>,
-    topic: &TopicKey,
-    result: &message_service::MessageDeletionResult,
-) {
-    if let Some(sync_state) = app_handle.try_state::<SyncState>() {
-        for message_id in &result.deleted_ids {
-            let _ = sync_state.ws_sender.send(SyncCommand::NotifyDelete {
-                target: DeleteTarget::Message(MessageKey::new(topic.clone(), message_id)),
-                deleted_at: result.deleted_at,
-            });
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -380,15 +369,15 @@ pub async fn truncate_history_after_message(
     anchor_message_id: String,
 ) -> Result<TopicActivityDto, String> {
     let key = TopicKey::new(owner_type, owner_id, &topic_id);
-    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
     let deletion = message_service::truncate_history_after_message_with_outbox(
         &db_state,
         &key,
         &anchor_message_id,
-        hub_enabled,
+        hub_tracking,
     )
     .await?;
-    if hub_enabled {
+    if hub_tracking {
         crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
     }
     finish_history_truncation(&app_handle, &key, &deletion).await;
@@ -426,7 +415,4 @@ async fn finish_history_truncation(
         )
         .await;
     }
-    notify_message_deletions(app_handle, key, deletion);
 }
-
-// --- 增量同步逻辑 (Delta Sync) (Moved to sync_manager.rs) ---

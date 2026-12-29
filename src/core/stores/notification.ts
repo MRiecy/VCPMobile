@@ -39,15 +39,32 @@ export interface HubBulkProgress {
 }
 
 export interface HubStatusSnapshot {
-  enabled: boolean;
+  standaloneMode: boolean;
+  configured: boolean;
   state: HubConnectionState;
   cdsReady: boolean;
   hubEpoch: string | null;
   lastAppliedSeq: number;
   lastError: string | null;
-  urlConfigured: boolean;
   autoCacheHistory: boolean;
   bulk: HubBulkProgress;
+}
+
+export interface HubCacheSummary {
+  totalActiveTopics: number;
+  fullyCachedTopics: number;
+  pendingTopics: number;
+  cachedMessages: number;
+}
+
+export interface HubTurnForkedEvent {
+  ownerType: 'agent' | 'group';
+  ownerId: string;
+  sourceTopicId: string;
+  newTopicId: string;
+  title: string;
+  migratedCount: number;
+  reason: 'topic_archived' | 'topic_not_found';
 }
 
 export interface HubOutboxItemDto {
@@ -104,13 +121,13 @@ const createDefaultHubBulkProgress = (): HubBulkProgress => ({
 });
 
 const createDefaultHubStatus = (): HubStatusSnapshot => ({
-  enabled: false,
-  state: 'disabled',
+  standaloneMode: false,
+  configured: false,
+  state: 'fallback',
   cdsReady: false,
   hubEpoch: null,
   lastAppliedSeq: 0,
   lastError: null,
-  urlConfigured: false,
   autoCacheHistory: false,
   bulk: createDefaultHubBulkProgress(),
 });
@@ -153,7 +170,7 @@ export const useNotificationStore = defineStore('notification', () => {
       ...payload,
       bulk: payload.bulk ? { ...payload.bulk } : hubStatus.value.bulk,
     };
-    if (!payload.enabled) {
+    if (payload.standaloneMode) {
       hubOutboxStatus.value = createDefaultHubOutboxStatus();
     }
   };
@@ -189,7 +206,7 @@ export const useNotificationStore = defineStore('notification', () => {
     }
 
     // --- 单例抑制逻辑 (P0 级别优化) ---
-    // 如果提供了固定 ID (如 vcp_sync_connection_status)，则尝试查找并更新现有 Toast
+    // 如果提供了固定 ID (如 vcp_hub_outbox_rejected)，则尝试查找并更新现有 Toast
     if (payload.id) {
       // 1) 检查当前活动 Toast：如果同 ID 已在展示，直接原地更新
       const existingIndex = activeToasts.value.findIndex(t => t.id === payload.id);

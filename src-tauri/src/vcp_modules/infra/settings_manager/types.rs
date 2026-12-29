@@ -30,7 +30,6 @@ pub const VOICE_TTS_VOICES: &[&str] = &[
     "Milo",
     "Dean",
 ];
-pub const SYNC_LOG_LEVELS: &[&str] = &["TRACE", "DEBUG", "INFO", "WARN", "ERROR"];
 pub const DEFAULT_VOICE_GUIDANCE_RULES: &str = r#"———VCPMobile语音系统自动注入———
 现在你是在VCP的实时语音聊天中，像真实交谈一样口语化聊天就好啦。
 VCP现在支持全新语音控制：
@@ -161,15 +160,8 @@ config_struct!(LogConfig {
     url: String = String::new(),
     key: String = String::new()
 });
-config_struct!(SyncConfig {
-    server_url: String = String::new(),
-    http_url: String = String::new(),
-    token: String = String::new(),
-    log_level: String = "INFO".into(),
-    prerender_enabled: bool = false,
-});
 config_struct!(HubConfig {
-    enabled: bool = false,
+    standalone_mode: bool = false,
     url: String = String::new(),
     token: String = String::new(),
     auto_cache_history: bool = false,
@@ -253,7 +245,6 @@ config_struct!(Settings {
     identity: IdentityConfig = IdentityConfig::default(),
     server: ServerConfig = ServerConfig::default(),
     log: LogConfig = LogConfig::default(),
-    sync: SyncConfig = SyncConfig::default(),
     hub: HubConfig = HubConfig::default(),
     distributed: DistributedConfig = DistributedConfig::default(),
     conversation: ConversationConfig = ConversationConfig::default(),
@@ -275,7 +266,6 @@ pub enum ConfigDomain {
     Identity,
     Server,
     Log,
-    Sync,
     Hub,
     Distributed,
     Conversation,
@@ -285,11 +275,10 @@ pub enum ConfigDomain {
 }
 
 impl ConfigDomain {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::Identity,
         Self::Server,
         Self::Log,
-        Self::Sync,
         Self::Hub,
         Self::Distributed,
         Self::Conversation,
@@ -303,7 +292,6 @@ impl ConfigDomain {
             Self::Identity => "identity",
             Self::Server => "server",
             Self::Log => "log",
-            Self::Sync => "sync",
             Self::Hub => "hub",
             Self::Distributed => "distributed",
             Self::Conversation => "conversation",
@@ -430,7 +418,6 @@ pub enum ConfigEffect {
     NextNarration,
     NextVoiceTask,
     NextCall,
-    NextSync,
     Reconnect,
 }
 

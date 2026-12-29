@@ -11,7 +11,7 @@ use super::types::{
     HubChatSubmitResponse, HubChatWithdrawRequest, HubErrorEnvelope, HubHealthResponse,
     HubInfoResponse, HubMutateResponse, HubOkResponse, HubOwnerCreateResponse, HubSearchRequest,
     HubSearchResponse, HubTopicArchiveResponse, HubTopicBranchResponse, HubTopicCreateResponse,
-    HubTopicDeleteResponse, HubTopicMessagesResponse,
+    HubTopicDeleteResponse, HubTopicMessagesResponse, HubTurnAppendRequest, HubTurnAppendResponse,
 };
 use crate::vcp_modules::agent::avatar_service::MAX_AVATAR_BYTES;
 use crate::vcp_modules::infra::utils::{calculate_sha256, finalize_sha256_hex, is_valid_cas_hash};
@@ -1266,6 +1266,37 @@ impl HubClient {
             .http
             .post(url)
             .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    // ========================================================================
+    // Step 5A: Offline Turn Replay (`POST /hub/topics/:ot/:oid/:tid/turns/append`)
+    // ========================================================================
+
+    pub async fn append_topic_turn(
+        &self,
+        op_id: &str,
+        key: &TopicKey,
+        request: &HubTurnAppendRequest,
+    ) -> Result<HubTurnAppendResponse, HubClientError> {
+        let url = self.endpoint_url(&[
+            "hub",
+            "topics",
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id,
+            "turns",
+            "append",
+        ])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .json(request)
             .timeout(WRITE_REQUEST_TIMEOUT)
             .send()
             .await

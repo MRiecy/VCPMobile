@@ -21,14 +21,6 @@ export interface DiskSpaceDto {
   volume?: string;
 }
 
-export interface BatteryStatusDto {
-  level: number | null;
-  isPowerSaveMode: boolean;
-  status: string | null;
-  temperature: number | null;
-  unavailable?: Record<string, string>;
-}
-
 export interface NativeFileStartDetail {
   operationId?: string;
   selectionIndex?: number;

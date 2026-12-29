@@ -6,7 +6,7 @@ import { useAvatarStore } from '../stores/avatar';
 import { useTopicStore } from '../stores/topicListManager';
 
 /**
- * 统一的数据重载逻辑：重建/同步/主题切换后调用，
+ * 统一的数据重载逻辑：预渲染重建或主题切换后调用，
  * 确保前端所有缓存层（AST HTML 缓存、消息数组、话题列表）与后端一致。
  */
 export function useDataReload() {
@@ -17,10 +17,10 @@ export function useDataReload() {
   const topicStore = useTopicStore();
 
   const performFullReload = async () => {
-    // 1. 清理 AST HTML 缓存（重建/同步后 AST 结构可能已变）
+    // 1. 清理 AST HTML 缓存（重建后 AST 结构可能已变）
     clearHtmlCache();
 
-    // 2. 刷新 agents/groups 元数据与同步后可能变化的头像缓存
+    // 2. 刷新 agents/groups 元数据与头像缓存
     await Promise.all([
       assistantStore.fetchAgentsAndGroups(),
       avatarStore.refreshMetadata(),

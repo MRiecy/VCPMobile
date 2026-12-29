@@ -18,6 +18,7 @@ use super::types::{
     HubBootstrapResponse, HubChangesResponse, HubLiveReferenceDto, HubMessageDto, HubOwnerDto,
     HubTopicDto, HubTopicMessagesResponse, LoadedRange, HUB_PROTOCOL_VERSION,
 };
+use crate::vcp_modules::avatar_service::is_valid_avatar_owner;
 use crate::vcp_modules::content_parser::ContentBlock;
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::group_types::{
@@ -26,13 +27,9 @@ use crate::vcp_modules::group_types::{
 use crate::vcp_modules::infra::file_manager;
 use crate::vcp_modules::infra::utils::{calculate_sha256, is_valid_cas_hash, now_millis};
 use crate::vcp_modules::message_repository::{
-    compile_and_serialize_render_async, RENDERER_SCHEMA_VERSION,
+    compile_and_serialize_render_async, compute_message_fingerprint, RENDERER_SCHEMA_VERSION,
 };
-use crate::vcp_modules::sync_dto::{
-    AgentSyncDTO, AgentTopicSyncDTO, GroupSyncDTO, GroupTopicSyncDTO,
-};
-use crate::vcp_modules::sync_hash::HashAggregator;
-use crate::vcp_modules::sync_types::is_valid_avatar_owner;
+pub(crate) use crate::vcp_modules::topic_types::recompute_topic_activity;
 use crate::vcp_modules::topic_types::{OwnerKey, TopicKey};
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool};
 use std::collections::{HashMap, HashSet};
@@ -146,65 +143,6 @@ async fn set_hub_sync_state_kv(
     .execute(&mut *tx)
     .await
     .map_err(|e| format!("更新 hub_sync_state({key}) 失败: {e}"))?;
-    Ok(())
-}
-
-/// Unified `topics.msg_count` and `last_message_updated_at` recomputation.
-/// Uses `SUM(CASE ...)` (never `COUNT(0)`) so synced and local-only counts stay exact.
-pub(crate) async fn recompute_topic_activity(
-    tx: &mut SqliteConnection,
-    key: &TopicKey,
-) -> Result<(), String> {
-    sqlx::query(
-        "UPDATE topics
-         SET
-             msg_count = CASE
-                 WHEN remote_msg_count IS NOT NULL THEN MAX(
-                     0,
-                     remote_msg_count
-                     + COALESCE((
-                         SELECT SUM(CASE WHEN m.sync_origin = 'local' AND m.remote_ordinal IS NULL AND m.deleted_at IS NULL THEN 1 ELSE 0 END)
-                         FROM messages m
-                         WHERE m.owner_type = topics.owner_type
-                           AND m.owner_id = topics.owner_id
-                           AND m.topic_id = topics.topic_id
-                     ), 0)
-                     - COALESCE((
-                         SELECT SUM(CASE WHEN m.remote_ordinal IS NOT NULL AND m.deleted_at IS NOT NULL THEN 1 ELSE 0 END)
-                         FROM messages m
-                         WHERE m.owner_type = topics.owner_type
-                           AND m.owner_id = topics.owner_id
-                           AND m.topic_id = topics.topic_id
-                     ), 0)
-                 )
-                 ELSE COALESCE((
-                     SELECT COUNT(*)
-                     FROM messages m
-                     WHERE m.owner_type = topics.owner_type
-                       AND m.owner_id = topics.owner_id
-                       AND m.topic_id = topics.topic_id
-                       AND m.deleted_at IS NULL
-                 ), 0)
-             END,
-             last_message_updated_at = MAX(
-                 COALESCE((
-                     SELECT MAX(m.updated_at)
-                     FROM messages m
-                     WHERE m.owner_type = topics.owner_type
-                       AND m.owner_id = topics.owner_id
-                       AND m.topic_id = topics.topic_id
-                       AND m.deleted_at IS NULL
-                 ), 0),
-                 remote_last_message_at
-             )
-         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
-    )
-    .bind(&key.owner_type)
-    .bind(&key.owner_id)
-    .bind(&key.topic_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| format!("重算话题计数失败 ({}): {e}", key.topic_id))?;
     Ok(())
 }
 
@@ -616,24 +554,14 @@ async fn upsert_owner_in_tx(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
 
-            let config_hash = HashAggregator::compute_agent_config_hash(&AgentSyncDTO {
-                name: name.clone(),
-                system_prompt: system_prompt.clone(),
-                model: model.clone(),
-                temperature,
-                context_token_limit,
-                max_output_tokens,
-                stream_output,
-            });
-
             // Strictly preserve mobile_system_prompt, use_temperature, voice_config.
             // Explicitly set deleted_at = NULL to support entity recovery.
             sqlx::query(
                 "INSERT INTO agents (
                     owner_type, agent_id, name, system_prompt, model, temperature,
                     context_token_limit, max_output_tokens, stream_output,
-                    config_hash, updated_at, deleted_at
-                 ) VALUES ('agent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    updated_at, deleted_at
+                 ) VALUES ('agent', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                  ON CONFLICT(owner_type, agent_id) DO UPDATE SET
                     name = excluded.name,
                     system_prompt = excluded.system_prompt,
@@ -642,7 +570,6 @@ async fn upsert_owner_in_tx(
                     context_token_limit = excluded.context_token_limit,
                     max_output_tokens = excluded.max_output_tokens,
                     stream_output = excluded.stream_output,
-                    config_hash = excluded.config_hash,
                     updated_at = excluded.updated_at,
                     deleted_at = NULL",
             )
@@ -654,7 +581,6 @@ async fn upsert_owner_in_tx(
             .bind(context_token_limit)
             .bind(max_output_tokens)
             .bind(if stream_output { 1_i32 } else { 0_i32 })
-            .bind(&config_hash)
             .bind(updated_at)
             .execute(&mut *tx)
             .await
@@ -724,18 +650,6 @@ async fn upsert_owner_in_tx(
                 }
             }
 
-            let config_hash = HashAggregator::compute_group_config_hash(&GroupSyncDTO {
-                name: name.clone(),
-                members: canonical_members.clone(),
-                mode: mode.clone(),
-                member_tags: Some(member_tags.clone()),
-                group_prompt: group_prompt.clone(),
-                invite_prompt: invite_prompt.clone(),
-                use_unified_model,
-                unified_model: unified_model.clone(),
-                tag_match_mode: Some(tag_match_mode.clone()),
-                created_at,
-            });
             let member_tags_json = serialize_member_tags(Some(&member_tags))?;
 
             let has_mode_settings = meta.get("modeSettings").is_some_and(|v| v.is_object());
@@ -762,8 +676,8 @@ async fn upsert_owner_in_tx(
                     enable_context_message_window, context_message_window_size,
                     group_prompt, invite_prompt,
                     use_unified_model, unified_model, tag_match_mode, member_tags,
-                    created_at, config_hash, updated_at, deleted_at
-                 ) VALUES ('group', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    created_at, updated_at, deleted_at
+                 ) VALUES ('group', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                  ON CONFLICT(owner_type, group_id) DO UPDATE SET
                     name = excluded.name,
                     mode = excluded.mode,
@@ -777,7 +691,6 @@ async fn upsert_owner_in_tx(
                     tag_match_mode = excluded.tag_match_mode,
                     member_tags = excluded.member_tags,
                     created_at = excluded.created_at,
-                    config_hash = excluded.config_hash,
                     updated_at = excluded.updated_at,
                     deleted_at = NULL",
             )
@@ -794,7 +707,6 @@ async fn upsert_owner_in_tx(
             .bind(&tag_match_mode)
             .bind(&member_tags_json)
             .bind(created_at)
-            .bind(&config_hash)
             .bind(updated_at)
             .bind(if has_mode_settings { 1_i32 } else { 0_i32 })
             .bind(remote_enable_win)
@@ -934,8 +846,6 @@ struct NormalizedTopicMeta {
     locked: bool,
     unread: bool,
     archived_at: Option<i64>,
-    config_hash: String,
-    content_hash: String,
     remote_msg_count: i64,
     remote_last_message_at: i64,
     remote_revision: String,
@@ -994,28 +904,6 @@ fn normalize_topic_dto(topic: &HubTopicDto) -> NormalizedTopicMeta {
         None
     };
 
-    let config_hash = if topic.owner_type == "group" {
-        HashAggregator::compute_group_topic_metadata_hash(&GroupTopicSyncDTO {
-            id: topic.topic_id.clone(),
-            name: title.clone(),
-            created_at,
-            owner_id: topic.owner_id.clone(),
-            config_hash: String::new(),
-            updated_at,
-        })
-    } else {
-        HashAggregator::compute_agent_topic_metadata_hash(&AgentTopicSyncDTO {
-            id: topic.topic_id.clone(),
-            name: title.clone(),
-            created_at,
-            locked,
-            unread,
-            owner_id: topic.owner_id.clone(),
-            config_hash: String::new(),
-            updated_at,
-        })
-    };
-
     NormalizedTopicMeta {
         title,
         created_at,
@@ -1023,8 +911,6 @@ fn normalize_topic_dto(topic: &HubTopicDto) -> NormalizedTopicMeta {
         locked,
         unread,
         archived_at,
-        config_hash,
-        content_hash: topic.content_revision.to_string(),
         remote_msg_count: topic.msg_count.max(0),
         remote_last_message_at: topic.last_message_at.max(0),
         remote_revision: topic.history_revision.clone(),
@@ -1059,19 +945,17 @@ async fn upsert_archived_topic_in_tx(
         "INSERT INTO topics (
             owner_type, owner_id, topic_id, title, created_at, updated_at,
             last_message_updated_at, locked, unread, unread_count, msg_count,
-            config_hash, content_hash, deleted_at,
+            deleted_at,
             remote_msg_count, remote_last_message_at, remote_revision,
             loaded_ranges_json, remote_change_seq, last_synced_seq,
             is_archived, archived_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?, ?, '[]', ?, 0, 1, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, '[]', ?, 0, 1, ?)
          ON CONFLICT(owner_type, owner_id, topic_id) DO UPDATE SET
             title = excluded.title,
             updated_at = MAX(topics.updated_at, excluded.updated_at),
             last_message_updated_at = MAX(topics.last_message_updated_at, excluded.last_message_updated_at),
             locked = excluded.locked,
             msg_count = CASE WHEN ? THEN topics.msg_count ELSE excluded.msg_count END,
-            config_hash = excluded.config_hash,
-            content_hash = excluded.content_hash,
             deleted_at = NULL,
             remote_msg_count = excluded.remote_msg_count,
             remote_last_message_at = excluded.remote_last_message_at,
@@ -1090,8 +974,6 @@ async fn upsert_archived_topic_in_tx(
     .bind(if meta.locked { 1_i32 } else { 0_i32 })
     .bind(if meta.unread { 1_i32 } else { 0_i32 })
     .bind(meta.remote_msg_count)
-    .bind(&meta.config_hash)
-    .bind(&meta.content_hash)
     .bind(meta.remote_msg_count)
     .bind(meta.remote_last_message_at)
     .bind(&meta.remote_revision)
@@ -1135,11 +1017,11 @@ async fn upsert_topic_bootstrap_in_tx(
         "INSERT INTO topics (
             owner_type, owner_id, topic_id, title, created_at, updated_at,
             last_message_updated_at, locked, unread, unread_count, msg_count,
-            config_hash, content_hash, deleted_at,
+            deleted_at,
             remote_msg_count, remote_last_message_at, remote_revision,
             loaded_ranges_json, remote_change_seq, last_synced_seq,
             is_archived, archived_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?, ?, '[]', ?, 0, 0, NULL)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, '[]', ?, 0, 0, NULL)
          ON CONFLICT(owner_type, owner_id, topic_id) DO UPDATE SET
             title = excluded.title,
             created_at = excluded.created_at,
@@ -1149,8 +1031,6 @@ async fn upsert_topic_bootstrap_in_tx(
             unread = excluded.unread,
             unread_count = CASE WHEN excluded.unread = 0 THEN 0 ELSE topics.unread_count END,
             msg_count = CASE WHEN ? THEN topics.msg_count ELSE excluded.msg_count END,
-            config_hash = excluded.config_hash,
-            content_hash = excluded.content_hash,
             deleted_at = NULL,
             remote_msg_count = excluded.remote_msg_count,
             remote_last_message_at = excluded.remote_last_message_at,
@@ -1171,8 +1051,6 @@ async fn upsert_topic_bootstrap_in_tx(
     .bind(if meta.locked { 1_i32 } else { 0_i32 })
     .bind(if meta.unread { 1_i32 } else { 0_i32 })
     .bind(meta.remote_msg_count)
-    .bind(&meta.config_hash)
-    .bind(&meta.content_hash)
     .bind(meta.remote_msg_count)
     .bind(meta.remote_last_message_at)
     .bind(&meta.remote_revision)
@@ -1720,11 +1598,11 @@ pub async fn apply_changes(
                 "INSERT INTO topics (
                     owner_type, owner_id, topic_id, title, created_at, updated_at,
                     last_message_updated_at, locked, unread, unread_count, msg_count,
-                    config_hash, content_hash, deleted_at,
+                    deleted_at,
                     remote_msg_count, remote_last_message_at, remote_revision,
                     loaded_ranges_json, remote_change_seq, last_synced_seq,
                     is_archived, archived_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 0, NULL)
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, 0, NULL)
                  ON CONFLICT(owner_type, owner_id, topic_id) DO UPDATE SET
                     title = excluded.title,
                     created_at = excluded.created_at,
@@ -1732,8 +1610,6 @@ pub async fn apply_changes(
                     locked = excluded.locked,
                     unread = excluded.unread,
                     unread_count = CASE WHEN excluded.unread = 0 THEN 0 ELSE topics.unread_count END,
-                    config_hash = excluded.config_hash,
-                    content_hash = excluded.content_hash,
                     deleted_at = NULL,
                     remote_msg_count = excluded.remote_msg_count,
                     remote_last_message_at = excluded.remote_last_message_at,
@@ -1754,8 +1630,6 @@ pub async fn apply_changes(
             .bind(if meta.locked { 1_i32 } else { 0_i32 })
             .bind(if meta.unread { 1_i32 } else { 0_i32 })
             .bind(meta.remote_msg_count)
-            .bind(&meta.config_hash)
-            .bind(&meta.content_hash)
             .bind(meta.remote_msg_count)
             .bind(meta.remote_last_message_at)
             .bind(&meta.remote_revision)
@@ -1935,7 +1809,7 @@ pub(crate) fn normalized_message_hash(msg: &HubMessageDto) -> String {
         .map(|a| a.hash.to_ascii_lowercase())
         .filter(|h| is_valid_cas_hash(h))
         .collect();
-    HashAggregator::compute_message_fingerprint(
+    compute_message_fingerprint(
         &msg.id,
         &msg.role,
         msg.name.as_deref(),

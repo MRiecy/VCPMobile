@@ -102,8 +102,8 @@ macro_rules! app_command_handler {
             open_android_takeover_settings,
         };
         use crate::vcp_modules::hub::{
-            hub_cancel_bulk_cache, hub_clear_rejected_outbox, hub_download_attachment, hub_get_bulk_progress, hub_get_outbox_status, hub_get_status,
-            hub_retry_rejected_outbox, hub_start_bulk_cache, hub_test_connection,
+            hub_cancel_bulk_cache, hub_clear_rejected_outbox, hub_download_attachment, hub_get_bulk_progress, hub_get_cache_summary, hub_get_outbox_status, hub_get_status,
+            hub_retry_rejected_outbox, hub_start_bulk_cache, hub_sync_now, hub_test_connection,
         };
         use crate::vcp_modules::plugin_host::{
             delete_user_plugin, import_user_plugin_zip, list_installed_plugins,
@@ -140,10 +140,7 @@ macro_rules! app_command_handler {
             bind_current_share, discard_current_share,
             prepare_current_share, read_current_share, receive_android_share,
         };
-        use crate::vcp_modules::sync_service::{
-            clear_old_sync_logs, list_sync_log_files, prepare_sync_log_share_file,
-            read_sync_log_file, release_sync_log_share_file, start_manual_sync, stop_sync,
-        };
+        // (legacy sync_service commands removed in Step 5)
         use crate::vcp_modules::taskcenter::{
             delegation_cancel, delegation_list, task_agent_list, task_create, task_delete,
             task_get_config, task_get_status, task_set_enabled, task_set_global_enabled,
@@ -434,23 +431,25 @@ macro_rules! app_command_handler {
                 get_system_snapshot,
                 restart_or_exit_app,
                 save_boot_trace,
-                // ── 同步（sync_service）──
-                clear_old_sync_logs,
-                list_sync_log_files,
-                prepare_sync_log_share_file,
-                read_sync_log_file,
-                release_sync_log_share_file,
-                start_manual_sync,
-                stop_sync,
+                // ── VChat Hub（hub）──
+
+
+
+
+
+
+
                 // ── VChat Hub（hub）──
                 hub_cancel_bulk_cache,
                 hub_clear_rejected_outbox,
                 hub_download_attachment,
                 hub_get_bulk_progress,
+                hub_get_cache_summary,
                 hub_get_outbox_status,
                 hub_get_status,
                 hub_retry_rejected_outbox,
                 hub_start_bulk_cache,
+                hub_sync_now,
                 hub_test_connection,
                 // ── 分布式（distributed；reconcile 寄居 lifecycle_manager）──
                 distributed::execute_distributed_tool,

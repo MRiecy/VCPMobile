@@ -36,13 +36,13 @@ const makeDesktopAttachment = (overrides: Partial<Attachment> = {}): Attachment 
 });
 
 const makeHubStatus = (overrides: Partial<HubStatusSnapshot> = {}): HubStatusSnapshot => ({
-  enabled: true,
+  standaloneMode: false,
+  configured: true,
   state: 'online',
   cdsReady: true,
   hubEpoch: 'ep-1',
   lastAppliedSeq: 10,
   lastError: null,
-  urlConfigured: true,
   autoCacheHistory: false,
   bulk: {
     status: 'idle',

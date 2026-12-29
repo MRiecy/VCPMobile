@@ -8,7 +8,7 @@ export const settingsPages: readonly SettingsPageEntry[] = [
     component: defineAsyncComponent(() => import('./pages/IdentitySettingsPage.vue')),
   },
   {
-    id: 'connection', title: '服务器连接', description: 'VCP Server API 与数据同步', frame: 'list',
+    id: 'connection', title: '服务器连接', description: 'VCP 服务器与 VChat 中枢连接', frame: 'list',
     component: defineAsyncComponent(() => import('./pages/ConnectionSettingsPage.vue')),
   },
   {

@@ -12,9 +12,10 @@ use super::outbox::{has_pending_topic_create_or_branch, OutboxEngine};
 use super::paginator::{EnsureOutcome, HubPaginator, WindowEnsureMode};
 use super::stream_bridge::HubStreamBridge;
 use super::types::{
-    AvatarFetchTarget, HubAttachmentDownloadResult, HubAttachmentUploadResponse,
-    HubBulkProgress, HubBulkStatus, HubConnectionState,
-    HubConnectionTestResult, HubSearchRequest, HubSearchResponse, HubStatusSnapshot, HubWsFrame,
+    is_fully_loaded, parse_loaded_ranges, AvatarFetchTarget, HubAttachmentDownloadResult,
+    HubAttachmentUploadResponse, HubBulkProgress, HubBulkStatus, HubCacheSummary,
+    HubConnectionState, HubConnectionTestResult, HubSearchRequest, HubSearchResponse,
+    HubStatusSnapshot, HubWsFrame,
 };
 use crate::vcp_modules::chat::chat_focus::DeleteScope;
 use crate::vcp_modules::chat::chat_navigation::observe_target_deletion;
@@ -24,7 +25,6 @@ use crate::vcp_modules::infra::settings_manager::HubConfig;
 use crate::vcp_modules::infra::vcp_ws_activity::{
     self, Heartbeat, HeartbeatAction, Retry, SocketEvent,
 };
-use crate::vcp_modules::sync::sync_finalize::invalidate_sync_entity_caches;
 use crate::vcp_modules::topic_types::TopicKey;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashSet;
@@ -44,6 +44,25 @@ const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const AVATAR_CONCURRENCY: usize = 5;
 const DIRTY_TOPIC_DEBOUNCE: Duration = Duration::from_millis(1500);
+
+/// Invalidate in-memory agent/group configuration caches after Hub directory sync
+/// bypasses service facades.
+pub(crate) fn invalidate_entity_caches(app_handle: &AppHandle) {
+    if let Some(state) =
+        app_handle.try_state::<crate::vcp_modules::agent_service::AgentConfigState>()
+    {
+        state.invalidate_cache();
+    }
+    if let Some(state) =
+        app_handle.try_state::<crate::vcp_modules::group_service::GroupManagerState>()
+    {
+        state.invalidate_cache();
+    }
+    if let Some(turns) = app_handle.try_state::<crate::vcp_modules::vcp_client::ActiveGroupTurns>()
+    {
+        turns.notify_all_groups_changed();
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveTopicView {
@@ -66,7 +85,7 @@ struct HubManagerInner {
     _config_rx: watch::Receiver<(u64, HubConfig)>,
     state_tx: watch::Sender<HubConnectionState>,
     _state_rx: watch::Receiver<HubConnectionState>,
-    enabled: AtomicBool,
+    standalone_mode: AtomicBool,
     started: AtomicBool,
     status: RwLock<HubStatusSnapshot>,
     active_client: RwLock<Option<HubClient>>,
@@ -109,7 +128,7 @@ impl HubConnectionManager {
                 _config_rx: config_rx,
                 state_tx,
                 _state_rx: state_rx,
-                enabled: AtomicBool::new(false),
+                standalone_mode: AtomicBool::new(false),
                 started: AtomicBool::new(false),
                 status: RwLock::new(HubStatusSnapshot::default()),
                 active_client: RwLock::new(None),
@@ -150,14 +169,19 @@ impl HubConnectionManager {
     /// Changing only `auto_cache_history` keeps the WebSocket connected.
     pub async fn reconcile_settings(&self, app: &AppHandle, config: HubConfig) {
         let prev_cfg = self.inner.config_tx.borrow().1.clone();
-        let connection_changed = prev_cfg.enabled != config.enabled
+        let connection_changed = prev_cfg.standalone_mode != config.standalone_mode
             || prev_cfg.url.trim() != config.url.trim()
             || prev_cfg.token.trim() != config.token.trim();
         let auto_cache_enabled_now = !prev_cfg.auto_cache_history && config.auto_cache_history;
+        let configured = !config.standalone_mode
+            && !config.url.trim().is_empty()
+            && !config.token.trim().is_empty();
 
-        self.inner.enabled.store(config.enabled, Ordering::Release);
+        self.inner
+            .standalone_mode
+            .store(config.standalone_mode, Ordering::Release);
 
-        let client_opt = if config.enabled {
+        let client_opt = if configured {
             HubClient::new(&config.url, &config.token).ok()
         } else {
             None
@@ -166,14 +190,22 @@ impl HubConnectionManager {
 
         {
             let mut st = self.inner.status.write().await;
-            st.enabled = config.enabled;
-            st.url_configured = !config.url.trim().is_empty() && !config.token.trim().is_empty();
+            st.standalone_mode = config.standalone_mode;
+            st.configured = configured;
             st.auto_cache_history = config.auto_cache_history;
-            if !config.enabled {
+            if config.standalone_mode {
                 st.state = HubConnectionState::Disabled;
                 st.cds_ready = false;
                 st.last_error = None;
                 let _ = self.inner.state_tx.send(HubConnectionState::Disabled);
+            } else if !configured {
+                st.state = HubConnectionState::ToolBoxFallback;
+                st.cds_ready = false;
+                st.last_error = None;
+                let _ = self
+                    .inner
+                    .state_tx
+                    .send(HubConnectionState::ToolBoxFallback);
             } else if connection_changed && st.state == HubConnectionState::Disabled {
                 st.state = HubConnectionState::ToolBoxFallback;
                 let _ = self
@@ -183,7 +215,7 @@ impl HubConnectionManager {
             }
         }
 
-        if !config.enabled {
+        if config.standalone_mode || !configured {
             self.cancel_bulk_internal().await;
             self.cancel_dirty_debounce().await;
         }
@@ -214,8 +246,10 @@ impl HubConnectionManager {
         }
     }
 
-    pub fn is_enabled(&self) -> bool {
-        self.inner.enabled.load(Ordering::Acquire)
+    /// D18: Hub tracking (`offline_outbox` recording) is ALWAYS active unless the user
+    /// explicitly enables `standaloneMode = true`.
+    pub fn is_tracking_enabled(&self) -> bool {
+        !self.inner.standalone_mode.load(Ordering::Acquire)
     }
 
     pub fn outbox(&self) -> Arc<OutboxEngine> {
@@ -238,7 +272,10 @@ impl HubConnectionManager {
 
     pub async fn is_online(&self) -> bool {
         let st = self.inner.status.read().await;
-        st.enabled && st.state == HubConnectionState::HubOnline && st.cds_ready
+        !st.standalone_mode
+            && st.configured
+            && st.state == HubConnectionState::HubOnline
+            && st.cds_ready
     }
 
     pub async fn online_client(&self) -> Option<HubClient> {
@@ -258,7 +295,7 @@ impl HubConnectionManager {
         key: &TopicKey,
         cancel: &CancellationToken,
     ) -> Option<HubClient> {
-        if !self.is_enabled() {
+        if !self.is_tracking_enabled() {
             return None;
         }
         if *self.inner.state_tx.borrow() == HubConnectionState::HubReconciling {
@@ -529,9 +566,28 @@ impl HubConnectionManager {
             let activity = *activity_rx.borrow_and_update();
             let (_rev, cfg) = config_rx.borrow_and_update().clone();
 
-            if !cfg.enabled {
+            if cfg.standalone_mode {
                 self.set_state(&app, HubConnectionState::Disabled, Some(false), Some(None))
                     .await;
+                retry = Retry::default();
+                let wake = tokio::select! {
+                    r = config_rx.changed() => r,
+                    r = activity_rx.changed() => r,
+                };
+                if wake.is_err() {
+                    break 'outer;
+                }
+                continue 'outer;
+            }
+
+            if cfg.url.trim().is_empty() || cfg.token.trim().is_empty() {
+                self.set_state(
+                    &app,
+                    HubConnectionState::ToolBoxFallback,
+                    Some(false),
+                    Some(None),
+                )
+                .await;
                 retry = Retry::default();
                 let wake = tokio::select! {
                     r = config_rx.changed() => r,
@@ -786,7 +842,7 @@ impl HubConnectionManager {
     }
 
     fn connection_params_changed(old: &HubConfig, new: &HubConfig) -> bool {
-        old.enabled != new.enabled
+        old.standalone_mode != new.standalone_mode
             || old.url.trim() != new.url.trim()
             || old.token.trim() != new.token.trim()
     }
@@ -1154,7 +1210,7 @@ impl HubConnectionManager {
                 match apply_changes(db, &changes).await {
                     Ok(outcome) => {
                         if outcome.owners_changed {
-                            invalidate_sync_entity_caches(app);
+                            invalidate_entity_caches(app);
                         }
                         // Notify chat_focus about every soft-deleted topic/owner so open deleted views transition cleanly.
                         for key in &outcome.soft_deleted_topics {
@@ -1297,7 +1353,7 @@ impl HubConnectionManager {
     ) -> Result<(), String> {
         let resp = client.bootstrap().await.map_err(|e| e.to_string())?;
         let outcome = apply_bootstrap(db, url_fp, &resp).await?;
-        invalidate_sync_entity_caches(app);
+        invalidate_entity_caches(app);
 
         for key in &outcome.soft_deleted_topics {
             observe_target_deletion(app, &DeleteScope::Topic(key.clone())).await;
@@ -1842,6 +1898,69 @@ pub async fn hub_get_bulk_progress(
     hub: State<'_, HubConnectionManager>,
 ) -> Result<HubBulkProgress, String> {
     Ok(hub.inner.bulk_progress.read().await.clone())
+}
+
+#[tauri::command]
+pub async fn hub_get_cache_summary(
+    db_state: State<'_, DbState>,
+) -> Result<HubCacheSummary, String> {
+    let topic_rows: Vec<(Option<i64>, String)> = sqlx::query_as(
+        "SELECT remote_msg_count, loaded_ranges_json
+         FROM topics
+         WHERE deleted_at IS NULL AND is_archived = 0",
+    )
+    .fetch_all(&db_state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let total_active_topics = topic_rows.len();
+    let mut fully_cached_topics = 0usize;
+    let mut pending_topics = 0usize;
+    for (remote_msg_count, ranges_json) in topic_rows {
+        match remote_msg_count {
+            None => fully_cached_topics += 1,
+            Some(remote_cnt) => {
+                let ranges = parse_loaded_ranges(&ranges_json);
+                if is_fully_loaded(&ranges, remote_cnt) {
+                    fully_cached_topics += 1;
+                } else {
+                    pending_topics += 1;
+                }
+            }
+        }
+    }
+
+    let cached_messages: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages WHERE deleted_at IS NULL",
+    )
+    .fetch_one(&db_state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(HubCacheSummary {
+        total_active_topics,
+        fully_cached_topics,
+        pending_topics,
+        cached_messages,
+    })
+}
+
+#[tauri::command]
+pub async fn hub_sync_now(
+    app: AppHandle,
+    hub: State<'_, HubConnectionManager>,
+) -> Result<HubBulkProgress, String> {
+    let Some(client) = hub.online_client().await else {
+        return Err("VChat 中枢当前未在线，无法立即同步".to_string());
+    };
+    if let Ok(info) = client.info().await {
+        if info.cds_ready {
+            hub.reconcile_from_signal(&app, &client, &info.hub_epoch, info.latest_seq, false)
+                .await;
+        }
+    }
+    hub.notify_outbox();
+    hub.spawn_bulk_cache(app, None).await
 }
 
 #[tauri::command]

@@ -13,7 +13,14 @@ use crate::vcp_modules::content_parser::{
     VOICE_GUIDANCE_END, VOICE_GUIDANCE_START,
 };
 use crate::vcp_modules::pre_renderer::MarkdownNode;
-use crate::vcp_modules::sync_hash::HashAggregator;
+
+fn compute_content_hash(content: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    content.hash(&mut hasher);
+    format!("{:x}", hasher.finish())
+}
 
 /// 流式模式下轻量解析的块类型，前端增量渲染
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -450,7 +457,7 @@ impl StreamBlockParser {
                         // 强制将 md_tail 沉淀为 stable 块，绝不阻碍后续特种块的闭合解析！
                         let nodes =
                             crate::vcp_modules::pre_renderer::parse_markdown_to_ast(md_tail);
-                        let hash = HashAggregator::compute_content_hash(md_tail);
+                        let hash = compute_content_hash(md_tail);
                         blocks.push(StreamBlock::markdown(md_tail.to_owned(), Some(nodes), hash));
                     }
                 }
@@ -588,7 +595,7 @@ impl StreamBlockParser {
             } else {
                 crate::vcp_modules::pre_renderer::parse_markdown_to_ast(trimmed)
             };
-            let hash = HashAggregator::compute_content_hash(trimmed);
+            let hash = compute_content_hash(trimmed);
             blocks.push(StreamBlock::markdown(
                 trimmed.to_string(),
                 Some(nodes),
@@ -772,7 +779,7 @@ fn build_daily_note_stream_block(note: ParsedDailyNote) -> StreamBlock {
             content,
         } => {
             let nodes = crate::vcp_modules::chat::pre_renderer::parse_markdown_to_ast(&content);
-            let hash = HashAggregator::compute_content_hash(&format!(
+            let hash = compute_content_hash(&format!(
                 "diary:create\u{1f}{maid}\u{1f}{valet}\u{1f}{date}\u{1f}{file_name}\u{1f}{folder}\u{1f}{content}"
             ));
             StreamBlock::Diary {
@@ -797,7 +804,7 @@ fn build_daily_note_stream_block(note: ParsedDailyNote) -> StreamBlock {
                 crate::vcp_modules::chat::pre_renderer::parse_markdown_to_ast(&target);
             let replace_nodes =
                 crate::vcp_modules::chat::pre_renderer::parse_markdown_to_ast(&replace);
-            let hash = HashAggregator::compute_content_hash(&format!(
+            let hash = compute_content_hash(&format!(
                 "diary:update\u{1f}{maid}\u{1f}{valet}\u{1f}{folder}\u{1f}{target}\u{1f}{replace}"
             ));
             StreamBlock::DiaryUpdate {
@@ -831,7 +838,7 @@ fn build_tool_batch_stream_blocks(inner_content: &str, closed: bool) -> Vec<Stre
                         text.to_string(),
                     );
                 node.compute_hashes_recursively();
-                let hash = HashAggregator::compute_content_hash(&format!("tool-batch-text:{text}"));
+                let hash = compute_content_hash(&format!("tool-batch-text:{text}"));
                 // content 置空，避免批次残留纯文本被语音投影朗读
                 StreamBlock::markdown(String::new(), Some(vec![node]), hash)
             }
@@ -856,7 +863,7 @@ fn build_stream_block(
             if let Some(note) = parse_daily_note_tool_request(trimmed_content) {
                 build_daily_note_stream_block(note)
             } else if let Some(tool_name) = parse_jev_tool_request(trimmed_content) {
-                let hash = HashAggregator::compute_content_hash(&format!(
+                let hash = compute_content_hash(&format!(
                     "jev-tool-use:{}:{}",
                     tool_name, trimmed_content
                 ));
@@ -867,7 +874,7 @@ fn build_stream_block(
                 }
             } else {
                 let tool_name = extract_tool_name(trimmed_content);
-                let hash = HashAggregator::compute_content_hash(&format!(
+                let hash = compute_content_hash(&format!(
                     "{}:{}",
                     tool_name, trimmed_content
                 ));
@@ -884,13 +891,13 @@ fn build_stream_block(
             let nodes =
                 crate::vcp_modules::chat::pre_renderer::parse_markdown_to_ast(inner_content);
             let hash =
-                HashAggregator::compute_content_hash(&format!("{}:{}", theme, inner_content));
+                compute_content_hash(&format!("{}:{}", theme, inner_content));
             StreamBlock::thought(theme, inner_content.to_string(), true, Some(nodes), hash)
         }
         BlockType::Think => {
             let nodes =
                 crate::vcp_modules::chat::pre_renderer::parse_markdown_to_ast(inner_content);
-            let hash = HashAggregator::compute_content_hash(inner_content);
+            let hash = compute_content_hash(inner_content);
             StreamBlock::thought(
                 "思维链".to_string(),
                 inner_content.to_string(),
@@ -904,7 +911,7 @@ fn build_stream_block(
             StreamBlock::VoiceGuidance {
                 content: content.to_string(),
                 is_complete: true,
-                hash: HashAggregator::compute_content_hash(content),
+                hash: compute_content_hash(content),
             }
         }
         BlockType::ToolResult => {
@@ -914,7 +921,7 @@ fn build_stream_block(
                 details_str.push_str(&d.key);
                 details_str.push_str(&d.value);
             }
-            let hash = HashAggregator::compute_content_hash(&format!(
+            let hash = compute_content_hash(&format!(
                 "{}:{}:{}:{}",
                 tool_name, status, details_str, footer
             ));
@@ -923,11 +930,11 @@ fn build_stream_block(
         BlockType::Diary => build_daily_note_stream_block(parse_legacy_daily_note(inner_content)),
         BlockType::ToolCallSummary => {
             let items = crate::vcp_modules::content_parser::parse_tool_call_summary(inner_content);
-            let hash = HashAggregator::compute_content_hash(inner_content);
+            let hash = compute_content_hash(inner_content);
             StreamBlock::tool_call_summary(items, inner_content.to_string(), hash)
         }
         BlockType::HtmlDoc => {
-            let hash = HashAggregator::compute_content_hash(inner_content);
+            let hash = compute_content_hash(inner_content);
             StreamBlock::html_preview(inner_content.to_string(), hash)
         }
         BlockType::HtmlContainer => {
@@ -956,7 +963,7 @@ fn build_stream_block(
                 }
             }
 
-            let hash = HashAggregator::compute_content_hash(&full_html);
+            let hash = compute_content_hash(&full_html);
             StreamBlock::markdown(full_html, Some(nodes), hash)
         }
         BlockType::CodeFence => {
@@ -969,12 +976,12 @@ fn build_stream_block(
                 )
             {
                 if lang.eq_ignore_ascii_case("html") {
-                    let hash = HashAggregator::compute_content_hash(&code);
+                    let hash = compute_content_hash(&code);
                     return StreamBlock::html_preview(code, hash);
                 }
                 if lang.eq_ignore_ascii_case("vcp-chart") {
                     let summary = summarize_vcp_chart(&code);
-                    let hash = HashAggregator::compute_content_hash(&format!("vcp-chart:{code}"));
+                    let hash = compute_content_hash(&format!("vcp-chart:{code}"));
                     return StreamBlock::DesktopFold {
                         kind: "vcp-chart".to_string(),
                         title: "桌面 V图表".to_string(),
@@ -992,11 +999,11 @@ fn build_stream_block(
                         code,
                     );
                 node.compute_hashes_recursively();
-                let hash = HashAggregator::compute_content_hash(full_text);
+                let hash = compute_content_hash(full_text);
                 return StreamBlock::markdown(full_text.to_string(), Some(vec![node]), hash);
             }
             let nodes = crate::vcp_modules::pre_renderer::parse_markdown_to_ast(full_text);
-            let hash = HashAggregator::compute_content_hash(full_text);
+            let hash = compute_content_hash(full_text);
             StreamBlock::markdown(full_text.to_string(), Some(nodes), hash)
         }
         BlockType::RoleDivider => {
@@ -1007,21 +1014,21 @@ fn build_stream_block(
                     .get(2)
                     .map(|m| m.as_str().to_lowercase())
                     .unwrap_or_default();
-                let hash = HashAggregator::compute_content_hash(&format!("{}:{}", role, is_end));
+                let hash = compute_content_hash(&format!("{}:{}", role, is_end));
                 StreamBlock::role_divider(role, is_end, hash)
             } else {
-                let hash = HashAggregator::compute_content_hash("unknown:false");
+                let hash = compute_content_hash("unknown:false");
                 StreamBlock::role_divider("unknown".to_string(), false, hash)
             }
         }
         BlockType::Style => {
-            let hash = HashAggregator::compute_content_hash(inner_content);
+            let hash = compute_content_hash(inner_content);
             StreamBlock::style(inner_content.to_string(), hash)
         }
         BlockType::DesktopPush => {
             let trimmed = inner_content.trim();
             let summary = summarize_desktop_push(trimmed);
-            let hash = HashAggregator::compute_content_hash(&format!("desktop-push:{trimmed}"));
+            let hash = compute_content_hash(&format!("desktop-push:{trimmed}"));
             StreamBlock::DesktopFold {
                 kind: "desktop-push".to_string(),
                 title: "V桌面挂件推送".to_string(),
@@ -1034,7 +1041,7 @@ fn build_stream_block(
         BlockType::TopicRiver => {
             let trimmed = inner_content.trim();
             let summary = summarize_topic_river(trimmed);
-            let hash = HashAggregator::compute_content_hash(&format!("topic-river:{trimmed}"));
+            let hash = compute_content_hash(&format!("topic-river:{trimmed}"));
             StreamBlock::DesktopFold {
                 kind: "topic-river".to_string(),
                 title: "跨话题引文".to_string(),
@@ -1072,7 +1079,7 @@ fn split_markdown_paragraphs(text: &str, break_from: usize) -> (Vec<StreamBlock>
             }
             // 对已闭合的 Markdown 段落进行 AST 预渲染
             let nodes = crate::vcp_modules::pre_renderer::parse_markdown_to_ast(trimmed);
-            let hash = HashAggregator::compute_content_hash(trimmed);
+            let hash = compute_content_hash(trimmed);
             blocks.push(StreamBlock::markdown(
                 trimmed.to_string(),
                 Some(nodes),
@@ -1098,7 +1105,7 @@ fn extract_inline_buttons(mut blocks: Vec<StreamBlock>) -> Vec<StreamBlock> {
                 let has_button = content.contains("[[点击按钮:");
                 let has_flowlock = content.len() >= 14 && FLOWLOCK_DIRECTIVE.is_match(&content);
                 if !has_button && !has_flowlock {
-                    let hash = HashAggregator::compute_content_hash(&content);
+                    let hash = compute_content_hash(&content);
                     result.push(StreamBlock::markdown(content, nodes, hash));
                     continue;
                 }
@@ -1135,7 +1142,7 @@ fn extract_inline_buttons(mut blocks: Vec<StreamBlock>) -> Vec<StreamBlock> {
                     }
                 }
                 if hits.is_empty() {
-                    let hash = HashAggregator::compute_content_hash(&content);
+                    let hash = compute_content_hash(&content);
                     result.push(StreamBlock::markdown(content, nodes, hash));
                     continue;
                 }
@@ -1151,17 +1158,17 @@ fn extract_inline_buttons(mut blocks: Vec<StreamBlock>) -> Vec<StreamBlock> {
                         if !before.is_empty() {
                             let before_nodes =
                                 crate::vcp_modules::pre_renderer::parse_markdown_to_ast(&before);
-                            let hash = HashAggregator::compute_content_hash(&before);
+                            let hash = compute_content_hash(&before);
                             result.push(StreamBlock::markdown(before, Some(before_nodes), hash));
                         }
                     }
                     if is_button {
-                        let hash = HashAggregator::compute_content_hash(&inner);
+                        let hash = compute_content_hash(&inner);
                         result.push(StreamBlock::button_click(inner, hash));
                     } else {
                         let summary = summarize_flowlock(&inner);
                         let hash =
-                            HashAggregator::compute_content_hash(&format!("flowlock:{inner}"));
+                            compute_content_hash(&format!("flowlock:{inner}"));
                         result.push(StreamBlock::DesktopFold {
                             kind: "flowlock".to_string(),
                             title: "心流指令".to_string(),
@@ -1179,7 +1186,7 @@ fn extract_inline_buttons(mut blocks: Vec<StreamBlock>) -> Vec<StreamBlock> {
                     if !after.is_empty() {
                         let after_nodes =
                             crate::vcp_modules::pre_renderer::parse_markdown_to_ast(&after);
-                        let hash = HashAggregator::compute_content_hash(&after);
+                        let hash = compute_content_hash(&after);
                         result.push(StreamBlock::markdown(after, Some(after_nodes), hash));
                     }
                 }

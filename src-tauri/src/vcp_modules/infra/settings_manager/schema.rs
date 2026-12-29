@@ -91,8 +91,7 @@ fn collect_fields(
         domain,
         path: prefix.into(),
         kind,
-        backup: !(domain == ConfigDomain::Sync
-            && matches!(prefix, "logLevel" | "prerenderEnabled")),
+        backup: true,
         secret: matches!(
             (domain, prefix),
             (
@@ -100,7 +99,6 @@ fn collect_fields(
                 "apiKey" | "humanToolToken" | "adminPassword" | "fileKey"
             )
                 | (ConfigDomain::Log, "key")
-                | (ConfigDomain::Sync, "token")
                 | (ConfigDomain::Hub, "token")
                 | (ConfigDomain::Distributed, "vcpKey")
                 | (ConfigDomain::Voice, "connection.apiKey")
@@ -114,7 +112,6 @@ fn collect_fields(
             ConfigDomain::Log | ConfigDomain::Distributed => ConfigEffect::Reconnect,
             ConfigDomain::Hub if prefix == "autoCacheHistory" => ConfigEffect::Immediate,
             ConfigDomain::Hub => ConfigEffect::Reconnect,
-            ConfigDomain::Sync => ConfigEffect::NextSync,
             ConfigDomain::Identity
             | ConfigDomain::Server
             | ConfigDomain::Conversation
@@ -175,9 +172,6 @@ fn collect_fields(
         (ConfigDomain::Conversation, "pdfProcessingMode") => {
             field.options = serialized_options(&PdfProcessingMode::ALL)
         }
-        (ConfigDomain::Sync, "logLevel") => {
-            field.options = SYNC_LOG_LEVELS.iter().map(|v| (*v).into()).collect()
-        }
         (ConfigDomain::Voice, "asr.language") => {
             field.options = VOICE_LANGUAGES.iter().map(|v| (*v).into()).collect()
         }
@@ -219,8 +213,7 @@ fn collect_fields(
         }
         (ConfigDomain::Server, "url" | "apiKey")
         | (ConfigDomain::Log, "url" | "key")
-        | (ConfigDomain::Sync, "serverUrl" | "httpUrl" | "token")
-        | (ConfigDomain::Hub, "enabled" | "url" | "token")
+        | (ConfigDomain::Hub, "standaloneMode" | "url" | "token")
         | (ConfigDomain::Distributed, "enabled" | "wsUrl" | "vcpKey" | "deviceName")
         | (ConfigDomain::Voice, "connection.apiBaseUrl" | "connection.apiKey") => {
             field.validation_group = "connection".into();
@@ -384,8 +377,6 @@ fn is_connection_endpoint(field: &FieldDescriptor) -> bool {
         field.path.as_str(),
         "url"
             | "humanToolUrl"
-            | "serverUrl"
-            | "httpUrl"
             | "wsUrl"
             | "connection.apiBaseUrl"
             | "typesafe.apiUrl"

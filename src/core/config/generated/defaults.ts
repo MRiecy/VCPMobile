@@ -22,15 +22,8 @@ export const SETTINGS_DEFAULTS: Settings = {
     "url": "",
     "key": ""
   },
-  "sync": {
-    "serverUrl": "",
-    "httpUrl": "",
-    "token": "",
-    "logLevel": "INFO",
-    "prerenderEnabled": false
-  },
   "hub": {
-    "enabled": false,
+    "standaloneMode": false,
     "url": "",
     "token": "",
     "autoCacheHistory": false

@@ -168,7 +168,8 @@ fn classify_runtime_settings_changes(
             || old.log.key != settings.log.key;
         enabled_changed || (params_changed && settings.distributed.enabled)
     });
-    let hub_reconcile_required = old.map_or(settings.hub.enabled, |old| old.hub != settings.hub);
+    let hub_reconcile_required =
+        old.map_or(!settings.hub.standalone_mode, |old| old.hub != settings.hub);
     RuntimeSettingsChanges {
         vcp_log_changed,
         distributed_reconcile_required,

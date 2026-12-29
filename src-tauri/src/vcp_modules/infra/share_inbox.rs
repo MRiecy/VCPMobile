@@ -3,7 +3,9 @@
 //! share is bound to a new topic or discarded, its slot is marked consumed and
 //! no share draft is persisted in SQLite.
 use crate::vcp_modules::{
-    chat_manager::Attachment, db_manager::DbState, sync_hash::HashAggregator, topic_types::TopicKey,
+    chat_manager::Attachment,
+    db_manager::DbState,
+    topic_types::{refresh_topic_activity, TopicKey},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1474,11 +1476,21 @@ pub async fn bind_current_share(
     }
     let (topic, now) =
         allocate_agent_topic_id(&mut tx, &agent_id, super::utils::now_millis()).await?;
+    let title = format!("分享 {}", chrono::Local::now().format("%H:%M:%S"));
     sqlx::query("INSERT INTO topics(topic_id, owner_id, owner_type, title, created_at, updated_at, msg_count, locked, unread, unread_count) VALUES(?,?,'agent',?,?,?,0,1,0,0)")
-        .bind(&topic).bind(&agent_id).bind(format!("分享 {}", chrono::Local::now().format("%H:%M:%S"))).bind(now).bind(now)
+        .bind(&topic).bind(&agent_id).bind(&title).bind(now).bind(now)
         .execute(&mut *tx).await.map_err(|e| e.to_string())?;
-    HashAggregator::bubble_from_topic(&mut tx, &TopicKey::new("agent", &agent_id, &topic)).await?;
+    let topic_key = TopicKey::new("agent", &agent_id, &topic);
+    refresh_topic_activity(&mut tx, &topic_key).await?;
+    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app);
+    if hub_tracking {
+        crate::vcp_modules::hub::outbox::enqueue_topic_create_in_tx(&mut tx, &topic_key, &title)
+            .await?;
+    }
     tx.commit().await.map_err(|e| e.to_string())?;
+    if hub_tracking {
+        crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app);
+    }
     // Consume the share immediately once the topic is committed; no draft is persisted.
     source.state = "consumed".into();
     source.error = None;

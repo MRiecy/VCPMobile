@@ -4,12 +4,13 @@ use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::file_manager::resolve_attachment_cas_file;
 use crate::vcp_modules::hub::types::{parse_loaded_ranges, tail_range};
 use crate::vcp_modules::message_repository::{
-    compile_and_serialize_render_async, deserialize_render_async, resolve_message_updated_at,
-    serialize_render_async, write_render_cache_cas, MessageRepository, RENDERER_SCHEMA_VERSION,
+    compile_and_serialize_render_async, compute_message_fingerprint, deserialize_render_async,
+    resolve_message_updated_at, serialize_render_async, write_render_cache_cas, MessageRepository,
+    RENDERER_SCHEMA_VERSION,
 };
-use crate::vcp_modules::sync_hash::HashAggregator;
-use crate::vcp_modules::sync_types::SYNC_TOMBSTONE_HASH;
-use crate::vcp_modules::topic_types::{MessageKey, TopicActivityDto, TopicKey};
+use crate::vcp_modules::topic_types::{
+    load_topic_activity, refresh_topic_activity, MessageKey, TopicActivityDto, TopicKey,
+};
 use serde::Serialize;
 use sqlx::Row;
 use tauri::ipc::Channel;
@@ -18,7 +19,7 @@ use tauri::{AppHandle, Manager};
 pub(super) const NULL_REMOTE_ORDINAL_SORT_KEY: i64 = i64::MAX;
 
 pub(super) const ROW_SELECT: &str =
-    "SELECT m.msg_id, m.role, COALESCE(m.name, a.name) as name, m.agent_id, m.content, m.timestamp, m.updated_at, m.is_group_message, m.group_id, m.finish_reason, m.remote_ordinal, r.render_content, r.content_hash AS cache_content_hash, r.renderer_schema_version, m.content_hash
+    "SELECT m.msg_id, m.role, COALESCE(m.name, a.name) as name, m.agent_id, m.content, m.timestamp, m.updated_at, m.is_group_message, m.group_id, m.finish_reason, m.remote_ordinal, m.sync_origin, r.render_content, r.content_hash AS cache_content_hash, r.renderer_schema_version, m.content_hash
      FROM messages m
      LEFT JOIN render_cache r
        ON m.owner_type = r.owner_type AND m.owner_id = r.owner_id
@@ -442,6 +443,7 @@ pub(super) async fn project_history_rows(
 
         let timestamp: i64 = row.get("timestamp");
         let remote_ordinal: Option<i64> = row.try_get("remote_ordinal").ok().flatten();
+        let sync_origin: Option<String> = row.try_get("sync_origin").ok();
         let is_thinking: Option<bool> = Some(false);
 
         let attachments = att_map.remove(&msg_id);
@@ -462,6 +464,7 @@ pub(super) async fn project_history_rows(
             finish_reason: row.get("finish_reason"),
             attachments,
             remote_ordinal,
+            sync_origin,
             live_references,
             blocks,
             shell: None,
@@ -740,7 +743,7 @@ pub async fn load_chat_text_history_for_context(
 
     // 彻底剥离了对 render_cache 联表查询，仅拉取核心文本和配置字段
     let mut query_str = String::from(
-        "SELECT m.msg_id, m.role, COALESCE(m.name, a.name) as name, m.agent_id, m.content, m.timestamp, m.is_group_message, m.group_id, m.finish_reason, m.remote_ordinal, m.content_hash
+        "SELECT m.msg_id, m.role, COALESCE(m.name, a.name) as name, m.agent_id, m.content, m.timestamp, m.is_group_message, m.group_id, m.finish_reason, m.remote_ordinal, m.sync_origin, m.content_hash
          FROM messages m
          LEFT JOIN agents a ON a.owner_type = 'agent' AND m.agent_id = a.agent_id
          WHERE m.owner_type = ? AND m.owner_id = ? AND m.topic_id = ? AND m.deleted_at IS NULL
@@ -830,6 +833,7 @@ pub async fn load_chat_text_history_for_context(
 
         let timestamp: i64 = row.get("timestamp");
         let remote_ordinal: Option<i64> = row.try_get("remote_ordinal").ok().flatten();
+        let sync_origin: Option<String> = row.try_get("sync_origin").ok();
         let attachments = att_map.remove(&msg_id);
         let live_references = live_ref_map.remove(&msg_id);
 
@@ -848,6 +852,7 @@ pub async fn load_chat_text_history_for_context(
             finish_reason: row.get("finish_reason"),
             attachments,
             remote_ordinal,
+            sync_origin,
             live_references,
             blocks: None, // 彻底不加载和反序列化渲染 cache 块
             shell: None,  // 彻底不预计算 UI 头像、边框背景等外壳属性
@@ -916,7 +921,7 @@ pub async fn begin_stream_message(
     let (_, render_bytes) = compile_and_serialize_render_async(String::new()).await?;
     let fingerprint_timestamp = u64::try_from(now)
         .map_err(|_| "Current timestamp cannot be represented as u64".to_string())?;
-    let content_hash = HashAggregator::compute_message_fingerprint(
+    let content_hash = compute_message_fingerprint(
         message_id,
         "assistant",
         agent_name,
@@ -987,7 +992,7 @@ pub async fn begin_stream_message(
     .await
     .map_err(|e| e.to_string())?;
 
-    HashAggregator::bubble_from_topic(&mut tx, key).await?;
+    refresh_topic_activity(&mut tx, key).await?;
 
     sqlx::query(
         "INSERT INTO active_generations (owner_type, owner_id, topic_id, msg_id, created_at)
@@ -1073,21 +1078,21 @@ pub async fn append_single_message<R: tauri::Runtime>(
         };
 
     let key = TopicKey::new(owner_type, owner_id, &topic_id);
-    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
     let db_state = app_handle.state::<DbState>();
     let mut tx = db_state.write_transaction("message.append").await?;
     let activity =
         MessageRepository::upsert_message(&mut tx, &message, &key, &render_bytes, false).await?;
     let activity = match activity {
         Some(activity) => activity,
-        None => HashAggregator::load_topic_activity(&mut tx, &key).await?,
+        None => load_topic_activity(&mut tx, &key).await?,
     };
-    if hub_enabled {
+    if hub_tracking {
         enqueue_message_attachment_uploads_in_tx(&mut tx, &key, &message).await?;
     }
 
     tx.commit().await.map_err(|e| e.to_string())?;
-    if hub_enabled {
+    if hub_tracking {
         crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
     }
     Ok(MessageWriteResultDto {
@@ -1107,7 +1112,7 @@ pub async fn edit_resend_message<R: tauri::Runtime>(
     normalize_attachments_from_local_cas(app_handle, &db_state.pool, &mut message).await?;
     let (blocks, render_bytes) =
         compile_and_serialize_render_async(message.content.clone()).await?;
-    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(app_handle);
+    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(app_handle);
     let mut tx = db_state.write_transaction("message.edit_resend").await?;
     let existing_remote_ordinal: Option<i64> = sqlx::query_scalar(
         "SELECT remote_ordinal FROM messages
@@ -1130,8 +1135,16 @@ pub async fn edit_resend_message<R: tauri::Runtime>(
         deletion.msg_count = activity.msg_count;
         deletion.topic_updated_at = activity.updated_at;
     }
-    if hub_enabled {
+    if hub_tracking {
         enqueue_message_attachment_uploads_in_tx(&mut tx, key, &message).await?;
+        if !deletion.deleted_ids.is_empty() {
+            crate::vcp_modules::hub::outbox::prune_pending_turn_append_in_tx(
+                &mut tx,
+                key,
+                &deletion.deleted_ids,
+            )
+            .await?;
+        }
         if existing_remote_ordinal.is_some() {
             let updated_at: i64 = sqlx::query_scalar(
                 "SELECT updated_at FROM messages
@@ -1163,7 +1176,7 @@ pub async fn edit_resend_message<R: tauri::Runtime>(
         }
     }
     tx.commit().await.map_err(|error| error.to_string())?;
-    if hub_enabled {
+    if hub_tracking {
         crate::vcp_modules::hub::outbox::notify_outbox_for_app(app_handle);
     }
     Ok((
@@ -1279,7 +1292,7 @@ pub async fn patch_single_message<R: tauri::Runtime>(
         };
 
     let key = TopicKey::new(owner_type, owner_id, &topic_id);
-    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
     let db_state = app_handle.state::<DbState>();
     let mut tx = db_state.write_transaction("message.patch").await?;
     let existing_remote_ordinal: Option<i64> = sqlx::query_scalar(
@@ -1301,9 +1314,9 @@ pub async fn patch_single_message<R: tauri::Runtime>(
             .await?;
     let activity = match activity {
         Some(activity) => activity,
-        None => HashAggregator::load_topic_activity(&mut tx, &key).await?,
+        None => load_topic_activity(&mut tx, &key).await?,
     };
-    if hub_enabled {
+    if hub_tracking {
         enqueue_message_attachment_uploads_in_tx(&mut tx, &key, &message).await?;
         if existing_remote_ordinal.is_some() {
             let updated_at: i64 = sqlx::query_scalar(
@@ -1330,7 +1343,7 @@ pub async fn patch_single_message<R: tauri::Runtime>(
     }
 
     tx.commit().await.map_err(|e| e.to_string())?;
-    if hub_enabled {
+    if hub_tracking {
         crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
     }
     Ok(MessageWriteResultDto {
@@ -1342,7 +1355,6 @@ pub async fn patch_single_message<R: tauri::Runtime>(
 pub struct MessageDeletionResult {
     pub deleted_ids: Vec<String>,
     pub active_ids: Vec<String>,
-    pub deleted_at: i64,
     pub msg_count: i32,
     pub topic_updated_at: i64,
 }
@@ -1356,12 +1368,11 @@ pub async fn delete_messages_with_outbox(
 ) -> Result<MessageDeletionResult, String> {
     if msg_ids.is_empty() {
         let mut tx = db_state.pool.begin().await.map_err(|e| e.to_string())?;
-        let activity = HashAggregator::load_topic_activity(&mut tx, key).await?;
+        let activity = load_topic_activity(&mut tx, key).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
         return Ok(MessageDeletionResult {
             deleted_ids: Vec::new(),
             active_ids: Vec::new(),
-            deleted_at: deleted_at.unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
             msg_count: activity.msg_count,
             topic_updated_at: activity.updated_at,
         });
@@ -1525,178 +1536,42 @@ pub async fn delete_messages_with_outbox(
         .map_err(|e| e.to_string())?;
 
     // FTS 由 after_messages_logical_delete 触发器在同一事务中清理。
-    let activity = HashAggregator::bubble_from_topic(&mut tx, key).await?;
-    if hub_enabled && !remote_deleted_ids.is_empty() {
-        crate::vcp_modules::hub::outbox::enqueue_message_delete_in_tx(
-            &mut tx,
-            key,
-            &remote_deleted_ids,
-        )
-        .await?;
+    let activity = refresh_topic_activity(&mut tx, key).await?;
+    if hub_enabled {
+        if !deleted_ids.is_empty() {
+            crate::vcp_modules::hub::outbox::prune_pending_turn_append_in_tx(
+                &mut tx,
+                key,
+                &deleted_ids,
+            )
+            .await?;
+        }
+        if !remote_deleted_ids.is_empty() {
+            crate::vcp_modules::hub::outbox::enqueue_message_delete_in_tx(
+                &mut tx,
+                key,
+                &remote_deleted_ids,
+            )
+            .await?;
+        }
     }
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(MessageDeletionResult {
         deleted_ids,
         active_ids,
-        deleted_at: now,
         msg_count: activity.msg_count,
         topic_updated_at: activity.updated_at,
     })
-}
-
-/// Applies Desktop message tombstones as one Topic-local durable mutation. Aggregate count/root
-/// repair is intentionally owned by SyncFinalizer so a batch of tombstones does not rescan the
-/// same Topic once per message.
-pub(crate) async fn apply_sync_message_tombstones(
-    db_state: &DbState,
-    key: &TopicKey,
-    tombstones: &[(String, i64)],
-) -> Result<Vec<String>, String> {
-    const MAX_SAFE_JSON_INTEGER: i64 = (1_i64 << 53) - 1;
-    if tombstones.is_empty() {
-        return Ok(Vec::new());
-    }
-    if tombstones
-        .iter()
-        .any(|(id, deleted_at)| id.is_empty() || !(0..=MAX_SAFE_JSON_INTEGER).contains(deleted_at))
-        || tombstones
-            .iter()
-            .map(|(id, _)| id)
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-            != tombstones.len()
-    {
-        return Err(
-            "Sync message tombstones require unique non-empty ids and safe deletedAt values"
-                .to_string(),
-        );
-    }
-
-    let mut tx = db_state.write_transaction("sync.delete.message").await?;
-    let topic_is_live = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM topics
-         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL)",
-    )
-    .bind(&key.owner_type)
-    .bind(&key.owner_id)
-    .bind(&key.topic_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|error| error.to_string())?;
-    if !topic_is_live {
-        tx.commit().await.map_err(|error| error.to_string())?;
-        return Ok(Vec::new());
-    }
-
-    const TOMBSTONE_CHUNK: usize = 400;
-    let mut active_ids = Vec::new();
-    for chunk in tombstones.chunks(TOMBSTONE_CHUNK) {
-        let placeholders = vec!["?"; chunk.len()].join(", ");
-        let active_sql = format!(
-            "SELECT msg_id FROM active_generations
-             WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
-               AND msg_id IN ({placeholders})"
-        );
-        let mut active_query = sqlx::query_scalar(sqlx::AssertSqlSafe(active_sql))
-            .bind(&key.owner_type)
-            .bind(&key.owner_id)
-            .bind(&key.topic_id);
-        for (id, _) in chunk {
-            active_query = active_query.bind(id);
-        }
-        active_ids.extend(
-            active_query
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|error| error.to_string())?,
-        );
-
-        let values = chunk
-            .iter()
-            .map(|_| "(?, ?, ?, ?, 'system', '', ?, ?, ?, ?, ?, ?, ?)")
-            .collect::<Vec<_>>()
-            .join(", ");
-        let upsert_sql = format!(
-            "INSERT INTO messages (
-                owner_type, owner_id, topic_id, msg_id, role, content, timestamp,
-                is_group_message, group_id, content_hash, created_at, updated_at, deleted_at
-             ) VALUES {values}
-             ON CONFLICT(owner_type, owner_id, topic_id, msg_id) DO UPDATE SET
-                content_hash = excluded.content_hash,
-                updated_at = MAX(messages.updated_at, excluded.updated_at),
-                deleted_at = CASE
-                    WHEN messages.deleted_at IS NULL
-                      OR messages.deleted_at < excluded.deleted_at
-                    THEN excluded.deleted_at
-                    ELSE messages.deleted_at
-                END"
-        );
-        let mut upsert = sqlx::query(sqlx::AssertSqlSafe(upsert_sql));
-        for (id, deleted_at) in chunk {
-            upsert = upsert
-                .bind(&key.owner_type)
-                .bind(&key.owner_id)
-                .bind(&key.topic_id)
-                .bind(id)
-                .bind(*deleted_at)
-                .bind(i64::from(key.owner_type == "group"))
-                .bind((key.owner_type == "group").then_some(key.owner_id.as_str()))
-                .bind(SYNC_TOMBSTONE_HASH)
-                .bind(*deleted_at)
-                .bind(*deleted_at)
-                .bind(*deleted_at);
-        }
-        upsert
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| error.to_string())?;
-
-        for table in [
-            "render_cache",
-            "message_attachments",
-            "message_live_references",
-            "active_generations",
-        ] {
-            let delete_sql = format!(
-                "DELETE FROM {table}
-                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
-                   AND msg_id IN ({placeholders})"
-            );
-            let mut delete = sqlx::query(sqlx::AssertSqlSafe(delete_sql))
-                .bind(&key.owner_type)
-                .bind(&key.owner_id)
-                .bind(&key.topic_id);
-            for (id, _) in chunk {
-                delete = delete.bind(id);
-            }
-            delete
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-    }
-
-    // FTS is removed by after_messages_logical_delete in this same transaction.
-    tx.commit().await.map_err(|error| error.to_string())?;
-    Ok(active_ids)
-}
-
-pub async fn truncate_history_after_message(
-    db_state: &DbState,
-    key: &TopicKey,
-    anchor_message_id: &str,
-) -> Result<MessageDeletionResult, String> {
-    truncate_history_after_message_with_outbox(db_state, key, anchor_message_id, false).await
 }
 
 pub async fn truncate_history_after_message_with_outbox(
     db_state: &DbState,
     key: &TopicKey,
     anchor_message_id: &str,
-    hub_enabled: bool,
+    hub_tracking: bool,
 ) -> Result<MessageDeletionResult, String> {
     let mut tx = db_state.write_transaction("message.truncate").await?;
-    let anchor_is_remote: bool = if hub_enabled {
+    let anchor_is_remote: bool = if hub_tracking {
         sqlx::query_scalar::<_, Option<i64>>(
             "SELECT remote_ordinal FROM messages
              WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
@@ -1715,14 +1590,24 @@ pub async fn truncate_history_after_message_with_outbox(
         false
     };
     let result = truncate_history_after_message_in_tx(&mut tx, key, anchor_message_id).await?;
-    if hub_enabled && anchor_is_remote {
-        crate::vcp_modules::hub::outbox::enqueue_messages_truncate_after_in_tx(
-            &mut tx,
-            key,
-            anchor_message_id,
-            &result.deleted_ids,
-        )
-        .await?;
+    if hub_tracking {
+        if !result.deleted_ids.is_empty() {
+            crate::vcp_modules::hub::outbox::prune_pending_turn_append_in_tx(
+                &mut tx,
+                key,
+                &result.deleted_ids,
+            )
+            .await?;
+        }
+        if anchor_is_remote {
+            crate::vcp_modules::hub::outbox::enqueue_messages_truncate_after_in_tx(
+                &mut tx,
+                key,
+                anchor_message_id,
+                &result.deleted_ids,
+            )
+            .await?;
+        }
     }
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(result)
@@ -1838,11 +1723,10 @@ async fn truncate_history_after_message_in_tx(
         ));
     }
     // FTS 由 after_messages_logical_delete 触发器在同一事务中清理。
-    let activity = HashAggregator::bubble_from_topic(tx, key).await?;
+    let activity = refresh_topic_activity(tx, key).await?;
     Ok(MessageDeletionResult {
         deleted_ids,
         active_ids,
-        deleted_at: now,
         msg_count: activity.msg_count,
         topic_updated_at: activity.updated_at,
     })
@@ -2178,7 +2062,7 @@ async fn commit_stream_message(
     let fingerprint_timestamp = u64::try_from(start_timestamp)
         .map_err(|_| format!("Message {message_id} has a negative timestamp"))?;
     if let Some(reason) = row.get::<Option<String>, _>("finish_reason") {
-        let activity = HashAggregator::load_topic_activity(&mut tx, key).await?;
+        let activity = load_topic_activity(&mut tx, key).await?;
         return Ok(StreamCommit::AlreadyFinalized(FinalizedStreamMessage {
             content: row.get("content"),
             finish_reason: reason,
@@ -2193,7 +2077,7 @@ async fn commit_stream_message(
             message_id, owner_type, owner_id, topic_id
         ));
     }
-    let content_hash = HashAggregator::compute_message_fingerprint(
+    let content_hash = compute_message_fingerprint(
         message_id,
         "assistant",
         message_name.as_deref(),
@@ -2308,7 +2192,7 @@ async fn commit_stream_message(
         ));
     }
 
-    let activity = HashAggregator::bubble_from_topic(&mut tx, key).await?;
+    let activity = refresh_topic_activity(&mut tx, key).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(StreamCommit::Committed(
         blocks,
@@ -2331,7 +2215,7 @@ pub async fn delete_message_attachment(
     use crate::vcp_modules::db_manager::DbState;
     use tauri::Manager;
     let db_state = app_handle.state::<DbState>();
-    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
     let now = crate::vcp_modules::infra::utils::now_millis();
     let key = MessageKey::new(TopicKey::new(owner_type, owner_id, topic_id), message_id);
     let res = delete_message_attachment_in_db(
@@ -2341,10 +2225,10 @@ pub async fn delete_message_attachment(
         attachment_order,
         &hash,
         now,
-        hub_enabled,
+        hub_tracking,
     )
     .await?;
-    if hub_enabled {
+    if hub_tracking {
         crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
     }
     Ok(res)
@@ -2377,7 +2261,7 @@ async fn delete_message_attachment_in_db(
     .await
     .map_err(|e| e.to_string())?;
     if deleted.rows_affected() == 0 {
-        let activity = HashAggregator::load_topic_activity(&mut tx, key).await?;
+        let activity = load_topic_activity(&mut tx, key).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
         return Ok(activity);
     }
@@ -2417,7 +2301,7 @@ async fn delete_message_attachment_in_db(
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    let new_hash = HashAggregator::compute_message_fingerprint(
+    let new_hash = compute_message_fingerprint(
         message_id,
         &role,
         name.as_deref(),
@@ -2452,7 +2336,7 @@ async fn delete_message_attachment_in_db(
         return Err(format!("Message {message_id} is missing or deleted"));
     }
 
-    let activity = HashAggregator::bubble_from_topic(&mut tx, key).await?;
+    let activity = refresh_topic_activity(&mut tx, key).await?;
     if hub_enabled && remote_ordinal.is_some() {
         crate::vcp_modules::hub::outbox::enqueue_attachment_delete_in_tx(
             &mut tx,
@@ -2482,7 +2366,7 @@ pub async fn set_message_attachment_hidden(
     use crate::vcp_modules::db_manager::DbState;
     use tauri::Manager;
     let db_state = app_handle.state::<DbState>();
-    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
     let key = MessageKey::new(TopicKey::new(owner_type, owner_id, topic_id), message_id);
     let res = set_message_attachment_hidden_in_db(
         &db_state,
@@ -2491,10 +2375,10 @@ pub async fn set_message_attachment_hidden(
         attachment_order,
         &hash,
         hidden,
-        hub_enabled,
+        hub_tracking,
     )
     .await?;
-    if hub_enabled {
+    if hub_tracking {
         crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
     }
     Ok(res)
@@ -2575,7 +2459,7 @@ async fn set_message_attachment_hidden_in_db(
             .await?;
         }
     }
-    let activity = HashAggregator::load_topic_activity(&mut tx, key).await?;
+    let activity = load_topic_activity(&mut tx, key).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(activity)
 }

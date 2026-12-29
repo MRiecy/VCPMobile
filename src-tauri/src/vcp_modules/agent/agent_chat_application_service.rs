@@ -621,6 +621,13 @@ async fn process_prepared_agent_chat_message_inner(
     }));
 
     if cancellation_token.is_cancelled() {
+        crate::vcp_modules::hub::outbox::enqueue_offline_turn_if_tracking(
+            &app_handle,
+            &db_state,
+            &topic_key,
+            std::slice::from_ref(&user_message.id),
+        )
+        .await;
         return Ok(json!({ "status": "cancelled", "messageId": thinking_id }));
     }
     message_service::begin_stream_message(
@@ -704,6 +711,15 @@ async fn process_prepared_agent_chat_message_inner(
             if committed.is_err() {
                 return Ok(json!({ "status": "recovery_pending", "messageId": thinking_id }));
             }
+            // Step 5A Q2-B: enqueue offline turn replay for ALL finalized outcomes
+            // (normal stop, cancelled_by_user, empty content, etc.).
+            crate::vcp_modules::hub::outbox::enqueue_offline_turn_if_tracking(
+                &app_handle,
+                &db_state,
+                &topic_key,
+                &[user_message.id.clone(), thinking_id.clone()],
+            )
+            .await;
             #[cfg(target_os = "ios")]
             if let Some(task) = ios_reply {
                 task.finish(committed.is_ok_and(|saved| {
@@ -766,6 +782,14 @@ async fn process_prepared_agent_chat_message_inner(
             {
                 return Ok(json!({ "status": "recovery_pending", "messageId": thinking_id }));
             }
+            // Step 5A Q2-B: also replay finalized error assistant messages faithfully.
+            crate::vcp_modules::hub::outbox::enqueue_offline_turn_if_tracking(
+                &app_handle,
+                &db_state,
+                &topic_key,
+                &[user_message.id.clone(), thinking_id.clone()],
+            )
+            .await;
             return Err(error);
         }
     }

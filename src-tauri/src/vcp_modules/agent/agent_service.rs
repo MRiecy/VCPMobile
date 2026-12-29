@@ -13,11 +13,9 @@ use crate::vcp_modules::group::group_service::GroupManagerState;
 use crate::vcp_modules::group::group_types::GroupListItem;
 use crate::vcp_modules::infra::utils::desktop_compatible_id_base;
 use crate::vcp_modules::persistence::agent_repository;
-use crate::vcp_modules::sync_dto::AgentSyncDTO;
-use crate::vcp_modules::sync_hash::HashAggregator;
-use crate::vcp_modules::sync_service::{SyncCommand, SyncState};
-use crate::vcp_modules::sync_types::{DeleteTarget, OwnerType, SYNC_TOMBSTONE_HASH};
-use crate::vcp_modules::topic_types::{MessageKey, OwnerKey, Topic, TopicKey};
+use crate::vcp_modules::topic_types::{
+    refresh_topic_activity, MessageKey, OwnerKey, Topic, TopicKey,
+};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
@@ -205,9 +203,10 @@ pub async fn save_agent_config(
         let mutex = state.acquire_lock(&agent.id).await;
         let _lock = mutex.lock().await;
         let db = app_handle.state::<DbState>();
-        let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+        let hub_tracking =
+            crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
         let enqueued =
-            agent_repository::save_agent_edit(&db, &agent, &baseline, hub_enabled).await?;
+            agent_repository::save_agent_edit(&db, &agent, &baseline, hub_tracking).await?;
         if enqueued {
             crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
         }
@@ -316,12 +315,13 @@ pub async fn update_agent_config<R: Runtime>(
         }
         let draft: AgentConfig =
             serde_json::from_value(value).map_err(|error| error.to_string())?;
-        let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+        let hub_tracking =
+            crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
         let enqueued = agent_repository::save_agent_edit(
             &app_handle.state::<DbState>(),
             &draft,
             &baseline,
-            hub_enabled,
+            hub_tracking,
         )
         .await?;
         if enqueued {
@@ -344,18 +344,7 @@ pub async fn delete_agent(
     state: State<'_, AgentConfigState>,
     agent_id: String,
 ) -> Result<bool, String> {
-    let deleted_at = delete_agent_internal(&app_handle, &state, &agent_id, None).await?;
-
-    if let Some(sync_state) = app_handle.try_state::<SyncState>() {
-        let _ = sync_state.ws_sender.send(SyncCommand::NotifyDelete {
-            target: DeleteTarget::Owner {
-                owner_type: OwnerType::Agent,
-                owner_id: agent_id,
-            },
-            deleted_at,
-        });
-    }
-
+    let _ = delete_agent_internal(&app_handle, &state, &agent_id).await?;
     Ok(true)
 }
 
@@ -363,30 +352,18 @@ pub async fn delete_agent_internal<R: Runtime>(
     app_handle: &AppHandle<R>,
     state: &AgentConfigState,
     agent_id: &str,
-    requested_deleted_at: Option<i64>,
 ) -> Result<i64, String> {
     let scope = DeleteScope::Owner(OwnerKey::new("agent", agent_id));
     let calls = app_handle.state::<VoiceCallState>();
-    let reservation = requested_deleted_at
-        .is_none()
-        .then(|| calls.reserve_local_delete(scope.clone()))
-        .transpose()?;
+    let reservation = calls.reserve_local_delete(scope.clone())?;
     // 与 save/update 共享同一把实体锁，避免迟到写入在删除后重新填充 cache。
     // 锁条目有意保留：删除后若同 ID 被重新创建，仍必须沿用同一所有权串行化。
     let mutex = state.acquire_lock(agent_id).await;
     let owner_guard = mutex.lock().await;
 
     let db_state = app_handle.state::<DbState>();
-    let now = requested_deleted_at.unwrap_or_else(crate::vcp_modules::infra::utils::now_millis);
-    if now < 0 {
-        return Err("Agent delete requires a non-negative deletedAt".to_string());
-    }
-    let writer_kind = if requested_deleted_at.is_some() {
-        "sync.delete.agent"
-    } else {
-        "identity.agent.delete"
-    };
-    let mut tx = db_state.write_transaction(writer_kind).await?;
+    let now = crate::vcp_modules::infra::utils::now_millis();
+    let mut tx = db_state.write_transaction("identity.agent.delete").await?;
 
     let existing_deleted_at: Option<Option<i64>> = sqlx::query_scalar(
         "SELECT deleted_at FROM agents WHERE owner_type = 'agent' AND agent_id = ?",
@@ -395,22 +372,7 @@ pub async fn delete_agent_internal<R: Runtime>(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    let tombstone_only = match existing_deleted_at {
-        None if requested_deleted_at.is_some() => {
-            sqlx::query(
-                "INSERT INTO agents (
-                    owner_type, agent_id, name, model, config_hash, updated_at, deleted_at
-                 ) VALUES ('agent', ?, '', '', ?, ?, ?)",
-            )
-            .bind(agent_id)
-            .bind(SYNC_TOMBSTONE_HASH)
-            .bind(now)
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-            true
-        }
+    match existing_deleted_at {
         None => {
             tx.commit().await.map_err(|e| e.to_string())?;
             return Err(format!("Agent {agent_id} does not exist"));
@@ -422,8 +384,8 @@ pub async fn delete_agent_internal<R: Runtime>(
             observe_target_deletion(app_handle, &scope).await;
             return Ok(existing);
         }
-        Some(None) => false,
-    };
+        Some(None) => {}
+    }
 
     let affected_group_ids: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT gm.group_id
@@ -437,19 +399,17 @@ pub async fn delete_agent_internal<R: Runtime>(
     .await
     .map_err(|e| e.to_string())?;
 
-    if !tombstone_only {
-        let agent_delete = sqlx::query(
-            "UPDATE agents SET deleted_at = ?
-                 WHERE owner_type = 'agent' AND agent_id = ? AND deleted_at IS NULL",
-        )
-        .bind(now)
-        .bind(agent_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        if agent_delete.rows_affected() != 1 {
-            return Err(format!("Agent {agent_id} disappeared during delete"));
-        }
+    let agent_delete = sqlx::query(
+        "UPDATE agents SET deleted_at = ?
+             WHERE owner_type = 'agent' AND agent_id = ? AND deleted_at IS NULL",
+    )
+    .bind(now)
+    .bind(agent_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    if agent_delete.rows_affected() != 1 {
+        return Err(format!("Agent {agent_id} disappeared during delete"));
     }
 
     // 级联将该 Agent 下的所有话题标记为逻辑删除
@@ -515,8 +475,7 @@ pub async fn delete_agent_internal<R: Runtime>(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Agent 实体删除会改变所有引用它的 Group DTO；保留历史发言与 memberTags，
-    // 只移除活跃成员关系并推进对应 Group 的配置哈希/时钟。
+    // Agent 实体删除后移除所有群组的活跃成员关系并推进对应 Group 的 updated_at。
     sqlx::query("DELETE FROM group_members WHERE agent_id = ?")
         .bind(agent_id)
         .execute(&mut *tx)
@@ -524,19 +483,25 @@ pub async fn delete_agent_internal<R: Runtime>(
         .map_err(|e| e.to_string())?;
     let group_config_updated_at = crate::vcp_modules::infra::utils::now_millis();
     for group_id in &affected_group_ids {
-        HashAggregator::recompute_group_config_hash(&mut tx, group_id, group_config_updated_at)
-            .await?;
+        sqlx::query(
+            "UPDATE groups SET updated_at = ?
+             WHERE owner_type = 'group' AND group_id = ? AND deleted_at IS NULL",
+        )
+        .bind(group_config_updated_at)
+        .bind(group_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
     }
 
-    let hub_enabled = requested_deleted_at.is_none()
-        && crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(app_handle);
-    if hub_enabled {
+    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(app_handle);
+    if hub_tracking {
         crate::vcp_modules::hub::outbox::enqueue_owner_delete_in_tx(&mut tx, "agent", agent_id)
             .await?;
     }
 
     tx.commit().await.map_err(|e| e.to_string())?;
-    if hub_enabled {
+    if hub_tracking {
         crate::vcp_modules::hub::outbox::notify_outbox_for_app(app_handle);
     }
     state.caches.remove(agent_id);
@@ -594,11 +559,9 @@ pub async fn create_agent(
     let mut tx = db_state.write_transaction("identity.agent.create").await?;
 
     // 1. 插入 agents 表
-    let dto = AgentSyncDTO::from(&config);
-    let config_hash = HashAggregator::compute_agent_config_hash(&dto);
     sqlx::query(
-        "INSERT INTO agents (owner_type, agent_id, name, system_prompt, mobile_system_prompt, model, temperature, context_token_limit, max_output_tokens, stream_output, use_temperature, config_hash, updated_at)
-         VALUES ('agent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO agents (owner_type, agent_id, name, system_prompt, mobile_system_prompt, model, temperature, context_token_limit, max_output_tokens, stream_output, use_temperature, updated_at)
+         VALUES ('agent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .bind(&agent_id)
     .bind(&config.name)
@@ -610,7 +573,6 @@ pub async fn create_agent(
     .bind(config.max_output_tokens)
     .bind(if config.stream_output { 1 } else { 0 })
     .bind(if config.use_temperature { 1 } else { 0 })
-    .bind(&config_hash)
     .bind(timestamp)
     .execute(&mut *tx)
     .await
@@ -630,15 +592,12 @@ pub async fn create_agent(
         .await
         .map_err(|e| e.to_string())?;
 
-        // 初始化 Topic 自身哈希 (config_hash, content_hash)
         let key = TopicKey::new("agent", &agent_id, &topic.id);
-        HashAggregator::bubble_topic_hash(&mut tx, &key).await?;
+        refresh_topic_activity(&mut tx, &key).await?;
     }
 
-    // 触发聚合哈希冒泡 (更新 agents.content_hash)
-    HashAggregator::bubble_agent_hash(&mut tx, &agent_id).await?;
-    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
-    if hub_enabled {
+    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
+    if hub_tracking {
         let initial_topics: Vec<serde_json::Value> = config
             .topics
             .iter()
@@ -673,7 +632,7 @@ pub async fn create_agent(
         }
     }
     tx.commit().await.map_err(|e| e.to_string())?;
-    if hub_enabled {
+    if hub_tracking {
         crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
     }
     state.insert_cache_if_current(agent_id.clone(), config.clone(), cache_generation);

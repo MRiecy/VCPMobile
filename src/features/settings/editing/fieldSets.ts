@@ -15,13 +15,10 @@ export const CONNECTION_FIELDS = [
   "server.humanToolLegacyCompat",
   "log.url",
   "log.key",
-  "hub.enabled",
+  "hub.standaloneMode",
   "hub.url",
   "hub.token",
   "hub.autoCacheHistory",
-  "sync.serverUrl",
-  "sync.httpUrl",
-  "sync.token",
   "server.fileKey",
 ] as const;
 

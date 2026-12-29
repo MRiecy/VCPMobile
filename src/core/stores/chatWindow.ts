@@ -179,6 +179,7 @@ export function useChatWindow() {
             finishReason: row.finishReason,
             updatedAt: row.updatedAt,
             remoteOrdinal: row.remoteOrdinal ?? null,
+            syncOrigin: row.syncOrigin ?? null,
           }));
         task.changed = new Set();
         const page = mode === 'reconcile'

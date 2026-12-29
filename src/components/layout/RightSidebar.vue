@@ -103,7 +103,7 @@ const moreTools = [
     id: 'sync',
     label: '同步中心',
     icon: RefreshCw,
-    open: () => overlayStore.openSyncSession(),
+    open: () => overlayStore.openHubSyncCenter(),
   },
   {
     id: 'settings',

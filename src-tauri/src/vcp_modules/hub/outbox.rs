@@ -1,24 +1,27 @@
-//! Unified local-first Outbox engine for VChat Mobile Hub (Step 3 + Step 4).
+//! Unified local-first Outbox engine for VChat Mobile Hub (Step 3 + Step 4 + Step 5).
 //!
-//! All non-streaming write mutations commit locally to SQLite first and enqueue
-//! a semantic patch into `offline_outbox` inside the SAME transaction whenever
-//! `hub.enabled == true`. A background `Notify`-driven drainer flushes up to 3
+//! All non-streaming write mutations and offline turns commit locally to SQLite first and
+//! enqueue a semantic patch into `offline_outbox` inside the SAME transaction whenever
+//! `!hub.standaloneMode`. A background `Notify`-driven drainer flushes up to 3
 //! scopes concurrently with strict FIFO ordering per `scope_key` and
 //! owner-before-topic causality.
 
-use super::client::HubClientError;
+use super::client::{HubClient, HubClientError};
 use super::manager::HubConnectionManager;
 use super::types::{
-    HubOutboxItemDto, HubOutboxRejectedEvent, HubOutboxStatusDto,
+    clamp_loaded_ranges, merge_loaded_ranges, parse_loaded_ranges, serialize_loaded_ranges,
+    HubOutboxItemDto, HubOutboxRejectedEvent, HubOutboxStatusDto, HubTurnAppendAttachment,
+    HubTurnAppendMessage, HubTurnAppendRequest, HubTurnAppendResponse, HubTurnForkedEvent,
+    LoadedRange,
 };
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::infra::utils::{is_valid_cas_hash, now_millis};
-use crate::vcp_modules::topic_types::TopicKey;
+use crate::vcp_modules::topic_types::{recompute_topic_activity, TopicKey};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sqlx::{Row, SqliteConnection, SqlitePool};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,6 +69,8 @@ pub enum OutboxOpType {
     TopicArchive,
     #[serde(rename = "topic.unarchive")]
     TopicUnarchive,
+    #[serde(rename = "turn.append")]
+    TurnAppend,
 }
 
 impl OutboxOpType {
@@ -87,6 +92,7 @@ impl OutboxOpType {
             Self::TopicBranch => "topic.branch",
             Self::TopicArchive => "topic.archive",
             Self::TopicUnarchive => "topic.unarchive",
+            Self::TurnAppend => "turn.append",
         }
     }
 
@@ -108,6 +114,7 @@ impl OutboxOpType {
             "topic.branch" => Some(Self::TopicBranch),
             "topic.archive" => Some(Self::TopicArchive),
             "topic.unarchive" => Some(Self::TopicUnarchive),
+            "turn.append" => Some(Self::TurnAppend),
             _ => None,
         }
     }
@@ -158,9 +165,12 @@ struct OutboxRow {
 // Atomic Enqueue Helpers (invoked inside the caller's SQLite write tx)
 // ============================================================================
 
-pub fn is_hub_enabled_for_app<R: Runtime>(app: &AppHandle<R>) -> bool {
+/// D18: returns `true` whenever Hub is NOT in `standaloneMode`.
+/// Every write records `offline_outbox` even before URL/token pairing so offline
+/// activity replays automatically once paired.
+pub fn is_hub_tracking_enabled_for_app<R: Runtime>(app: &AppHandle<R>) -> bool {
     app.try_state::<HubConnectionManager>()
-        .is_some_and(|hub| hub.is_enabled())
+        .is_some_and(|hub| hub.is_tracking_enabled())
 }
 
 pub fn notify_outbox_for_app<R: Runtime>(app: &AppHandle<R>) {
@@ -288,6 +298,218 @@ pub async fn enqueue_message_patch_in_tx(
     .await
 }
 
+/// Remove deleted/truncated local message IDs from any pending `turn.append`
+/// rows in the same topic scope (deleting the row if its `msgIds` list empties).
+pub async fn prune_pending_turn_append_in_tx(
+    tx: &mut SqliteConnection,
+    key: &TopicKey,
+    removed_msg_ids: &[String],
+) -> Result<(), String> {
+    if !key.is_valid() || removed_msg_ids.is_empty() {
+        return Ok(());
+    }
+    let removed: HashSet<&str> = removed_msg_ids.iter().map(String::as_str).collect();
+    let scope = topic_scope_key(key);
+    let rows = sqlx::query(
+        "SELECT seq, payload_json FROM offline_outbox
+         WHERE scope_key = ? AND op_type = 'turn.append'
+           AND status IN ('pending', 'retry_wait')
+         ORDER BY seq ASC",
+    )
+    .bind(&scope)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let now = now_millis();
+    for row in rows {
+        let seq: i64 = row.try_get("seq").map_err(|e| e.to_string())?;
+        let raw: String = row.try_get("payload_json").map_err(|e| e.to_string())?;
+        let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(orig_ids) = val.get("msgIds").and_then(Value::as_array) else {
+            continue;
+        };
+        let kept: Vec<String> = orig_ids
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| !removed.contains(*id))
+            .map(str::to_owned)
+            .collect();
+        if kept.len() == orig_ids.len() {
+            continue;
+        }
+        if kept.is_empty() {
+            sqlx::query("DELETE FROM offline_outbox WHERE seq = ?")
+                .bind(seq)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        } else {
+            let next_target = kept[0].clone();
+            val["msgIds"] = json!(kept);
+            let encoded = serde_json::to_string(&val).map_err(|e| e.to_string())?;
+            sqlx::query(
+                "UPDATE offline_outbox
+                 SET target_id = ?, payload_json = ?, updated_at = ?
+                 WHERE seq = ?",
+            )
+            .bind(next_target)
+            .bind(encoded)
+            .bind(now)
+            .bind(seq)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Enqueue a `turn.append` op referencing finalized local message IDs.
+/// Message bodies/attachments are materialized dynamically from SQLite at flush time.
+pub async fn enqueue_turn_append_in_tx(
+    tx: &mut SqliteConnection,
+    key: &TopicKey,
+    msg_ids: &[String],
+    base_msg_id: Option<&str>,
+) -> Result<(), String> {
+    if !key.is_valid() || msg_ids.is_empty() {
+        return Ok(());
+    }
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::with_capacity(msg_ids.len());
+    for id in msg_ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            deduped.push(trimmed.to_string());
+        }
+    }
+    if deduped.is_empty() {
+        return Ok(());
+    }
+    let scope = topic_scope_key(key);
+    let target = deduped[0].clone();
+    let mut payload = json!({ "msgIds": deduped });
+    if let Some(base) = base_msg_id.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["baseMsgId"] = json!(base);
+    }
+    insert_outbox_row_in_tx(
+        tx,
+        &scope,
+        OutboxOpType::TurnAppend,
+        &key.owner_type,
+        &key.owner_id,
+        &key.topic_id,
+        &target,
+        &payload,
+    )
+    .await
+}
+
+/// High-level helper invoked at offline turn completion (single-chat, group rounds,
+/// offline `invite_only`). Filters `candidate_msg_ids` to live unsynced rows
+/// (`deleted_at IS NULL AND remote_ordinal IS NULL`) not already queued in an active
+/// `turn.append`, resolves `baseMsgId`, enqueues atomically, and wakes the drainer.
+pub async fn enqueue_offline_turn_if_tracking<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &DbState,
+    key: &TopicKey,
+    candidate_msg_ids: &[String],
+) {
+    if !is_hub_tracking_enabled_for_app(app) || !key.is_valid() || candidate_msg_ids.is_empty() {
+        return;
+    }
+    let res: Result<bool, String> = async {
+        let mut tx = db.write_transaction("hub.outbox.enqueue_turn").await?;
+        let scope = topic_scope_key(key);
+
+        let mut already_queued = HashSet::new();
+        let existing_rows: Vec<String> = sqlx::query_scalar(
+            "SELECT payload_json FROM offline_outbox
+             WHERE scope_key = ? AND op_type = 'turn.append'
+               AND status IN ('pending', 'inflight', 'retry_wait')",
+        )
+        .bind(&scope)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        for raw in existing_rows {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(arr) = val.get("msgIds").and_then(Value::as_array) {
+                    for id in arr.iter().filter_map(Value::as_str) {
+                        already_queued.insert(id.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut to_enqueue = Vec::with_capacity(candidate_msg_ids.len());
+        for raw_id in candidate_msg_ids {
+            let id = raw_id.trim();
+            if id.is_empty() || already_queued.contains(id) || !seen.insert(id.to_string()) {
+                continue;
+            }
+            let is_live_unsynced: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1 FROM messages
+                     WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
+                       AND deleted_at IS NULL AND remote_ordinal IS NULL
+                 )",
+            )
+            .bind(&key.owner_type)
+            .bind(&key.owner_id)
+            .bind(&key.topic_id)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if is_live_unsynced {
+                to_enqueue.push(id.to_string());
+            }
+        }
+
+        if to_enqueue.is_empty() {
+            tx.commit().await.map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+
+        let base_msg_id: Option<String> = sqlx::query_scalar(
+            "SELECT msg_id FROM messages
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
+               AND deleted_at IS NULL AND remote_ordinal IS NOT NULL
+             ORDER BY remote_ordinal DESC
+             LIMIT 1",
+        )
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        enqueue_turn_append_in_tx(&mut tx, key, &to_enqueue, base_msg_id.as_deref()).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+    .await;
+
+    match res {
+        Ok(true) => notify_outbox_for_app(app),
+        Ok(false) => {}
+        Err(err) => {
+            log::warn!(
+                "[HubOutbox] Failed to enqueue offline turn.append for {}/{}/{}: {err}",
+                key.owner_type,
+                key.owner_id,
+                key.topic_id
+            );
+        }
+    }
+}
+
 /// Coalesced `message.delete` enqueue for messages with `remote_ordinal IS NOT NULL`.
 pub async fn enqueue_message_delete_in_tx(
     tx: &mut SqliteConnection,
@@ -297,6 +519,7 @@ pub async fn enqueue_message_delete_in_tx(
     if !key.is_valid() || remote_msg_ids.is_empty() {
         return Ok(());
     }
+    prune_pending_turn_append_in_tx(tx, key, remote_msg_ids).await?;
     let scope = topic_scope_key(key);
     for msg_id in remote_msg_ids {
         sqlx::query(
@@ -335,6 +558,7 @@ pub async fn enqueue_messages_truncate_after_in_tx(
     if !key.is_valid() || anchor_msg_id.is_empty() {
         return Ok(());
     }
+    prune_pending_turn_append_in_tx(tx, key, deleted_msg_ids).await?;
     let scope = topic_scope_key(key);
     for msg_id in deleted_msg_ids {
         sqlx::query(
@@ -964,7 +1188,7 @@ pub async fn pending_outbox_message_ids(
     let rows = sqlx::query(
         "SELECT op_type, target_id, payload_json FROM offline_outbox
          WHERE scope_key = ?
-           AND op_type IN ('message.patch', 'message.delete', 'attachment.set_hidden', 'attachment.delete')
+           AND op_type IN ('message.patch', 'message.delete', 'attachment.set_hidden', 'attachment.delete', 'turn.append')
            AND status IN ('pending', 'inflight', 'retry_wait')",
     )
     .bind(&scope)
@@ -979,7 +1203,7 @@ pub async fn pending_outbox_message_ids(
         if !target_id.is_empty() {
             ids.insert(target_id);
         }
-        if op_type == "message.delete" {
+        if op_type == "message.delete" || op_type == "turn.append" {
             let raw: String = row.try_get("payload_json").map_err(|e| e.to_string())?;
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                 if let Some(arr) = val.get("msgIds").and_then(Value::as_array) {
@@ -1430,9 +1654,13 @@ impl OutboxEngine {
 
             match outcome {
                 Ok(post_action) => {
-                    self.complete_row(db, &row, post_action)
+                    let post_emit = self
+                        .complete_row(db, &row, post_action)
                         .await
                         .map_err(OutboxFlushError::Other)?;
+                    if let Some(emit) = post_emit {
+                        self.emit_post_commit_events(app, emit);
+                    }
                     completed_any = true;
                 }
                 Err(OpExecError::Reject(message)) => {
@@ -1583,15 +1811,15 @@ impl OutboxEngine {
         db: &DbState,
         row: &OutboxRow,
         post: PostSuccessAction,
-    ) -> Result<(), String> {
+    ) -> Result<Option<PostCommitEmit>, String> {
         let mut tx = db.write_transaction("hub.outbox.complete").await?;
         sqlx::query("DELETE FROM offline_outbox WHERE seq = ?")
             .bind(row.seq)
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
-        match post {
-            PostSuccessAction::None => {}
+        let emit = match post {
+            PostSuccessAction::None => None,
             PostSuccessAction::MarkTopicRemoteCreated(key) => {
                 // Immediately mark newly created topic as Hub-backed so online chat works without waiting for /hub/changes.
                 sqlx::query(
@@ -1605,6 +1833,7 @@ impl OutboxEngine {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
+                None
             }
             PostSuccessAction::MarkTopicBranched { key, msg_count } => {
                 sqlx::query(
@@ -1619,6 +1848,7 @@ impl OutboxEngine {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
+                None
             }
             PostSuccessAction::MarkTopicArchived { key, archived_at } => {
                 sqlx::query(
@@ -1634,10 +1864,93 @@ impl OutboxEngine {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
+                None
+            }
+            PostSuccessAction::PromoteTurnAppend { key, resp } => {
+                let promoted = promote_turn_append_in_tx(&mut tx, &key, &resp).await?;
+                Some(PostCommitEmit::TopicUpdated {
+                    key,
+                    written_messages: promoted,
+                })
+            }
+            PostSuccessAction::CommitContinuationFork {
+                source_key,
+                fork_key,
+                fork_title,
+                reason,
+                migrated_msg_ids,
+                resp,
+            } => {
+                let migrated_count = commit_continuation_fork_in_tx(
+                    &mut tx,
+                    &source_key,
+                    &fork_key,
+                    &fork_title,
+                    &migrated_msg_ids,
+                    &resp,
+                )
+                .await?;
+                Some(PostCommitEmit::TurnForked(HubTurnForkedEvent {
+                    owner_type: fork_key.owner_type,
+                    owner_id: fork_key.owner_id,
+                    source_topic_id: source_key.topic_id,
+                    new_topic_id: fork_key.topic_id,
+                    title: fork_title,
+                    migrated_count,
+                    reason,
+                }))
+            }
+        };
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(emit)
+    }
+
+    fn emit_post_commit_events(&self, app: &AppHandle, emit: PostCommitEmit) {
+        match emit {
+            PostCommitEmit::TopicUpdated {
+                key,
+                written_messages,
+            } => {
+                let _ = app.emit(
+                    "vcp-hub-topic-updated",
+                    json!({
+                        "ownerType": key.owner_type,
+                        "ownerId": key.owner_id,
+                        "topicId": key.topic_id,
+                        "historyReset": false,
+                        "writtenMessages": written_messages,
+                    }),
+                );
+            }
+            PostCommitEmit::TurnForked(event) => {
+                let _ = app.emit(
+                    "vcp-hub-directory-updated",
+                    json!({
+                        "kind": "changes",
+                        "ownersChanged": false,
+                        "dirtyTopics": [],
+                        "historyResetTopics": [],
+                        "recoveredTopics": [],
+                        "archivedTopics": [],
+                        "unboundTopics": [],
+                        "softDeletedTopics": [],
+                    }),
+                );
+                let _ = app.emit(
+                    "vcp-hub-topic-updated",
+                    json!({
+                        "ownerType": event.owner_type,
+                        "ownerId": event.owner_id,
+                        "topicId": event.source_topic_id,
+                        "historyReset": true,
+                        "writtenMessages": 0,
+                    }),
+                );
+                let _ = app.emit("vcp-hub-turn-forked", &event);
+                // Wake drainer in case subsequent turn.append rows were retargeted onto fork_key.
+                self.notify();
             }
         }
-        tx.commit().await.map_err(|e| e.to_string())?;
-        Ok(())
     }
 
     async fn reject_row(
@@ -1989,6 +2302,84 @@ impl OutboxEngine {
                 .await
                 .map(|_| PostSuccessAction::None)
                 .map_err(|e| classify_client_error(e, false)),
+            OutboxOpType::TurnAppend => {
+                let msg_ids: Vec<String> = payload
+                    .get("msgIds")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let base_msg_id = payload
+                    .get("baseMsgId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let messages = materialize_turn_append_messages(&db.pool, &key, &msg_ids)
+                    .await
+                    .map_err(OpExecError::Retryable)?;
+                if messages.is_empty() {
+                    return Ok(PostSuccessAction::None);
+                }
+                let materialized_ids: Vec<String> =
+                    messages.iter().map(|m| m.id.clone()).collect();
+                let req = HubTurnAppendRequest {
+                    base_msg_id,
+                    messages,
+                };
+                match append_turn_with_attachment_heal(
+                    app,
+                    db,
+                    hub,
+                    client,
+                    &row.op_id,
+                    &key,
+                    &req,
+                )
+                .await
+                {
+                    Ok(resp) => Ok(PostSuccessAction::PromoteTurnAppend { key, resp }),
+                    Err(HubClientError::Conflict { code, message }) => match code.as_deref() {
+                        Some("message_streaming") | Some("topic_busy") => {
+                            Err(OpExecError::Retryable(message))
+                        }
+                        Some("topic_archived") => {
+                            execute_continuation_fork(
+                                app,
+                                db,
+                                hub,
+                                client,
+                                row,
+                                &key,
+                                &req,
+                                &materialized_ids,
+                                "topic_archived",
+                            )
+                            .await
+                        }
+                        _ => Err(OpExecError::Reject(message)),
+                    },
+                    Err(HubClientError::NotFound(_)) => {
+                        execute_continuation_fork(
+                            app,
+                            db,
+                            hub,
+                            client,
+                            row,
+                            &key,
+                            &req,
+                            &materialized_ids,
+                            "topic_not_found",
+                        )
+                        .await
+                    }
+                    Err(err) => Err(classify_client_error(err, false)),
+                }
+            }
         }
     }
 
@@ -2129,13 +2520,630 @@ impl OutboxEngine {
 enum PostSuccessAction {
     None,
     MarkTopicRemoteCreated(TopicKey),
-    MarkTopicBranched { key: TopicKey, msg_count: i64 },
-    MarkTopicArchived { key: TopicKey, archived_at: i64 },
+    MarkTopicBranched {
+        key: TopicKey,
+        msg_count: i64,
+    },
+    MarkTopicArchived {
+        key: TopicKey,
+        archived_at: i64,
+    },
+    PromoteTurnAppend {
+        key: TopicKey,
+        resp: HubTurnAppendResponse,
+    },
+    CommitContinuationFork {
+        source_key: TopicKey,
+        fork_key: TopicKey,
+        fork_title: String,
+        reason: String,
+        migrated_msg_ids: Vec<String>,
+        resp: HubTurnAppendResponse,
+    },
+}
+
+enum PostCommitEmit {
+    TopicUpdated {
+        key: TopicKey,
+        written_messages: usize,
+    },
+    TurnForked(HubTurnForkedEvent),
 }
 
 enum OpExecError {
     Reject(String),
     Retryable(String),
+}
+
+async fn materialize_turn_append_messages(
+    pool: &SqlitePool,
+    key: &TopicKey,
+    msg_ids: &[String],
+) -> Result<Vec<HubTurnAppendMessage>, String> {
+    if msg_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(msg_ids.len());
+    for msg_id in msg_ids {
+        let Some(row) = sqlx::query(
+            "SELECT msg_id, role, name, agent_id, content, timestamp, finish_reason
+             FROM messages
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
+               AND deleted_at IS NULL AND remote_ordinal IS NULL",
+        )
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .bind(msg_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+
+        let att_rows = sqlx::query(
+            "SELECT ma.hash, ma.display_name, a.mime_type, a.size, ma.created_at, ma.hidden_in_context
+             FROM message_attachments ma
+             JOIN attachments a ON a.hash = ma.hash
+             WHERE ma.owner_type = ? AND ma.owner_id = ? AND ma.topic_id = ? AND ma.msg_id = ?
+             ORDER BY ma.attachment_order ASC",
+        )
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .bind(msg_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let mut attachments = Vec::with_capacity(att_rows.len());
+        for ar in att_rows {
+            let hash: String = ar
+                .try_get::<String, _>("hash")
+                .map_err(|e| e.to_string())?
+                .trim()
+                .to_ascii_lowercase();
+            if !is_valid_cas_hash(&hash) {
+                continue;
+            }
+            let display_name: String = ar.try_get("display_name").map_err(|e| e.to_string())?;
+            let mime_type: String = ar.try_get("mime_type").map_err(|e| e.to_string())?;
+            let size: i64 = ar.try_get("size").map_err(|e| e.to_string())?;
+            let created_at: i64 = ar.try_get("created_at").map_err(|e| e.to_string())?;
+            let hidden: i64 = ar.try_get("hidden_in_context").unwrap_or(0);
+            attachments.push(HubTurnAppendAttachment {
+                hash,
+                name: display_name,
+                mime_type,
+                size: u64::try_from(size).unwrap_or(0),
+                created_at: (created_at > 0).then_some(created_at),
+                hidden_in_context: hidden != 0,
+            });
+        }
+
+        out.push(HubTurnAppendMessage {
+            id: row.try_get("msg_id").map_err(|e| e.to_string())?,
+            role: row.try_get("role").map_err(|e| e.to_string())?,
+            name: row.try_get("name").map_err(|e| e.to_string())?,
+            agent_id: row.try_get("agent_id").map_err(|e| e.to_string())?,
+            content: row.try_get("content").map_err(|e| e.to_string())?,
+            timestamp: row.try_get("timestamp").map_err(|e| e.to_string())?,
+            attachments,
+            finish_reason: row.try_get("finish_reason").map_err(|e| e.to_string())?,
+        });
+    }
+    Ok(out)
+}
+
+async fn append_turn_with_attachment_heal(
+    app: &AppHandle,
+    db: &DbState,
+    hub: &HubConnectionManager,
+    client: &HubClient,
+    op_id: &str,
+    key: &TopicKey,
+    req: &HubTurnAppendRequest,
+) -> Result<HubTurnAppendResponse, HubClientError> {
+    match client.append_topic_turn(op_id, key, req).await {
+        Ok(resp) => Ok(resp),
+        Err(HubClientError::AttachmentMissing { missing_hashes, .. })
+            if !missing_hashes.is_empty() =>
+        {
+            let mut meta_by_hash: HashMap<String, (String, String)> = HashMap::new();
+            for msg in &req.messages {
+                for att in &msg.attachments {
+                    meta_by_hash
+                        .entry(att.hash.to_ascii_lowercase())
+                        .or_insert_with(|| (att.name.clone(), att.mime_type.clone()));
+                }
+            }
+            for raw_hash in missing_hashes {
+                let hash = raw_hash.trim().to_ascii_lowercase();
+                if !is_valid_cas_hash(&hash) {
+                    continue;
+                }
+                hub.invalidate_uploaded_attachment_hash(&hash);
+                let (name, mime) = match meta_by_hash.get(&hash) {
+                    Some((n, m)) => (n.clone(), Some(m.clone())),
+                    None => {
+                        let fallback_mime = sqlx::query_scalar::<_, String>(
+                            "SELECT mime_type FROM attachments WHERE hash = ?",
+                        )
+                        .bind(&hash)
+                        .fetch_optional(&db.pool)
+                        .await
+                        .ok()
+                        .flatten();
+                        (String::new(), fallback_mime)
+                    }
+                };
+                hub.upload_cas_attachment(app, &hash, &name, mime.as_deref(), true)
+                    .await
+                    .map_err(HubClientError::Transport)?;
+            }
+            client.append_topic_turn(op_id, key, req).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_continuation_fork(
+    app: &AppHandle,
+    db: &DbState,
+    hub: &HubConnectionManager,
+    client: &HubClient,
+    row: &OutboxRow,
+    source_key: &TopicKey,
+    req: &HubTurnAppendRequest,
+    materialized_ids: &[String],
+    reason: &str,
+) -> Result<PostSuccessAction, OpExecError> {
+    let orig_title: String = sqlx::query_scalar(
+        "SELECT title FROM topics
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+    )
+    .bind(&source_key.owner_type)
+    .bind(&source_key.owner_id)
+    .bind(&source_key.topic_id)
+    .fetch_optional(&db.pool)
+    .await
+    .ok()
+    .flatten()
+    .map(|t: String| t.trim().to_string())
+    .filter(|t| !t.is_empty())
+    .unwrap_or_else(|| "对话".to_string());
+
+    let base_title = orig_title
+        .strip_suffix(" · 离线续聊")
+        .unwrap_or(&orig_title)
+        .trim();
+    let fork_title = format!(
+        "{} · 离线续聊",
+        if base_title.is_empty() {
+            "对话"
+        } else {
+            base_title
+        }
+    );
+
+    let now = now_millis();
+    let op_tag: String = row
+        .op_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(6)
+        .collect();
+    let fork_topic_id = if source_key.owner_type == "group" {
+        format!("group_topic_{now}_{op_tag}")
+    } else {
+        format!("topic_{now}_{op_tag}")
+    };
+    let fork_key = TopicKey::new(&source_key.owner_type, &source_key.owner_id, &fork_topic_id);
+
+    let create_op_id = format!("{}-fork-create", row.op_id);
+    client
+        .create_topic(
+            &create_op_id,
+            &fork_key.owner_type,
+            &fork_key.owner_id,
+            &fork_key.topic_id,
+            &fork_title,
+        )
+        .await
+        .map_err(|e| classify_client_error(e, false))?;
+
+    let fork_req = HubTurnAppendRequest {
+        base_msg_id: None,
+        messages: req.messages.clone(),
+    };
+    let append_op_id = format!("{}-fork-append", row.op_id);
+    let resp = append_turn_with_attachment_heal(
+        app,
+        db,
+        hub,
+        client,
+        &append_op_id,
+        &fork_key,
+        &fork_req,
+    )
+    .await
+    .map_err(|e| classify_client_error(e, false))?;
+
+    Ok(PostSuccessAction::CommitContinuationFork {
+        source_key: source_key.clone(),
+        fork_key,
+        fork_title,
+        reason: reason.to_string(),
+        migrated_msg_ids: materialized_ids.to_vec(),
+        resp,
+    })
+}
+
+async fn promote_turn_append_in_tx(
+    tx: &mut SqliteConnection,
+    key: &TopicKey,
+    resp: &HubTurnAppendResponse,
+) -> Result<usize, String> {
+    let mut min_ord: Option<i64> = None;
+    let mut max_ord: Option<i64> = None;
+    let mut promoted = 0usize;
+
+    for assigned in &resp.assigned_ordinals {
+        let res = sqlx::query(
+            "UPDATE messages
+             SET sync_origin = 'hub', remote_ordinal = ?
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?",
+        )
+        .bind(assigned.ordinal)
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .bind(&assigned.msg_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        promoted += res.rows_affected() as usize;
+        if assigned.ordinal >= 0 {
+            min_ord = Some(min_ord.map_or(assigned.ordinal, |v| v.min(assigned.ordinal)));
+            max_ord = Some(max_ord.map_or(assigned.ordinal, |v| v.max(assigned.ordinal)));
+        }
+    }
+
+    if let Some((cur_remote_count, ranges_json)) = sqlx::query_as::<_, (Option<i64>, String)>(
+        "SELECT remote_msg_count, loaded_ranges_json FROM topics
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+    )
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    {
+        let next_count = resp
+            .remote_msg_count
+            .max(cur_remote_count.unwrap_or(0))
+            .max(max_ord.map_or(0, |hi| hi.saturating_add(1)));
+        let prev_ranges = parse_loaded_ranges(&ranges_json);
+        let merged = match (min_ord, max_ord) {
+            (Some(lo), Some(hi)) if lo <= hi => {
+                merge_loaded_ranges(prev_ranges, Some(LoadedRange(lo, hi)))
+            }
+            _ => prev_ranges,
+        };
+        let clamped = clamp_loaded_ranges(merged, next_count);
+        let next_ranges_json = serialize_loaded_ranges(&clamped);
+        let topic_seq = resp.topic_seq.max(0);
+        // Guard `last_synced_seq`: only advance when Desktop returned a non-zero `topicSeq`
+        // so async mirror lag never skips subsequent remote changes.
+        sqlx::query(
+            "UPDATE topics
+             SET remote_msg_count = ?,
+                 loaded_ranges_json = ?,
+                 remote_revision = CASE WHEN ? <> '' THEN ? ELSE remote_revision END,
+                 remote_change_seq = MAX(remote_change_seq, ?),
+                 last_synced_seq = CASE WHEN ? > 0 THEN MAX(last_synced_seq, ?) ELSE last_synced_seq END
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+        )
+        .bind(next_count)
+        .bind(&next_ranges_json)
+        .bind(&resp.revision)
+        .bind(&resp.revision)
+        .bind(topic_seq)
+        .bind(topic_seq)
+        .bind(topic_seq)
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    recompute_topic_activity(tx, key).await?;
+    Ok(promoted)
+}
+
+async fn commit_continuation_fork_in_tx(
+    tx: &mut SqliteConnection,
+    source_key: &TopicKey,
+    fork_key: &TopicKey,
+    fork_title: &str,
+    migrated_msg_ids: &[String],
+    resp: &HubTurnAppendResponse,
+) -> Result<usize, String> {
+    let now = now_millis();
+    let ordinal_map: HashMap<&str, i64> = resp
+        .assigned_ordinals
+        .iter()
+        .map(|a| (a.msg_id.as_str(), a.ordinal))
+        .collect();
+
+    let min_ord = resp.assigned_ordinals.iter().map(|a| a.ordinal).min();
+    let max_ord = resp.assigned_ordinals.iter().map(|a| a.ordinal).max();
+    let remote_count = resp
+        .remote_msg_count
+        .max(max_ord.map_or(0, |hi| hi.saturating_add(1)));
+    let ranges = match (min_ord, max_ord) {
+        (Some(lo), Some(hi)) if lo >= 0 && lo <= hi => {
+            clamp_loaded_ranges(vec![LoadedRange(lo, hi)], remote_count)
+        }
+        _ => Vec::new(),
+    };
+    let ranges_json = serialize_loaded_ranges(&ranges);
+    let topic_seq = resp.topic_seq.max(0);
+
+    sqlx::query(
+        "INSERT INTO topics (
+            owner_type, owner_id, topic_id, title, created_at, updated_at,
+            last_message_updated_at, locked, unread, unread_count, msg_count,
+            deleted_at, remote_msg_count, remote_last_message_at, remote_revision,
+            loaded_ranges_json, remote_change_seq, last_synced_seq,
+            is_archived, archived_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, NULL, ?, ?, ?, ?, ?, ?, 0, NULL)
+         ON CONFLICT(owner_type, owner_id, topic_id) DO UPDATE SET
+            title = excluded.title,
+            updated_at = MAX(topics.updated_at, excluded.updated_at),
+            deleted_at = NULL,
+            remote_msg_count = excluded.remote_msg_count,
+            remote_revision = excluded.remote_revision,
+            loaded_ranges_json = excluded.loaded_ranges_json,
+            remote_change_seq = MAX(topics.remote_change_seq, excluded.remote_change_seq),
+            last_synced_seq = CASE WHEN excluded.last_synced_seq > 0 THEN MAX(topics.last_synced_seq, excluded.last_synced_seq) ELSE topics.last_synced_seq END,
+            is_archived = 0,
+            archived_at = NULL",
+    )
+    .bind(&fork_key.owner_type)
+    .bind(&fork_key.owner_id)
+    .bind(&fork_key.topic_id)
+    .bind(fork_title)
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .bind(remote_count)
+    .bind(remote_count)
+    .bind(now)
+    .bind(&resp.revision)
+    .bind(&ranges_json)
+    .bind(topic_seq)
+    .bind(topic_seq)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("创建续聊分支话题失败: {e}"))?;
+
+    // Collect `migrated_msg_ids` plus any other unsynced local messages sitting in `source_key`
+    // so multi-turn offline chats in an archived/deleted topic all land in ONE continuation fork.
+    let mut all_migrate_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for id in migrated_msg_ids {
+        if seen.insert(id.clone()) {
+            all_migrate_ids.push(id.clone());
+        }
+    }
+    let extra_local_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT msg_id FROM messages
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
+           AND sync_origin = 'local' AND remote_ordinal IS NULL AND deleted_at IS NULL
+         ORDER BY timestamp ASC, msg_id ASC",
+    )
+    .bind(&source_key.owner_type)
+    .bind(&source_key.owner_id)
+    .bind(&source_key.topic_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    for id in extra_local_ids {
+        if seen.insert(id.clone()) {
+            all_migrate_ids.push(id);
+        }
+    }
+
+    let mut migrated_count = 0usize;
+    for msg_id in &all_migrate_ids {
+        let assigned_ord = ordinal_map.get(msg_id.as_str()).copied();
+        let next_origin = if assigned_ord.is_some() { "hub" } else { "local" };
+
+        let inserted: Option<(i64, String)> = sqlx::query_as(
+            "INSERT INTO messages (
+                owner_type, owner_id, topic_id, msg_id, role, name, agent_id, content, timestamp,
+                is_group_message, group_id, finish_reason, content_hash, created_at, updated_at,
+                deleted_at, sync_origin, remote_ordinal
+             )
+             SELECT
+                owner_type, owner_id, ?, msg_id, role, name, agent_id, content, timestamp,
+                is_group_message, group_id, finish_reason, content_hash, created_at, updated_at,
+                NULL, ?, ?
+             FROM messages
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
+               AND deleted_at IS NULL
+             ON CONFLICT(owner_type, owner_id, topic_id, msg_id) DO UPDATE SET
+                sync_origin = excluded.sync_origin,
+                remote_ordinal = COALESCE(excluded.remote_ordinal, messages.remote_ordinal),
+                deleted_at = NULL
+             RETURNING rowid, content",
+        )
+        .bind(&fork_key.topic_id)
+        .bind(next_origin)
+        .bind(assigned_ord)
+        .bind(&source_key.owner_type)
+        .bind(&source_key.owner_id)
+        .bind(&source_key.topic_id)
+        .bind(msg_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| format!("迁移续聊消息({msg_id})失败: {e}"))?;
+
+        let Some((new_rowid, content)) = inserted else {
+            continue;
+        };
+        migrated_count += 1;
+
+        sqlx::query("DELETE FROM messages_fts WHERE rowid = ?")
+            .bind(new_rowid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            "INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(new_rowid)
+        .bind(msg_id)
+        .bind(&fork_key.topic_id)
+        .bind(&content)
+        .bind(&fork_key.owner_type)
+        .bind(&fork_key.owner_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        sqlx::query(
+            "INSERT INTO render_cache (
+                owner_type, owner_id, topic_id, msg_id, render_content, updated_at, content_hash, renderer_schema_version
+             )
+             SELECT owner_type, owner_id, ?, msg_id, render_content, updated_at, content_hash, renderer_schema_version
+             FROM render_cache
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
+             ON CONFLICT(owner_type, owner_id, topic_id, msg_id) DO UPDATE SET
+                render_content = excluded.render_content,
+                updated_at = excluded.updated_at,
+                content_hash = excluded.content_hash,
+                renderer_schema_version = excluded.renderer_schema_version",
+        )
+        .bind(&fork_key.topic_id)
+        .bind(&source_key.owner_type)
+        .bind(&source_key.owner_id)
+        .bind(&source_key.topic_id)
+        .bind(msg_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        sqlx::query(
+            "INSERT INTO message_attachments (
+                owner_type, owner_id, topic_id, msg_id, hash, attachment_order, display_name, src, status, created_at, hidden_in_context
+             )
+             SELECT owner_type, owner_id, ?, msg_id, hash, attachment_order, display_name, src, status, created_at, hidden_in_context
+             FROM message_attachments
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
+             ON CONFLICT(owner_type, owner_id, topic_id, msg_id, attachment_order) DO UPDATE SET
+                hash = excluded.hash,
+                display_name = excluded.display_name,
+                src = excluded.src,
+                status = excluded.status,
+                hidden_in_context = excluded.hidden_in_context",
+        )
+        .bind(&fork_key.topic_id)
+        .bind(&source_key.owner_type)
+        .bind(&source_key.owner_id)
+        .bind(&source_key.topic_id)
+        .bind(msg_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        sqlx::query(
+            "INSERT INTO message_live_references (
+                owner_type, owner_id, topic_id, msg_id, ref_order, display_name, source_path, live_source, hidden_in_context
+             )
+             SELECT owner_type, owner_id, ?, msg_id, ref_order, display_name, source_path, live_source, hidden_in_context
+             FROM message_live_references
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
+             ON CONFLICT(owner_type, owner_id, topic_id, msg_id, ref_order) DO NOTHING",
+        )
+        .bind(&fork_key.topic_id)
+        .bind(&source_key.owner_type)
+        .bind(&source_key.owner_id)
+        .bind(&source_key.topic_id)
+        .bind(msg_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        // Physical delete on source topic cascades child rows and cleans old FTS rowid via trigger.
+        sqlx::query(
+            "DELETE FROM messages
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?",
+        )
+        .bind(&source_key.owner_type)
+        .bind(&source_key.owner_id)
+        .bind(&source_key.topic_id)
+        .bind(msg_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    // Retarget any remaining pending/retry_wait turn.append or attachment.upload rows
+    // in `source_key` to `fork_key` so follow-up offline turns land in the SAME fork.
+    let source_scope = topic_scope_key(source_key);
+    let fork_scope = topic_scope_key(fork_key);
+    let remaining_rows = sqlx::query(
+        "SELECT seq, op_type, payload_json FROM offline_outbox
+         WHERE scope_key = ?
+           AND op_type IN ('turn.append', 'attachment.upload')
+           AND status IN ('pending', 'retry_wait')",
+    )
+    .bind(&source_scope)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    for rem in remaining_rows {
+        let rem_seq: i64 = rem.try_get("seq").map_err(|e| e.to_string())?;
+        let rem_op: String = rem.try_get("op_type").map_err(|e| e.to_string())?;
+        let rem_payload: String = rem.try_get("payload_json").map_err(|e| e.to_string())?;
+        let next_payload = if rem_op == "turn.append" {
+            if let Ok(mut val) = serde_json::from_str::<Value>(&rem_payload) {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.remove("baseMsgId");
+                }
+                serde_json::to_string(&val).unwrap_or(rem_payload)
+            } else {
+                rem_payload
+            }
+        } else {
+            rem_payload
+        };
+        sqlx::query(
+            "UPDATE offline_outbox
+             SET scope_key = ?, topic_id = ?, payload_json = ?, updated_at = ?
+             WHERE seq = ?",
+        )
+        .bind(&fork_scope)
+        .bind(&fork_key.topic_id)
+        .bind(next_payload)
+        .bind(now)
+        .bind(rem_seq)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    recompute_topic_activity(tx, source_key).await?;
+    recompute_topic_activity(tx, fork_key).await?;
+    Ok(migrated_count)
 }
 
 fn classify_client_error(err: HubClientError, _is_idempotent_delete: bool) -> OpExecError {
@@ -2268,5 +3276,211 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ops, vec!["topic.unarchive"]);
+    }
+
+    #[tokio::test]
+    async fn turn_append_coalescing_prunes_deleted_ids_and_drops_empty_op() {
+        let db = create_hub_test_db().await;
+        let key = TopicKey::new("agent", "a1", "t1");
+
+        let mut tx = db.write_transaction("test.turn_append.enqueue").await.unwrap();
+        enqueue_turn_append_in_tx(
+            &mut tx,
+            &key,
+            &["u1".into(), "a1".into()],
+            Some("m0"),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        // Deleting a1 prunes it while retaining u1 and baseMsgId.
+        let mut tx = db.write_transaction("test.turn_append.prune1").await.unwrap();
+        prune_pending_turn_append_in_tx(&mut tx, &key, &["a1".into()])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let payload: String = sqlx::query_scalar(
+            "SELECT payload_json FROM offline_outbox WHERE op_type = 'turn.append'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["msgIds"], json!(["u1"]));
+        assert_eq!(parsed["baseMsgId"], json!("m0"));
+
+        // Deleting u1 empties msgIds -> row removed completely.
+        let mut tx = db.write_transaction("test.turn_append.prune2").await.unwrap();
+        prune_pending_turn_append_in_tx(&mut tx, &key, &["u1".into()])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM offline_outbox")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn turn_append_promotion_and_continuation_fork_commit_atomically() {
+        use crate::vcp_modules::hub::types::HubAssignedOrdinalDto;
+
+        let db = create_hub_test_db().await;
+        let key = TopicKey::new("agent", "a1", "t1");
+        sqlx::query(
+            "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
+             VALUES ('agent', 'a1', 'Bot', 'gpt', 100);
+             INSERT INTO topics (owner_type, owner_id, topic_id, title, created_at, updated_at, remote_msg_count, loaded_ranges_json, last_synced_seq)
+             VALUES ('agent', 'a1', 't1', '原话题', 100, 100, 2, '[[0,1]]', 10);
+             INSERT INTO messages (owner_type, owner_id, topic_id, msg_id, role, content, timestamp, created_at, updated_at, sync_origin, remote_ordinal)
+             VALUES
+               ('agent', 'a1', 't1', 'u1', 'user', '离线提问内容', 200, 200, 200, 'local', NULL),
+               ('agent', 'a1', 't1', 'a1', 'assistant', '离线回复内容', 201, 201, 201, 'local', NULL);
+             INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id)
+             SELECT rowid, msg_id, topic_id, content, owner_type, owner_id FROM messages;",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        // 1. Dynamic materialization picks both unsynced local messages.
+        let materialized =
+            materialize_turn_append_messages(&db.pool, &key, &["u1".into(), "a1".into()])
+                .await
+                .unwrap();
+        assert_eq!(materialized.len(), 2);
+        assert_eq!(materialized[0].id, "u1");
+        assert_eq!(materialized[1].id, "a1");
+
+        // 2. Promotion with topicSeq=0 must preserve last_synced_seq=10 and merge [2,3] into [0,3].
+        let mut tx = db.write_transaction("test.turn_append.promote").await.unwrap();
+        let promoted = promote_turn_append_in_tx(
+            &mut tx,
+            &key,
+            &HubTurnAppendResponse {
+                ok: true,
+                mutated: true,
+                replayed: false,
+                revision: "rev-2".into(),
+                remote_msg_count: 4,
+                topic_seq: 0,
+                assigned_ordinals: vec![
+                    HubAssignedOrdinalDto {
+                        msg_id: "u1".into(),
+                        ordinal: 2,
+                    },
+                    HubAssignedOrdinalDto {
+                        msg_id: "a1".into(),
+                        ordinal: 3,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(promoted, 2);
+
+        let (origin, ord): (String, Option<i64>) = sqlx::query_as(
+            "SELECT sync_origin, remote_ordinal FROM messages WHERE msg_id = 'a1'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(origin, "hub");
+        assert_eq!(ord, Some(3));
+
+        let (ranges_json, synced_seq, remote_cnt): (String, i64, Option<i64>) = sqlx::query_as(
+            "SELECT loaded_ranges_json, last_synced_seq, remote_msg_count FROM topics WHERE topic_id = 't1'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(ranges_json, "[[0,3]]");
+        assert_eq!(
+            synced_seq, 10,
+            "topicSeq=0 must not regress or fabricate last_synced_seq"
+        );
+        assert_eq!(remote_cnt, Some(4));
+
+        // 3. D4-A continuation fork migrates messages + FTS + retargets follow-up turn.append.
+        let archived_key = TopicKey::new("agent", "a1", "t_arch");
+        let fork_key = TopicKey::new("agent", "a1", "t_fork");
+        sqlx::query(
+            "INSERT INTO topics (owner_type, owner_id, topic_id, title, created_at, updated_at, is_archived)
+             VALUES ('agent', 'a1', 't_arch', '归档话题', 100, 100, 1);
+             INSERT INTO messages (owner_type, owner_id, topic_id, msg_id, role, content, timestamp, created_at, updated_at, sync_origin, remote_ordinal)
+             VALUES
+               ('agent', 'a1', 't_arch', 'u_f1', 'user', '续聊首轮问题', 300, 300, 300, 'local', NULL),
+               ('agent', 'a1', 't_arch', 'u_f2', 'user', '续聊第二轮问题', 301, 301, 301, 'local', NULL);
+             INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id)
+             SELECT rowid, msg_id, topic_id, content, owner_type, owner_id FROM messages WHERE topic_id = 't_arch';",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let mut tx = db.write_transaction("test.fork.queue").await.unwrap();
+        enqueue_turn_append_in_tx(&mut tx, &archived_key, &["u_f2".into()], Some("old_base"))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = db.write_transaction("test.fork.commit").await.unwrap();
+        let migrated = commit_continuation_fork_in_tx(
+            &mut tx,
+            &archived_key,
+            &fork_key,
+            "归档话题 · 离线续聊",
+            &["u_f1".into()],
+            &HubTurnAppendResponse {
+                ok: true,
+                mutated: true,
+                replayed: false,
+                revision: "rev-fork".into(),
+                remote_msg_count: 1,
+                topic_seq: 5,
+                assigned_ordinals: vec![HubAssignedOrdinalDto {
+                    msg_id: "u_f1".into(),
+                    ordinal: 0,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            migrated, 2,
+            "both promoted turn and pending local turn migrate together"
+        );
+
+        let old_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE topic_id = 't_arch'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(old_count, 0);
+
+        let fts_hits: Vec<String> = sqlx::query_scalar(
+            "SELECT topic_id FROM messages_fts WHERE content MATCH '\"续聊首轮\"'",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(fts_hits, vec!["t_fork"]);
+
+        let (retargeted_scope, retargeted_payload): (String, String) = sqlx::query_as(
+            "SELECT scope_key, payload_json FROM offline_outbox WHERE op_type = 'turn.append'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(retargeted_scope, topic_scope_key(&fork_key));
+        let retargeted_val: Value = serde_json::from_str(&retargeted_payload).unwrap();
+        assert!(retargeted_val.get("baseMsgId").is_none());
     }
 }

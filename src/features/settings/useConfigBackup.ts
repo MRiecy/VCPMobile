@@ -1,6 +1,6 @@
 // useConfigBackup: 「服务器连接」页配置备份（导出/导入）
-// 导出范围：用户身份、应用/语音连接、对话辅助（总结模型与 PDF 解析）与已应用的主题/聊天偏好。
-// 头像不在导出范围：头像属于数据同步职责，重装后由同步带回
+// 导出范围：用户身份、应用/中枢/语音连接、对话辅助（总结模型与 PDF 解析）与已应用的主题/聊天偏好。
+// 头像不在导出范围：重装连上 VChat 中枢后自动拉取。
 // 评估与决策记录见 plan/Settings_Import_Export_Evaluation_2026-08-18.md
 import { invoke } from "@tauri-apps/api/core";
 import { deleteTempFile } from "tauri-plugin-vcp-mobile";
@@ -14,6 +14,7 @@ import { useUpdateStore } from "../../core/stores/update";
 import { useAssistantStore } from "../../core/stores/assistant";
 import { useChatSessionStore } from "../../core/stores/chatSessionStore";
 import { useNotificationStore } from "../../core/stores/notification";
+import { useOverlayStore } from "../../core/stores/overlay";
 import { normalizeThemePreferencePatch, useThemeStore } from "../../core/stores/theme";
 import { useChatPreferencesStore } from "../chat/preferences/store";
 import { normalizeChatPreferencePatch } from "../chat/preferences/model";
@@ -122,7 +123,7 @@ export function normalizeParsedConfigBackup(backup: RawParsedConfigBackup): Pars
 
 
 const DOMAIN_LABELS: Record<keyof AppSettings, string> = {
-  identity: '用户身份', server: '主服务器连接', log: '日志连接', sync: '数据同步',
+  identity: '用户身份', server: '主服务器连接', log: '日志连接',
   hub: 'VChat 中枢',
   distributed: '分布式系统', conversation: '对话辅助', voice: '语音服务', navigation: '侧栏排序',
   jev: 'JEV 设置',
@@ -577,4 +578,75 @@ export async function applyImport(
 
     return importRes;
   });
+}
+
+let pendingRestorePromptInFlight = false;
+
+/**
+ * 在 Hub 目录首次引导或实体变更后检查暂存的 `.vcpcfg.json` 实体本地偏好，
+ * 若存在待恢复项且本机已有智能体/群组，则弹窗确认并一键应用。
+ */
+export async function checkAndPromptPendingConfigRestore(): Promise<boolean> {
+  if (pendingRestorePromptInFlight) return false;
+  const staged = readStagedEntityBackup();
+  if (!staged) return false;
+
+  const assistantStore = useAssistantStore();
+  const totalEntities = assistantStore.agents.length + assistantStore.groups.length;
+  if (totalEntities === 0) {
+    return false;
+  }
+
+  pendingRestorePromptInFlight = true;
+  try {
+    const confirmed = await useOverlayStore().showConfirm({
+      title: '发现待生效的实体配置',
+      message: '检测到您之前导入了智能体与群组的本地偏好（提示词、温度、音色、运行模式等），是否立即应用到刚同步的数据？',
+    });
+
+    if (!confirmed) {
+      return false;
+    }
+
+    const settingsStore = useSettingsStore();
+    // Entity-only restoration has no configuration-domain patches or revisions.
+    const { result, missingGroups, missingAgents } = await settingsStore.importBackup(
+      { patches: [] },
+      staged.groupPreferences ?? {},
+      staged.agentPreferences ?? {},
+    );
+    if (result.status !== 'saved') {
+      const issues = result.status === 'rejected' ? result.issues : result.conflicts;
+      throw new Error(issues.map(issue => `${issue.domain}.${issue.field}: ${issue.message}`).join('\n'));
+    }
+
+    const hasMissing = missingGroups || missingAgents;
+    if (hasMissing) {
+      // Rust reports missing entities per category, not per ID. Keep those
+      // categories pending without extending the original backup's TTL.
+      writeStagedEntityBackup({
+        groupPreferences: missingGroups ? staged.groupPreferences : undefined,
+        agentPreferences: missingAgents ? staged.agentPreferences : undefined,
+      }, staged.timestamp);
+    } else {
+      clearStagedEntityBackup();
+    }
+    try {
+      await assistantStore.fetchAgentsAndGroups();
+      useChatSessionStore().reconcileCurrentConversation();
+    } catch {
+      // ignore
+    }
+    useNotificationStore().addNotification({
+      type: hasMissing ? 'info' : 'success',
+      title: hasMissing ? '仍有配置待恢复' : '配置已恢复',
+      message: hasMissing
+        ? '已应用本机现有实体的偏好；仍有智能体或群聊尚未同步，相关配置已保留，待后续同步后继续恢复'
+        : '已成功应用智能体与群组的本地偏好',
+      toastOnly: true,
+    });
+    return true;
+  } finally {
+    pendingRestorePromptInFlight = false;
+  }
 }

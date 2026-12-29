@@ -251,6 +251,7 @@ export interface ChatMessage {
   isGroupMessage?: boolean;
   finishReason?: string;
   attachments?: Attachment[];
+  syncOrigin?: "local" | "hub";
   remoteOrdinal?: number | null;
   liveReferences?: LiveReferenceMeta[];
   topicId?: string;

@@ -1,9 +1,18 @@
 use crate::vcp_modules::db_manager::DbState;
-use crate::vcp_modules::sync_types::is_valid_avatar_owner;
 
 use tauri::{AppHandle, Manager, Runtime};
 
 pub(crate) const MAX_AVATAR_BYTES: usize = 20 * 1024 * 1024;
+
+/// Protocol-level avatar identity contract. Agent and group avatars use a
+/// non-empty entity id; the only user avatar identity is the fixed singleton.
+pub(crate) fn is_valid_avatar_owner(owner_type: &str, owner_id: &str) -> bool {
+    match owner_type {
+        "agent" | "group" => !owner_id.is_empty(),
+        "user" => owner_id == "user_avatar",
+        _ => false,
+    }
+}
 
 const SAVE_AVATAR_SQL: &str =
     "INSERT INTO avatars (owner_type, owner_id, avatar_hash, mime_type, image_data, dominant_color, updated_at)
@@ -120,8 +129,8 @@ pub async fn save_avatar_data<R: Runtime>(
             "Avatar {owner_type}/{owner_id} is tombstoned and cannot be overwritten"
         ));
     }
-    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
-    if hub_enabled && matches!(owner_type.as_str(), "agent" | "group" | "user") {
+    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
+    if hub_tracking && matches!(owner_type.as_str(), "agent" | "group" | "user") {
         crate::vcp_modules::hub::outbox::enqueue_avatar_upload_in_tx(
             &mut transaction,
             &owner_type,
@@ -135,7 +144,7 @@ pub async fn save_avatar_data<R: Runtime>(
         .commit()
         .await
         .map_err(|error| error.to_string())?;
-    if hub_enabled && matches!(owner_type.as_str(), "agent" | "group" | "user") {
+    if hub_tracking && matches!(owner_type.as_str(), "agent" | "group" | "user") {
         crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
     }
     log::info!(

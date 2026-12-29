@@ -1,13 +1,144 @@
 use crate::vcp_modules::chat_manager::ChatMessage;
 use crate::vcp_modules::content_parser::{parse_content, ContentBlock};
 use crate::vcp_modules::db_manager::DbState;
-use crate::vcp_modules::sync_hash::HashAggregator;
-use crate::vcp_modules::topic_types::{MessageKey, TopicActivityDto, TopicKey};
+use crate::vcp_modules::topic_types::{
+    refresh_topic_activity, MessageKey, TopicActivityDto, TopicKey,
+};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::io::{self, Write};
 
 use sqlx::Row;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
+
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl Write for Sha256Writer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_json_string<W: Write>(writer: &mut W, value: &str) -> io::Result<()> {
+    serde_json::to_writer(writer, value).map_err(io::Error::other)
+}
+
+fn write_stable_json<W: Write>(value: &serde_json::Value, writer: &mut W) -> io::Result<()> {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+            writer.write_all(b"{")?;
+            for (i, key) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    writer.write_all(b",")?;
+                }
+                write_json_string(writer, key)?;
+                writer.write_all(b":")?;
+                let child = map.get(key).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "canonical JSON key disappeared")
+                })?;
+                write_stable_json(child, writer)?;
+            }
+            writer.write_all(b"}")
+        }
+        serde_json::Value::Array(arr) => {
+            writer.write_all(b"[")?;
+            for (i, v) in arr.iter().enumerate() {
+                if i > 0 {
+                    writer.write_all(b",")?;
+                }
+                write_stable_json(v, writer)?;
+            }
+            writer.write_all(b"]")
+        }
+        serde_json::Value::String(value) => write_json_string(writer, value),
+        serde_json::Value::Number(value) => write!(writer, "{value}"),
+        serde_json::Value::Bool(true) => writer.write_all(b"true"),
+        serde_json::Value::Bool(false) => writer.write_all(b"false"),
+        serde_json::Value::Null => writer.write_all(b"null"),
+    }
+}
+
+/// Deterministic canonical JSON SHA-256 fingerprint (used for `messages.content_hash`
+/// and `render_cache` CAS validation).
+pub fn compute_deterministic_hash(data: &serde_json::Value) -> String {
+    let mut hasher = Sha256::new();
+    let result = {
+        let mut writer = Sha256Writer(&mut hasher);
+        write_stable_json(data, &mut writer)
+    };
+    if result.is_err() {
+        return String::new();
+    }
+    crate::vcp_modules::infra::utils::finalize_sha256_hex(hasher)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_message_fingerprint(
+    message_id: &str,
+    role: &str,
+    name: Option<&str>,
+    content: &str,
+    timestamp: u64,
+    agent_id: Option<&str>,
+    attachment_hashes: &[String],
+) -> String {
+    let mut sorted_hashes = attachment_hashes
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    sorted_hashes.sort_unstable();
+
+    let mut fingerprint_map = serde_json::Map::new();
+    fingerprint_map.insert(
+        "id".to_string(),
+        serde_json::Value::String(message_id.to_string()),
+    );
+    fingerprint_map.insert(
+        "role".to_string(),
+        serde_json::Value::String(role.to_string()),
+    );
+    if let Some(name) = name {
+        fingerprint_map.insert(
+            "name".to_string(),
+            serde_json::Value::String(name.to_string()),
+        );
+    }
+    fingerprint_map.insert(
+        "content".to_string(),
+        serde_json::Value::String(content.to_string()),
+    );
+    fingerprint_map.insert(
+        "timestamp".to_string(),
+        serde_json::Value::Number(timestamp.into()),
+    );
+    if let Some(agent_id) = agent_id {
+        fingerprint_map.insert(
+            "agentId".to_string(),
+            serde_json::Value::String(agent_id.to_string()),
+        );
+    }
+    if !sorted_hashes.is_empty() {
+        fingerprint_map.insert(
+            "attachmentHashes".to_string(),
+            serde_json::Value::Array(
+                sorted_hashes
+                    .into_iter()
+                    .map(|hash| serde_json::Value::String(hash.to_string()))
+                    .collect(),
+            ),
+        );
+    }
+
+    compute_deterministic_hash(&serde_json::Value::Object(fingerprint_map))
+}
 
 // v4 folds desktop-only protocol blocks (DESKTOP_PUSH / Flowlock / vcp-chart /
 // VCP_TOPIC_RIVER_V2) and strips ephemeral emo/persona comments. Invalidate
@@ -676,7 +807,7 @@ impl MessageRepository {
             i64::try_from(attachment.size)
                 .map_err(|_| "attachment size exceeds the SQLite integer range".to_string())?;
         }
-        // 1. 计算核心内容指纹 (通过 HashAggregator)
+        // 1. 计算核心内容指纹（用于 render_cache CAS 校验与变更检测）
         let attachment_hashes: Vec<String> = message
             .attachments
             .as_ref()
@@ -688,7 +819,7 @@ impl MessageRepository {
             .transpose()?
             .unwrap_or_default();
 
-        let content_hash = HashAggregator::compute_message_fingerprint(
+        let content_hash = compute_message_fingerprint(
             &message.id,
             &message.role,
             message.name.as_deref(),
@@ -868,9 +999,9 @@ impl MessageRepository {
             .map_err(|e| e.to_string())?;
         }
 
-        // 3. 触发聚合哈希冒泡 (通过 HashAggregator 统一处理)
+        // 3. 更新话题计数与最近消息活跃时间
         if !skip_bubble && fingerprint_changed {
-            return HashAggregator::bubble_from_topic(tx, key).await.map(Some);
+            return refresh_topic_activity(tx, key).await.map(Some);
         }
 
         Ok(None)

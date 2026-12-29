@@ -9,7 +9,6 @@ use crate::vcp_modules::emoticon_manager::{
 };
 use crate::vcp_modules::model_manager::{init_model_manager, ModelManagerState};
 use crate::vcp_modules::settings_manager::{read_config, SettingsState};
-use crate::vcp_modules::sync_service::init_sync_service;
 use crate::vcp_modules::vcp_log_service::reconnect_log_connections;
 
 // Re-export submodules to preserve public API compatibility
@@ -21,11 +20,11 @@ pub use crate::vcp_modules::infra::lifecycle_controller::{
 pub use crate::vcp_modules::infra::lifecycle_reconciler::reconcile_distributed_node;
 pub use crate::vcp_modules::infra::lifecycle_state::{CoreStatus, LifecycleState};
 
-async fn persist_delete_cleanup_marker(db_state: &DbState, now: i64) -> Result<(), String> {
+async fn persist_soft_delete_purge_marker(db_state: &DbState, now: i64) -> Result<(), String> {
     let mut tx = db_state
         .write_transaction("maintenance.cleanup-marker")
         .await?;
-    sqlx::query("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('delete_executor_last_cleanup', ?, ?)")
+    sqlx::query("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('soft_delete_purge_last_run', ?, ?)")
         .bind(now.to_string())
         .bind(now)
         .execute(&mut *tx)
@@ -158,11 +157,6 @@ pub async fn bootstrap(app: &AppHandle) -> Result<(), String> {
     }
     crate::vcp_modules::boot_trace::boot_mark(&handle, "rs:distributed_reconcile_done");
 
-    // 初始化同步服务
-    let sync_state = init_sync_service(handle.clone());
-    handle.manage(sync_state);
-    crate::vcp_modules::boot_trace::boot_mark(&handle, "rs:sync_init_done");
-
     // 启动 VChat Hub 连接管理器（非阻塞，读取最新 settings 防止覆盖并发配置变更）
     {
         let h = handle.clone();
@@ -226,7 +220,7 @@ pub async fn bootstrap(app: &AppHandle) -> Result<(), String> {
         });
     }
 
-    // DeleteExecutor 定时清理（原在 sync_service.rs 常驻循环中，现移至此处）
+    // 定期物理回收已过安全期（30 天）且无活跃 Outbox 引用的软删记录
     {
         let h = handle.clone();
         tokio::spawn(async move {
@@ -240,7 +234,7 @@ pub async fn bootstrap(app: &AppHandle) -> Result<(), String> {
             {
                 use sqlx::Row;
                 if let Ok(Some(row)) = sqlx::query(
-                    "SELECT value FROM settings WHERE key = 'delete_executor_last_cleanup'",
+                    "SELECT value FROM settings WHERE key = 'soft_delete_purge_last_run'",
                 )
                 .fetch_optional(pool)
                 .await
@@ -250,7 +244,7 @@ pub async fn bootstrap(app: &AppHandle) -> Result<(), String> {
                         let now = crate::vcp_modules::infra::utils::now_millis();
                         // 24h = 86_400_000 ms
                         if now - last_cleanup < 86_400_000 {
-                            log::info!("[Lifecycle] DeleteExecutor last cleanup ran at {} (less than 24h ago). Skipping startup cleanup.", last_cleanup);
+                            log::info!("[Lifecycle] Soft-delete purge last ran at {} (less than 24h ago). Skipping startup purge.", last_cleanup);
                             should_cleanup = false;
                         }
                     }
@@ -258,28 +252,26 @@ pub async fn bootstrap(app: &AppHandle) -> Result<(), String> {
             }
 
             if should_cleanup {
-                use crate::vcp_modules::sync_executor::delete_executor::DeleteExecutor;
-                if DeleteExecutor::cleanup_old_deleted_records(&h, 30)
+                if crate::vcp_modules::maintenance_manager::purge_soft_deleted_records(&db_state, 30)
                     .await
                     .is_ok()
                 {
                     let now = crate::vcp_modules::infra::utils::now_millis();
-                    if let Err(error) = persist_delete_cleanup_marker(&db_state, now).await {
-                        log::warn!("[Lifecycle] Failed to persist cleanup marker: {error}");
+                    if let Err(error) = persist_soft_delete_purge_marker(&db_state, now).await {
+                        log::warn!("[Lifecycle] Failed to persist purge marker: {error}");
                     }
                 }
             }
 
             loop {
                 tokio::time::sleep(Duration::from_secs(86400)).await;
-                use crate::vcp_modules::sync_executor::delete_executor::DeleteExecutor;
-                if DeleteExecutor::cleanup_old_deleted_records(&h, 30)
+                if crate::vcp_modules::maintenance_manager::purge_soft_deleted_records(&db_state, 30)
                     .await
                     .is_ok()
                 {
                     let now = crate::vcp_modules::infra::utils::now_millis();
-                    if let Err(error) = persist_delete_cleanup_marker(&db_state, now).await {
-                        log::warn!("[Lifecycle] Failed to persist cleanup marker: {error}");
+                    if let Err(error) = persist_soft_delete_purge_marker(&db_state, now).await {
+                        log::warn!("[Lifecycle] Failed to persist purge marker: {error}");
                     }
                 }
             }
@@ -383,7 +375,6 @@ pub struct SystemSnapshot {
     pub log: String,
     #[serde(rename = "logConfigurationError")]
     pub log_configuration_error: Option<String>,
-    pub sync: String,
     pub hub: crate::vcp_modules::hub::HubStatusSnapshot,
     pub lifecycle: Option<crate::vcp_modules::infra::lifecycle_state::LifecycleSnapshot>,
     #[serde(rename = "databaseRecovery")]
@@ -422,11 +413,6 @@ pub async fn get_system_snapshot(
         None
     };
 
-    // 获取 Sync 状态
-    let sync = match app.try_state::<crate::vcp_modules::sync_service::SyncState>() {
-        Some(s) => s.connection_status.read().await.clone(),
-        None => "closed".to_string(),
-    };
     let hub = crate::vcp_modules::hub::get_hub_status_snapshot(&app).await;
 
     Ok(SystemSnapshot {
@@ -434,7 +420,6 @@ pub async fn get_system_snapshot(
         message,
         log,
         log_configuration_error,
-        sync,
         hub,
         lifecycle: state
             .lifecycle_snapshot

@@ -169,18 +169,7 @@ export function useNotificationProcessor() {
       };
     }
 
-    const syncNotificationData = payload?.data || payload;
-    if (
-      payload?.type === 'vcp-sync-status' ||
-      (payload?.type === 'vcp-log-message' &&
-        (syncNotificationData?.source === 'Sync' ||
-          syncNotificationData?.id === 'vcp_sync_connection_status'))
-    ) {
-      return { silent: true };
-    }
-
     // 0. P2-7 Gap: 连接底层状态指示器 (VCPLog)
-    // 同步状态不再渲染到全局状态栏（同步已改为完全手动触发，避免状态栏干扰）
     if (payload.type === 'vcp-log-status') {
       const statusData = payload.data || payload;
       const status = readVcpStatus(statusData.status, 'connecting');
@@ -228,7 +217,6 @@ export function useNotificationProcessor() {
     let duration = 7000;
     let actions: VcpNotification['actions'] = [];
     let notificationId: string | undefined = undefined;
-    let historyOnly = false;
 
     // --- 核心协议解析层 (对标桌面端 notificationRenderer.js) ---
 
@@ -238,9 +226,6 @@ export function useNotificationProcessor() {
       
       if (vcpData.id) {
         notificationId = vcpData.id;
-        if (vcpData.id === 'vcp_sync_connection_status' && vcpData.status === 'error') {
-          historyOnly = true;
-        }
       }
 
       if (vcpData.tool_name && vcpData.status) {
@@ -426,7 +411,6 @@ export function useNotificationProcessor() {
       actions,
       rawPayload: payload,
       silent: false,
-      historyOnly
     };
 
     if (notificationId) {

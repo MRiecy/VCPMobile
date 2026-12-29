@@ -242,7 +242,7 @@ const activeFilterCount = computed(
 const searchSourceLabel = computed(() => {
   if (!store.hasSearched || !store.searchSource) return '';
   if (store.searchSource === 'hub') return '中枢全库';
-  if (notificationStore.hubStatus.enabled) return '仅本机缓存';
+  if (!notificationStore.hubStatus.standaloneMode && notificationStore.hubStatus.configured) return '仅本机缓存';
   return '';
 });
 

@@ -17,8 +17,9 @@ pub mod types;
 
 #[allow(unused_imports)] // Exposed for IPC & chat wiring
 pub use manager::{
-    hub_cancel_bulk_cache, hub_download_attachment, hub_get_bulk_progress, hub_get_status,
-    hub_start_bulk_cache, hub_test_connection, ActiveTopicView, HubConnectionManager,
+    hub_cancel_bulk_cache, hub_download_attachment, hub_get_bulk_progress, hub_get_cache_summary,
+    hub_get_status, hub_start_bulk_cache, hub_sync_now, hub_test_connection, ActiveTopicView,
+    HubConnectionManager,
 };
 #[allow(unused_imports)] // Exposed for IPC commands.rs
 pub use outbox::{
@@ -32,10 +33,10 @@ pub use stream_bridge::{HubStreamBridge, HubTurnOutcome};
 #[allow(unused_imports)] // Exposed for UI / search / attachment / outbox wiring
 pub use types::{
     HubAttachmentDownloadProgress, HubAttachmentDownloadResult, HubAttachmentUploadResponse,
-    HubAttachmentUploadTarget, HubBulkProgress, HubBulkStatus, HubConnectionState,
+    HubAttachmentUploadTarget, HubBulkProgress, HubBulkStatus, HubCacheSummary, HubConnectionState,
     HubConnectionTestResult, HubOutboxItemDto, HubOutboxRejectedEvent, HubOutboxStatusDto,
     HubSearchCursor, HubSearchItem, HubSearchRequest, HubSearchResponse, HubStatusSnapshot,
-    LoadedRange,
+    HubTurnForkedEvent, LoadedRange,
 };
 
 use crate::vcp_modules::infra::settings_manager::HubConfig;

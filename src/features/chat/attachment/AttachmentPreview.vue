@@ -71,7 +71,7 @@ onUnmounted(() => {
 
 const hubDownloadMode = computed<HubAttachmentDownloadMode>(() => {
   const hub = notificationStore.hubStatus;
-  if (!hub.enabled) return 'disabled';
+  if (hub.standaloneMode || !hub.configured) return 'disabled';
   return hub.state === 'online' && hub.cdsReady ? 'online' : 'offline';
 });
 

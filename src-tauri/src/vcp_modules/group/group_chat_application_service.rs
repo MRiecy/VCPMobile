@@ -18,7 +18,9 @@ use crate::vcp_modules::group_speaking_policy::{
     parse_jev_decision, GroupMemberHistoryStats,
 };
 use crate::vcp_modules::group_types::GroupChatMode;
-use crate::vcp_modules::hub::outbox::{scope_allows_pre_submit_local_fallback, OutboxFlushError};
+use crate::vcp_modules::hub::outbox::{
+    enqueue_offline_turn_if_tracking, scope_allows_pre_submit_local_fallback, OutboxFlushError,
+};
 use crate::vcp_modules::hub::stream_bridge::{
     await_hub_turn, build_hub_submit_message, build_submit_receipt, inspect_message_remote_state,
     submit_chat_with_attachment_heal, HubTurnOutcome,
@@ -104,6 +106,7 @@ async fn run_group_speakers<R: Runtime>(
     params: &GroupSpeakerTurnParams<'_, R>,
     speakers: &[crate::vcp_modules::agent_types::AgentConfig],
     history: &mut Vec<ChatMessage>,
+    produced_msg_ids: &mut Vec<String>,
 ) -> Result<GroupSpeakerOutcome, String> {
     let _foreground = ForegroundLease::acquire(
         params.app_handle,
@@ -114,7 +117,8 @@ async fn run_group_speakers<R: Runtime>(
     #[cfg(target_os = "ios")]
     let ios_reply = ReplyTask::begin(params.app_handle, &params.group_config.name);
     for speaker in speakers {
-        let outcome = run_group_speaker_turn(params, speaker, history).await?;
+        let outcome =
+            run_group_speaker_turn(params, speaker, history, produced_msg_ids).await?;
         if outcome != GroupSpeakerOutcome::Settled {
             return Ok(outcome);
         }
@@ -134,6 +138,7 @@ async fn run_group_speaker_turn<R: Runtime>(
     params: &GroupSpeakerTurnParams<'_, R>,
     speaker: &crate::vcp_modules::agent_types::AgentConfig,
     full_history_for_context: &mut Vec<ChatMessage>,
+    produced_msg_ids: &mut Vec<String>,
 ) -> Result<GroupSpeakerOutcome, String> {
     if params.group_turn.is_cancelled() {
         return Ok(GroupSpeakerOutcome::Cancelled);
@@ -299,6 +304,7 @@ async fn run_group_speaker_turn<R: Runtime>(
             };
 
             // 2. 将此棒生成的回复追加到内存上下文中，提供给接力赛的下一个 Agent
+            produced_msg_ids.push(message_id.clone());
             let ai_msg = ChatMessage {
                 id: message_id,
                 role: "assistant".to_string(),
@@ -314,6 +320,7 @@ async fn run_group_speaker_turn<R: Runtime>(
                 finish_reason: Some(finalized.finish_reason),
                 attachments: None,
                 remote_ordinal: None,
+                sync_origin: Some("local".to_string()),
                 live_references: None,
                 blocks: None,
                 shell: None,
@@ -376,7 +383,10 @@ async fn run_group_speaker_turn<R: Runtime>(
             )
             .await;
             Ok(match finalized {
-                Ok(Some(_)) => GroupSpeakerOutcome::Settled,
+                Ok(Some(_)) => {
+                    produced_msg_ids.push(message_id);
+                    GroupSpeakerOutcome::Settled
+                }
                 Ok(None) => GroupSpeakerOutcome::Discarded,
                 Err(_) => GroupSpeakerOutcome::RecoveryPending,
             })
@@ -417,6 +427,13 @@ pub async fn internal_process_group_chat_message(
             CancellationToken::new(),
         )
         .await?;
+        enqueue_offline_turn_if_tracking(
+            &app_handle,
+            &db_state,
+            &topic_key,
+            std::slice::from_ref(&params.user_message.id),
+        )
+        .await;
         return Ok(json!({"status":"accepted"}));
     }
     let group_turn = active_group_turns.try_acquire(topic_key)?;
@@ -571,6 +588,13 @@ pub(crate) async fn process_prepared_group_chat_message(
     // 强类型模式在配置边界已经规范化，不再保留未知模式的静默分支。
     let speakers = match group_config.effective_mode() {
         GroupChatMode::Jev => {
+            enqueue_offline_turn_if_tracking(
+                &app_handle,
+                &db_state,
+                &topic_key,
+                std::slice::from_ref(&user_message.id),
+            )
+            .await;
             let session = group_turn.start_session("user_message", false)?;
             let reservation = session.reserve()?;
             let scope = submit_group_session_input(
@@ -615,11 +639,25 @@ pub(crate) async fn process_prepared_group_chat_message(
             )
         }
         GroupChatMode::InviteOnly => {
+            enqueue_offline_turn_if_tracking(
+                &app_handle,
+                &db_state,
+                &topic_key,
+                std::slice::from_ref(&user_message.id),
+            )
+            .await;
             return Ok(json!({"status":"no_ai_response", "reason":"invite_only"}));
         }
     };
 
     if speakers.is_empty() {
+        enqueue_offline_turn_if_tracking(
+            &app_handle,
+            &db_state,
+            &topic_key,
+            std::slice::from_ref(&user_message.id),
+        )
+        .await;
         return Ok(json!({
             "status": "no_ai_response",
             "reason": "no_speakers",
@@ -660,8 +698,15 @@ pub(crate) async fn process_prepared_group_chat_message(
         reply_policy: reply_policy.as_deref(),
         reply_scope: static_scope.as_ref(),
     };
-    let outcome =
-        run_group_speakers(&turn_params, &speakers, &mut full_history_for_context).await?;
+    let mut turn_msg_ids = vec![user_message.id.clone()];
+    let outcome = run_group_speakers(
+        &turn_params,
+        &speakers,
+        &mut full_history_for_context,
+        &mut turn_msg_ids,
+    )
+    .await?;
+    enqueue_offline_turn_if_tracking(&app_handle, &db_state, &topic_key, &turn_msg_ids).await;
 
     // The turn lease publishes completion through its current output consumer,
     // including early returns and failures.
@@ -923,7 +968,12 @@ async fn run_jev_session(
                 reply_policy: scope.as_ref().and_then(|scope| scope.policy.as_deref()),
                 reply_scope: scope.as_ref(),
             };
-            let outcome = run_group_speaker_turn(&params, speaker, &mut history).await?;
+            let mut produced_ids = Vec::new();
+            let outcome =
+                run_group_speaker_turn(&params, speaker, &mut history, &mut produced_ids).await?;
+            if !produced_ids.is_empty() {
+                enqueue_offline_turn_if_tracking(app, &db, &key, &produced_ids).await;
+            }
             session.speaker_finished(
                 outcome == GroupSpeakerOutcome::Settled,
                 Ok(json!({"status":outcome.status()})),
@@ -1761,8 +1811,18 @@ pub async fn invite_group_member_to_speak(
         reply_scope: None,
     };
 
-    let outcome =
-        run_group_speakers(&turn_params, &speakers, &mut full_history_for_context).await?;
+    let mut turn_msg_ids = Vec::new();
+    if let Some(origin) = &payload.origin_user_message_id {
+        turn_msg_ids.push(origin.clone());
+    }
+    let outcome = run_group_speakers(
+        &turn_params,
+        &speakers,
+        &mut full_history_for_context,
+        &mut turn_msg_ids,
+    )
+    .await?;
+    enqueue_offline_turn_if_tracking(&app_handle, &db_state, &topic_key, &turn_msg_ids).await;
 
     Ok(json!({"status": outcome.status()}))
 }

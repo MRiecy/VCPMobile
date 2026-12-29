@@ -2,7 +2,6 @@ import { defineStore } from 'pinia';
 import { ref, shallowRef, computed } from 'vue';
 import { useModalHistory } from '../composables/useModalHistory';
 import { LAYER_PAGE_BASE, LAYER_PAGE_MAX_OFFSET } from '../constants/layers';
-import { useSyncSessionStore } from './syncSession';
 import { useRebuildSessionStore } from './rebuildSession';
 import { isAndroid } from '../utils/platform';
 import type { OverlayActionItem, ContextMenuConfig, PromptConfig, EditorConfig, ConfirmConfig } from '../types/overlay';
@@ -11,7 +10,7 @@ export type OverlayPageType =
   | 'settings'
   | 'agentSettings'
   | 'groupSettings'
-  | 'syncSession'
+  | 'hubSyncCenter'
   | 'rebuildSession'
   | 'tarvenSettings'
   | 'voiceSettings'
@@ -57,7 +56,7 @@ export const useOverlayStore = defineStore('overlay', () => {
   const isSettingsOpen = computed(() => pageStack.value.some(p => p.type === 'settings'));
   const isAgentSettingsOpen = computed(() => pageStack.value.some(p => p.type === 'agentSettings'));
   const isGroupSettingsOpen = computed(() => pageStack.value.some(p => p.type === 'groupSettings'));
-  const isSyncSessionOpen = computed(() => pageStack.value.some(p => p.type === 'syncSession'));
+  const isHubSyncCenterOpen = computed(() => pageStack.value.some(p => p.type === 'hubSyncCenter'));
   const isRebuildSessionOpen = computed(() => pageStack.value.some(p => p.type === 'rebuildSession'));
   const isTarvenSettingsOpen = computed(() => pageStack.value.some(p => p.type === 'tarvenSettings'));
   const isVoiceSettingsOpen = computed(() => pageStack.value.some(p => p.type === 'voiceSettings'));
@@ -126,33 +125,15 @@ export const useOverlayStore = defineStore('overlay', () => {
     }
   };
 
-  // --- Sync Session (managed separately due to its internal state machine) ---
-  const openSyncSession = () => {
-    if (isSyncSessionOpen.value) return;
-    const syncStore = useSyncSessionStore();
-    syncStore.open();
-    const modalId = 'Page:syncSession';
-    pageStack.value.push({ type: 'syncSession', id: undefined, modalId });
-    registerModal(modalId, () => {
-      // connecting / connected 期间由 sync store 持有不可卸载权；
-      // registerModal 是同步回调，因此必须直接返回 canDismiss 门禁结果。
-      if (!syncStore.canDismiss) return false;
-      void syncStore.close();
-      popPageInternal();
-      return true;
-    }, undefined, undefined, () => syncStore.canDismiss);
+  // --- Hub Sync Center ---
+  const openHubSyncCenter = () => {
+    if (isHubSyncCenterOpen.value) return;
+    pushPage('hubSyncCenter');
   };
 
-  const closeSyncSession = async () => {
-    if (!isSyncSessionOpen.value) return;
-    const syncStore = useSyncSessionStore();
-    if (!syncStore.canDismiss) return;
-    await syncStore.close();
-    const top = pageStack.value[pageStack.value.length - 1];
-    if (top?.type === 'syncSession') {
-      unregisterModal(top.modalId);
-      pageStack.value.pop();
-    }
+  const closeHubSyncCenter = () => {
+    if (pageStackTop.value?.type !== 'hubSyncCenter') return;
+    popPage();
   };
 
   // --- Rebuild Session ---
@@ -439,7 +420,7 @@ export const useOverlayStore = defineStore('overlay', () => {
     agentSettingsId,
     isGroupSettingsOpen,
     groupSettingsId,
-    isSyncSessionOpen,
+    isHubSyncCenterOpen,
     isRebuildSessionOpen,
     isTarvenSettingsOpen,
     isVoiceSettingsOpen,
@@ -465,8 +446,8 @@ export const useOverlayStore = defineStore('overlay', () => {
     closeAgentSettings,
     openGroupSettings,
     closeGroupSettings,
-    openSyncSession,
-    closeSyncSession,
+    openHubSyncCenter,
+    closeHubSyncCenter,
     openRebuildSession,
     closeRebuildSession,
     openTarvenSettings,

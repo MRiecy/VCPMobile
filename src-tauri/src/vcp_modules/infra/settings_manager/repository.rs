@@ -548,7 +548,7 @@ struct ConnectionEdits {
     distributed: bool,
     distributed_enabled: bool,
     hub: bool,
-    hub_enabled: bool,
+    hub_standalone_changed: bool,
 }
 
 fn connection_issues(settings: &Settings, edits: &ConnectionEdits) -> Vec<FieldIssue> {
@@ -597,7 +597,7 @@ fn connection_issues(settings: &Settings, edits: &ConnectionEdits) -> Vec<FieldI
             }
         }
     }
-    if edits.hub || (settings.hub.enabled && edits.hub_enabled) {
+    if edits.hub || (!settings.hub.standalone_mode && edits.hub_standalone_changed) {
         let url = settings.hub.url.trim();
         let token = settings.hub.token.trim();
         if !url.is_empty() {
@@ -621,20 +621,20 @@ fn connection_issues(settings: &Settings, edits: &ConnectionEdits) -> Vec<FieldI
                     ));
                 }
             }
-        } else if settings.hub.enabled {
+            if !settings.hub.standalone_mode && token.is_empty() {
+                issues.push(issue(
+                    ConfigDomain::Hub,
+                    "token",
+                    "required",
+                    "填写中枢地址时请同时填写访问令牌。",
+                ));
+            }
+        } else if !settings.hub.standalone_mode && !token.is_empty() {
             issues.push(issue(
                 ConfigDomain::Hub,
                 "url",
                 "required",
-                "启用 VChat 中枢时请填写中枢地址。",
-            ));
-        }
-        if settings.hub.enabled && token.is_empty() {
-            issues.push(issue(
-                ConfigDomain::Hub,
-                "token",
-                "required",
-                "启用 VChat 中枢时请填写访问令牌。",
+                "填写访问令牌时请同时填写中枢地址。",
             ));
         }
     }
@@ -691,7 +691,8 @@ fn prepare_update(
             ConfigDomain::Hub => {
                 connection_edits.hub =
                     patch.changes.contains_key("url") || patch.changes.contains_key("token");
-                connection_edits.hub_enabled = patch.changes.contains_key("enabled");
+                connection_edits.hub_standalone_changed =
+                    patch.changes.contains_key("standaloneMode");
             }
             _ => {}
         }
@@ -742,7 +743,7 @@ fn prepare_update(
         || connection_edits.distributed
         || connection_edits.distributed_enabled
         || connection_edits.hub
-        || connection_edits.hub_enabled
+        || connection_edits.hub_standalone_changed
     {
         let mut values: BTreeMap<_, _> = records
             .iter()
@@ -1040,22 +1041,39 @@ mod tests {
         let db = database().await;
         let state = SettingsState::new();
         let base = state.read_snapshot(&db).await.unwrap();
-        assert!(!base.data.hub.enabled);
+        assert!(!base.data.hub.standalone_mode);
         assert!(!base.data.hub.auto_cache_history);
 
-        // Enabling hub without url/token is rejected
-        let missing = save(
+        // Filling URL without token in non-standalone mode is rejected
+        let missing_token = save(
             &state,
             &db,
-            vec![patch(&base, ConfigDomain::Hub, json!({"enabled": true}))],
+            vec![patch(
+                &base,
+                ConfigDomain::Hub,
+                json!({"url": "https://example.com/vcp"}),
+            )],
         )
         .await;
         assert_eq!(
-            rejected_fields(missing),
-            vec![
-                (ConfigDomain::Hub, "url".into()),
-                (ConfigDomain::Hub, "token".into()),
-            ]
+            rejected_fields(missing_token),
+            vec![(ConfigDomain::Hub, "token".into())]
+        );
+
+        // Filling token without URL in non-standalone mode is rejected
+        let missing_url = save(
+            &state,
+            &db,
+            vec![patch(
+                &base,
+                ConfigDomain::Hub,
+                json!({"token": "secret-token"}),
+            )],
+        )
+        .await;
+        assert_eq!(
+            rejected_fields(missing_url),
+            vec![(ConfigDomain::Hub, "url".into())]
         );
 
         // Query parameters in hub URL (e.g. ?token=...) are rejected
@@ -1065,7 +1083,7 @@ mod tests {
             vec![patch(
                 &base,
                 ConfigDomain::Hub,
-                json!({"url": "http://192.168.1.5:5976?token=abc", "token": "secret", "enabled": true}),
+                json!({"url": "http://192.168.1.5:5976?token=abc", "token": "secret"}),
             )],
         )
         .await;
@@ -1083,7 +1101,6 @@ mod tests {
                     &base,
                     ConfigDomain::Hub,
                     json!({
-                        "enabled": true,
                         "url": "https://example.com/vcp",
                         "token": "secret-token",
                         "autoCacheHistory": true
@@ -1092,9 +1109,20 @@ mod tests {
             )
             .await,
         );
-        assert!(ok.data.hub.enabled);
+        assert!(!ok.data.hub.standalone_mode);
         assert_eq!(ok.data.hub.url, "https://example.com/vcp");
         assert_eq!(ok.data.hub.token, "secret-token");
         assert!(ok.data.hub.auto_cache_history);
+
+        // Enabling standaloneMode succeeds without requiring credentials
+        let standalone = saved(
+            save(
+                &state,
+                &db,
+                vec![patch(&ok, ConfigDomain::Hub, json!({"standaloneMode": true}))],
+            )
+            .await,
+        );
+        assert!(standalone.data.hub.standalone_mode);
     }
 }

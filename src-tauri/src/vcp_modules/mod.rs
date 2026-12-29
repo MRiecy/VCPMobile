@@ -13,7 +13,6 @@ pub mod logcenter;
 pub mod mail;
 pub mod persistence;
 pub mod plugin_host;
-pub mod sync;
 pub mod taskcenter;
 pub mod updater;
 
@@ -49,19 +48,8 @@ pub use chat::topic_service;
 pub use chat::topic_summary_service;
 pub use chat::topic_types;
 
-// --- Sync 领域 ---
-pub use sync::sync_dto;
-pub use sync::sync_error;
-pub use sync::sync_executor;
-pub use sync::sync_hash;
-pub use sync::sync_logger;
-pub use sync::sync_pipeline;
-pub use sync::sync_service;
-pub use sync::sync_types;
-
 // --- Persistence 领域 ---
 pub use persistence::db_manager;
-pub use persistence::db_write_queue;
 pub use persistence::message_repository;
 
 // --- Infra 领域 ---

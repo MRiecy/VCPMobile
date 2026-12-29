@@ -662,15 +662,24 @@ pub struct HubBulkProgress {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct HubStatusSnapshot {
-    pub enabled: bool,
+    pub standalone_mode: bool,
+    pub configured: bool,
     pub state: HubConnectionState,
     pub cds_ready: bool,
     pub hub_epoch: Option<String>,
     pub last_applied_seq: i64,
     pub last_error: Option<String>,
-    pub url_configured: bool,
     pub auto_cache_history: bool,
     pub bulk: HubBulkProgress,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HubCacheSummary {
+    pub total_active_topics: usize,
+    pub fully_cached_topics: usize,
+    pub pending_topics: usize,
+    pub cached_messages: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1015,6 +1024,87 @@ pub struct HubOutboxRejectedEvent {
     pub topic_id: String,
     pub target_id: String,
     pub message: String,
+}
+
+// ============================================================================
+// Step 5A: Offline Turn Replay (`turns/append`) & D4-A Continuation Fork DTOs
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubTurnAppendAttachment {
+    pub hash: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub mime_type: String,
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden_in_context: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubTurnAppendMessage {
+    pub id: String,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub content: String,
+    pub timestamp: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<HubTurnAppendAttachment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubTurnAppendRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_msg_id: Option<String>,
+    pub messages: Vec<HubTurnAppendMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubAssignedOrdinalDto {
+    pub msg_id: String,
+    pub ordinal: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubTurnAppendResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub mutated: bool,
+    #[serde(default)]
+    pub replayed: bool,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub remote_msg_count: i64,
+    #[serde(default)]
+    pub topic_seq: i64,
+    #[serde(default)]
+    pub assigned_ordinals: Vec<HubAssignedOrdinalDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubTurnForkedEvent {
+    pub owner_type: String,
+    pub owner_id: String,
+    pub source_topic_id: String,
+    pub new_topic_id: String,
+    pub title: String,
+    pub migrated_count: usize,
+    pub reason: String,
 }
 
 #[cfg(test)]

@@ -1128,6 +1128,15 @@ const showMessageContextMenu = async () => {
   overlayStore.openContextMenu(actions, shell.value?.isUser ? "User" : "Assistant");
 };
 
+const showPendingSyncLabel = computed(
+  () =>
+    !props.readOnly
+    && !notificationStore.hubStatus.standaloneMode
+    && props.message.syncOrigin === "local"
+    && props.message.remoteOrdinal == null
+    && !isStreaming.value,
+);
+
 function formatTime(ts: number) {
   const date = new Date(ts);
   const year = date.getFullYear();
@@ -1397,7 +1406,12 @@ onUnmounted(() => {
             <div class="vcp-message-time text-[9px] mt-1.5 px-1 opacity-50 font-mono tracking-tighter w-full"
               :data-bubble-last="bubbleIndex === messageBubbles.length - 1 ? 'true' : 'false'"
               :class="shell.isUser ? 'text-right' : 'text-left'">
-              {{ formatTime(message.timestamp) }}
+              <span>{{ formatTime(message.timestamp) }}</span>
+              <span
+                v-if="showPendingSyncLabel && bubbleIndex === messageBubbles.length - 1"
+                data-testid="message-pending-sync-label"
+                class="ml-1.5 opacity-70"
+              >待同步</span>
             </div>
           </template>
         </ChatBubble>

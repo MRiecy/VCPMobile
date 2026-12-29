@@ -655,3 +655,132 @@ pub async fn init_automatic_maintenance(app: AppHandle) {
         log::info!("[Maintenance] Scheduled maintenance complete.");
     }
 }
+
+/// Physically purge expired soft-deleted records (`deleted_at < threshold`) that
+/// are not protected by any active (`pending` / `inflight` / `retry_wait`) entry
+/// in `offline_outbox`. Replaces legacy `DeleteExecutor::cleanup_old_deleted_records`.
+pub(crate) async fn purge_soft_deleted_records(
+    db: &DbState,
+    retention_days: i64,
+) -> Result<(), String> {
+    let threshold =
+        crate::vcp_modules::infra::utils::now_millis() - retention_days * 24 * 60 * 60 * 1000;
+    let mut tx = db
+        .write_transaction("maintenance.soft-delete-purge")
+        .await?;
+
+    let purged_messages = sqlx::query(
+        "DELETE FROM messages
+         WHERE deleted_at IS NOT NULL AND deleted_at < ?
+           AND NOT EXISTS (
+               SELECT 1 FROM offline_outbox o
+               WHERE o.status IN ('pending', 'inflight', 'retry_wait')
+                 AND o.owner_type = messages.owner_type
+                 AND o.owner_id = messages.owner_id
+                 AND (o.topic_id = '' OR o.topic_id = messages.topic_id)
+           )",
+    )
+    .bind(threshold)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+
+    let purged_topics = sqlx::query(
+        "DELETE FROM topics
+         WHERE deleted_at IS NOT NULL AND deleted_at < ?
+           AND NOT EXISTS (
+               SELECT 1 FROM messages m
+               WHERE m.owner_type = topics.owner_type
+                 AND m.owner_id = topics.owner_id
+                 AND m.topic_id = topics.topic_id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM offline_outbox o
+               WHERE o.status IN ('pending', 'inflight', 'retry_wait')
+                 AND o.owner_type = topics.owner_type
+                 AND o.owner_id = topics.owner_id
+                 AND (o.topic_id = '' OR o.topic_id = topics.topic_id)
+           )",
+    )
+    .bind(threshold)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+
+    let purged_agents = sqlx::query(
+        "DELETE FROM agents
+         WHERE deleted_at IS NOT NULL AND deleted_at < ?
+           AND NOT EXISTS (
+               SELECT 1 FROM topics t
+               WHERE t.owner_type = 'agent' AND t.owner_id = agents.agent_id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM offline_outbox o
+               WHERE o.status IN ('pending', 'inflight', 'retry_wait')
+                 AND o.owner_type = 'agent' AND o.owner_id = agents.agent_id
+           )",
+    )
+    .bind(threshold)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+
+    let purged_groups = sqlx::query(
+        "DELETE FROM groups
+         WHERE deleted_at IS NOT NULL AND deleted_at < ?
+           AND NOT EXISTS (
+               SELECT 1 FROM topics t
+               WHERE t.owner_type = 'group' AND t.owner_id = groups.group_id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM offline_outbox o
+               WHERE o.status IN ('pending', 'inflight', 'retry_wait')
+                 AND o.owner_type = 'group' AND o.owner_id = groups.group_id
+           )",
+    )
+    .bind(threshold)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+
+    let purged_avatars = sqlx::query(
+        "DELETE FROM avatars
+         WHERE deleted_at IS NOT NULL AND deleted_at < ?
+           AND NOT EXISTS (
+               SELECT 1 FROM offline_outbox o
+               WHERE o.status IN ('pending', 'inflight', 'retry_wait')
+                 AND o.owner_type = avatars.owner_type
+                 AND o.owner_id = avatars.owner_id
+           )",
+    )
+    .bind(threshold)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+
+    // Clean up obsolete legacy sync marker if present.
+    sqlx::query("DELETE FROM settings WHERE key = 'delete_executor_last_cleanup'")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    tx.commit().await.map_err(|e| e.to_string())?;
+
+    if purged_messages + purged_topics + purged_agents + purged_groups + purged_avatars > 0 {
+        log::info!(
+            "[Maintenance] Purged expired soft-deleted records (> {}d): messages={}, topics={}, agents={}, groups={}, avatars={}",
+            retention_days,
+            purged_messages,
+            purged_topics,
+            purged_agents,
+            purged_groups,
+            purged_avatars
+        );
+    }
+    Ok(())
+}

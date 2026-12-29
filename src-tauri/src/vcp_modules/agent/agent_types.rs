@@ -157,8 +157,7 @@ pub struct AgentListItem {
 use std::collections::BTreeMap;
 
 /// 本机智能体专属配置（移动端提示词、模型采样温度开关、独立音色配置）。
-/// 纯本地数据，不属于 AgentSyncDTO，绝不参与 config_hash 或 content_hash 计算，
-/// 也绝不改变共享实体的 updated_at。
+/// 纯本地数据，仅在本机存储与生效，不推送到桌面端，也绝不改变共享实体的 updated_at。
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentLocalPreferences {

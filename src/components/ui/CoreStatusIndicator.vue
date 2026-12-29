@@ -3,9 +3,11 @@ import { computed, onUnmounted, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { useNotificationStore, type HubOutboxStatusDto } from '../../core/stores/notification';
 import { useSettingsStore } from '../../core/stores/settings';
+import { useOverlayStore } from '../../core/stores/overlay';
 
 const notificationStore = useNotificationStore();
 const settingsStore = useSettingsStore();
+const overlayStore = useOverlayStore();
 
 const rootRef = ref<HTMLElement | null>(null);
 const cardOpen = ref(false);
@@ -15,6 +17,7 @@ const outboxStatus = computed(() => notificationStore.hubOutboxStatus);
 const coreStatus = computed(() => notificationStore.vcpCoreStatus);
 const logStatus = computed(() => notificationStore.vcpStatus);
 const hasToolBoxUrl = computed(() => Boolean(settingsStore.settings?.server.url?.trim()));
+const isHubMode = computed(() => !hubStatus.value.standaloneMode);
 const outboxBusy = ref(false);
 
 const outboxActiveCount = computed(
@@ -28,6 +31,12 @@ const outboxFailedCount = computed(
 );
 const outboxTotalCount = computed(() => outboxActiveCount.value + outboxFailedCount.value);
 
+const outboxPillBadge = computed<{ count: number; isError: boolean } | null>(() => {
+  if (!isHubMode.value || outboxTotalCount.value === 0) return null;
+  if (outboxFailedCount.value > 0) return { count: outboxFailedCount.value, isError: true };
+  return { count: outboxActiveCount.value, isError: false };
+});
+
 const outboxSummaryText = computed(() => {
   const parts: string[] = [];
   if (outboxActiveCount.value > 0) parts.push(`${outboxActiveCount.value} PENDING`);
@@ -36,13 +45,18 @@ const outboxSummaryText = computed(() => {
 });
 
 const refreshOutboxStatus = async () => {
-  if (!hubStatus.value.enabled) return;
+  if (!isHubMode.value) return;
   try {
     const next = await invoke<HubOutboxStatusDto>('hub_get_outbox_status');
     notificationStore.updateHubOutboxStatus(next);
   } catch (err) {
     console.warn('[CoreStatusIndicator] Failed to read outbox status:', err);
   }
+};
+
+const openSyncCenter = () => {
+  cardOpen.value = false;
+  overlayStore.openHubSyncCenter();
 };
 
 const handleRetryOutbox = async () => {
@@ -74,8 +88,8 @@ const handleClearOutbox = async () => {
 const statusConfig = computed(() => {
   const core = coreStatus.value.status;
 
-  if (hubStatus.value.enabled) {
-    // 启用 Hub 时解除 VCPLog 红灯覆盖：Core Error (红) > HUB ONLINE (绿) > HUB SYNCING (黄) > LOCAL · READY/OFFLINE (灰)
+  if (isHubMode.value) {
+    // 默认 Hub 模式：Core Error (红) > HUB ONLINE (绿) > HUB SYNCING (黄) > LOCAL · READY/OFFLINE (灰)
     if (core === 'error') {
       return {
         color: 'bg-red-500',
@@ -109,7 +123,7 @@ const statusConfig = computed(() => {
     };
   }
 
-  // 未启用 Hub 时保持旧有 VCPLog + Core 状态展示
+  // 单机模式：纯本地直连状态，无 Hub 状态噪音
   if (logStatus.value.status !== 'connected') {
     return {
       color: 'bg-red-500',
@@ -150,7 +164,13 @@ const statusConfig = computed(() => {
 
 const hubChannelSummary = computed(() => {
   const hub = hubStatus.value;
-  if (!hub.enabled) return { dot: 'bg-gray-400', label: '未启用', detail: '仅使用本地通道' };
+  if (hub.standaloneMode) {
+    return {
+      dot: 'bg-gray-400',
+      label: '单机模式',
+      detail: '已停用中枢连接与离线写队列',
+    };
+  }
   if (hub.state === 'online' && hub.cdsReady) {
     return {
       dot: 'bg-green-500',
@@ -168,7 +188,7 @@ const hubChannelSummary = computed(() => {
   return {
     dot: 'bg-gray-400',
     label: hub.cdsReady ? 'FALLBACK' : 'OFFLINE',
-    detail: hub.lastError || (hub.urlConfigured ? '等待重连，已回退本地通道' : '未配置中枢地址或令牌'),
+    detail: hub.lastError || (hub.configured ? '等待重连，已回退本地通道' : '未配置中枢地址或令牌'),
   };
 });
 
@@ -213,7 +233,7 @@ const handleKeydown = (event: KeyboardEvent) => {
 };
 
 watch(cardOpen, (open) => {
-  if (open && hubStatus.value.enabled) {
+  if (open && isHubMode.value) {
     void refreshOutboxStatus();
   }
   if (typeof document === 'undefined') return;
@@ -253,6 +273,19 @@ onUnmounted(() => {
       <span class="text-[9px] opacity-50 uppercase font-mono tracking-tighter">
         {{ statusConfig.text }}
       </span>
+      <span
+        v-if="outboxPillBadge"
+        data-testid="core-status-outbox-badge"
+        class="inline-flex items-center gap-1 text-[9px] font-mono tabular-nums font-bold"
+        :class="outboxPillBadge.isError ? 'text-red-500 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'"
+      >
+        <span
+          aria-hidden="true"
+          class="w-1 h-1 rounded-full shrink-0"
+          :class="outboxPillBadge.isError ? 'bg-red-500' : 'bg-amber-500'"
+        ></span>
+        <span>· {{ outboxPillBadge.count }}</span>
+      </span>
     </button>
 
     <!-- 原位展开实底双通道状态卡（禁用毛玻璃 / 禁用大阴影 / 语义层级 z-local） -->
@@ -261,12 +294,12 @@ onUnmounted(() => {
       data-testid="dual-channel-status-card"
       role="region"
       aria-label="双通道连接状态"
-      class="absolute left-0 top-full mt-2 w-64 max-w-[82vw] z-local rounded-xl border border-black/10 dark:border-white/15 border-l-2 bg-[var(--secondary-bg)] text-[var(--primary-text)] shadow-sm px-3 py-2.5 space-y-2 select-none"
+      class="absolute left-0 top-full mt-2 w-68 max-w-[84vw] z-local rounded-xl border border-black/10 dark:border-white/15 border-l-2 bg-[var(--secondary-bg)] text-[var(--primary-text)] shadow-sm px-3 py-2.5 space-y-2 select-none"
       :class="statusConfig.border"
     >
-      <div class="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider opacity-60">
-        <span>DUAL-CHANNEL STATUS</span>
-        <span v-if="hubStatus.enabled && hubStatus.autoCacheHistory">AUTO-CACHE</span>
+      <div class="flex items-center justify-between gap-2 text-[10px] font-mono uppercase tracking-wider opacity-60">
+        <span>{{ isHubMode ? 'DUAL-CHANNEL STATUS' : 'LOCAL STANDALONE' }}</span>
+        <span v-if="isHubMode && hubStatus.autoCacheHistory">AUTO-CACHE</span>
       </div>
 
       <div class="space-y-1 border-t border-black/5 dark:border-white/10 pt-2">
@@ -284,33 +317,50 @@ onUnmounted(() => {
           {{ bulkLine }}
         </p>
         <div
-          v-if="hubStatus.enabled && outboxTotalCount > 0"
+          v-if="isHubMode && outboxTotalCount > 0"
           data-testid="hub-outbox-row"
-          class="flex items-center justify-between gap-2 pt-1"
+          class="space-y-1.5 pt-1"
         >
-          <span
-            class="text-[10px] font-mono truncate tabular-nums"
-            :class="outboxFailedCount > 0 ? 'text-red-500 dark:text-red-400' : 'opacity-65'"
+          <div class="flex items-center justify-between gap-2">
+            <span
+              class="text-[10px] font-mono truncate tabular-nums"
+              :class="outboxFailedCount > 0 ? 'text-red-500 dark:text-red-400' : 'opacity-65'"
+            >
+              {{ outboxSummaryText }}
+            </span>
+            <div v-if="outboxFailedCount > 0" class="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                :disabled="outboxBusy"
+                class="px-1.5 py-0.5 rounded font-mono text-[9px] border border-black/10 dark:border-white/15 bg-transparent text-[var(--primary-text)] active:opacity-60 disabled:opacity-40 cursor-pointer"
+                @click="handleRetryOutbox"
+              >
+                重试
+              </button>
+              <button
+                type="button"
+                :disabled="outboxBusy"
+                class="px-1.5 py-0.5 rounded font-mono text-[9px] border border-black/10 dark:border-white/15 bg-transparent text-[var(--secondary-text)] active:opacity-60 disabled:opacity-40 cursor-pointer"
+                @click="handleClearOutbox"
+              >
+                清除
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="outboxStatus.rejectedItems.length > 0"
+            data-testid="hub-outbox-rejected-list"
+            class="max-h-24 overflow-y-auto space-y-1 border-t border-black/5 dark:border-white/10 pt-1"
           >
-            {{ outboxSummaryText }}
-          </span>
-          <div v-if="outboxFailedCount > 0" class="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              :disabled="outboxBusy"
-              class="px-1.5 py-0.5 rounded font-mono text-[9px] border border-black/10 dark:border-white/15 bg-transparent text-[var(--primary-text)] active:opacity-60 disabled:opacity-40 cursor-pointer"
-              @click="handleRetryOutbox"
+            <div
+              v-for="item in outboxStatus.rejectedItems"
+              :key="item.opId"
+              class="pl-2 border-l-2 border-l-red-500/70 text-[9.5px] font-mono leading-tight"
             >
-              重试
-            </button>
-            <button
-              type="button"
-              :disabled="outboxBusy"
-              class="px-1.5 py-0.5 rounded font-mono text-[9px] border border-black/10 dark:border-white/15 bg-transparent text-[var(--secondary-text)] active:opacity-60 disabled:opacity-40 cursor-pointer"
-              @click="handleClearOutbox"
-            >
-              清除
-            </button>
+              <div class="truncate text-red-500 dark:text-red-400">{{ item.opType }}</div>
+              <div v-if="item.lastError" class="truncate opacity-60">{{ item.lastError }}</div>
+            </div>
           </div>
         </div>
       </div>
@@ -326,6 +376,16 @@ onUnmounted(() => {
         <p class="text-[10px] font-mono opacity-55 truncate">
           {{ localChannelSummary.detail }}
         </p>
+      </div>
+
+      <div v-if="isHubMode" class="border-t border-black/5 dark:border-white/10 pt-2 flex justify-end">
+        <button
+          type="button"
+          class="px-2 py-0.5 rounded font-mono text-[10px] text-[var(--primary-text)] border border-black/10 dark:border-white/15 bg-transparent active:opacity-60 cursor-pointer"
+          @click="openSyncCenter"
+        >
+          打开同步中心
+        </button>
       </div>
     </div>
   </div>

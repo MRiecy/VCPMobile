@@ -1,4 +1,3 @@
-pub(crate) use super::db_write::DbWriteMetric;
 use super::db_write::{DbWriteTransaction, WriteCoordinator};
 use sqlx::{sqlite::SqlitePoolOptions, Connection, Pool, Row, Sqlite};
 use std::fs;
@@ -30,14 +29,6 @@ impl DbState {
 
     pub(crate) fn write_coordinator(&self) -> &WriteCoordinator {
         &self.writes
-    }
-
-    /// Observes privacy-safe metrics for writes that finish while the receiver is active.
-    /// Diagnostics are lossy by design and never participate in transaction success.
-    pub(crate) fn subscribe_write_metrics(
-        &self,
-    ) -> tokio::sync::broadcast::Receiver<DbWriteMetric> {
-        self.writes.subscribe_metrics()
     }
 
     /// 执行 SQLite 物理页面碎片分批回收与查询规划器索引优化
@@ -1118,6 +1109,26 @@ mod tests {
         .await
         .expect("inspect absent current_share table");
         assert!(!has_current_share, "v2 schema must not contain current_share");
+
+        for (table, column) in [
+            ("agents", "config_hash"),
+            ("agents", "content_hash"),
+            ("groups", "config_hash"),
+            ("groups", "content_hash"),
+            ("topics", "config_hash"),
+            ("topics", "content_hash"),
+        ] {
+            let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{column}')"
+            )))
+            .fetch_one(&pool)
+            .await
+            .expect("inspect dropped legacy column");
+            assert!(
+                !exists,
+                "v2 schema must not retain legacy sync column {table}.{column}"
+            );
+        }
 
         // sync_origin 默认值为 'local'，且 CHECK 约束在数据库层直接拒绝 'legacy'
         sqlx::query(

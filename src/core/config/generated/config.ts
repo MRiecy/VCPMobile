@@ -21,9 +21,7 @@ export type ServerConfig = { url: string, apiKey: string, endpointMode: ChatEndp
 
 export type LogConfig = { url: string, key: string, };
 
-export type SyncConfig = { serverUrl: string, httpUrl: string, token: string, logLevel: string, prerenderEnabled: boolean, };
-
-export type HubConfig = { enabled: boolean, url: string, token: string, autoCacheHistory: boolean, };
+export type HubConfig = { standaloneMode: boolean, url: string, token: string, autoCacheHistory: boolean, };
 
 export type DistributedConfig = { enabled: boolean, wsUrl: string, vcpKey: string, deviceName: string, };
 
@@ -47,9 +45,9 @@ export type JevConfig = { enabled: boolean, provider: JevProvider, typesafe: Jev
 
 export type NavigationConfig = { agentOrder: Array<string>, groupOrder: Array<string>, };
 
-export type Settings = { identity: IdentityConfig, server: ServerConfig, log: LogConfig, sync: SyncConfig, hub: HubConfig, distributed: DistributedConfig, conversation: ConversationConfig, voice: VoiceConfig, jev: JevConfig, navigation: NavigationConfig, };
+export type Settings = { identity: IdentityConfig, server: ServerConfig, log: LogConfig, hub: HubConfig, distributed: DistributedConfig, conversation: ConversationConfig, voice: VoiceConfig, jev: JevConfig, navigation: NavigationConfig, };
 
-export type ConfigDomain = "identity" | "server" | "log" | "sync" | "hub" | "distributed" | "conversation" | "voice" | "jev" | "navigation";
+export type ConfigDomain = "identity" | "server" | "log" | "hub" | "distributed" | "conversation" | "voice" | "jev" | "navigation";
 
 export type FieldIssue = { domain: ConfigDomain, field: string, code: string, message: string, };
 
@@ -67,6 +65,6 @@ export type ConfigBackupImportResult = { result: ConfigSaveResult, missingGroups
 
 export type FieldKind = "string" | "boolean" | "integer" | "stringArray";
 
-export type ConfigEffect = "immediate" | "nextRequest" | "nextInput" | "nextNarration" | "nextVoiceTask" | "nextCall" | "nextSync" | "reconnect";
+export type ConfigEffect = "immediate" | "nextRequest" | "nextInput" | "nextNarration" | "nextVoiceTask" | "nextCall" | "reconnect";
 
 export type FieldDescriptor = { domain: ConfigDomain, path: string, kind: FieldKind, backup: boolean, secret: boolean, validationGroup: string, effect: ConfigEffect, options: Array<string>, required: boolean, preset?: string, min?: number, max?: number, maxChars?: number, };

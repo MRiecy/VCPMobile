@@ -141,67 +141,6 @@ export const SETTINGS_FIELDS: FieldDescriptor[] = [
     "required": false
   },
   {
-    "domain": "sync",
-    "path": "httpUrl",
-    "kind": "string",
-    "backup": true,
-    "secret": false,
-    "validationGroup": "connection",
-    "effect": "nextSync",
-    "options": [],
-    "required": false
-  },
-  {
-    "domain": "sync",
-    "path": "logLevel",
-    "kind": "string",
-    "backup": false,
-    "secret": false,
-    "validationGroup": "logLevel",
-    "effect": "nextSync",
-    "options": [
-      "TRACE",
-      "DEBUG",
-      "INFO",
-      "WARN",
-      "ERROR"
-    ],
-    "required": false
-  },
-  {
-    "domain": "sync",
-    "path": "prerenderEnabled",
-    "kind": "boolean",
-    "backup": false,
-    "secret": false,
-    "validationGroup": "prerenderEnabled",
-    "effect": "nextSync",
-    "options": [],
-    "required": false
-  },
-  {
-    "domain": "sync",
-    "path": "serverUrl",
-    "kind": "string",
-    "backup": true,
-    "secret": false,
-    "validationGroup": "connection",
-    "effect": "nextSync",
-    "options": [],
-    "required": false
-  },
-  {
-    "domain": "sync",
-    "path": "token",
-    "kind": "string",
-    "backup": true,
-    "secret": true,
-    "validationGroup": "connection",
-    "effect": "nextSync",
-    "options": [],
-    "required": false
-  },
-  {
     "domain": "hub",
     "path": "autoCacheHistory",
     "kind": "boolean",
@@ -214,7 +153,7 @@ export const SETTINGS_FIELDS: FieldDescriptor[] = [
   },
   {
     "domain": "hub",
-    "path": "enabled",
+    "path": "standaloneMode",
     "kind": "boolean",
     "backup": true,
     "secret": false,

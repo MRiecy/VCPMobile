@@ -5,8 +5,6 @@ use super::db_manager::DbState;
 use crate::vcp_modules::{
     agent_types::{AgentConfig, AgentVoiceConfig},
     settings_manager::VOICE_TTS_VOICES,
-    sync_dto::AgentSyncDTO,
-    sync_hash::HashAggregator,
 };
 use sqlx::{sqlite::SqliteRow, Row, Sqlite};
 
@@ -163,17 +161,15 @@ where
             let decoded = decode_agent_row(&row, &id)?;
             if !decoded.repaired { continue; }
             let config = decoded.config;
-            let hash = HashAggregator::compute_agent_config_hash(&AgentSyncDTO::from(&config));
             sqlx::query("UPDATE agents SET name=?,system_prompt=?,mobile_system_prompt=?,model=?,temperature=?,
                 context_token_limit=?,max_output_tokens=?,stream_output=?,use_temperature=?,voice_config=?,
-                config_hash=CASE WHEN ? THEN ? ELSE config_hash END,
                 updated_at=CASE WHEN ? THEN ? ELSE updated_at END
                 WHERE owner_type='agent' AND agent_id=? AND deleted_at IS NULL")
                 .bind(config.name).bind(config.system_prompt).bind(config.mobile_system_prompt).bind(config.model)
                 .bind(config.temperature).bind(config.context_token_limit).bind(config.max_output_tokens)
                 .bind(config.stream_output).bind(config.use_temperature)
                 .bind(serde_json::to_string(&config.voice).map_err(|error| error.to_string())?)
-                .bind(decoded.shared_repaired).bind(hash).bind(decoded.shared_repaired)
+                .bind(decoded.shared_repaired)
                 .bind(crate::vcp_modules::infra::utils::now_millis()).bind(id)
                 .execute(&mut *tx).await.map_err(|error| error.to_string())?;
             changed = true;
@@ -252,16 +248,21 @@ pub(crate) async fn save_agent_edit(
     let before = decode_agent_row(&row, &draft.id)?.config;
     let mut current = before.clone();
     merge_agent_edit(&mut current, draft, baseline)?;
-    let config_hash = HashAggregator::compute_agent_config_hash(&AgentSyncDTO::from(&current));
+    let shared_changed = current.name != before.name
+        || current.system_prompt != before.system_prompt
+        || current.model != before.model
+        || (current.temperature - before.temperature).abs() > f64::EPSILON
+        || current.context_token_limit != before.context_token_limit
+        || current.max_output_tokens != before.max_output_tokens
+        || current.stream_output != before.stream_output;
     let voice = serde_json::to_string(&current.voice).map_err(|error| error.to_string())?;
     // system_prompt and topics are never editable through this mobile form.
-    // Shared updated_at advances only when the sync hash actually changes.
+    // Shared updated_at advances only when a shared field actually changes.
     sqlx::query(
         "UPDATE agents SET name = ?, system_prompt = ?, mobile_system_prompt = ?, model = ?, temperature = ?,
             context_token_limit = ?, max_output_tokens = ?, stream_output = ?,
             use_temperature = ?, voice_config = ?,
-            updated_at = CASE WHEN config_hash IS NOT ? THEN ? ELSE updated_at END,
-            config_hash = ?
+            updated_at = CASE WHEN ? THEN ? ELSE updated_at END
          WHERE owner_type = 'agent' AND agent_id = ? AND deleted_at IS NULL",
     )
     .bind(&current.name)
@@ -274,9 +275,8 @@ pub(crate) async fn save_agent_edit(
     .bind(current.stream_output)
     .bind(current.use_temperature)
     .bind(voice)
-    .bind(&config_hash)
+    .bind(shared_changed)
     .bind(crate::vcp_modules::infra::utils::now_millis())
-    .bind(&config_hash)
     .bind(&current.id)
     .execute(&mut *tx)
     .await

@@ -77,7 +77,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
 
   const isHubOnline = () => {
     const hub = notificationStore.hubStatus;
-    return hub.enabled && hub.state === "online" && hub.cdsReady;
+    return !hub.standaloneMode && hub.state === "online" && hub.cdsReady;
   };
 
   const errorMessage = (error: unknown) =>
@@ -482,6 +482,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
         name: userName,
         content,
         timestamp: now,
+        syncOrigin: isHubOnline() ? undefined : "local",
         attachments: currentStaged.length > 0 ? currentStaged : undefined,
         shell: streamStore.computeShell({ role: "user", name: userName }),
         blocks: [{ type: "markdown" as const, content }],

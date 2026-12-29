@@ -142,18 +142,9 @@ async fn apply_lifecycle_transition(app: AppHandle, snapshot: LifecycleSnapshot)
 #[cfg(target_os = "ios")]
 async fn reconcile_ios_foreground_services(app: &AppHandle, is_foreground: bool) {
     if !is_foreground {
-        let stop_distributed = async {
-            if let Some(distributed) = app.try_state::<crate::distributed::DistributedState>() {
-                let _reconciliation = distributed.reconciliation.lock().await;
-                distributed.client.read().await.stop(app).await;
-            }
-        };
-        let (_, sync_result) = tokio::join!(
-            stop_distributed,
-            crate::vcp_modules::sync_service::suspend_sync_for_background(app),
-        );
-        if let Err(error) = sync_result {
-            log::warn!("[Lifecycle] Background sync shutdown: {error}");
+        if let Some(distributed) = app.try_state::<crate::distributed::DistributedState>() {
+            let _reconciliation = distributed.reconciliation.lock().await;
+            distributed.client.read().await.stop(app).await;
         }
         return;
     }
@@ -161,8 +152,7 @@ async fn reconcile_ios_foreground_services(app: &AppHandle, is_foreground: bool)
     let settings = app.state::<SettingsState>();
     let _runtime_guard = settings.lock_runtime_reconcile().await;
     super::lifecycle_reconciler::reconcile_distributed_node(app, false).await;
-    // Manual Sync is never restarted by foreground restoration. Chat reattaches
-    // through its existing output owner; it is not reissued from lifecycle.
+    // Chat reattaches through its existing output owner; it is not reissued from lifecycle.
 }
 
 #[cfg(not(target_os = "ios"))]

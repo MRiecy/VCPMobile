@@ -53,9 +53,11 @@ let testGeneration = 0;
 
 const hubStatus = computed(() => notificationStore.hubStatus);
 const bulkProgress = computed(() => hubStatus.value.bulk);
+const isStandalone = computed(() => props.settings['hub.standaloneMode']);
+const hubControlsDisabled = computed(() => Boolean(props.disabled) || isStandalone.value);
 const isBulkRunning = computed(() => bulkProgress.value.status === 'running');
 const isHubOnline = computed(
-  () => hubStatus.value.enabled && hubStatus.value.state === 'online' && hubStatus.value.cdsReady,
+  () => !hubStatus.value.standaloneMode && hubStatus.value.state === 'online' && hubStatus.value.cdsReady,
 );
 
 const derivedEndpoints = computed<{ httpUrl: string; wsUrl: string } | { error: string } | null>(() => {
@@ -135,8 +137,8 @@ onUnmounted(() => {
   testGeneration += 1;
 });
 
-const toggleEnabled = (enabled: boolean) => {
-  emit('edit', { 'hub.enabled': enabled });
+const toggleStandaloneMode = (standalone: boolean) => {
+  emit('edit', { 'hub.standaloneMode': standalone });
   emit('blur');
 };
 
@@ -146,7 +148,7 @@ const toggleAutoCache = (enabled: boolean) => {
 };
 
 const testHubConnection = async () => {
-  if (disposed || !props.active || props.disabled || testStatus.value.type === 'loading') return;
+  if (disposed || !props.active || hubControlsDisabled.value || testStatus.value.type === 'loading') return;
   const generation = ++testGeneration;
   testStatus.value = { type: 'loading', message: '正在探测 /hub/health 与 /hub/info...' };
   try {
@@ -174,7 +176,7 @@ const testHubConnection = async () => {
 };
 
 const toggleBulkCache = async () => {
-  if (disposed || !props.active || props.disabled || bulkActionBusy.value) return;
+  if (disposed || !props.active || hubControlsDisabled.value || bulkActionBusy.value) return;
   bulkActionBusy.value = true;
   bulkActionError.value = '';
   try {
@@ -202,121 +204,134 @@ const toggleBulkCache = async () => {
 <template>
   <div class="space-y-5 px-1">
     <SettingsRow
-      title="启用 VChat 中枢"
-      description="开启后通过桌面 VChat 中枢自动增量同步目录与按需分页，断网自动回退本地直连"
+      title="单机模式"
+      description="默认启用 VChat 中枢架构；开启单机模式后将彻底停用中枢连接与离线写队列，仅以纯本地模式直连 VCP 服务器"
     >
       <template #action>
         <SettingsSwitch
-          :model-value="settings['hub.enabled']"
+          :model-value="settings['hub.standaloneMode']"
           :disabled="disabled"
-          @update:model-value="toggleEnabled"
+          aria-label="单机模式"
+          @update:model-value="toggleStandaloneMode"
         />
       </template>
     </SettingsRow>
 
-    <SettingsTextField
-      :model-value="settings['hub.url']"
-      :disabled="disabled"
-      label="中枢根地址 (HTTP/HTTPS)"
-      placeholder="http://192.168.x.x:5976 或 https://host/vcp"
-      mono
-      @update:model-value="emit('edit', { 'hub.url': $event })"
-      @blur="emit('blur')"
-    />
-
     <div
-      v-if="derivedEndpoints"
-      class="border-l-2 pl-3 py-1 space-y-1 font-mono text-[10px] break-all"
-      :class="'error' in derivedEndpoints
-        ? 'border-l-red-500 text-red-500'
-        : 'border-l-black/20 dark:border-l-white/20 opacity-65'"
+      class="space-y-5 transition-opacity"
+      :class="{ 'opacity-45': isStandalone }"
     >
-      <template v-if="'error' in derivedEndpoints">
-        <p>{{ derivedEndpoints.error }}</p>
-      </template>
-      <template v-else>
-        <p>HTTP: {{ derivedEndpoints.httpUrl }}</p>
-        <p>WS: {{ derivedEndpoints.wsUrl }}</p>
-      </template>
-    </div>
-
-    <SettingsTextField
-      :model-value="settings['hub.token']"
-      :disabled="disabled"
-      is-secure
-      label="中枢访问令牌 (Bearer Token)"
-      placeholder="输入桌面 VChat 设置中的 Mobile Hub Token"
-      mono
-      @update:model-value="emit('edit', { 'hub.token': $event })"
-      @blur="emit('blur')"
-    />
-
-    <SettingsActionWithStatus
-      title="连通性探测"
-      description="依次验证 /hub/health 存活与 /hub/info Bearer 鉴权"
-      button-variant="secondary"
-      button-size="sm"
-      button-label="TEST"
-      :button-loading="testStatus.type === 'loading'"
-      :button-disabled="disabled"
-      :status-type="testStatus.type"
-      :status-message="testStatus.message"
-      @action-click="testHubConnection"
-    />
-
-    <div class="border-t border-black/5 dark:border-white/5 pt-4 space-y-4">
-      <SettingsRow
-        title="自动后台缓存全部文本历史"
-        description="关闭为按需懒拉；开启后静默全量镜像纯文本历史并后台追平（附件仍按需下载）"
+      <p
+        v-if="isStandalone"
+        class="text-[11px] font-mono pl-2.5 border-l-2 border-l-gray-400 opacity-80"
       >
-        <template #action>
-          <SettingsSwitch
-            :model-value="settings['hub.autoCacheHistory']"
-            :disabled="disabled"
-            @update:model-value="toggleAutoCache"
-          />
-        </template>
-      </SettingsRow>
+        单机模式已开启：VChat 中枢连接、后台缓存与离线写队列均已停用
+      </p>
 
-      <div class="space-y-2">
+      <SettingsTextField
+        :model-value="settings['hub.url']"
+        :disabled="hubControlsDisabled"
+        label="中枢根地址 (HTTP/HTTPS)"
+        placeholder="http://192.168.x.x:5976 或 https://host/vcp"
+        mono
+        @update:model-value="emit('edit', { 'hub.url': $event })"
+        @blur="emit('blur')"
+      />
+
+      <div
+        v-if="derivedEndpoints"
+        class="border-l-2 pl-3 py-1 space-y-1 font-mono text-[10px] break-all"
+        :class="'error' in derivedEndpoints
+          ? 'border-l-red-500 text-red-500'
+          : 'border-l-black/20 dark:border-l-white/20 opacity-65'"
+      >
+        <template v-if="'error' in derivedEndpoints">
+          <p>{{ derivedEndpoints.error }}</p>
+        </template>
+        <template v-else>
+          <p>HTTP: {{ derivedEndpoints.httpUrl }}</p>
+          <p>WS: {{ derivedEndpoints.wsUrl }}</p>
+        </template>
+      </div>
+
+      <SettingsTextField
+        :model-value="settings['hub.token']"
+        :disabled="hubControlsDisabled"
+        is-secure
+        label="中枢访问令牌 (Bearer Token)"
+        placeholder="输入桌面 VChat 设置中的 Mobile Hub Token"
+        mono
+        @update:model-value="emit('edit', { 'hub.token': $event })"
+        @blur="emit('blur')"
+      />
+
+      <SettingsActionWithStatus
+        title="连通性探测"
+        description="依次验证 /hub/health 存活与 /hub/info Bearer 鉴权"
+        button-variant="secondary"
+        button-size="sm"
+        button-label="TEST"
+        :button-loading="testStatus.type === 'loading'"
+        :button-disabled="hubControlsDisabled"
+        :status-type="testStatus.type"
+        :status-message="testStatus.message"
+        @action-click="testHubConnection"
+      />
+
+      <div class="border-t border-black/5 dark:border-white/5 pt-4 space-y-4">
         <SettingsRow
-          title="立即缓存全部历史"
-          description="通过单连接 zstd 流按话题断点续传缓存全库纯文本历史"
+          title="自动后台缓存全部文本历史"
+          description="关闭为按需懒拉；开启后静默全量镜像纯文本历史并后台追平（附件仍按需下载）"
         >
           <template #action>
-            <SettingsActionButton
-              :variant="isBulkRunning ? 'danger' : 'secondary'"
-              size="sm"
-              :disabled="disabled || (!isBulkRunning && !isHubOnline)"
-              :loading="bulkActionBusy"
-              @click="toggleBulkCache"
-            >
-              {{ isBulkRunning ? '取消缓存' : '立即缓存' }}
-            </SettingsActionButton>
+            <SettingsSwitch
+              :model-value="settings['hub.autoCacheHistory']"
+              :disabled="hubControlsDisabled"
+              @update:model-value="toggleAutoCache"
+            />
           </template>
         </SettingsRow>
 
-        <p
-          v-if="!isHubOnline && !isBulkRunning"
-          class="text-[10px] font-mono opacity-45"
-        >
-          中枢在线后可启动全量历史缓存
-        </p>
-        <p
-          v-if="bulkProgressLine"
-          data-testid="hub-bulk-progress-line"
-          class="text-[11px] font-mono tabular-nums pl-2.5 border-l-2"
-          :class="bulkProgress.status === 'error'
-            ? 'border-l-red-500 text-red-500'
-            : bulkProgress.status === 'running'
-              ? 'border-l-blue-500 opacity-85'
-              : 'border-l-gray-400 opacity-65'"
-        >
-          {{ bulkProgressLine }}
-        </p>
-        <p v-if="bulkActionError" class="text-[11px] font-mono text-red-500 break-words">
-          {{ bulkActionError }}
-        </p>
+        <div class="space-y-2">
+          <SettingsRow
+            title="立即缓存全部历史"
+            description="通过单连接 zstd 流按话题断点续传缓存全库纯文本历史"
+          >
+            <template #action>
+              <SettingsActionButton
+                :variant="isBulkRunning ? 'danger' : 'secondary'"
+                size="sm"
+                :disabled="hubControlsDisabled || (!isBulkRunning && !isHubOnline)"
+                :loading="bulkActionBusy"
+                @click="toggleBulkCache"
+              >
+                {{ isBulkRunning ? '取消缓存' : '立即缓存' }}
+              </SettingsActionButton>
+            </template>
+          </SettingsRow>
+
+          <p
+            v-if="!isStandalone && !isHubOnline && !isBulkRunning"
+            class="text-[10px] font-mono opacity-45"
+          >
+            中枢在线后可启动全量历史缓存
+          </p>
+          <p
+            v-if="bulkProgressLine"
+            data-testid="hub-bulk-progress-line"
+            class="text-[11px] font-mono tabular-nums pl-2.5 border-l-2"
+            :class="bulkProgress.status === 'error'
+              ? 'border-l-red-500 text-red-500'
+              : bulkProgress.status === 'running'
+                ? 'border-l-blue-500 opacity-85'
+                : 'border-l-gray-400 opacity-65'"
+          >
+            {{ bulkProgressLine }}
+          </p>
+          <p v-if="bulkActionError" class="text-[11px] font-mono text-red-500 break-words">
+            {{ bulkActionError }}
+          </p>
+        </div>
       </div>
     </div>
   </div>

@@ -11,11 +11,13 @@ import {
   type HubOutboxRejectedEvent,
   type HubOutboxStatusDto,
   type HubStatusSnapshot,
+  type HubTurnForkedEvent,
   type VcpStatus,
 } from './notification';
 import { useChatSessionStore } from './chatSessionStore';
 import { useTopicStore } from './topicListManager';
 import { useAvatarStore } from './avatar';
+import { checkAndPromptPendingConfigRestore } from '../../features/settings/useConfigBackup';
 import { isAndroid, isIOS } from '../utils/platform';
 import { isNotificationAuthorized, readNotificationPermission } from '../../features/notification/nativeNotifications';
 import { selectLatestLifecycleSnapshot, type LifecycleSnapshotDto } from '../types/lifecycle';
@@ -43,7 +45,6 @@ interface SystemSnapshotDto {
   message: string;
   log: Extract<VcpStatus['status'], 'closed' | 'connecting' | 'connected' | 'error'>;
   logConfigurationError: string | null;
-  sync: string;
   hub?: HubStatusSnapshot;
   databaseRecovery: DatabaseRecoveryNotice | null;
   backgroundServiceFailures: Array<'guardian' | 'helper' | 'events'>;
@@ -164,7 +165,7 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
   };
 
   const refreshHubOutboxStatus = async () => {
-    if (!notificationStore.hubStatus.enabled) return;
+    if (notificationStore.hubStatus.standaloneMode) return;
     try {
       const status = await invoke<HubOutboxStatusDto>('hub_get_outbox_status');
       if (!disposed) notificationStore.updateHubOutboxStatus(status);
@@ -175,13 +176,13 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
 
   registerHubListener<HubStatusSnapshot>('vcp-hub-status-changed', (payload) => {
     const previous = notificationStore.hubStatus;
-    const becameEnabled = payload.enabled && !previous.enabled;
-    const becameOnline = payload.enabled
+    const leftStandalone = !payload.standaloneMode && previous.standaloneMode;
+    const becameOnline = !payload.standaloneMode
       && payload.state === 'online'
       && payload.cdsReady
-      && !(previous.enabled && previous.state === 'online' && previous.cdsReady);
+      && !(!previous.standaloneMode && previous.state === 'online' && previous.cdsReady);
     notificationStore.updateHubStatus(payload);
-    if (becameEnabled || becameOnline) {
+    if (leftStandalone || becameOnline) {
       void refreshHubOutboxStatus();
     }
     if (becameOnline && state.value === 'READY') {
@@ -215,6 +216,28 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
     void refreshHubOutboxStatus();
   });
 
+  registerHubListener<HubTurnForkedEvent>('vcp-hub-turn-forked', (payload) => {
+    if (!payload) return;
+    const reasonLabel = payload.reason === 'topic_archived' ? '原话题已在桌面归档' : '原话题已在桌面移除';
+    notificationStore.addNotification({
+      id: `vcp_hub_turn_forked_${payload.newTopicId}`,
+      type: 'info',
+      title: '离线续聊已另建话题',
+      message: `${reasonLabel}，${payload.migratedCount} 条离线消息已保存至「${payload.title}」`,
+      toastOnly: true,
+      duration: 5000,
+    });
+    if (state.value !== 'READY') return;
+    const sessionStore = useChatSessionStore();
+    const topicStore = useTopicStore();
+    const selected = sessionStore.currentSelectedItem;
+    if (selected?.id === payload.ownerId && selected.type === payload.ownerType) {
+      void topicStore
+        .loadTopicList(payload.ownerId, payload.ownerType)
+        .catch((err) => console.warn('[Lifecycle] Hub turn fork topic refresh failed:', err));
+    }
+  });
+
   registerHubListener<HubDirectoryUpdatedEvent>('vcp-hub-directory-updated', (payload) => {
     if (state.value !== 'READY') return;
     const sessionStore = useChatSessionStore();
@@ -222,7 +245,10 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
     if (payload?.kind === 'bootstrap' || payload?.ownersChanged) {
       void assistantStore
         .fetchAgentsAndGroups()
-        .then(() => sessionStore.reconcileCurrentConversation())
+        .then(() => {
+          sessionStore.reconcileCurrentConversation();
+          return checkAndPromptPendingConfigRestore();
+        })
         .catch((err) => console.warn('[Lifecycle] Hub directory owner refresh failed:', err));
     }
     const selected = sessionStore.currentSelectedItem;
@@ -244,12 +270,11 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
       .catch((err) => console.warn('[Lifecycle] Hub avatar metadata refresh failed:', err));
   });
 
-  // 全局监听同步状态变化 (移除自动触发神经同步逻辑)
+  // 全局监听 VCPLog 连接状态变化
   const unwatchVcpStatus = watch(
     () => notificationStore.vcpStatus.status,
     async (newStatus, oldStatus) => {
       if (newStatus === 'connected' && oldStatus !== 'connected' && state.value === 'READY') {
-        // 仅在连接成功时重新拉取数据快照，但不触发耗时的 Manifest 全量同步
         await assistantStore.fetchAgentsAndGroups();
       }
     }
@@ -453,7 +478,7 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
 
       if (snapshot.hub) {
         notificationStore.updateHubStatus(snapshot.hub);
-        if (snapshot.hub.enabled) {
+        if (!snapshot.hub.standaloneMode) {
           void refreshHubOutboxStatus();
         }
       }
