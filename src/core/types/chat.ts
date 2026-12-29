@@ -204,6 +204,26 @@ export interface AttachmentRegisterProgressDto {
   stableId: string;
 }
 
+export type HubAttachmentDownloadMode = "online" | "offline" | "disabled";
+
+export interface HubAttachmentDownloadProgress {
+  hash: string;
+  phase: "downloading" | "processing" | string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  progress: number | null;
+}
+
+export interface HubAttachmentDownloadResult {
+  hash: string;
+  internalPath: string;
+  src: string;
+  mimeType: string;
+  size: number;
+  thumbnailPath: string | null;
+  status: "ready" | string;
+}
+
 export interface LiveReferenceMeta {
   refOrder?: number;
   displayName: string;

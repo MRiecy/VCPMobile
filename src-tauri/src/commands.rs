@@ -102,8 +102,8 @@ macro_rules! app_command_handler {
             open_android_takeover_settings,
         };
         use crate::vcp_modules::hub::{
-            hub_cancel_bulk_cache, hub_get_bulk_progress, hub_get_status, hub_start_bulk_cache,
-            hub_test_connection,
+            hub_cancel_bulk_cache, hub_download_attachment, hub_get_bulk_progress, hub_get_status,
+            hub_start_bulk_cache, hub_test_connection,
         };
         use crate::vcp_modules::plugin_host::{
             delete_user_plugin, import_user_plugin_zip, list_installed_plugins,
@@ -439,6 +439,7 @@ macro_rules! app_command_handler {
                 stop_sync,
                 // ── VChat Hub（hub）──
                 hub_cancel_bulk_cache,
+                hub_download_attachment,
                 hub_get_bulk_progress,
                 hub_get_status,
                 hub_start_bulk_cache,

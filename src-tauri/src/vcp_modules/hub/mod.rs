@@ -1,24 +1,28 @@
 //! VChat Private Cloud Hub client subsystem (Step 1 read-only sync, streaming
-//! bulk cache, continuous-range paginator, and `/ws-hub` connection FSM).
+//! bulk cache, continuous-range paginator, `/ws-hub` connection FSM, and
+//! Step 2 post-send attachment upload + on-demand download).
 
 pub mod apply;
+pub mod attachments;
 pub mod bulk;
 pub mod client;
 pub mod manager;
 pub mod paginator;
 pub mod types;
 
-#[allow(unused_imports)] // Exposed for M1.4 chat_window / chat_navigation / search wiring
+#[allow(unused_imports)] // Exposed for M1.4 / Step 2+ wiring
 pub use manager::{
-    hub_cancel_bulk_cache, hub_get_bulk_progress, hub_get_status, hub_start_bulk_cache,
-    hub_test_connection, ActiveTopicView, HubConnectionManager,
+    hub_cancel_bulk_cache, hub_download_attachment, hub_get_bulk_progress, hub_get_status,
+    hub_start_bulk_cache, hub_test_connection, ActiveTopicView, HubConnectionManager,
 };
 #[allow(unused_imports)] // Exposed for M1.4 chat_window / chat_navigation wiring
 pub use paginator::{EnsureOutcome, HubPaginator, WindowEnsureMode};
-#[allow(unused_imports)] // Exposed for M1.4 UI / search wiring
+#[allow(unused_imports)] // Exposed for M1.4 / Step 2+ UI / search / attachment wiring
 pub use types::{
-    HubBulkProgress, HubBulkStatus, HubConnectionState, HubConnectionTestResult, HubSearchCursor,
-    HubSearchItem, HubSearchRequest, HubSearchResponse, HubStatusSnapshot, LoadedRange,
+    HubAttachmentDownloadProgress, HubAttachmentDownloadResult, HubAttachmentUploadResponse,
+    HubAttachmentUploadTarget, HubBulkProgress, HubBulkStatus, HubConnectionState,
+    HubConnectionTestResult, HubSearchCursor, HubSearchItem, HubSearchRequest, HubSearchResponse,
+    HubStatusSnapshot, LoadedRange,
 };
 
 use crate::vcp_modules::infra::settings_manager::HubConfig;

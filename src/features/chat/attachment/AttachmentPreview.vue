@@ -1,16 +1,23 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, onUnmounted, ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { Link2 } from '@lucide/vue';
 import { shareFileNative, type NativeFileActionResult } from 'tauri-plugin-vcp-mobile';
 import AttachmentCard from './AttachmentCard.vue';
 import AttachmentViewer from './AttachmentViewer.vue';
 import { isInlineImage, isInlineText } from './attachmentMeta';
+import { useAttachmentStore } from '../../../core/stores/attachmentStore';
 import { useChatHistoryStore } from '../../../core/stores/chatHistoryStore';
+import { useChatSessionStore } from '../../../core/stores/chatSessionStore';
 import { useOverlayStore } from '../../../core/stores/overlay';
 import { useNotificationStore } from '../../../core/stores/notification';
 import { isAndroid, isIOS } from '../../../core/utils/platform';
-import type { Attachment, LiveReferenceMeta } from '../../../core/types/chat';
+import type {
+  Attachment,
+  HubAttachmentDownloadMode,
+  HubAttachmentDownloadProgress,
+  LiveReferenceMeta,
+} from '../../../core/types/chat';
 
 const props = withDefaults(
   defineProps<{
@@ -53,6 +60,24 @@ const unsupportedPreviewPath = ref('');
 
 const overlayStore = useOverlayStore();
 const notificationStore = useNotificationStore();
+const attachmentStore = useAttachmentStore();
+const sessionStore = useChatSessionStore();
+
+let disposed = false;
+onUnmounted(() => {
+  disposed = true;
+});
+
+const hubDownloadMode = computed<HubAttachmentDownloadMode>(() => {
+  const hub = notificationStore.hubStatus;
+  if (!hub.enabled) return 'disabled';
+  return hub.state === 'online' && hub.cdsReady ? 'online' : 'offline';
+});
+
+const getDownloadState = (att: Attachment): HubAttachmentDownloadProgress | null => {
+  if (att.status !== 'desktop_only' || !att.hash) return null;
+  return attachmentStore.hubDownloads[att.hash.trim().toLowerCase()] ?? null;
+};
 
 const canRemove = () =>
   props.removable ?? (props.variant === 'staged' || !!props.messageId);
@@ -63,8 +88,7 @@ const canToggleHidden = (att: Attachment) => {
   return Boolean(props.messageId && props.topicId && att.hash);
 };
 
-const openViewer = (att: Attachment) => {
-  if (att.status === 'desktop_only' || att.status === 'loading' || att.status === 'processing') return;
+const openReadyAttachment = (att: Attachment) => {
   unsupportedPreviewPath.value = '';
   activeFile.value = att;
 
@@ -73,6 +97,64 @@ const openViewer = (att: Attachment) => {
   } else {
     void openExternal(att.internalPath || att.src);
   }
+};
+
+const handleDesktopOnlySelect = async (att: Attachment) => {
+  if (hubDownloadMode.value === 'disabled') return;
+  if (hubDownloadMode.value === 'offline') {
+    notificationStore.addNotification({
+      type: 'info',
+      title: '无法下载桌面附件',
+      message: '当前未连接 VChat 中枢，连上后可点开按需下载。',
+      toastOnly: true,
+    });
+    return;
+  }
+  if (!att.hash) {
+    notificationStore.addNotification({
+      type: 'error',
+      title: '无法下载桌面附件',
+      message: '该附件缺少内容哈希，无法按需下载。',
+      toastOnly: true,
+    });
+    return;
+  }
+
+  const capturedEpoch = sessionStore.currentConversationKey?.epoch;
+  try {
+    const upgraded = await attachmentStore.downloadHubAttachment(att);
+    const readyAttachment: Attachment = {
+      ...att,
+      status: 'ready',
+      src: upgraded.src,
+      internalPath: upgraded.internalPath,
+      type: upgraded.mimeType || att.type,
+      size: upgraded.size || att.size,
+      thumbnailPath: upgraded.thumbnailPath ?? att.thumbnailPath,
+    };
+    const stillSameConversation =
+      capturedEpoch === undefined || sessionStore.currentConversationKey?.epoch === capturedEpoch;
+    if (!disposed && stillSameConversation) {
+      openReadyAttachment(readyAttachment);
+    }
+  } catch (error) {
+    if (disposed) return;
+    notificationStore.addNotification({
+      type: 'error',
+      title: '下载附件失败',
+      message: error instanceof Error ? error.message : String(error),
+      toastOnly: true,
+    });
+  }
+};
+
+const openViewer = (att: Attachment) => {
+  if (att.status === 'loading' || att.status === 'processing') return;
+  if (att.status === 'desktop_only') {
+    void handleDesktopOnlySelect(att);
+    return;
+  }
+  openReadyAttachment(att);
 };
 
 const openExternal = async (path: string) => {
@@ -232,6 +314,8 @@ const handleToggleHidden = async (index: number) => {
       :variant="variant"
       :show-remove="canRemove()"
       :show-hide-toggle="canToggleHidden(att)"
+      :hub-download-mode="hubDownloadMode"
+      :download-state="getDownloadState(att)"
       @select="openViewer(att)"
       @remove="handleRemove(index)"
       @toggle-hidden="handleToggleHidden(index)"

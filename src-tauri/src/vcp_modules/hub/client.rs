@@ -5,22 +5,32 @@
 //! Authentication uses `Authorization: Bearer <token>` headers exclusively.
 
 use super::types::{
-    HubBootstrapResponse, HubBulkRequest, HubChangesResponse, HubErrorEnvelope, HubHealthResponse,
-    HubInfoResponse, HubSearchRequest, HubSearchResponse, HubTopicMessagesResponse,
+    HubAttachmentUploadResponse, HubBootstrapResponse, HubBulkRequest, HubChangesResponse,
+    HubErrorEnvelope, HubHealthResponse, HubInfoResponse, HubSearchRequest, HubSearchResponse,
+    HubTopicMessagesResponse,
 };
 use crate::vcp_modules::agent::avatar_service::MAX_AVATAR_BYTES;
-use crate::vcp_modules::infra::utils::calculate_sha256;
+use crate::vcp_modules::infra::utils::{calculate_sha256, finalize_sha256_hex, is_valid_cas_hash};
 use crate::vcp_modules::infra::vcp_http_endpoint::{append_url_segments, validate_http_url};
 use crate::vcp_modules::topic_types::TopicKey;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
-use reqwest::{Client, Response, StatusCode};
+use futures_util::StreamExt;
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH,
+    CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+};
+use reqwest::{Body as ReqwestBody, Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::io::Read;
+use std::path::Path;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio_util::io::ReaderStream;
 use url::Url;
 
 const MAX_JSON_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_HUB_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -31,6 +41,8 @@ pub enum HubClientError {
     CdsUnavailable(String),
     NotFound(String),
     BadRequest(String),
+    PayloadTooLarge(String),
+    UnsupportedMediaType(String),
     Http {
         status: u16,
         code: Option<String>,
@@ -52,6 +64,8 @@ impl HubClientError {
             | Self::Unauthorized(_)
             | Self::NotFound(_)
             | Self::BadRequest(_)
+            | Self::PayloadTooLarge(_)
+            | Self::UnsupportedMediaType(_)
             | Self::Decode(_) => false,
         }
     }
@@ -74,6 +88,8 @@ impl fmt::Display for HubClientError {
             Self::CdsUnavailable(msg) => write!(f, "桌面数据服务暂不可用 (503): {msg}"),
             Self::NotFound(msg) => write!(f, "目标资源不存在 (404): {msg}"),
             Self::BadRequest(msg) => write!(f, "请求参数无效 (400): {msg}"),
+            Self::PayloadTooLarge(msg) => write!(f, "附件超过大小上限 (413): {msg}"),
+            Self::UnsupportedMediaType(msg) => write!(f, "附件类型校验未通过 (415): {msg}"),
             Self::Http {
                 status,
                 code,
@@ -129,6 +145,13 @@ pub enum HubAvatarFetch {
         #[allow(dead_code)] // Retained for diagnostics / ETag logging
         etag: Option<String>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadedAttachmentStream {
+    pub size: u64,
+    pub sha256: String,
+    pub content_type: Option<String>,
 }
 
 #[derive(Clone)]
@@ -490,6 +513,202 @@ impl HubClient {
         Ok(resp)
     }
 
+    /// `POST /hub/attachments` — stream local CAS file bytes directly to Desktop CAS
+    /// without buffering the file in RAM. Verifies returned SHA-256 equals `expected_hash`.
+    pub async fn upload_attachment(
+        &self,
+        file_path: &Path,
+        expected_hash: &str,
+        original_name: &str,
+        mime_type: &str,
+    ) -> Result<HubAttachmentUploadResponse, HubClientError> {
+        let normalized_hash = expected_hash.trim().to_ascii_lowercase();
+        if !is_valid_cas_hash(&normalized_hash) {
+            return Err(HubClientError::BadRequest(
+                "待上传附件缺少有效的 64 位 SHA-256 哈希".to_string(),
+            ));
+        }
+        let file = tokio::fs::File::open(file_path)
+            .await
+            .map_err(|error| HubClientError::Transport(format!("无法读取本地附件文件: {error}")))?;
+        let meta = file
+            .metadata()
+            .await
+            .map_err(|error| HubClientError::Transport(format!("无法读取本地附件元数据: {error}")))?;
+        if !meta.is_file() {
+            return Err(HubClientError::BadRequest(
+                "本地附件路径不是常规文件".to_string(),
+            ));
+        }
+        let size = meta.len();
+        if size == 0 {
+            return Err(HubClientError::BadRequest(
+                "附件内容为空，无法上传".to_string(),
+            ));
+        }
+        if size > MAX_HUB_ATTACHMENT_BYTES {
+            return Err(HubClientError::PayloadTooLarge(format!(
+                "文件大小 ({size} 字节) 超过桌面端 64 MiB 上限"
+            )));
+        }
+
+        let safe_name = sanitize_upload_filename(original_name, &normalized_hash, mime_type);
+        let url = self.endpoint_url(&["hub", "attachments"])?;
+        let mut headers = self.auth_headers()?;
+        let normalized_mime = mime_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if !normalized_mime.is_empty() {
+            if let Ok(ct) = HeaderValue::from_str(&normalized_mime) {
+                headers.insert(CONTENT_TYPE, ct);
+            }
+        }
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(size));
+
+        let mut query_pairs: Vec<(&str, String)> = vec![("name", safe_name)];
+        if !normalized_mime.is_empty() {
+            query_pairs.push(("type", normalized_mime));
+        }
+
+        let stream = ReaderStream::with_capacity(file, 64 * 1024);
+        let resp = self
+            .http
+            .post(url)
+            .headers(headers)
+            .query(&query_pairs)
+            .body(ReqwestBody::wrap_stream(stream))
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+
+        let uploaded: HubAttachmentUploadResponse = Self::decode_json_response(resp).await?;
+        if !uploaded.ok {
+            return Err(HubClientError::Decode(
+                "中枢附件上传返回 ok=false".to_string(),
+            ));
+        }
+        if !uploaded
+            .attachment
+            .hash
+            .eq_ignore_ascii_case(&normalized_hash)
+        {
+            return Err(HubClientError::Decode(format!(
+                "桌面端返回的附件哈希与本地不一致 (expected {}, got {})",
+                normalized_hash, uploaded.attachment.hash
+            )));
+        }
+        Ok(uploaded)
+    }
+
+    /// `GET /hub/attachments/{hash}` — stream desktop CAS bytes directly into `dest_temp_path`,
+    /// verifying SHA-256 and `<= MAX_HUB_ATTACHMENT_BYTES` on the fly. Deletes `dest_temp_path`
+    /// if any error or hash mismatch occurs.
+    pub async fn download_attachment_to_path<F>(
+        &self,
+        expected_hash: &str,
+        dest_temp_path: &Path,
+        mut on_progress: F,
+    ) -> Result<DownloadedAttachmentStream, HubClientError>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        let normalized_hash = expected_hash.trim().to_ascii_lowercase();
+        if !is_valid_cas_hash(&normalized_hash) {
+            return Err(HubClientError::BadRequest(
+                "待下载附件缺少有效的 64 位 SHA-256 哈希".to_string(),
+            ));
+        }
+        let url = self.endpoint_url(&["hub", "attachments", &normalized_hash])?;
+        let mut headers = self.auth_headers()?;
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+
+        let resp = self
+            .http
+            .get(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+
+        if !resp.status().is_success() {
+            return Err(Self::classify_error_response(resp).await);
+        }
+
+        let total_bytes = resp.content_length();
+        if let Some(len) = total_bytes {
+            if len == 0 {
+                return Err(HubClientError::Decode("桌面端返回了空附件".to_string()));
+            }
+            if len > MAX_HUB_ATTACHMENT_BYTES {
+                return Err(HubClientError::PayloadTooLarge(format!(
+                    "桌面附件超过下载上限 ({len} > {MAX_HUB_ATTACHMENT_BYTES})"
+                )));
+            }
+        }
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let write_result: Result<(u64, String), HubClientError> = async {
+            let mut file = tokio::fs::File::create(dest_temp_path)
+                .await
+                .map_err(|error| {
+                    HubClientError::Transport(format!("无法创建附件下载暂存文件: {error}"))
+                })?;
+            let mut hasher = Sha256::new();
+            let mut downloaded: u64 = 0;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res.map_err(|error| {
+                    HubClientError::Transport(format!("附件下载流中断: {error}"))
+                })?;
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if downloaded > MAX_HUB_ATTACHMENT_BYTES {
+                    return Err(HubClientError::PayloadTooLarge(format!(
+                        "附件流大小超过上限 {MAX_HUB_ATTACHMENT_BYTES} 字节"
+                    )));
+                }
+                hasher.update(&chunk);
+                file.write_all(&chunk).await.map_err(|error| {
+                    HubClientError::Transport(format!("写入附件下载暂存文件失败: {error}"))
+                })?;
+                on_progress(downloaded, total_bytes);
+            }
+            if downloaded == 0 {
+                return Err(HubClientError::Decode("桌面端返回的附件流为空".to_string()));
+            }
+            file.flush().await.map_err(|error| {
+                HubClientError::Transport(format!("刷新附件下载暂存文件失败: {error}"))
+            })?;
+            let computed = finalize_sha256_hex(hasher);
+            if computed != normalized_hash {
+                return Err(HubClientError::Decode(format!(
+                    "下载内容校验失败：SHA-256 不匹配 (expected {normalized_hash}, got {computed})"
+                )));
+            }
+            Ok((downloaded, computed))
+        }
+        .await;
+
+        match write_result {
+            Ok((size, sha256)) => Ok(DownloadedAttachmentStream {
+                size,
+                sha256,
+                content_type,
+            }),
+            Err(error) => {
+                let _ = tokio::fs::remove_file(dest_temp_path).await;
+                Err(error)
+            }
+        }
+    }
+
     async fn decode_json_response<T: DeserializeOwned>(
         resp: Response,
     ) -> Result<T, HubClientError> {
@@ -567,6 +786,20 @@ impl HubClient {
             } else {
                 message
             }),
+            StatusCode::PAYLOAD_TOO_LARGE => {
+                HubClientError::PayloadTooLarge(if message.is_empty() {
+                    "附件超过大小上限".to_string()
+                } else {
+                    message
+                })
+            }
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                HubClientError::UnsupportedMediaType(if message.is_empty() {
+                    "附件类型校验未通过".to_string()
+                } else {
+                    message
+                })
+            }
             _ => HubClientError::Http {
                 status: status.as_u16(),
                 code,
@@ -585,6 +818,96 @@ fn strip_etag_quotes(raw: &str) -> String {
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(without_weak)
         .to_string()
+}
+
+/// Sanitize a mobile attachment filename so it strictly satisfies ChatCore's
+/// `checked_name` contract (1..=255 chars, no path/control/`: * ? " < > |`,
+/// no trailing dot/space, extension `<= 32` alphanumeric/`_`/`-` chars).
+pub(crate) fn sanitize_upload_filename(raw_name: &str, hash: &str, mime_type: &str) -> String {
+    const MAX_NAME_CHARS: usize = 255;
+    const MAX_EXT_CHARS: usize = 32;
+
+    let leaf = raw_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+
+    let cleaned: String = leaf
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_end_matches(['.', ' ']).trim();
+
+    let fallback_ext = match mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "image/png" => ".png",
+        "image/jpeg" | "image/jpg" => ".jpg",
+        "image/webp" => ".webp",
+        "image/gif" => ".gif",
+        "application/pdf" => ".pdf",
+        "audio/mpeg" => ".mp3",
+        "audio/wav" => ".wav",
+        "video/mp4" => ".mp4",
+        "text/plain" => ".txt",
+        _ => "",
+    };
+
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        let short = &hash[..hash.len().min(12)];
+        return format!("attachment_{short}{fallback_ext}");
+    }
+
+    let (stem, ext) = match trimmed.rfind('.') {
+        Some(at) if at > 0 => {
+            let raw_ext = &trimmed[at + 1..];
+            let safe_ext: String = raw_ext
+                .chars()
+                .filter(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+                .take(MAX_EXT_CHARS)
+                .collect();
+            if safe_ext.is_empty() {
+                (trimmed[..at].trim_end_matches(['.', ' ']), String::new())
+            } else {
+                (&trimmed[..at], format!(".{safe_ext}"))
+            }
+        }
+        _ => (trimmed, String::new()),
+    };
+
+    let safe_stem = stem.trim_end_matches(['.', ' ']);
+    if safe_stem.is_empty() || safe_stem == "." || safe_stem == ".." {
+        let short = &hash[..hash.len().min(12)];
+        let final_ext = if ext.is_empty() {
+            fallback_ext.to_string()
+        } else {
+            ext
+        };
+        return format!("attachment_{short}{final_ext}");
+    }
+
+    let ext_chars = ext.chars().count();
+    let max_stem_chars = MAX_NAME_CHARS.saturating_sub(ext_chars).max(1);
+    let truncated_stem: String = safe_stem.chars().take(max_stem_chars).collect();
+    let final_stem = truncated_stem.trim_end_matches(['.', ' ']);
+    if final_stem.is_empty() {
+        let short = &hash[..hash.len().min(12)];
+        format!("attachment_{short}{ext}")
+    } else {
+        format!("{final_stem}{ext}")
+    }
 }
 
 fn decompress_zstd_bounded(bytes: &[u8], limit: usize) -> Result<Vec<u8>, HubClientError> {
@@ -641,5 +964,162 @@ mod tests {
         assert_eq!(strip_etag_quotes("\"abcdef\""), "abcdef");
         assert_eq!(strip_etag_quotes("W/\"abcdef\""), "abcdef");
         assert_eq!(strip_etag_quotes("abcdef"), "abcdef");
+    }
+
+    #[test]
+    fn sanitize_upload_filename_matches_chatcore_rules() {
+        let h = "a".repeat(64);
+        assert_eq!(sanitize_upload_filename("猫 1.png", &h, "image/png"), "猫 1.png");
+        assert_eq!(
+            sanitize_upload_filename("C:\\dir\\photo 12:30.jpg ", &h, "image/jpeg"),
+            "photo 12_30.jpg"
+        );
+        assert_eq!(
+            sanitize_upload_filename("../..", &h, "image/png"),
+            "attachment_aaaaaaaaaaaa.png"
+        );
+        assert_eq!(
+            sanitize_upload_filename("report.pdf.", &h, "application/pdf"),
+            "report.pdf"
+        );
+        let long = format!("{}.txt", "x".repeat(300));
+        let sanitized = sanitize_upload_filename(&long, &h, "text/plain");
+        assert!(sanitized.chars().count() <= 255);
+        assert!(sanitized.ends_with(".txt"));
+    }
+
+    #[tokio::test]
+    async fn client_upload_and_download_verify_sha256_and_subpath() {
+        use axum::{
+            body::Body as AxumBody,
+            extract::{Path as AxumPath, Query as AxumQuery},
+            http::{HeaderMap as AxumHeaders, StatusCode as AxumStatus},
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::collections::HashMap;
+
+        let payload = b"\x89PNG\r\n\x1a\nhello-hub-attachment-payload".to_vec();
+        let expected_hash = calculate_sha256(&payload);
+        let expected_hash_up = expected_hash.clone();
+        let payload_dl = payload.clone();
+        let corrupt_hash = "b".repeat(64);
+        let corrupt_hash_route = corrupt_hash.clone();
+
+        let app = Router::new()
+            .route(
+                "/vcp/hub/attachments",
+                post(move |AxumQuery(q): AxumQuery<HashMap<String, String>>, headers: AxumHeaders, body: AxumBody| {
+                    let expected_hash = expected_hash_up.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth != "Bearer secret" {
+                            return (AxumStatus::UNAUTHORIZED, Json(serde_json::json!({
+                                "error": { "code": "unauthorized", "message": "bad token", "retryable": false }
+                            })));
+                        }
+                        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                        let got_hash = calculate_sha256(&bytes);
+                        assert_eq!(got_hash, expected_hash);
+                        let name = q.get("name").cloned().unwrap_or_default();
+                        (
+                            AxumStatus::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "existing": false,
+                                "textExtraction": "notApplicable",
+                                "attachment": {
+                                    "hash": got_hash,
+                                    "internalFileName": format!("{got_hash}.png"),
+                                    "name": name,
+                                    "type": "image/png",
+                                    "size": bytes.len(),
+                                    "createdAt": 1700000000000_u64
+                                }
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/vcp/hub/attachments/{id}",
+                get(move |AxumPath(id): AxumPath<String>, headers: AxumHeaders| {
+                    let payload_dl = payload_dl.clone();
+                    let corrupt_hash = corrupt_hash_route.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth != "Bearer secret" {
+                            return axum::response::Response::builder()
+                                .status(AxumStatus::UNAUTHORIZED)
+                                .body(AxumBody::empty())
+                                .unwrap();
+                        }
+                        if id == corrupt_hash {
+                            return axum::response::Response::builder()
+                                .status(AxumStatus::OK)
+                                .header("content-type", "application/octet-stream")
+                                .body(AxumBody::from(b"tampered bytes".to_vec()))
+                                .unwrap();
+                        }
+                        axum::response::Response::builder()
+                            .status(AxumStatus::OK)
+                            .header("content-type", "image/png")
+                            .header("content-length", payload_dl.len().to_string())
+                            .body(AxumBody::from(payload_dl))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let src_file = temp.path().join("cat.png");
+        tokio::fs::write(&src_file, &payload).await.unwrap();
+
+        let client = HubClient::new(&format!("http://{addr}/vcp"), "secret").unwrap();
+        let uploaded = client
+            .upload_attachment(&src_file, &expected_hash, "猫:1.png", "image/png")
+            .await
+            .expect("upload succeeds");
+        assert!(uploaded.ok);
+        assert_eq!(uploaded.attachment.hash, expected_hash);
+        assert_eq!(uploaded.attachment.name, "猫_1.png");
+
+        // Download happy path + progress callbacks
+        let dl_path = temp.path().join("dl.tmp");
+        let mut last_seen = 0_u64;
+        let downloaded = client
+            .download_attachment_to_path(&expected_hash, &dl_path, |seen, total| {
+                last_seen = seen;
+                assert_eq!(total, Some(payload.len() as u64));
+            })
+            .await
+            .expect("download succeeds");
+        assert_eq!(downloaded.size, payload.len() as u64);
+        assert_eq!(downloaded.sha256, expected_hash);
+        assert_eq!(last_seen, payload.len() as u64);
+        assert_eq!(tokio::fs::read(&dl_path).await.unwrap(), payload);
+
+        // Hash mismatch deletes temp file and returns Decode error
+        let bad_path = temp.path().join("corrupt.tmp");
+        let err = client
+            .download_attachment_to_path(&corrupt_hash, &bad_path, |_, _| {})
+            .await
+            .expect_err("hash mismatch must fail");
+        assert!(matches!(err, HubClientError::Decode(_)));
+        assert!(!bad_path.exists(), "temp file must be deleted on mismatch");
+
+        server.abort();
     }
 }

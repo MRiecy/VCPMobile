@@ -545,8 +545,34 @@ async fn reconcile_attachment_storage_at(
     tx.commit().await
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct AttachmentCasRoots {
+    pub attachments_dir: PathBuf,
+    pub thumbnails_dir: Option<PathBuf>,
+    pub uploads_dir: PathBuf,
+}
+
+impl AttachmentCasRoots {
+    pub fn from_app<R: tauri::Runtime>(app_handle: &AppHandle<R>) -> Result<Self, String> {
+        Ok(Self {
+            attachments_dir: get_attachments_root_dir(app_handle)?,
+            thumbnails_dir: get_thumbnails_root_dir(app_handle).ok(),
+            uploads_dir: get_upload_staging_dir(app_handle)?,
+        })
+    }
+}
+
 pub(crate) async fn resolve_attachment_cas_file<R: tauri::Runtime>(
     app_handle: &AppHandle<R>,
+    pool: &sqlx::SqlitePool,
+    hash: &str,
+) -> Result<AttachmentCasFile, String> {
+    let attachments_root = get_attachments_root_dir(app_handle)?;
+    resolve_attachment_cas_file_at(attachments_root, pool, hash).await
+}
+
+pub(crate) async fn resolve_attachment_cas_file_at(
+    attachments_root: PathBuf,
     pool: &sqlx::SqlitePool,
     hash: &str,
 ) -> Result<AttachmentCasFile, String> {
@@ -564,7 +590,6 @@ pub(crate) async fn resolve_attachment_cas_file<R: tauri::Runtime>(
     let size_bytes = u64::try_from(record.1)
         .map_err(|_| "attachment CAS size metadata is invalid".to_string())?;
     let mime_type = normalize_attachment_mime(&record.0)?;
-    let attachments_root = get_attachments_root_dir(app_handle)?;
     let lookup_hash = hash.to_string();
     let path = tokio::task::spawn_blocking(move || {
         resolve_existing_attachment_path(&attachments_root, &lookup_hash, &record.2, size_bytes)?
@@ -761,8 +786,9 @@ pub fn get_refined_mime_type(
 }
 
 /// 原件不变；图片与视频统一生成 512px 有界缩略图，记录真实编码后缀。
-pub async fn generate_thumbnail<R: tauri::Runtime>(
+async fn generate_thumbnail_in<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
+    directory: &std::path::Path,
     original_path: &std::path::Path,
     hash: &str,
     mime_type: &str,
@@ -772,8 +798,7 @@ pub async fn generate_thumbnail<R: tauri::Runtime>(
     if !is_image && !is_video {
         return None;
     }
-    let directory = get_thumbnails_root_dir(app_handle).ok()?;
-    tokio::fs::create_dir_all(&directory).await.ok()?;
+    tokio::fs::create_dir_all(directory).await.ok()?;
     let output = directory.join(format!("{hash}_thumb"));
     let source = original_path.to_owned();
     let app = app_handle.clone();
@@ -944,13 +969,43 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
     internal_path: String,
     operation: &operations::Operation,
 ) -> Result<AttachmentData, String> {
+    let attachments_root = get_attachments_root_dir(app_handle)?;
+    let thumbnails_root = get_thumbnails_root_dir(app_handle).ok();
+    register_attachment_with_operation_at(
+        app_handle,
+        pool,
+        attachments_root,
+        thumbnails_root,
+        hash,
+        original_name,
+        mime_type,
+        size,
+        internal_path,
+        operation,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn register_attachment_with_operation_at<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    pool: &sqlx::SqlitePool,
+    attachments_root: PathBuf,
+    thumbnails_root: Option<PathBuf>,
+    hash: String,
+    original_name: String,
+    mime_type: String,
+    size: u64,
+    internal_path: String,
+    operation: &operations::Operation,
+) -> Result<AttachmentData, String> {
     let now = crate::vcp_modules::infra::utils::now_secs() as u64;
     let db_state = app_handle.state::<DbState>();
-    let attachments_root = get_attachments_root_dir(app_handle)?;
+    let registration_root = attachments_root.clone();
     let registration_hash = hash.clone();
     let internal_path = tokio::task::spawn_blocking(move || {
         resolve_existing_attachment_path(
-            &attachments_root,
+            &registration_root,
             &registration_hash,
             &internal_path,
             size,
@@ -961,7 +1016,9 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
     .await
     .map_err(|error| format!("附件注册路径检查失败: {error}"))??;
 
-    if let Ok(existing) = resolve_attachment_cas_file(app_handle, pool, &hash).await {
+    if let Ok(existing) =
+        resolve_attachment_cas_file_at(attachments_root.clone(), pool, &hash).await
+    {
         if existing.size_bytes != size {
             return Err(format!("附件 {hash} 的现有 CAS 大小与本次注册不一致"));
         }
@@ -989,7 +1046,6 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
 
         let candidate = std::path::Path::new(&internal_path);
         if candidate != existing.path && candidate.exists() {
-            let attachments_root = get_attachments_root_dir(app_handle)?;
             if let Some(redundant) = validated_attachment_file(&attachments_root, &hash, candidate)
                 .map_err(|error| error.to_string())?
             {
@@ -1007,7 +1063,7 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
             .and_then(|value| value.to_str())
             .ok_or_else(|| "现有附件文件名不是有效 UTF-8".to_string())?
             .to_string();
-        let thumbnail_root = get_thumbnails_root_dir(app_handle).ok();
+        let thumbnail_root = thumbnails_root.clone();
         let thumbnail_hash = hash.clone();
         let old_thumbnail = existing_metadata.1;
         let cached_thumbnail = tokio::task::spawn_blocking(move || {
@@ -1022,7 +1078,18 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
             None if existing.mime_type.starts_with("image/")
                 || existing.mime_type.starts_with("video/") =>
             {
-                generate_thumbnail(app_handle, &existing.path, &hash, &existing.mime_type).await
+                if let Some(dir) = thumbnails_root.as_deref() {
+                    generate_thumbnail_in(
+                        app_handle,
+                        dir,
+                        &existing.path,
+                        &hash,
+                        &existing.mime_type,
+                    )
+                    .await
+                } else {
+                    None
+                }
             }
             _ => None,
         };
@@ -1135,7 +1202,11 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
 
     // 3. 生成缩略图 (图片与视频均在 spawn_blocking 中隔离处理)
     let thumbnail_path = if mime_type.starts_with("image/") || mime_type.starts_with("video/") {
-        generate_thumbnail(app_handle, &internal_file_path, &hash, &mime_type).await
+        if let Some(dir) = thumbnails_root.as_deref() {
+            generate_thumbnail_in(app_handle, dir, &internal_file_path, &hash, &mime_type).await
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1160,9 +1231,15 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
         }
     }
 
-    let internal_file_name = safe_storage_extension(&original_name)
-        .map(|extension| format!("{}.{}", hash, extension))
-        .unwrap_or_else(|| hash.clone());
+    let internal_file_name = std::path::Path::new(&internal_path)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            safe_storage_extension(&original_name)
+                .map(|extension| format!("{}.{}", hash, extension))
+                .unwrap_or_else(|| hash.clone())
+        });
 
     Ok(AttachmentData {
         id: format!("attachment_{}", hash),
@@ -1176,6 +1253,194 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
         extracted_text: None, // 正文留在 Rust，前端预览通过有界读取命令。
         thumbnail_path,
     })
+}
+
+fn inferred_extension_for_mime(mime: &str) -> Option<&'static str> {
+    match mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/bmp" => Some("bmp"),
+        "application/pdf" => Some("pdf"),
+        "audio/mpeg" => Some("mp3"),
+        "audio/wav" => Some("wav"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "text/plain" => Some("txt"),
+        "application/json" => Some("json"),
+        _ => None,
+    }
+}
+
+/// 若本地 CAS 已存在完整文件，直接提升所有存活的 `desktop_only` 关系为 `ready`
+/// 并补全派生缩略图，零网络开销。
+pub(crate) async fn try_promote_existing_cas_attachment_at<R: tauri::Runtime>(
+    app_handle: &AppHandle<R>,
+    db_state: &DbState,
+    roots: &AttachmentCasRoots,
+    hash: &str,
+    original_name: &str,
+) -> Result<Option<AttachmentData>, String> {
+    let normalized = hash.trim().to_ascii_lowercase();
+    if !crate::vcp_modules::infra::utils::is_valid_cas_hash(&normalized) {
+        return Err("非法的附件 CAS 哈希格式".to_string());
+    }
+    let Ok(existing) =
+        resolve_attachment_cas_file_at(roots.attachments_dir.clone(), &db_state.pool, &normalized)
+            .await
+    else {
+        return Ok(None);
+    };
+    let (id, operation) = operations::acquire(None)?;
+    let _operation_lifetime = operations::FinishOnDrop(id);
+    let _active_hash = operations::track_hash(&normalized);
+    let internal_path = existing.path.to_string_lossy().into_owned();
+    let display_name = if original_name.trim().is_empty() {
+        existing
+            .path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or(&normalized)
+            .to_string()
+    } else {
+        original_name.to_string()
+    };
+    let data = register_attachment_with_operation_at(
+        app_handle,
+        &db_state.pool,
+        roots.attachments_dir.clone(),
+        roots.thumbnails_dir.clone(),
+        normalized,
+        display_name,
+        existing.mime_type,
+        existing.size_bytes,
+        internal_path,
+        &operation,
+    )
+    .await?;
+    Ok(Some(data))
+}
+
+/// 将已由 Hub 下载并完成流式 SHA-256 校验的暂存文件原子合入本地 CAS，
+/// 自动提升存活 `desktop_only` 附件关系为 `ready` 并执行文本提取与缩略图派生。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ingest_verified_attachment_file_at<R: tauri::Runtime>(
+    app_handle: &AppHandle<R>,
+    db_state: &DbState,
+    roots: &AttachmentCasRoots,
+    staged_path: &Path,
+    expected_hash: &str,
+    original_name: &str,
+    mime_hint: Option<&str>,
+    size: u64,
+) -> Result<AttachmentData, String> {
+    let normalized_hash = expected_hash.trim().to_ascii_lowercase();
+    if !crate::vcp_modules::infra::utils::is_valid_cas_hash(&normalized_hash) {
+        return Err("非法的附件 CAS 哈希格式".to_string());
+    }
+    if size == 0 || size > STAGED_FILE_MAX_BYTES {
+        return Err(format!("附件字节数非法 ({size})"));
+    }
+
+    let (id, operation) = operations::acquire(None)?;
+    let _operation_lifetime = operations::FinishOnDrop(id);
+    let _active_hash = operations::track_hash(&normalized_hash);
+
+    let uploads_root = &roots.uploads_dir;
+    tokio::fs::create_dir_all(uploads_root)
+        .await
+        .map_err(|e| format!("无法创建下载暂存目录: {e}"))?;
+    let source_path = canonical_staged_file(uploads_root, staged_path, "Hub 附件")?;
+
+    let meta = tokio::fs::metadata(&source_path)
+        .await
+        .map_err(|e| format!("无法读取已下载附件元数据: {e}"))?;
+    if !meta.is_file() || meta.len() != size {
+        return Err("已下载附件大小与校验记录不一致".to_string());
+    }
+
+    let initial_mime = mime_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("application/octet-stream");
+    let refined_mime = get_refined_mime_type(&source_path, original_name, initial_mime);
+
+    let extension = safe_storage_extension(original_name)
+        .or_else(|| inferred_extension_for_mime(&refined_mime));
+    let internal_file_name = match extension {
+        Some(ext) => format!("{normalized_hash}.{ext}"),
+        None => normalized_hash.clone(),
+    };
+
+    let attachments_dir = &roots.attachments_dir;
+    tokio::fs::create_dir_all(attachments_dir)
+        .await
+        .map_err(|e| format!("无法创建附件存储目录: {e}"))?;
+    let dest_path = attachments_dir.join(&internal_file_name);
+    let dest_path_str = dest_path
+        .to_str()
+        .ok_or_else(|| "无效的目标附件路径字符".to_string())?
+        .to_string();
+
+    let need_remove_source = if dest_path.exists() {
+        check_existing_cas_size_async(&dest_path, size).await?;
+        true
+    } else if tokio::fs::rename(&source_path, &dest_path).await.is_ok() {
+        false
+    } else {
+        let temporary_path = attachments_dir.join(format!(
+            ".hub-ingest-{}-{}.tmp",
+            normalized_hash,
+            uuid::Uuid::new_v4()
+        ));
+        if let Err(error) = copy_cancellable(&source_path, &temporary_path, &operation).await {
+            let _ = tokio::fs::remove_file(&temporary_path).await;
+            return Err(format!("复制附件到 CAS 目录失败: {error}"));
+        }
+        match tokio::fs::rename(&temporary_path, &dest_path).await {
+            Ok(()) => true,
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&temporary_path).await;
+                if !dest_path.exists() {
+                    return Err(format!("提交附件到 CAS 目录失败: {error}"));
+                }
+                check_existing_cas_size_async(&dest_path, size).await?;
+                true
+            }
+        }
+    };
+
+    if need_remove_source {
+        let _ = tokio::fs::remove_file(&source_path).await;
+    }
+
+    let display_name = if original_name.trim().is_empty() {
+        internal_file_name.clone()
+    } else {
+        original_name.to_string()
+    };
+
+    register_attachment_with_operation_at(
+        app_handle,
+        &db_state.pool,
+        roots.attachments_dir.clone(),
+        roots.thumbnails_dir.clone(),
+        normalized_hash,
+        display_name,
+        refined_mime,
+        size,
+        dest_path_str,
+        &operation,
+    )
+    .await
 }
 
 /// 存储文件到中心化附件目录 (内容寻址存储)

@@ -1,6 +1,6 @@
 # VCPMobile × VChat 中枢化架构重构
 
-> 立项日期：2026-12-25 · 最近更新：2026-12-29 · 当前状态：**Step 0 ✅ · Step 1（M1.1–M1.4）双仓代码与双进程 E2E 验证全绿 ✅ → 下一入口：真机体验验收 / 启动 Step 2**
+> 立项日期：2026-12-25 · 最近更新：2026-12-29 · 当前状态：**Step 0 ✅ · Step 1（M1.1–M1.4）✅ · Step 2（附件发后单向上传原语 + 点开按需下载 MVP-2）双仓代码与单元测试全绿 ✅（待与 Step 1 合并编译实测） → 下一入口：Step 3（在线单聊 + SurfaceSpec + Unified Outbox）**
 >
 > **文档演进原则**：本目录下文档提供**当前代码事实与推荐架构基线**，除工作区读写红线与客观代码行为外，**没有一成不变的硬性教条**。集群或单 Agent 施工时若对照生产代码发现更简洁、高效、低耦合的方案，应优先采用更优实现并同步更新文档，切忌为了迁就旧文档措辞去堆砌兼容胶水。
 >
@@ -31,9 +31,11 @@ plan/vcpmobile-vchat-hub-architecture/
     ├── README.md                      # 任务台账与维护协议
     ├── phase-1a-sync-plugin-refactor/ # ✅ 已完结阶段留档（原 02 文档）
     │   └── 同步插件史山盘点与大减法重构方案.md
-    └── step-1-readonly-rust-hub/      # 🚀 Step 1 当前实施蓝图与关键设计备忘（可开工 M1.1）
+    └── step-1-readonly-rust-hub/      # ✅ Step 1 实施蓝图与关键设计备忘
         ├── 01-架构蓝图与源码级详规.md
         └── 02-待讨论与拍板清单.md
+    └── step-2-attachments-cas/        # ✅ Step 2 附件发后上传 + 点开按需下载实施回执
+        └── 01-实施回执.md
 ```
 
 **三步工作闭环**：
@@ -62,7 +64,7 @@ plan/vcpmobile-vchat-hub-architecture/
 | **前期基线**（摸底 / 1A / 合入 `Rust Chat Core`） | ✅ 已完成 | 同步插件大减法、合入 `origin/main`（`0a1e492c`）、三仓全量摸底与 P2 隔离边界定调 | [vchat-gap-inventory.md](./guide/vchat-gap-inventory.md) |
 | **Step 0**（移动端轻量前置增强） | ✅ 已完成 | 迁移 `0108` + 附件左上角小眼睛隐藏（`hiddenInContext`）+ 出站剥离 `[HIDDEN]` + P1 桌面协议轻量折叠（`RENDERER_SCHEMA_VERSION = 4`，0 触碰旧 `sync.rs`） | [roadmap.md §2](./guide/roadmap.md#2-step-0-验收回执已完成) |
 | **Step 1**（只读 Rust 中枢 MVP-1） | ✅ **已落地·待真机体验** | `lifecycle.js` 解耦 `schemaVersion` + CDS Schema v4（实体 `change_seq` 水位 + WAL 读写分离 + `hub_feed.rs` 白名单/归档/侧聊过滤 + Tantivy 搜索 + 全量流）；VChat 根目录无状态网关 `rust_mobile_hub`（JSON 压缩 + 单连接 `zstd` `POST /hub/bulk/messages`）+ `modules/services/mobileHub/`（复用 `settings.json`）；Mobile `0109`（含 `message_live_references`）、`autoCacheHistory` 双策略开关 + 手动一键线速全量缓存、零开关双通道搜索与连续区间防空洞分页（双进程 E2E 18/18、`pnpm check`、Vue 287/287、Rust 629/629 全绿） | [01-架构蓝图](./tasks/step-1-readonly-rust-hub/01-架构蓝图与源码级详规.md) · [02-关键设计备忘](./tasks/step-1-readonly-rust-hub/02-待讨论与拍板清单.md) |
-| **Step 2**（附件发送后上传 + 按需下载 MVP-2） | ⏳ 待启动 | 代理 `ChatCore /v1/chat/attachments`：绝不在暂存区预上传，仅真实发送后后台上传（在线乐观上屏 + 离线重连补传）；桌面附件拒自动回传、点开按需下 | [roadmap.md §1](./guide/roadmap.md#1-六步演进总览step-0--step-5) |
+| **Step 2**（附件发送后上传 + 按需下载 MVP-2） | ✅ **已落地·待编译体验** | `rust_mobile_hub` 流式代理 `POST /hub/attachments`（64 MiB、脱敏回执）与 `GET /hub/attachments/{id}[?thumb=...]`（`Range`/`ETag`/`304`/`416`、跳过二次压缩、`hub.attachments.v1`）；Mobile `hub/attachments.rs` 双层 Single-Flight 按需下载 + 本地 CAS 快路径 + `file_manager` 原子升级 `ready` + 卡片状态机与自动打开预览；`message_service.rs` 仅在真实发送提交后触发非阻塞后台上传原语（零暂存预上传、魔数嗅探防 `415`，离线持久化重试队列留待 Step 3 Unified Outbox） | [01-实施回执](./tasks/step-2-attachments-cas/01-实施回执.md) |
 | **Step 3**（在线单聊实时流 MVP-3） | ⏳ 待启动 | 经 `chatCoreHost` 提交单聊 + `/v1/chat/view` 流式推入 `AuroraBuffer` + 回合级冻结；落地 Unified Outbox 底座 | [roadmap.md §1](./guide/roadmap.md#1-六步演进总览step-0--step-5) |
 | **Step 4**（群聊/JEV 与实体/归档管理 MVP-4） | ⏳ 待启动 | 接管在线群聊/JEV + 经 `{agentHandlers, groupChatHandlers, topicLibraryHandlers}` 与 `topicArchiveHost.js` 打通实体/话题 CRUD 与 `topic.branch` + 补齐 Mobile 缺失归档能力（`0110+`、`GET /hub/archived-topics`、Unified Outbox）+ 离线 `#568` 点名过滤 | [roadmap.md §1](./guide/roadmap.md#1-六步演进总览step-0--step-5) |
 | **Step 5**（离线回灌与旧线彻底清扫） | ⏳ 规划中 | `offline_outbox` 经 `ChatCore /v1/chat/history` 无损合流；解耦 `storage.rs`/`ingest.rs` 并**彻底清扫** `sync.rs`/`sync_wire.rs`/`/v3/sync/*`、迁移 `archiveFence.js` 后移除旧 `VCPMobileSync` 与 Mobile 旧 `vcp_modules/{sync,sync_executor}/`（`DeleteExecutor` 迁入 `maintenance_manager.rs`） | [roadmap.md §1](./guide/roadmap.md#1-六步演进总览step-0--step-5) |

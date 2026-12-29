@@ -1139,6 +1139,40 @@ pub async fn begin_stream_message(
     Ok(())
 }
 
+fn trigger_post_send_hub_attachment_upload<R: tauri::Runtime>(
+    app_handle: &AppHandle<R>,
+    message: &ChatMessage,
+) {
+    if !message.role.eq_ignore_ascii_case("user") {
+        return;
+    }
+    let Some(attachments) = message.attachments.as_deref() else {
+        return;
+    };
+    let targets: Vec<crate::vcp_modules::hub::HubAttachmentUploadTarget> = attachments
+        .iter()
+        .filter(|att| att.status.as_deref() == Some("ready"))
+        .filter_map(|att| {
+            let hash = att.hash.as_deref()?.trim().to_ascii_lowercase();
+            if !crate::vcp_modules::infra::utils::is_valid_cas_hash(&hash) {
+                return None;
+            }
+            let mime_type = (!att.r#type.trim().is_empty()).then(|| att.r#type.clone());
+            Some(crate::vcp_modules::hub::HubAttachmentUploadTarget {
+                hash,
+                name: att.name.clone(),
+                mime_type,
+            })
+        })
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    if let Some(hub) = app_handle.try_state::<crate::vcp_modules::hub::HubConnectionManager>() {
+        hub.spawn_post_send_upload(app_handle, targets);
+    }
+}
+
 pub async fn append_single_message<R: tauri::Runtime>(
     app_handle: AppHandle<R>,
     db_pool: &sqlx::Pool<sqlx::Sqlite>,
@@ -1170,6 +1204,7 @@ pub async fn append_single_message<R: tauri::Runtime>(
     };
 
     tx.commit().await.map_err(|e| e.to_string())?;
+    trigger_post_send_hub_attachment_upload(&app_handle, &message);
     Ok(MessageWriteResultDto {
         blocks,
         topic_updated_at: activity.updated_at,
@@ -1196,6 +1231,7 @@ pub async fn edit_resend_message<R: tauri::Runtime>(
         deletion.topic_updated_at = activity.updated_at;
     }
     tx.commit().await.map_err(|error| error.to_string())?;
+    trigger_post_send_hub_attachment_upload(app_handle, &message);
     Ok((
         MessageWriteResultDto {
             blocks,

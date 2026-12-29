@@ -89,7 +89,7 @@
 | 资产域 | 物理/源码锚点 | 客观事实 |
 | --- | --- | --- |
 | **AppData 物理布局** | `AppData/Agents/{id}/config.json`、`AppData/AgentGroups/{id}/config.json`、`AppData/UserData/{ownerId}/topics/{topicId}/history.json` | 桌面兼容真源，由 CDS 统一索引并在中枢模式下作为权威数据来源 |
-| **附件 CAS 同构** | `E:\VCPChat\modules\fileManager.js`（L77–112：`storeFile(sourcePathOrBuffer, originalName, agentId, topicId, fileTypeHint)`） | 原生按 **SHA-256** 去重落盘 `AppData/UserData/attachments/{hash}{ext}`，与 VCPMobile 端 CAS 完全同构，适合直接对接秒传/按需下载端点 |
+| **附件 CAS 同构** | `E:\VCPChat\modules\fileManager.js`（L77–112：`storeFile`）、`E:\VCPChat\rust_chat_data_service\src\core\attachments.rs`、`E:\VCPChat\rust_mobile_hub\src\http_api.rs`（`POST /hub/attachments`、`GET /hub/attachments/{id}[?thumb=...]`）与 Mobile [`hub/attachments.rs`](../../../src-tauri/src/vcp_modules/hub/attachments.rs) / [`file_manager.rs`](../../../src-tauri/src/vcp_modules/infra/file_manager.rs) | 桌面与手机均按 **SHA-256** 去重落盘；Step 2 已落地 `hub.attachments.v1` 流式代理、手机点开按需下载与 CAS `ready` 升级，以及用户消息提交后的后台上传原语（零暂存区预上传） |
 
 ---
 

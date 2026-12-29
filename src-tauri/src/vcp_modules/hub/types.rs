@@ -583,6 +583,74 @@ pub struct AvatarFetchTarget {
     pub expected_hash: String,
 }
 
+// ============================================================================
+// Step 2: Attachment Upload & On-Demand Download DTOs
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubUploadedAttachmentDto {
+    pub hash: String,
+    pub internal_file_name: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub mime_type: String,
+    pub size: u64,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubAttachmentUploadResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub existing: bool,
+    #[serde(default)]
+    pub text_extraction: String,
+    pub attachment: HubUploadedAttachmentDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubAttachmentDownloadResult {
+    pub hash: String,
+    pub internal_path: String,
+    pub src: String,
+    pub mime_type: String,
+    pub size: u64,
+    pub thumbnail_path: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubAttachmentDownloadProgress {
+    pub hash: String,
+    pub phase: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub progress: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubAttachmentUploadTarget {
+    pub hash: String,
+    pub name: String,
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubAttachmentUploadStatusEvent {
+    pub hash: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

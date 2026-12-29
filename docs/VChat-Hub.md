@@ -1,6 +1,6 @@
 # VChat Hub 移动端约定
 
-移动端中枢子系统由 `src-tauri/src/vcp_modules/hub/` 持有，负责与桌面端 `vcp_mobile_hub` 维持只读实时目录同步、按需滑窗分页、线速流式全量缓存与双通道检索；当桌面端未启用或不可达时，应用无需切换开关即可自然回退到本机既有直连 VCPToolBox 路径。
+移动端中枢子系统由 `src-tauri/src/vcp_modules/hub/` 持有，负责与桌面端 `vcp_mobile_hub` 维持实时目录同步、按需滑窗分页、线速流式全量缓存、双通道检索以及附件发送后单向上传与点开按需下载；当桌面端未启用或不可达时，应用无需切换开关即可自然回退到本机既有直连 VCPToolBox 路径。
 
 相关文档：落库不变量、连续区间分页、防空洞视窗裁剪、流式全量消费与双通道检索详规见 `docs/VChat-Hub-Sync-and-Window.md`；桌面端 CDS Schema v4 与网关契约见 `VCPChat/docs/VChat-Mobile-Hub.md`。
 
@@ -12,18 +12,19 @@
   ┌──────────────────────────────────────────────────────────┐
   │ VCPMobile Rust Core                                      │
   │  HubConnectionManager (FSM, vcp_ws_activity, 头像5路并发) │
-  │    ├── apply.rs      目录/分页原子落库 (hub.apply)        │
-  │    ├── bulk.rs       zstd 连续流消费 (hub.bulk, 2500行/tx)│
-  │    └── paginator.rs  6 模单飞按需分页                     │
+  │    ├── apply.rs        目录/分页原子落库 (hub.apply)      │
+  │    ├── bulk.rs         zstd 连续流消费 (hub.bulk, 2500行/tx)│
+  │    ├── paginator.rs    6 模单飞按需分页                   │
+  │    └── attachments.rs  单飞按需下载 CAS 升级 + 发后上传原语│
   │        ▼                      ▼                          │
   │  SQLite (0109) ◄────► chat_window / chat_navigation      │
   │    ▲    ▲               ▲         ▲                      │
   │    │    │               │         └── db_manager (D3搜索) │
   │    │    └───────────────┴── LocalDirect (离线直连 ToolBox)│
   └────┼─────────────────────────────────────────────────────┘
-       │ Tauri IPC (5 commands + 5 events)
+       │ Tauri IPC (6 commands + 8 events)
        ▼
-  Vue 3 (appLifecycle / notification / chatWindow / CoreStatusIndicator / HubSettingsSection)
+  Vue 3 (appLifecycle / notification / attachmentStore / chatWindow / AttachmentCard / CoreStatusIndicator / HubSettingsSection)
 ```
 
 ## 所有权与双通道边界
@@ -94,7 +95,9 @@
 - **载荷层双策略**：
   - `hub.autoCacheHistory = false`（默认）：仅在用户打开话题或滚动翻页时按需滑窗拉取；用户可随时在设置页手动点击“一键全量缓存”执行单连接 `zstd` 线速镜像（支持随时取消与话题级断点续传）。
   - `hub.autoCacheHistory = true`：上线对账后自动触发一次未满载/脏话题全量缓存；在线期间非活跃脏话题进入去重队列，经 **1.5 秒防抖（`DIRTY_TOPIC_DEBOUNCE`）** 后批量追平；当前打开话题始终走单飞按需刷新，不与全量队列互相踩踏。
-- **附件单向边界（D6）**：桌面消息中的附件绝不随同步自动下载。写入 `message_attachments` 时先核对本机 CAS：若同哈希文件已在本机就绪则标 `status = 'ready'`，否则标 `status = 'desktop_only'`，由卡片占位展示。
+- **附件单向边界与按需传输（D6 · Step 2）**：
+  - **电脑 → 手机（点开按需下载）**：桌面消息中的附件绝不随同步自动下载。写入 `message_attachments` 时先核对本机 CAS：若同哈希文件已在本机就绪则标 `status = 'ready'`，否则标 `status = 'desktop_only'` 占位展示。用户点开 `desktop_only` 卡片时，通过 `hub_download_attachment`（前后端双层 Single-Flight 去重）先检查本机 CAS 快路径（已存在时零网络直提 `ready`），否则流式拉取 `GET /hub/attachments/{hash}` 并边写边校验 SHA-256 与 64 MiB 上限，完成后经 `file_manager::ingest_verified_attachment_file` 原子入库、提升全部存活 `desktop_only` 关系为 `ready`、派生缩略图/提取文本，并仅对关联存活消息 `updated_at + 1`（保留温 `render_cache` 且不扰动话题排序）。
+  - **手机 → 电脑（发送后上传、零孤儿）**：暂存区选图绝不预上传（点 `×` 取消对桌面零写入）。仅当 `append_single_message` / `edit_resend_message` 成功提交用户消息且中枢在线时，通过 `HubConnectionManager::spawn_post_send_upload` 后台调用流式上传原语（`POST /hub/attachments`，2 路有界并发 + 魔数嗅探防扩展名错配 `415` + epoch 级去重缓存）；离线补传的持久化重试队列留待 Step 3 统一接入 `offline_outbox`。
 
 ## Tauri IPC 命令与事件
 
@@ -107,6 +110,7 @@
 | `hub_start_bulk_cache()` | 启动单实例流式全量缓存（已在运行时幂等返回当前进度；未在线返回错误） |
 | `hub_cancel_bulk_cache()` | 触发取消令牌中断当前全量流；已完成的话题已各自提交水位，后续可断点续传 |
 | `hub_get_bulk_progress()` | 查询当前全量缓存进度快照 |
+| `hub_download_attachment(hash, originalName, mimeType?)` | 单飞按需下载桌面 `desktop_only` 附件（含本地 CAS 快路径、流式 SHA-256 校验、原子升级 `ready` 与缩略图/文本派生） |
 | `search_messages_fts(filter)` | 零开关双通道全局检索，返回 `{ items, source: "hub" \| "local" \| "local_fallback" }` |
 
 ### 后端事件与前端消费
@@ -118,17 +122,20 @@
 | `vcp-hub-directory-updated` | `{ kind, hubEpoch?, latestSeq, ownersChanged?, dirtyTopics?, ... }` | `appLifecycle.ts` 刷新助手列表与当前实体话题列表 |
 | `vcp-hub-avatars-updated` | `{}` | `appLifecycle.ts` 调用 `avatarStore.preloadMetadata()` |
 | `vcp-hub-topic-updated` | `{ ownerType, ownerId, topicId, historyReset, writtenMessages }` | `chatWindow.ts` 匹配当前话题时触发窗口重协调（`historyReset` 先清空缓存块再重读） |
+| `vcp-hub-attachment-download-progress` | `{ hash, phase, downloadedBytes, totalBytes, progress }` | `attachmentStore.ts` 更新按哈希共享的卡片下载进度 |
+| `vcp-hub-attachment-ready` | `{ hash, internalPath, src, mimeType, size, thumbnailPath, status }` | `attachmentStore.ts` 清理进度；`chatWindow.ts` 原地将当前窗口同哈希卡片提升为 `ready` |
+| `vcp-hub-attachment-upload-status` | `{ hash, status, existing?, error? }` | 发后上传状态诊断事件（供后续 Step 3/Outbox 观察） |
 
 ## 前端呈现边界
 
 - **双通道状态指示（`src/components/ui/CoreStatusIndicator.vue`）**：启用 Hub 后解除 VCPLog 红灯覆盖，顶栏静态 6px 圆点按优先级显示 `Core Error`（红）>`HUB ONLINE`（绿）>`HUB SYNCING`（黄）>`LOCAL · READY / OFFLINE`（灰）。点击原位展开实底双通道状态卡（零 `backdrop-blur`，使用 `z-local`），并列展示 VChat 中枢与本地直连两路状态及全量缓存进度。
 - **连接设置（`ConnectionSettingsPage.vue` / `HubSettingsSection.vue`）**：提供中枢开关、根地址（实时推导预览 HTTP/WS 端点并校验反代子路径与禁查参）、脱敏令牌、连通测试、`autoCacheHistory` 开关与一键全量缓存/取消按钮。旧手动同步页 `SyncSettingsSection.vue` 折叠收纳进 `<SettingsDisclosure>`。
+- **桌面附件按需下载卡片（`AttachmentCard.vue` / `AttachmentPreview.vue`）**：`desktop_only` 卡片按中枢态区分展示（在线可点 `点击下载 · <格式> · <大小>`、启用但离线 `需连接中枢` + 轻提示、未启用维持 `桌面专用 · 未同步`），下载期间显示等宽进度并支持跨气泡共享进度，升级 `ready` 后若仍在原会话自动打开预览。
 - **只读实时引用芯片（`MessageRenderer.vue` / `AttachmentPreview.vue`）**：桌面 `liveReferences` 作为独立只读路径芯片展示，不改写消息正文。
 - **离线空洞提示（`ChatView.vue`）**：当 `ChatWindowProjection.offlineGapBefore == true` 时，在消息流顶部展示等宽紧凑提示，明示更早历史未缓存于本机，连上 VChat 中枢即可继续上滑加载。
 
 ## 不在当前范围内的部分
 
-- **附件发送后上传与按需下载（Step 2）**：移动端当前不自动下载桌面附件，也尚未接入点击 `desktop_only` 卡片按需拉取字节与手机发送后上传中枢。
-- **在线代发、流式视图与 `SurfaceSpec`（Step 3）**：在线态下消息发送仍走本机直连路径；经桌面 `ChatCore` 代发与实时流推入 `AuroraBuffer` 属于 Step 3。
-- **离线外发箱与远端写操作（Step 3–5）**：`apply.rs` 已预留 `has_pending_outbox` 保护钩子（当前恒返回 `false`）；`offline_outbox`、消息改删/小眼睛同步、实体/话题 CRUD、移动端归档抽屉与离线回合合流在 Step 3–5 依次补齐。
+- **在线代发、流式视图与 `SurfaceSpec`（Step 3）**：在线态下消息发送仍走本机直连路径（已落地发后单向上传原语）；经桌面 `ChatCore` 代发与实时流推入 `AuroraBuffer` 属于 Step 3。
+- **离线外发箱与远端写操作（Step 3–5）**：`apply.rs` 已预留 `has_pending_outbox` 保护钩子（当前恒返回 `false`）；`offline_outbox`（含离线附件补传持久化重试）、消息改删/小眼睛同步、实体/话题 CRUD、移动端归档抽屉与离线回合合流在 Step 3–5 依次补齐。
 - **旧 Wire 1.6 同步模块清理（Step 5）**：`vcp_modules/{sync, sync_executor}/` 现阶段作为可折叠旧通道保留，待全链路替换后统一移除。

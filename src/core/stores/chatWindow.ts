@@ -1,7 +1,7 @@
 import { computed, onScopeDispose, ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { ChatMessage } from '../types/chat';
+import type { ChatMessage, HubAttachmentDownloadResult } from '../types/chat';
 import { clearHtmlCache, clearMessageCache } from '../utils/astRenderer';
 import { useChatSessionStore, type ConversationKey } from './chatSessionStore';
 import { useChatStreamStore } from './chatStreamStore';
@@ -83,6 +83,7 @@ export function useChatWindow() {
   let reading: Read | null = null;
   let disposed = false;
   let unlistenHubTopic: UnlistenFn | null = null;
+  let unlistenHubAttachmentReady: UnlistenFn | null = null;
   const resetHistoryForConversation = () => {
     reading = null;
     currentChatHistory.value = [];
@@ -102,6 +103,8 @@ export function useChatWindow() {
     reading = null;
     unlistenHubTopic?.();
     unlistenHubTopic = null;
+    unlistenHubAttachmentReady?.();
+    unlistenHubAttachmentReady = null;
   });
 
   // Capture committed changes across the SQLite/IPC await. A burst larger
@@ -276,6 +279,37 @@ export function useChatWindow() {
   }).then((unlisten) => {
     if (disposed) unlisten();
     else unlistenHubTopic = unlisten;
+  }).catch(() => {});
+
+  // When any desktop_only attachment finishes on-demand download & CAS upgrade,
+  // immediately promote all visible message cards sharing that hash in-place.
+  void listen<HubAttachmentDownloadResult>('vcp-hub-attachment-ready', ({ payload }) => {
+    if (disposed || !payload?.hash) return;
+    const targetHash = payload.hash.trim().toLowerCase();
+    const key = session.currentConversationKey;
+    for (const msg of currentChatHistory.value) {
+      if (!msg.attachments?.some((att) => att.hash?.trim().toLowerCase() === targetHash)) {
+        continue;
+      }
+      msg.attachments = msg.attachments.map((att) => {
+        if (att.hash?.trim().toLowerCase() !== targetHash) return att;
+        return {
+          ...att,
+          status: 'ready',
+          src: payload.src,
+          internalPath: payload.internalPath,
+          type: payload.mimeType || att.type,
+          size: payload.size || att.size,
+          thumbnailPath: payload.thumbnailPath ?? att.thumbnailPath,
+        };
+      });
+      if (key) {
+        noteMessageChange(key, msg.id);
+      }
+    }
+  }).then((unlisten) => {
+    if (disposed) unlisten();
+    else unlistenHubAttachmentReady = unlisten;
   }).catch(() => {});
   const loadMoreHistory = (pinOlder = true) => ready.value && hasMoreHistory.value
     ? read('older', false, pinOlder) : Promise.resolve<HistoryPageResult>({ addedCount: 0, aborted: true });

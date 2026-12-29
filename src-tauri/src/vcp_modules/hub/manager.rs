@@ -5,11 +5,13 @@
 use super::apply::{
     apply_avatar_download, apply_bootstrap, apply_changes, read_hub_sync_state,
 };
+use super::attachments::HubAttachmentCoordinator;
 use super::bulk::run_bulk_cache;
 use super::client::{HubAvatarFetch, HubClient, HubClientError};
 use super::paginator::{EnsureOutcome, HubPaginator, WindowEnsureMode};
 use super::types::{
-    AvatarFetchTarget, HubBulkProgress, HubBulkStatus, HubConnectionState,
+    AvatarFetchTarget, HubAttachmentDownloadResult, HubAttachmentUploadResponse,
+    HubAttachmentUploadTarget, HubBulkProgress, HubBulkStatus, HubConnectionState,
     HubConnectionTestResult, HubSearchRequest, HubSearchResponse, HubStatusSnapshot, HubWsFrame,
 };
 use crate::vcp_modules::chat::chat_focus::DeleteScope;
@@ -56,6 +58,7 @@ struct HubManagerInner {
     active_client: RwLock<Option<HubClient>>,
     reconcile_lock: Mutex<()>,
     paginator: Arc<HubPaginator>,
+    attachments: Arc<HubAttachmentCoordinator>,
     active_topic: RwLock<Option<ActiveTopicView>>,
     bulk_progress: Arc<RwLock<HubBulkProgress>>,
     bulk_cancel: Mutex<Option<CancellationToken>>,
@@ -89,6 +92,7 @@ impl HubConnectionManager {
                 active_client: RwLock::new(None),
                 reconcile_lock: Mutex::new(()),
                 paginator: Arc::new(HubPaginator::new()),
+                attachments: Arc::new(HubAttachmentCoordinator::new()),
                 active_topic: RwLock::new(None),
                 bulk_progress: Arc::new(RwLock::new(HubBulkProgress::default())),
                 bulk_cancel: Mutex::new(None),
@@ -146,6 +150,9 @@ impl HubConnectionManager {
         if !config.enabled {
             self.cancel_bulk_internal().await;
             self.cancel_dirty_debounce().await;
+        }
+        if connection_changed {
+            self.inner.attachments.clear_uploaded_cache();
         }
 
         self.inner.config_tx.send_if_modified(|current| {
@@ -270,6 +277,117 @@ impl HubConnectionManager {
             return Ok(None);
         };
         client.search_messages(request, timeout).await.map(Some)
+    }
+
+    /// Step 2 entrypoint: download a `desktop_only` attachment on demand and upgrade
+    /// local CAS & live `message_attachments` relations to `ready`.
+    pub async fn download_attachment<R: tauri::Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        hash: &str,
+        original_name: &str,
+        mime_hint: Option<&str>,
+    ) -> Result<HubAttachmentDownloadResult, String> {
+        let db = app
+            .try_state::<DbState>()
+            .ok_or_else(|| "数据库尚未初始化".to_string())?;
+        let client = self.online_client().await;
+        self.inner
+            .attachments
+            .download_and_upgrade(app, db.inner(), client, hash, original_name, mime_hint)
+            .await
+    }
+
+    /// Step 2/3 primitive: stream a committed local CAS attachment to Desktop ChatCore
+    /// (`POST /hub/attachments`). Never called during staging.
+    #[allow(dead_code)] // Consumed directly by Step 3 online submit & Unified Outbox
+    pub async fn upload_cas_attachment<R: tauri::Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        hash: &str,
+        original_name: &str,
+        mime_hint: Option<&str>,
+        force: bool,
+    ) -> Result<HubAttachmentUploadResponse, String> {
+        let db = app
+            .try_state::<DbState>()
+            .ok_or_else(|| "数据库尚未初始化".to_string())?;
+        let client = self.online_client().await;
+        let hub_epoch = self.inner.status.read().await.hub_epoch.clone();
+        self.inner
+            .attachments
+            .upload_cas_attachment(
+                app,
+                db.inner(),
+                client,
+                hub_epoch.as_deref(),
+                hash,
+                original_name,
+                mime_hint,
+                force,
+            )
+            .await
+    }
+
+    /// Step 2/3 primitive: upload all unique ready local CAS attachments of a sent message.
+    pub async fn upload_message_attachments<R: tauri::Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        targets: Vec<HubAttachmentUploadTarget>,
+        force: bool,
+    ) -> Result<Vec<(String, Result<HubAttachmentUploadResponse, String>)>, String> {
+        let db = app
+            .try_state::<DbState>()
+            .ok_or_else(|| "数据库尚未初始化".to_string())?;
+        let client = self.online_client().await;
+        let hub_epoch = self.inner.status.read().await.hub_epoch.clone();
+        Ok(self
+            .inner
+            .attachments
+            .upload_message_attachments(app, db.inner(), client, hub_epoch, targets, force)
+            .await)
+    }
+
+    /// Step 2 best-effort post-send hook: only invoked AFTER a user message with ready
+    /// local CAS attachments has committed to SQLite. No-ops cleanly when Hub is offline
+    /// (durable offline-retry upload queuing arrives in Step 3's Unified Outbox).
+    pub fn spawn_post_send_upload<R: tauri::Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        targets: Vec<HubAttachmentUploadTarget>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        let manager = self.clone();
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if !manager.is_online().await {
+                return;
+            }
+            match manager
+                .upload_message_attachments(&app_handle, targets, false)
+                .await
+            {
+                Ok(outcomes) => {
+                    for (hash, outcome) in outcomes {
+                        if let Err(err) = outcome {
+                            log::warn!(
+                                "[Hub] Post-send attachment upload failed for {hash}: {err}"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    log::warn!("[Hub] Post-send attachment upload skipped: {err}");
+                }
+            }
+        });
+    }
+
+    #[allow(dead_code)] // Consumed by Step 3 retry-on-missing-attachment path
+    pub fn invalidate_uploaded_attachment_hash(&self, hash: &str) {
+        self.inner.attachments.invalidate_uploaded_hash(hash);
     }
 
     async fn emit_status(&self, app: &AppHandle) {
@@ -873,11 +991,15 @@ impl HubConnectionManager {
 
         {
             let mut st = self.inner.status.write().await;
+            let epoch_changed = st.hub_epoch.as_deref() != Some(outcome.hub_epoch.as_str());
             st.hub_epoch = Some(outcome.hub_epoch.clone());
             st.last_applied_seq = outcome.last_applied_seq;
             st.cds_ready = true;
             st.state = HubConnectionState::HubOnline;
             st.last_error = None;
+            if epoch_changed {
+                self.inner.attachments.clear_uploaded_cache();
+            }
         }
         self.emit_status(app).await;
 
@@ -1415,6 +1537,18 @@ pub async fn hub_get_bulk_progress(
     hub: State<'_, HubConnectionManager>,
 ) -> Result<HubBulkProgress, String> {
     Ok(hub.inner.bulk_progress.read().await.clone())
+}
+
+#[tauri::command]
+pub async fn hub_download_attachment(
+    app: AppHandle,
+    hub: State<'_, HubConnectionManager>,
+    hash: String,
+    original_name: String,
+    mime_type: Option<String>,
+) -> Result<HubAttachmentDownloadResult, String> {
+    hub.download_attachment(&app, &hash, &original_name, mime_type.as_deref())
+        .await
 }
 
 #[cfg(test)]

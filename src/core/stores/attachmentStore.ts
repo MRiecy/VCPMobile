@@ -15,6 +15,8 @@ import type {
   Attachment,
   AttachmentData,
   AttachmentRegisterProgressDto,
+  HubAttachmentDownloadProgress,
+  HubAttachmentDownloadResult,
 } from "../types/chat";
 
 
@@ -22,6 +24,18 @@ import type {
 export const useAttachmentStore = defineStore("attachment", () => {
   // 暂存的附件列表，准备随下一条消息发送
   const stagedAttachments = ref<Attachment[]>([]);
+  // 桌面附件按需下载中的实时进度，按小写 SHA-256 哈希索引（跨气泡共享进度）
+  const hubDownloads = ref<Record<string, HubAttachmentDownloadProgress>>({});
+  const inflightHubDownloads = new Map<string, Promise<HubAttachmentDownloadResult>>();
+
+  const clearHubDownloadState = (hash: string) => {
+    const key = hash.trim().toLowerCase();
+    if (key in hubDownloads.value) {
+      const next = { ...hubDownloads.value };
+      delete next[key];
+      hubDownloads.value = next;
+    }
+  };
 
   // 全局监听 Rust 端发出的注册进度，用于大文件哈希/移动等Phase 2流程
   const progressListener = listen<AttachmentRegisterProgressDto>("vcp-file-register-progress", (event) => {
@@ -43,6 +57,69 @@ export const useAttachmentStore = defineStore("attachment", () => {
       }
     }
   });
+
+  const hubDownloadProgressListener = listen<HubAttachmentDownloadProgress>(
+    "vcp-hub-attachment-download-progress",
+    (event) => {
+      const payload = event.payload;
+      if (!payload?.hash) return;
+      const key = payload.hash.trim().toLowerCase();
+      hubDownloads.value = {
+        ...hubDownloads.value,
+        [key]: {
+          ...payload,
+          hash: key,
+        },
+      };
+    },
+  );
+
+  const hubAttachmentReadyListener = listen<HubAttachmentDownloadResult>(
+    "vcp-hub-attachment-ready",
+    (event) => {
+      if (event.payload?.hash) {
+        clearHubDownloadState(event.payload.hash);
+      }
+    },
+  );
+
+  /**
+   * 按需从 VChat 中枢下载 `desktop_only` 附件并升级为本机 CAS `ready`。
+   * 同哈希并发点击复用同一在途 Promise（前后端双层 Single-Flight）。
+   */
+  const downloadHubAttachment = (att: Attachment): Promise<HubAttachmentDownloadResult> => {
+    const hash = att.hash?.trim().toLowerCase() ?? "";
+    if (!hash) {
+      return Promise.reject(new Error("附件缺少内容哈希，无法从 VChat 中枢下载"));
+    }
+    const existing = inflightHubDownloads.get(hash);
+    if (existing) {
+      return existing;
+    }
+
+    hubDownloads.value = {
+      ...hubDownloads.value,
+      [hash]: {
+        hash,
+        phase: "downloading",
+        downloadedBytes: 0,
+        totalBytes: att.size > 0 ? att.size : null,
+        progress: 0,
+      },
+    };
+
+    const task = invoke<HubAttachmentDownloadResult>("hub_download_attachment", {
+      hash,
+      originalName: att.name || hash,
+      mimeType: att.type || null,
+    }).finally(() => {
+      inflightHubDownloads.delete(hash);
+      clearHubDownloadState(hash);
+    });
+
+    inflightHubDownloads.set(hash, task);
+    return task;
+  };
 
   // The card identity is also the native/Rust operation identity. Removing a card
   // invalidates its consumer immediately; the resource owners finish cancellation.
@@ -394,13 +471,19 @@ export const useAttachmentStore = defineStore("attachment", () => {
 
   onScopeDispose(() => {
     clearStaged();
+    hubDownloads.value = {};
+    inflightHubDownloads.clear();
     void progressListener.then((unlisten) => unlisten()).catch(console.warn);
+    void hubDownloadProgressListener.then((unlisten) => unlisten()).catch(console.warn);
+    void hubAttachmentReadyListener.then((unlisten) => unlisten()).catch(console.warn);
   });
 
   return {
     stagedAttachments,
+    hubDownloads,
     handleAttachment,
     attachStagedFile,
+    downloadHubAttachment,
     removeStaged,
     toggleStagedHidden,
     clearStaged,

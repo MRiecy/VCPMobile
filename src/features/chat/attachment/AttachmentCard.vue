@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import {
+  CloudDownload,
+  CloudOff,
   Eye,
   EyeOff,
   File as FileIcon,
@@ -13,7 +15,11 @@ import {
   Play,
   X,
 } from '@lucide/vue';
-import type { Attachment } from '../../../core/types/chat';
+import type {
+  Attachment,
+  HubAttachmentDownloadMode,
+  HubAttachmentDownloadProgress,
+} from '../../../core/types/chat';
 import {
   classifyAttachment,
   formatFileSize,
@@ -29,12 +35,16 @@ const props = withDefaults(
     showRemove?: boolean;
     showHideToggle?: boolean;
     interactive?: boolean;
+    hubDownloadMode?: HubAttachmentDownloadMode;
+    downloadState?: HubAttachmentDownloadProgress | null;
   }>(),
   {
     variant: 'message',
     showRemove: false,
     showHideToggle: false,
     interactive: true,
+    hubDownloadMode: 'disabled',
+    downloadState: null,
   },
 );
 
@@ -46,11 +56,13 @@ const emit = defineEmits<{
 
 const kind = computed(() => classifyAttachment(props.file.type, props.file.name));
 const isDesktopOnly = computed(() => props.file.status === 'desktop_only');
+const isDownloading = computed(() => isDesktopOnly.value && props.downloadState != null);
 const isHidden = computed(() => props.file.hiddenInContext === true);
 const isLoading = computed(() => props.file.status === 'loading');
 const isProcessing = computed(() => props.file.status === 'processing');
 const isPending = computed(() => isLoading.value || isProcessing.value);
-const canShowHideToggle = computed(() => props.showHideToggle && !isPending.value);
+const isBusy = computed(() => isPending.value || isDownloading.value);
+const canShowHideToggle = computed(() => props.showHideToggle && !isBusy.value);
 
 const { thumbSrc, handleThumbError } = useAttachmentThumb(
   () => props.file,
@@ -76,16 +88,40 @@ const progressLabel = computed(() => {
   return '准备中';
 });
 
+const downloadLabel = computed(() => {
+  const state = props.downloadState;
+  if (!state) return '';
+  if (state.phase === 'processing') return '处理中';
+  if (state.progress !== null && state.progress !== undefined) return `下载中 ${state.progress}%`;
+  if (state.downloadedBytes > 0) {
+    return `下载中 ${(state.downloadedBytes / 1024 / 1024).toFixed(1)} MiB`;
+  }
+  return '正在连接中枢';
+});
+
 const metaLine = computed(() => {
+  if (isDownloading.value) return downloadLabel.value;
   if (isPending.value) return progressLabel.value;
-  const base = isDesktopOnly.value
-    ? '桌面专用 · 未同步'
-    : `${getAttachmentBadge(kind.value, props.file.name)} · ${formatFileSize(props.file.size)}`;
+  const sizeBadge = `${getAttachmentBadge(kind.value, props.file.name)} · ${formatFileSize(props.file.size)}`;
+  let base: string;
+  if (isDesktopOnly.value) {
+    if (props.hubDownloadMode === 'online') {
+      base = `点击下载 · ${sizeBadge}`;
+    } else if (props.hubDownloadMode === 'offline') {
+      base = `需连接中枢 · ${sizeBadge}`;
+    } else {
+      base = '桌面专用 · 未同步';
+    }
+  } else {
+    base = sizeBadge;
+  }
   return isHidden.value ? `已隐藏上下文 · ${base}` : base;
 });
 
 const iconClass = computed(() => {
-  if (isDesktopOnly.value) return 'text-gray-400';
+  if (isDesktopOnly.value) {
+    return props.hubDownloadMode === 'online' ? 'text-blue-500' : 'text-gray-400';
+  }
   switch (kind.value) {
     case 'video': return 'text-blue-500';
     case 'audio': return 'text-purple-500';
@@ -97,7 +133,11 @@ const iconClass = computed(() => {
 });
 
 const FileTypeIcon = computed(() => {
-  if (isDesktopOnly.value) return MonitorOff;
+  if (isDesktopOnly.value) {
+    if (props.hubDownloadMode === 'online') return CloudDownload;
+    if (props.hubDownloadMode === 'offline') return CloudOff;
+    return MonitorOff;
+  }
   switch (kind.value) {
     case 'image': return ImageIcon;
     case 'video': return Film;
@@ -110,7 +150,22 @@ const FileTypeIcon = computed(() => {
   }
 });
 
-const canSelect = computed(() => props.interactive && !isPending.value && !isDesktopOnly.value);
+const canSelect = computed(() =>
+  props.interactive
+  && !isBusy.value
+  && (!isDesktopOnly.value || props.hubDownloadMode !== 'disabled'),
+);
+
+const linearAccentClass = computed(() => {
+  if (isDownloading.value) return 'border-l-2 border-l-blue-500/80';
+  if (isHidden.value) return 'border-l-2 border-l-amber-500/80';
+  if (isDesktopOnly.value) {
+    return props.hubDownloadMode === 'online'
+      ? 'border-l-2 border-l-blue-500/70'
+      : 'border-l-2 border-l-gray-400/75';
+  }
+  return '';
+});
 
 const handleCardClick = () => {
   if (canSelect.value) emit('select');
@@ -126,14 +181,11 @@ const handleCardClick = () => {
         : [
             'vcp-attachment-card--file flex items-center',
             variant === 'staged' ? 'h-14 min-w-[144px] max-w-[216px]' : 'min-h-[48px] min-w-[152px] max-w-[240px]',
-            isHidden
-              ? 'border-l-2 border-l-amber-500/80'
-              : isDesktopOnly
-                ? 'border-l-2 border-l-gray-400/75'
-                : '',
+            linearAccentClass,
           ],
       canSelect ? 'cursor-pointer active:opacity-80' : 'cursor-default',
     ]"
+    :data-attachment-status="isDownloading ? 'downloading' : (file.status || 'ready')"
     @click="handleCardClick"
   >
     <!-- 媒体预览卡（图片 / 有封面缩略图的视频） -->
@@ -228,7 +280,7 @@ const handleCardClick = () => {
       >
         <div class="w-5 h-5 shrink-0 flex items-center justify-center">
           <div
-            v-if="isPending"
+            v-if="isBusy"
             class="w-4 h-4 border-2 border-current/25 border-t-current rounded-full animate-spin opacity-75"
           />
           <component :is="FileTypeIcon" v-else :size="18" :class="iconClass" />
