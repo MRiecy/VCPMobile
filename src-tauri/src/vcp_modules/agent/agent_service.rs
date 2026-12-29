@@ -153,7 +153,7 @@ async fn read_agent_config_locked<R: Runtime>(
         use sqlx::Row;
         let topic_rows = sqlx::query(
             "SELECT topic_id, title, created_at, locked, unread, unread_count, msg_count 
-             FROM topics WHERE owner_type = 'agent' AND owner_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC"
+             FROM topics WHERE owner_type = 'agent' AND owner_id = ? AND deleted_at IS NULL AND is_archived = 0 ORDER BY updated_at DESC"
         )
         .bind(agent_id)
         .fetch_all(pool)
@@ -205,7 +205,12 @@ pub async fn save_agent_config(
         let mutex = state.acquire_lock(&agent.id).await;
         let _lock = mutex.lock().await;
         let db = app_handle.state::<DbState>();
-        agent_repository::save_agent_edit(&db, &agent, &baseline).await?;
+        let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+        let enqueued =
+            agent_repository::save_agent_edit(&db, &agent, &baseline, hub_enabled).await?;
+        if enqueued {
+            crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
+        }
         state.caches.remove(&agent.id);
         let mut canonical =
             read_agent_config_locked(&app_handle, &state, &agent.id, Some(false)).await?;
@@ -311,8 +316,17 @@ pub async fn update_agent_config<R: Runtime>(
         }
         let draft: AgentConfig =
             serde_json::from_value(value).map_err(|error| error.to_string())?;
-        agent_repository::save_agent_edit(&app_handle.state::<DbState>(), &draft, &baseline)
-            .await?;
+        let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+        let enqueued = agent_repository::save_agent_edit(
+            &app_handle.state::<DbState>(),
+            &draft,
+            &baseline,
+            hub_enabled,
+        )
+        .await?;
+        if enqueued {
+            crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
+        }
         state.caches.remove(&agent_id);
         let mut canonical =
             read_agent_config_locked(&app_handle, &state, &agent_id, Some(false)).await?;
@@ -514,7 +528,17 @@ pub async fn delete_agent_internal<R: Runtime>(
             .await?;
     }
 
+    let hub_enabled = requested_deleted_at.is_none()
+        && crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(app_handle);
+    if hub_enabled {
+        crate::vcp_modules::hub::outbox::enqueue_owner_delete_in_tx(&mut tx, "agent", agent_id)
+            .await?;
+    }
+
     tx.commit().await.map_err(|e| e.to_string())?;
+    if hub_enabled {
+        crate::vcp_modules::hub::outbox::notify_outbox_for_app(app_handle);
+    }
     state.caches.remove(agent_id);
     if !affected_group_ids.is_empty() {
         if let Some(group_state) = app_handle.try_state::<GroupManagerState>() {
@@ -613,7 +637,45 @@ pub async fn create_agent(
 
     // 触发聚合哈希冒泡 (更新 agents.content_hash)
     HashAggregator::bubble_agent_hash(&mut tx, &agent_id).await?;
+    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+    if hub_enabled {
+        let initial_topics: Vec<serde_json::Value> = config
+            .topics
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "id": t.id,
+                    "name": t.name,
+                    "createdAt": t.created_at,
+                })
+            })
+            .collect();
+        crate::vcp_modules::hub::outbox::enqueue_owner_create_in_tx(
+            &mut tx,
+            "agent",
+            &agent_id,
+            &config.name,
+            serde_json::json!({
+                "systemPrompt": config.system_prompt,
+                "model": config.model,
+                "temperature": config.temperature,
+                "contextTokenLimit": config.context_token_limit,
+                "maxOutputTokens": config.max_output_tokens,
+                "streamOutput": config.stream_output,
+                "topics": initial_topics,
+            }),
+        )
+        .await?;
+        for topic in &config.topics {
+            let key = TopicKey::new("agent", &agent_id, &topic.id);
+            crate::vcp_modules::hub::outbox::enqueue_topic_create_in_tx(&mut tx, &key, &topic.name)
+                .await?;
+        }
+    }
     tx.commit().await.map_err(|e| e.to_string())?;
+    if hub_enabled {
+        crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
+    }
     state.insert_cache_if_current(agent_id.clone(), config.clone(), cache_generation);
 
     Ok(config)
@@ -691,13 +753,11 @@ async fn build_assistants_snapshot(pool: &sqlx::SqlitePool) -> Result<Assistants
         });
     }
 
-    // 2. 获取 groups，同样只生成列表快照而不预热实体缓存。
-    // 列表只暴露本机有效模式，实体与同步仍保留 groups.mode 的共享值。
+    // 2. 获取 groups，统一直接从 groups.mode 读取发言模式。
     let group_rows = sqlx::query(
-        "SELECT g.group_id, g.name, g.use_unified_model, g.unified_model, av.dominant_color, local.settings_json
+        "SELECT g.group_id, g.name, g.mode, g.use_unified_model, g.unified_model, av.dominant_color
          FROM groups g
          LEFT JOIN avatars av ON av.owner_id = g.group_id AND av.owner_type = 'group' AND av.deleted_at IS NULL
-         LEFT JOIN group_local_settings local ON local.group_id = g.group_id
          WHERE g.owner_type = 'group' AND g.deleted_at IS NULL",
     )
     .fetch_all(&mut *tx)
@@ -741,9 +801,9 @@ async fn build_assistants_snapshot(pool: &sqlx::SqlitePool) -> Result<Assistants
             Err(error) => return Err(error.to_string()),
         };
 
-        let settings_json = match row.try_get::<Option<String>, _>("settings_json") {
-            Ok(value) => value,
-            Err(sqlx::Error::ColumnDecode { .. }) => None,
+        let raw_mode = match row.try_get::<Option<String>, _>("mode") {
+            Ok(value) => value.unwrap_or_default(),
+            Err(sqlx::Error::ColumnDecode { .. }) => String::new(),
             Err(error) => return Err(error.to_string()),
         };
         let use_unified_model = match row.try_get::<Option<i64>, _>("use_unified_model") {
@@ -756,9 +816,7 @@ async fn build_assistants_snapshot(pool: &sqlx::SqlitePool) -> Result<Assistants
             Err(sqlx::Error::ColumnDecode { .. }) => None,
             Err(error) => return Err(error.to_string()),
         };
-        let local_settings =
-            crate::vcp_modules::group_types::parse_group_local_settings(settings_json.as_deref());
-        let mode = local_settings.effective_mode();
+        let mode = crate::vcp_modules::group_types::GroupChatMode::from_mode_str(&raw_mode);
         let members = group_members.remove(&group_id).unwrap_or_default();
         groups_list.push(GroupListItem {
             id: group_id,
@@ -771,13 +829,13 @@ async fn build_assistants_snapshot(pool: &sqlx::SqlitePool) -> Result<Assistants
         });
     }
 
-    // 3. 获取 unread_counts
+    // 3. 获取 unread_counts（跳过已归档话题）
     let unread_rows = sqlx::query(
         "SELECT owner_type, owner_id,
                 CAST(COALESCE(SUM(unread_count), 0) AS INTEGER) as total_count,
                 MAX(CASE WHEN unread = 1 THEN 1 ELSE 0 END) as has_unread
          FROM topics 
-         WHERE deleted_at IS NULL
+         WHERE deleted_at IS NULL AND is_archived = 0
          GROUP BY owner_type, owner_id",
     )
     .fetch_all(&mut *tx)

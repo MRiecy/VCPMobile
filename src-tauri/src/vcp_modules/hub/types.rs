@@ -121,6 +121,8 @@ pub struct HubErrorBody {
     pub message: String,
     #[serde(default)]
     pub retryable: bool,
+    #[serde(default, rename = "missingHashes")]
+    pub missing_hashes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -484,6 +486,63 @@ pub struct HubActivityItem {
     pub phase: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubTopicRef {
+    pub owner_type: String,
+    pub owner_id: String,
+    pub topic_id: String,
+}
+
+impl From<&TopicKey> for HubTopicRef {
+    fn from(key: &TopicKey) -> Self {
+        Self {
+            owner_type: key.owner_type.clone(),
+            owner_id: key.owner_id.clone(),
+            topic_id: key.topic_id.clone(),
+        }
+    }
+}
+
+impl HubTopicRef {
+    pub fn to_topic_key(&self) -> TopicKey {
+        TopicKey::new(&self.owner_type, &self.owner_id, &self.topic_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubGroupRoundDto {
+    pub id: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub speaking: Option<String>,
+    #[serde(default)]
+    pub plan: Vec<String>,
+    #[serde(default)]
+    pub deciding: bool,
+    #[serde(default)]
+    pub closing: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HubWsClientFrame {
+    #[serde(rename_all = "camelCase")]
+    SubscribeTopic {
+        owner_type: String,
+        owner_id: String,
+        topic_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    UnsubscribeTopic {
+        owner_type: String,
+        owner_id: String,
+        topic_id: String,
+    },
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HubWsFrame {
@@ -502,6 +561,63 @@ pub enum HubWsFrame {
     },
     #[serde(rename_all = "camelCase")]
     CdsState { cds_ready: bool },
+    #[serde(rename_all = "camelCase")]
+    ViewReset {
+        topic: HubTopicRef,
+        #[serde(default)]
+        active_reply_ids: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    TurnSnapshot {
+        topic: HubTopicRef,
+        reply_id: String,
+        #[serde(default)]
+        entry_id: Option<String>,
+        #[serde(default)]
+        question_id: Option<String>,
+        #[serde(default)]
+        speaker: Option<String>,
+        #[serde(default)]
+        phase: String,
+        #[serde(default)]
+        seq: u64,
+        #[serde(default)]
+        content: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    TurnDelta {
+        topic: HubTopicRef,
+        reply_id: String,
+        #[serde(default)]
+        speaker: Option<String>,
+        #[serde(default)]
+        seq: u64,
+        #[serde(default)]
+        delta: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    TurnEnd {
+        topic: HubTopicRef,
+        reply_id: String,
+        #[serde(default)]
+        entry_id: Option<String>,
+        #[serde(default)]
+        question_id: Option<String>,
+        #[serde(default)]
+        speaker: Option<String>,
+        #[serde(default)]
+        phase: String,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        message: Option<HubMessageDto>,
+    },
+    #[serde(rename_all = "camelCase")]
+    GroupRound {
+        topic: HubTopicRef,
+        #[serde(default)]
+        round: Option<HubGroupRoundDto>,
+    },
 }
 
 // ============================================================================
@@ -577,6 +693,7 @@ pub struct AvatarFetchTarget {
     pub owner_type: String,
     pub owner_id: String,
     pub expected_hash: String,
+    pub existing_etag: Option<String>,
 }
 
 // ============================================================================
@@ -645,6 +762,259 @@ pub struct HubAttachmentUploadStatusEvent {
     pub existing: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+// ============================================================================
+// Step 3 & Step 4: Online Chat Submit/Control, Outbox Mutate, Entities & Archive
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubSubmitAttachmentRef {
+    pub hash: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub mime_type: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden_in_context: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubSubmitMessage {
+    pub id: String,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub content: String,
+    pub timestamp: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<HubSubmitAttachmentRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubSubmitReceipt {
+    pub key: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubChatSubmitRequest {
+    pub topic: HubTopicRef,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<HubSubmitMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remove_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remove: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub immediate: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speakers: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opening: Option<String>,
+    pub receipt: HubSubmitReceipt,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubChatSubmitResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub entry_id: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub replayed: bool,
+    #[serde(default)]
+    pub queued: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubChatStopRequest {
+    pub topic: HubTopicRef,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub round: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retract_within_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubChatStopResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubChatWithdrawRequest {
+    pub topic: HubTopicRef,
+    pub entry_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubChatResumeRequest {
+    pub topic: HubTopicRef,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubOkResponse {
+    #[serde(default)]
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubMutateResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub mutated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubOwnerCreateResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub owner_id: String,
+    #[serde(default)]
+    pub created: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubAvatarUploadResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubTopicCreateResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub topic_id: String,
+    #[serde(default)]
+    pub created: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubTopicDeleteResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub fallback_topic_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubTopicBranchResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub topic_id: String,
+    #[serde(default)]
+    pub msg_count: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubTopicArchiveResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub archived_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubArchivedTopicsResponse {
+    #[serde(default)]
+    pub items: Vec<HubTopicDto>,
+    #[serde(default)]
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubArchivedTopicMessagesResponse {
+    #[serde(default)]
+    pub remote_msg_count: i64,
+    #[serde(default)]
+    pub range_start: Option<i64>,
+    #[serde(default)]
+    pub range_end: Option<i64>,
+    #[serde(default)]
+    pub messages: Vec<HubMessageDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubOutboxItemDto {
+    pub op_id: String,
+    pub scope_key: String,
+    pub op_type: String,
+    pub owner_type: String,
+    pub owner_id: String,
+    pub topic_id: String,
+    pub target_id: String,
+    pub status: String,
+    pub retry_count: i32,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubOutboxStatusDto {
+    pub pending_count: usize,
+    pub inflight_count: usize,
+    pub retry_wait_count: usize,
+    pub rejected_count: usize,
+    pub dead_letter_count: usize,
+    pub rejected_items: Vec<HubOutboxItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubOutboxRejectedEvent {
+    pub op_id: String,
+    pub op_type: String,
+    pub scope_key: String,
+    pub owner_type: String,
+    pub owner_id: String,
+    pub topic_id: String,
+    pub target_id: String,
+    pub message: String,
 }
 
 #[cfg(test)]

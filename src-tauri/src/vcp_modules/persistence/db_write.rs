@@ -54,7 +54,7 @@ impl fmt::Display for DbWriteMetric {
 /// modules. SQLite remains the final cross-process lock; this coordinator only orders writers
 /// that share one [`DbState`](super::db_manager::DbState).
 #[derive(Clone)]
-pub(super) struct WriteCoordinator {
+pub(crate) struct WriteCoordinator {
     gate: Arc<Mutex<()>>,
     runtime: Handle,
     metrics: broadcast::Sender<DbWriteMetric>,
@@ -72,7 +72,7 @@ impl WriteCoordinator {
 
     /// Waits in Tokio mutex FIFO order. Admission itself has no global timeout: callers may
     /// cancel while waiting, but a writer that has entered SQLite must finish or roll back.
-    pub(super) async fn acquire_lease(&self, operation: &'static str) -> WriteLease {
+    pub(crate) async fn acquire_lease(&self, operation: &'static str) -> WriteLease {
         let wait_started = Instant::now();
         let guard = self.gate.clone().lock_owned().await;
         WriteLease::new(
@@ -114,7 +114,7 @@ impl WriteCoordinator {
 
 /// Internal lease for the rusqlite Queue and the few non-SQLx persistence writers.
 /// Business modules must use [`DbWriteTransaction`] instead.
-pub(super) struct WriteLease {
+pub(crate) struct WriteLease {
     operation: &'static str,
     wait_duration: Duration,
     acquired_at: Instant,
@@ -144,15 +144,15 @@ impl WriteLease {
         }
     }
 
-    pub(super) fn mark_begin(&mut self, duration: Duration) {
+    pub(crate) fn mark_begin(&mut self, duration: Duration) {
         self.begin_duration = Some(duration);
     }
 
-    pub(super) fn mark_outcome(&mut self, outcome: &'static str) {
+    pub(crate) fn mark_outcome(&mut self, outcome: &'static str) {
         self.outcome = outcome;
     }
 
-    pub(super) fn finish(&mut self, outcome: &'static str, duration: Duration) {
+    pub(crate) fn finish(&mut self, outcome: &'static str, duration: Duration) {
         self.outcome = outcome;
         self.finish_duration = Some(duration);
     }

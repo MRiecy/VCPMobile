@@ -102,8 +102,8 @@ macro_rules! app_command_handler {
             open_android_takeover_settings,
         };
         use crate::vcp_modules::hub::{
-            hub_cancel_bulk_cache, hub_download_attachment, hub_get_bulk_progress, hub_get_status,
-            hub_start_bulk_cache, hub_test_connection,
+            hub_cancel_bulk_cache, hub_clear_rejected_outbox, hub_download_attachment, hub_get_bulk_progress, hub_get_outbox_status, hub_get_status,
+            hub_retry_rejected_outbox, hub_start_bulk_cache, hub_test_connection,
         };
         use crate::vcp_modules::plugin_host::{
             delete_user_plugin, import_user_plugin_zip, list_installed_plugins,
@@ -151,9 +151,9 @@ macro_rules! app_command_handler {
         };
         use crate::vcp_modules::topic_export::export_topic;
         use crate::vcp_modules::topic_service::{
-            create_topic, create_topic_branch, delete_topic, get_topics, get_topics_streamed, get_unread_counts,
+            archive_topic, create_topic, create_topic_branch, delete_topic, get_archived_topic_messages, get_archived_topics, get_topics, get_topics_streamed, get_unread_counts,
             increment_topic_unread_count, regenerate_topic_response, set_topic_unread,
-            summarize_topic, toggle_topic_lock, update_topic_title,
+            summarize_topic, toggle_topic_lock, unarchive_topic, update_topic_title,
         };
         use crate::vcp_modules::update_manager::{
             cancel_update_download, check_for_update, get_update_status, install_update,
@@ -161,7 +161,7 @@ macro_rules! app_command_handler {
         };
         use crate::vcp_modules::infra::human_tool::{preview_human_tool_endpoint, test_human_tool_connection};
         use crate::vcp_modules::vcp_client::{
-            reconnect_chat_streams, interruptGroupTurn, interruptRequest, preview_chat_endpoint,
+            cancel_preparing_chat_request, reconnect_chat_streams, interruptGroupTurn, interruptRequest, preview_chat_endpoint,
             test_vcp_connection,
         };
         use crate::vcp_modules::vcp_info_service::{
@@ -252,6 +252,7 @@ macro_rules! app_command_handler {
                 list_voice_clone_samples,
                 delete_voice_clone_sample,
                 // ── VCP 连接与生成控制（vcp_client）──
+                cancel_preparing_chat_request,
                 reconnect_chat_streams,
                 interruptGroupTurn,
                 interruptRequest,
@@ -260,9 +261,12 @@ macro_rules! app_command_handler {
                 test_human_tool_connection,
                 test_vcp_connection,
                 // ── 话题（topic_service）──
+                archive_topic,
                 create_topic,
                 create_topic_branch,
                 delete_topic,
+                get_archived_topic_messages,
+                get_archived_topics,
                 get_topics,
                 export_topic,
                 get_topics_streamed,
@@ -272,6 +276,7 @@ macro_rules! app_command_handler {
                 set_topic_unread,
                 summarize_topic,
                 toggle_topic_lock,
+                unarchive_topic,
                 update_topic_title,
                 // ── 智能体与头像（agent_service / avatar_service）──
                 batch_get_avatars,
@@ -439,9 +444,12 @@ macro_rules! app_command_handler {
                 stop_sync,
                 // ── VChat Hub（hub）──
                 hub_cancel_bulk_cache,
+                hub_clear_rejected_outbox,
                 hub_download_attachment,
                 hub_get_bulk_progress,
+                hub_get_outbox_status,
                 hub_get_status,
+                hub_retry_rejected_outbox,
                 hub_start_bulk_cache,
                 hub_test_connection,
                 // ── 分布式（distributed；reconcile 寄居 lifecycle_manager）──

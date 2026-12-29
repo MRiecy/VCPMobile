@@ -3,32 +3,60 @@ import { computed, ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 
 // 注入规则的完整数据结构，与后端 Rust TarvenRule 严格契合
+export type TarvenRuleType = 'system_suffix' | 'user_suffix' | 'context_inject';
+
 export interface TarvenRule {
   id: string;
   name: string;
-  ruleType: 'system_suffix' | 'user_suffix' | 'context_inject' | 'system_meta_injection' | 'time_anchoring_v2';
+  ruleType: TarvenRuleType;
   isEnabled: boolean;
   content: string;
   scope: 'global' | 'agent' | 'group';
   wrap: boolean;
-  
+
   // context_inject 专用
   role: 'user' | 'assistant' | null;
   depth: number | null;
-  
+
   // system_suffix / user_suffix 专用
   position: 'prepend' | 'append' | null;
-  
+
   sortOrder: number;
+
+  // 官方预设元数据（由后端派生，前端亦可按已知官方 ID 识别）
+  isOfficial?: boolean;
 }
 
-export function isSystemPresetRule(rule: Pick<TarvenRule, 'id' | 'ruleType'>): boolean {
-  return (
-    rule.id === 'system_meta_injection' ||
-    rule.id === 'time_anchoring_v2' ||
-    rule.ruleType === 'system_meta_injection' ||
-    rule.ruleType === 'time_anchoring_v2'
-  );
+export const OFFICIAL_SYSTEM_META_ID = 'system_meta_injection';
+
+export const OFFICIAL_SYSTEM_META_DEFAULT: Omit<TarvenRule, 'sortOrder'> = {
+  id: OFFICIAL_SYSTEM_META_ID,
+  name: '系统环境元数据注入',
+  ruleType: 'system_suffix',
+  isEnabled: true,
+  content:
+    '<system_metadata>\n- 运行环境: VCPMobile v{{AppVersion}} ({{PlatformName}})\n- 当前话题创建于: {{TopicCreatedAt}}\n</system_metadata>',
+  scope: 'global',
+  wrap: false,
+  role: null,
+  depth: null,
+  position: 'append',
+  isOfficial: true,
+};
+
+const OFFICIAL_PRESET_DEFAULTS: Record<string, Omit<TarvenRule, 'sortOrder'>> = {
+  [OFFICIAL_SYSTEM_META_ID]: OFFICIAL_SYSTEM_META_DEFAULT,
+};
+
+export function isOfficialPresetRule(
+  rule: Pick<TarvenRule, 'id' | 'isOfficial'>,
+): boolean {
+  return Boolean(rule.isOfficial) || Object.prototype.hasOwnProperty.call(OFFICIAL_PRESET_DEFAULTS, rule.id);
+}
+
+export function getOfficialPresetDefault(id: string): Omit<TarvenRule, 'sortOrder'> | null {
+  const preset = OFFICIAL_PRESET_DEFAULTS[id];
+  return preset ? { ...preset } : null;
 }
 
 export interface TarvenPreviewMessage {
@@ -41,7 +69,7 @@ export interface TarvenPreviewMessage {
 export const useTarvenStore = defineStore('tarven', () => {
   const rules = ref<TarvenRule[]>([]);
   const isSelectorOpen = ref(false);
-  const customRules = computed(() => rules.value.filter((rule) => !isSystemPresetRule(rule)));
+  const customRules = computed(() => rules.value.filter((rule) => !isOfficialPresetRule(rule)));
   const hasActiveCustomRules = computed(() => customRules.value.some((rule) => rule.isEnabled));
 
   // 1. 从 SQLite 获取所有规则
@@ -101,7 +129,18 @@ export const useTarvenStore = defineStore('tarven', () => {
     }
   };
 
-  // 6. 调用后端进行 WYSIWYG 规则注入效果预览
+  // 6. 重置官方预设为默认内容（保留当前排序位置）
+  const resetOfficialPreset = async (id: string) => {
+    const preset = getOfficialPresetDefault(id);
+    if (!preset) return;
+    const current = rules.value.find((rule) => rule.id === id);
+    await saveRule({
+      ...preset,
+      sortOrder: current?.sortOrder ?? 0,
+    });
+  };
+
+  // 7. 调用后端进行 WYSIWYG 规则注入效果预览
   const previewInjection = async (
     previewRules: TarvenRule[],
     mockMessages?: TarvenPreviewMessage[],
@@ -127,6 +166,7 @@ export const useTarvenStore = defineStore('tarven', () => {
     deleteRule,
     toggleRule,
     saveOrder,
+    resetOfficialPreset,
     previewInjection,
   };
 });

@@ -363,15 +363,23 @@ struct RequestOutputState {
 
 static NEXT_CONSUMER_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn next_consumer_revision() -> u64 {
+pub(crate) fn next_consumer_revision() -> u64 {
     NEXT_CONSUMER_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn current_chat_output_channel(requests: &ActiveRequests) -> Option<Channel<StreamEvent>> {
+    requests
+        .1
+        .lock()
+        .ok()
+        .and_then(|conn| conn.as_ref().map(|c| c.channel.clone()))
 }
 
 /// AuroraBuffer owns live content. Once a transport without a helper finishes,
 /// this owner retains its terminal result until SQLite accepts it or history is
 /// explicitly discarded. A failed commit must not become a lost generation.
 #[derive(Default)]
-struct RequestOutput {
+pub(crate) struct RequestOutput {
     state: std::sync::Mutex<RequestOutputState>,
     changed: tokio::sync::Notify,
     #[cfg(target_os = "android")]
@@ -410,7 +418,7 @@ impl RequestOutput {
         Ok(())
     }
 
-    fn bind_chat_feed<R: Runtime>(&self, app: &AppHandle<R>) {
+    pub(crate) fn bind_chat_feed<R: Runtime>(&self, app: &AppHandle<R>) {
         if let Ok(mut state) = self.state.lock() {
             if state.chat_feed.is_none() {
                 let feed_app = app.clone();
@@ -425,7 +433,13 @@ impl RequestOutput {
         }
     }
 
-    fn send_activity(&self, key: &MessageKey, request_id: uuid::Uuid, active: bool) -> bool {
+    pub(crate) fn set_origin_user_message(&self, id: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.origin_user_message_id = Some(id.to_string());
+        }
+    }
+
+    pub(crate) fn send_activity(&self, key: &MessageKey, request_id: uuid::Uuid, active: bool) -> bool {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
@@ -479,7 +493,7 @@ impl RequestOutput {
         }
     }
 
-    fn bind_initial(&self, channel: Option<Channel<StreamEvent>>) {
+    pub(crate) fn bind_initial(&self, channel: Option<Channel<StreamEvent>>) {
         if let Ok(mut state) = self.state.lock() {
             if state.channel.is_none() && !state.closed {
                 state.channel = channel;
@@ -492,7 +506,7 @@ impl RequestOutput {
         self.attach_connection(channel, false)
     }
 
-    fn attach_connection(
+    pub(crate) fn attach_connection(
         &self,
         channel: Channel<StreamEvent>,
         replace_connection: bool,
@@ -519,7 +533,7 @@ impl RequestOutput {
         Ok(true)
     }
 
-    fn send(&self, event: StreamEvent) -> bool {
+    pub(crate) fn send(&self, event: StreamEvent) -> bool {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
@@ -561,7 +575,7 @@ impl RequestOutput {
         }
     }
 
-    fn send_aurora(
+    pub(crate) fn send_aurora(
         &self,
         buffer: &mut AuroraBuffer,
         message_id: &str,
@@ -1049,6 +1063,10 @@ impl ActiveGroupTurns {
         }
     }
 
+    pub(crate) fn is_active(&self, key: &TopicKey) -> bool {
+        self.active.contains_key(key)
+    }
+
     pub(crate) fn cancel(&self, key: &TopicKey) -> bool {
         let Some(entry) = self.active.get(key) else {
             return false;
@@ -1358,6 +1376,16 @@ pub async fn interruptGroupTurn(
         topic_id
     );
     let key = TopicKey::new(owner_type, owner_id, topic_id);
+    // Check Hub-managed online group turn first.
+    if let Some(hub) = app.try_state::<crate::vcp_modules::hub::HubConnectionManager>() {
+        if let Some(res) = hub
+            .stream_bridge()
+            .interrupt_hub_group_turn(&app, hub.inner(), &key)
+            .await
+        {
+            return res;
+        }
+    }
     let origin = state
         .active
         .get(&key)
@@ -3210,6 +3238,16 @@ pub async fn interruptRequest(
         TopicKey::new(owner_type, owner_id, topic_id),
         message_id.clone(),
     );
+    // Check Hub-managed online turn or preparing turn first.
+    if let Some(hub) = app.try_state::<crate::vcp_modules::hub::HubConnectionManager>() {
+        if let Some(res) = hub
+            .stream_bridge()
+            .interrupt_hub_turn(&app, hub.inner(), &key)
+            .await
+        {
+            return res;
+        }
+    }
     let origin = state.0.get(&key).and_then(|entry| {
         entry
             .output
@@ -3297,6 +3335,52 @@ pub async fn interruptRequest(
         Ok(result) => result,
         Err(_) => Ok(json!({ "success": true, "status": "cancelling" })),
     }
+}
+
+/// Cancel an `isPreparing` request (e.g. while uploading attachments / flushing Outbox
+/// before a streaming reply message ID exists) for both Hub and LocalDirect backends.
+#[tauri::command]
+pub async fn cancel_preparing_chat_request(
+    app: AppHandle,
+    state: tauri::State<'_, ActiveRequests>,
+    owner_id: String,
+    owner_type: String,
+    topic_id: String,
+    request_id: Option<String>,
+) -> Result<Value, String> {
+    let topic = TopicKey::new(owner_type, owner_id, topic_id);
+    let mut cancelled_any = false;
+    if let Some(hub) = app.try_state::<crate::vcp_modules::hub::HubConnectionManager>() {
+        if hub
+            .stream_bridge()
+            .cancel_preparing_turns_in_topic(&app, hub.inner(), &topic, request_id.as_deref())
+            .await?
+        {
+            cancelled_any = true;
+        }
+    }
+    let req_uuid = request_id
+        .as_deref()
+        .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok());
+    let local_targets: Vec<MessageKey> = state
+        .0
+        .iter()
+        .filter(|entry| {
+            entry.key().topic == topic
+                && !entry.released.is_cancelled()
+                && req_uuid.is_none_or(|id| entry.attempt_id == id)
+        })
+        .map(|entry| entry.key().clone())
+        .collect();
+    for key in local_targets {
+        if state.cancel(&key)? {
+            cancelled_any = true;
+        }
+    }
+    Ok(json!({
+        "ok": true,
+        "cancelled": cancelled_any,
+    }))
 }
 
 /// 测试模型发现端点；Raw 无法安全推导 `/v1/models` 时返回显式不可用状态。
@@ -3476,8 +3560,19 @@ async fn reconnect_chat_output_for_webview<R: Runtime>(
                 group_turns.push(turn);
             }
         }
-        channel
+        (channel, replace_connection)
     };
+    let (channel, replace_connection) = channel;
+    if let Some(hub) = app.try_state::<crate::vcp_modules::hub::HubConnectionManager>() {
+        if let Ok((hub_reqs, hub_turns)) = hub
+            .stream_bridge()
+            .attach_output_channel(channel.clone(), replace_connection)
+            .await
+        {
+            active_requests.extend(hub_reqs);
+            group_turns.extend(hub_turns);
+        }
+    }
     let db = app.state::<DbState>();
     let generations = pending_generations(&db.pool).await?;
     for generation in &generations {

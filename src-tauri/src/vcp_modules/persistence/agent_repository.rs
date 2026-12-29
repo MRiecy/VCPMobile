@@ -235,7 +235,8 @@ pub(crate) async fn save_agent_edit(
     db: &DbState,
     draft: &AgentConfig,
     baseline: &AgentConfig,
-) -> Result<(), String> {
+    hub_enabled: bool,
+) -> Result<bool, String> {
     let mut tx = db.write_transaction("identity.agent.save").await?;
     let row = sqlx::query(
         "SELECT name, system_prompt, mobile_system_prompt, model, temperature,
@@ -248,7 +249,8 @@ pub(crate) async fn save_agent_edit(
     .await
     .map_err(|error| error.to_string())?
     .ok_or_else(|| "助手已不存在，无法保存设置".to_string())?;
-    let mut current = decode_agent_row(&row, &draft.id)?.config;
+    let before = decode_agent_row(&row, &draft.id)?.config;
+    let mut current = before.clone();
     merge_agent_edit(&mut current, draft, baseline)?;
     let config_hash = HashAggregator::compute_agent_config_hash(&AgentSyncDTO::from(&current));
     let voice = serde_json::to_string(&current.voice).map_err(|error| error.to_string())?;
@@ -279,5 +281,50 @@ pub(crate) async fn save_agent_edit(
     .execute(&mut *tx)
     .await
     .map_err(|error| error.to_string())?;
-    tx.commit().await.map_err(|error| error.to_string())
+
+    // Only enqueue changed shared fields (exclude mobile_system_prompt / use_temperature / voice).
+    let mut enqueued = false;
+    if hub_enabled {
+        let mut patch = serde_json::Map::new();
+        if current.name != before.name {
+            patch.insert("name".into(), serde_json::json!(current.name));
+        }
+        if current.model != before.model {
+            patch.insert("model".into(), serde_json::json!(current.model));
+        }
+        if (current.temperature - before.temperature).abs() > f64::EPSILON {
+            patch.insert("temperature".into(), serde_json::json!(current.temperature));
+        }
+        if current.context_token_limit != before.context_token_limit {
+            patch.insert(
+                "contextTokenLimit".into(),
+                serde_json::json!(current.context_token_limit),
+            );
+        }
+        if current.max_output_tokens != before.max_output_tokens {
+            patch.insert(
+                "maxOutputTokens".into(),
+                serde_json::json!(current.max_output_tokens),
+            );
+        }
+        if current.stream_output != before.stream_output {
+            patch.insert(
+                "streamOutput".into(),
+                serde_json::json!(current.stream_output),
+            );
+        }
+        if !patch.is_empty() {
+            crate::vcp_modules::hub::outbox::enqueue_owner_patch_in_tx(
+                &mut tx,
+                "agent",
+                &current.id,
+                patch,
+            )
+            .await?;
+            enqueued = true;
+        }
+    }
+
+    tx.commit().await.map_err(|error| error.to_string())?;
+    Ok(enqueued)
 }

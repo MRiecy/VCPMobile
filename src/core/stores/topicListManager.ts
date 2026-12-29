@@ -7,6 +7,7 @@ import {
 } from "./chatSessionStore";
 import { useAssistantStore } from "./assistant";
 import type { TopicDto } from "../types/assistant";
+import type { ChatMessage } from "../types/chat";
 import { parseLocalPreferenceObject } from "../preferences/localPreference";
 
 import { useNotificationStore } from "./notification";
@@ -14,6 +15,50 @@ import { allowChatMutation, notifyCallDeletionBlocked } from "../../features/cha
 
 export type TopicSortMode = "created" | "updated";
 export type Topic = TopicDto & { updatedAt: number };
+
+export interface ArchivedTopicListItem {
+  id: string;
+  name: string;
+  ownerId: string;
+  ownerType: ConversationOwnerType;
+  createdAt: number;
+  archivedAt: number;
+  updatedAt: number;
+  msgCount: number;
+  remoteMsgCount?: number | null;
+  locked: boolean;
+}
+
+export interface ArchivedTopicsResponse {
+  items: ArchivedTopicListItem[];
+  total: number;
+  source: "hub_merged" | "local";
+}
+
+export interface ArchivedTopicMessagesResponse {
+  remoteMsgCount: number;
+  rangeStart?: number | null;
+  rangeEnd?: number | null;
+  hasMoreOlder: boolean;
+  messages: ChatMessage[];
+  source: "hub" | "local";
+}
+
+export interface ArchivedTopicPreviewState {
+  topic: ArchivedTopicListItem;
+  messages: ChatMessage[];
+  hasMoreOlder: boolean;
+  rangeStart: number | null;
+  loading: boolean;
+  loadingOlder: boolean;
+  error: string | null;
+  source: "hub" | "local";
+}
+
+interface ArchiveTopicResultDto {
+  archivedAt: number;
+  replacement?: TopicDto | null;
+}
 
 const normalizeSortMode = (value: unknown): TopicSortMode =>
   value === "updated" ? "updated" : "created";
@@ -67,12 +112,19 @@ export const useTopicStore = defineStore("topic", () => {
   // --- 状态 (State) ---
   const topics = ref<Topic[]>([]);
   const loading = ref(false);
+  const archivedTopics = ref<ArchivedTopicListItem[]>([]);
+  const archivedTotal = ref(0);
+  const archivedLoading = ref(false);
+  const archivedSource = ref<"hub_merged" | "local">("local");
+  const archivedPreview = ref<ArchivedTopicPreviewState | null>(null);
   const searchTerm = ref("");
   const sortMode = ref<TopicSortMode>("created");
   const pinnedTopicKeys = ref<string[]>([]);
   const currentAgentId = ref<string | null>(null);
   const currentOwnerType = ref<string | null>(null);
   let loadGeneration = 0;
+  let archivedLoadGeneration = 0;
+  let archivedPreviewGeneration = 0;
   let activeLoadKey: string | null = null;
   let activeLoadPromise: Promise<void> | null = null;
   let unreadMutationTail: Promise<void> = Promise.resolve();
@@ -118,10 +170,16 @@ export const useTopicStore = defineStore("topic", () => {
   const invalidateAllTopicCaches = () => {
     // 使所有在途 Channel 失去提交资格；它们可以自然结束，但不能再污染新列表。
     loadGeneration += 1;
+    archivedLoadGeneration += 1;
+    archivedPreviewGeneration += 1;
     activeLoadKey = null;
     activeLoadPromise = null;
     loading.value = false;
     topics.value = [];
+    archivedLoading.value = false;
+    archivedTopics.value = [];
+    archivedTotal.value = 0;
+    archivedPreview.value = null;
     // 当前 owner 身份保留，由调用方显式 reload，避免依赖不会再次触发的 selection watch。
     console.log("[TopicStore] All topic caches invalidated");
   };
@@ -288,12 +346,18 @@ export const useTopicStore = defineStore("topic", () => {
       return activeLoadPromise;
     }
 
+    const ownerChanged = !isCurrentOwner(ownerId, owner_type);
     const generation = ++loadGeneration;
     currentAgentId.value = ownerId;
     currentOwnerType.value = owner_type;
     console.log(`[TopicStore] Loading topics for ${owner_type}: ${ownerId}`);
     loading.value = true;
     topics.value = [];
+    if (ownerChanged) {
+      archivedTopics.value = [];
+      archivedTotal.value = 0;
+    }
+    void loadArchivedTopics(ownerId, owner_type).catch(() => {});
 
     const requestTopics = new Map<string, Topic>();
     // The IIFE can reach finally before its first await if Channel/IPC setup throws.
@@ -390,6 +454,348 @@ export const useTopicStore = defineStore("topic", () => {
   };
 
   /**
+   * 加载当前智能体/群组的归档话题目录（按需拉取元数据，不入库消息）
+   */
+  const loadArchivedTopics = async (
+    ownerId: string,
+    ownerType: ConversationOwnerType,
+  ): Promise<void> => {
+    if (!ownerId) return;
+    const generation = ++archivedLoadGeneration;
+    archivedLoading.value = true;
+    try {
+      const response = await invoke<ArchivedTopicsResponse>("get_archived_topics", {
+        ownerId,
+        ownerType,
+        limit: 200,
+        offset: 0,
+      });
+      if (generation !== archivedLoadGeneration || !isCurrentOwner(ownerId, ownerType)) return;
+      archivedTopics.value = Array.isArray(response.items) ? response.items : [];
+      archivedTotal.value = typeof response.total === "number" ? response.total : archivedTopics.value.length;
+      archivedSource.value = response.source === "hub_merged" ? "hub_merged" : "local";
+    } catch (error) {
+      if (generation === archivedLoadGeneration) {
+        console.warn("[TopicStore] Failed to load archived topics:", error);
+      }
+    } finally {
+      if (generation === archivedLoadGeneration) {
+        archivedLoading.value = false;
+      }
+    }
+  };
+
+  /**
+   * 归档话题（写本地 + Outbox 同步桌面；若为最后一个活跃话题则自动切到替代话题）
+   */
+  const archiveTopic = async (
+    ownerId: string,
+    ownerType: ConversationOwnerType,
+    topicId: string,
+  ) => {
+    if (!allowChatMutation({ ownerId, ownerType, topicId })) return;
+    const key = sessionStore.currentConversationKey;
+    const navigation =
+      key?.ownerId === ownerId && key.ownerType === ownerType && key.topicId === topicId
+        ? sessionStore.beginNavigation()
+        : null;
+    try {
+      const result = await invoke<ArchiveTopicResultDto>("archive_topic", {
+        ownerId,
+        ownerType,
+        topicId,
+      });
+      const replacement: Topic | null = result.replacement
+        ? {
+            ...result.replacement,
+            ownerId,
+            ownerType,
+            updatedAt: normalizeTopicTimestamp(
+              result.replacement.updatedAt,
+              result.replacement.createdAt,
+            ),
+          }
+        : null;
+      removePinnedTopic(ownerId, ownerType, topicId);
+
+      if (isCurrentOwner(ownerId, ownerType)) {
+        const remaining = topics.value.filter((topic) => topic.id !== topicId);
+        topics.value = orderTopics(
+          replacement ? [replacement, ...remaining] : remaining,
+        );
+        void loadArchivedTopics(ownerId, ownerType).catch(() => {});
+      }
+      if (ownerType === "agent") {
+        await enqueueUnreadMutation(() => assistantStore.refreshUnreadCounts());
+      }
+
+      notificationStore.addNotification({
+        type: "success",
+        title: "话题已归档",
+        message: "可在话题列表底部「已归档」区只读查看或随时恢复",
+        toastOnly: true,
+      });
+
+      if (navigation !== null && sessionStore.isNavigationCurrent(navigation)) {
+        const fallbackTarget = replacement
+          ?? (isCurrentOwner(ownerId, ownerType) ? topics.value[0] ?? null : null);
+        if (fallbackTarget) {
+          try {
+            const navResult = await sessionStore.selectTopicById(
+              ownerId,
+              ownerType,
+              fallbackTarget.id,
+              navigation,
+            );
+            sessionStore.notifyNavigationResult(navResult);
+          } catch (error) {
+            if (sessionStore.isNavigationCurrent(navigation)) {
+              notificationStore.addNotification({
+                type: "error",
+                title: "切换活跃话题失败",
+                message: String(error),
+                toastOnly: true,
+              });
+            }
+          }
+        }
+      }
+    } catch (error) {
+      if (notifyCallDeletionBlocked(error)) return;
+      console.error("[TopicStore] Failed to archive topic:", error);
+      notificationStore.addNotification({
+        type: "error",
+        title: "归档话题失败",
+        message: error instanceof Error ? error.message : String(error),
+        toastOnly: true,
+        duration: 5000,
+      });
+      throw error;
+    }
+  };
+
+  /**
+   * 取消归档话题（兼容本地与仅桌面端归档话题）
+   */
+  const unarchiveTopic = async (
+    item: ArchivedTopicListItem,
+    options: { openAfter?: boolean } = {},
+  ): Promise<Topic> => {
+    const navigation = options.openAfter ? sessionStore.beginNavigation() : null;
+    try {
+      const restoredDto = await invoke<TopicDto>("unarchive_topic", {
+        ownerId: item.ownerId,
+        ownerType: item.ownerType,
+        topicId: item.id,
+        title: item.name,
+        createdAt: item.createdAt,
+      });
+      const restored: Topic = {
+        ...restoredDto,
+        ownerId: item.ownerId,
+        ownerType: item.ownerType,
+        updatedAt: normalizeTopicTimestamp(restoredDto.updatedAt, restoredDto.createdAt),
+      };
+
+      if (isCurrentOwner(item.ownerId, item.ownerType)) {
+        archivedTopics.value = archivedTopics.value.filter((candidate) => candidate.id !== item.id);
+        archivedTotal.value = Math.max(0, archivedTotal.value - 1);
+        topics.value = orderTopics([
+          restored,
+          ...topics.value.filter((candidate) => candidate.id !== restored.id),
+        ]);
+      }
+
+      if (
+        archivedPreview.value
+        && archivedPreview.value.topic.id === item.id
+        && archivedPreview.value.topic.ownerId === item.ownerId
+        && archivedPreview.value.topic.ownerType === item.ownerType
+      ) {
+        archivedPreviewGeneration += 1;
+        archivedPreview.value = null;
+      }
+
+      notificationStore.addNotification({
+        type: "success",
+        title: "已取消归档",
+        message: `已恢复话题「${restored.name}」`,
+        toastOnly: true,
+      });
+
+      if (navigation !== null && sessionStore.isNavigationCurrent(navigation)) {
+        try {
+          const navResult = await sessionStore.selectTopicById(
+            item.ownerId,
+            item.ownerType,
+            restored.id,
+            navigation,
+          );
+          sessionStore.notifyNavigationResult(navResult);
+        } catch (error) {
+          if (sessionStore.isNavigationCurrent(navigation)) {
+            notificationStore.addNotification({
+              type: "error",
+              title: "已恢复话题，但打开失败",
+              message: String(error),
+              toastOnly: true,
+            });
+          }
+        }
+      }
+
+      return restored;
+    } catch (error) {
+      console.error("[TopicStore] Failed to unarchive topic:", error);
+      notificationStore.addNotification({
+        type: "error",
+        title: "取消归档失败",
+        message: error instanceof Error ? error.message : String(error),
+        toastOnly: true,
+        duration: 5000,
+      });
+      throw error;
+    }
+  };
+
+  /**
+   * 打开归档话题只读预览（按需拉取消息，零 SQLite 写入）
+   */
+  const openArchivedPreview = async (item: ArchivedTopicListItem): Promise<void> => {
+    const generation = ++archivedPreviewGeneration;
+    archivedPreview.value = {
+      topic: { ...item },
+      messages: [],
+      hasMoreOlder: false,
+      rangeStart: null,
+      loading: true,
+      loadingOlder: false,
+      error: null,
+      source: "local",
+    };
+    try {
+      const response = await invoke<ArchivedTopicMessagesResponse>("get_archived_topic_messages", {
+        ownerId: item.ownerId,
+        ownerType: item.ownerType,
+        topicId: item.id,
+        limit: 50,
+      });
+      if (generation !== archivedPreviewGeneration || !archivedPreview.value) return;
+      archivedPreview.value = {
+        ...archivedPreview.value,
+        messages: Array.isArray(response.messages) ? response.messages : [],
+        hasMoreOlder: Boolean(response.hasMoreOlder),
+        rangeStart: response.rangeStart ?? null,
+        loading: false,
+        error: null,
+        source: response.source === "hub" ? "hub" : "local",
+      };
+    } catch (error) {
+      if (generation !== archivedPreviewGeneration || !archivedPreview.value) return;
+      archivedPreview.value = {
+        ...archivedPreview.value,
+        loading: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  };
+
+  const loadOlderArchivedMessages = async (): Promise<void> => {
+    const current = archivedPreview.value;
+    if (!current || current.loading || current.loadingOlder || !current.hasMoreOlder) return;
+    const generation = archivedPreviewGeneration;
+    archivedPreview.value = { ...current, loadingOlder: true };
+    try {
+      const response = await invoke<ArchivedTopicMessagesResponse>("get_archived_topic_messages", {
+        ownerId: current.topic.ownerId,
+        ownerType: current.topic.ownerType,
+        topicId: current.topic.id,
+        limit: 50,
+        beforeOrdinal: current.rangeStart ?? undefined,
+      });
+      if (generation !== archivedPreviewGeneration || !archivedPreview.value) return;
+      const existingIds = new Set(archivedPreview.value.messages.map((msg) => msg.id));
+      const older = (response.messages || []).filter((msg) => !existingIds.has(msg.id));
+      archivedPreview.value = {
+        ...archivedPreview.value,
+        messages: [...older, ...archivedPreview.value.messages],
+        hasMoreOlder: Boolean(response.hasMoreOlder),
+        rangeStart: response.rangeStart ?? archivedPreview.value.rangeStart,
+        loadingOlder: false,
+      };
+    } catch (error) {
+      if (generation !== archivedPreviewGeneration || !archivedPreview.value) return;
+      archivedPreview.value = {
+        ...archivedPreview.value,
+        loadingOlder: false,
+      };
+      notificationStore.addNotification({
+        type: "error",
+        title: "加载更早归档消息失败",
+        message: error instanceof Error ? error.message : String(error),
+        toastOnly: true,
+      });
+    }
+  };
+
+  const closeArchivedPreview = () => {
+    archivedPreviewGeneration += 1;
+    archivedPreview.value = null;
+  };
+
+  /**
+   * 处理中枢推送的远端归档变更：刷新归档目录，并在当前活跃话题被远端归档时切入只读预览
+   */
+  const handleArchivedTopicsEvent = async (
+    ownerId: string,
+    ownerType: ConversationOwnerType,
+    archivedKeys: Array<{ ownerType: ConversationOwnerType; ownerId: string; topicId: string }>,
+  ) => {
+    if (!archivedKeys.length) return;
+    const archivedForOwner = archivedKeys.filter(
+      (key) => key.ownerId === ownerId && key.ownerType === ownerType,
+    );
+    const archivedIds = new Set(archivedForOwner.map((key) => key.topicId));
+    const currentKey = sessionStore.currentConversationKey;
+    const activeTopicSnapshot = currentKey
+      && currentKey.ownerId === ownerId
+      && currentKey.ownerType === ownerType
+      && archivedIds.has(currentKey.topicId)
+      ? topics.value.find((topic) => topic.id === currentKey.topicId) ?? null
+      : null;
+
+    if (isCurrentOwner(ownerId, ownerType) && archivedIds.size > 0) {
+      topics.value = topics.value.filter((topic) => !archivedIds.has(topic.id));
+      for (const id of archivedIds) {
+        removePinnedTopic(ownerId, ownerType, id);
+      }
+      await loadArchivedTopics(ownerId, ownerType);
+    }
+
+    if (currentKey && currentKey.ownerId === ownerId && currentKey.ownerType === ownerType && archivedIds.has(currentKey.topicId)) {
+      const matched = archivedTopics.value.find((item) => item.id === currentKey.topicId) ?? {
+        id: currentKey.topicId,
+        name: activeTopicSnapshot?.name || currentKey.topicId,
+        ownerId,
+        ownerType,
+        createdAt: activeTopicSnapshot?.createdAt ?? Date.now(),
+        archivedAt: Date.now(),
+        updatedAt: activeTopicSnapshot?.updatedAt ?? Date.now(),
+        msgCount: activeTopicSnapshot?.msgCount ?? 0,
+        remoteMsgCount: null,
+        locked: activeTopicSnapshot?.locked ?? true,
+      };
+      notificationStore.addNotification({
+        type: "info",
+        title: "话题已归档",
+        message: "当前话题已在桌面端归档，已切换为只读预览",
+        toastOnly: true,
+      });
+      await openArchivedPreview(matched);
+    }
+  };
+
+  /**
    * 创建新话题
    */
   const createTopic = async (
@@ -456,16 +862,18 @@ export const useTopicStore = defineStore("topic", () => {
     ownerType: ConversationOwnerType,
     topicId: string,
     messageId: string,
+    allowPartial = false,
   ) => {
     try {
       console.log(
-        `[TopicStore] Creating branch topic from ${ownerType} ${ownerId} topic ${topicId} msg ${messageId}`,
+        `[TopicStore] Creating branch topic from ${ownerType} ${ownerId} topic ${topicId} msg ${messageId} (allowPartial=${allowPartial})`,
       );
       const branchTopic = await invoke<TopicDto>("create_topic_branch", {
         ownerId,
         ownerType,
         topicId,
         msgId: messageId,
+        allowPartial,
       });
 
       const topicWithState: Topic = {
@@ -487,13 +895,16 @@ export const useTopicStore = defineStore("topic", () => {
       }
       return topicWithState;
     } catch (e: any) {
+      const message = typeof e === "string" ? e : e?.message || "系统或网络异常，请稍后重试";
+      if (message.startsWith("PARTIAL_CACHE:")) {
+        throw e;
+      }
       console.error("[TopicStore] Failed to create branch topic:", e);
 
       notificationStore.addNotification({
         type: "error",
         title: "创建分支失败",
-        message:
-          typeof e === "string" ? e : e.message || "系统或网络异常，请稍后重试",
+        message,
         duration: 5000,
       });
 
@@ -804,6 +1215,11 @@ export const useTopicStore = defineStore("topic", () => {
   return {
     topics,
     loading,
+    archivedTopics,
+    archivedTotal,
+    archivedLoading,
+    archivedSource,
+    archivedPreview,
     searchTerm,
     sortMode,
     effectiveSortMode,
@@ -816,6 +1232,13 @@ export const useTopicStore = defineStore("topic", () => {
     setTopicUpdatedAt,
     projectWindowActivity,
     loadTopicList,
+    loadArchivedTopics,
+    archiveTopic,
+    unarchiveTopic,
+    openArchivedPreview,
+    loadOlderArchivedMessages,
+    closeArchivedPreview,
+    handleArchivedTopicsEvent,
     createTopic,
     createBranchTopic,
     deleteTopic,

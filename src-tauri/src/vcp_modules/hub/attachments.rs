@@ -8,12 +8,12 @@
 use super::client::{chatcore_extension, sanitize_upload_filename, HubClient};
 use super::types::{
     HubAttachmentDownloadProgress, HubAttachmentDownloadResult, HubAttachmentUploadResponse,
-    HubAttachmentUploadStatusEvent, HubAttachmentUploadTarget, HubUploadedAttachmentDto,
+    HubAttachmentUploadStatusEvent, HubUploadedAttachmentDto,
 };
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::infra::file_manager;
 use crate::vcp_modules::infra::utils::is_valid_cas_hash;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -285,12 +285,14 @@ impl HubAttachmentCoordinator {
         // 2. Network path requires an online Hub client.
         let client = client.ok_or_else(|| "VChat 中枢当前未在线，无法下载桌面附件".to_string())?;
 
-        let uploads_dir = &roots.uploads_dir;
-        tokio::fs::create_dir_all(uploads_dir)
+        // Stage temp download inside `attachments_dir` so ingest finishes via O(1) atomic
+        // same-mount `rename(2)` on Android instead of a cross-mount EXDEV 64 MiB re-copy.
+        let staging_dir = &roots.attachments_dir;
+        tokio::fs::create_dir_all(staging_dir)
             .await
-            .map_err(|e| format!("无法创建下载暂存目录: {e}"))?;
+            .map_err(|e| format!("无法创建附件下载暂存目录: {e}"))?;
         let temp_path =
-            uploads_dir.join(format!("hub-dl-{hash}-{}.tmp", uuid::Uuid::new_v4()));
+            staging_dir.join(format!(".hub-dl-{hash}-{}.tmp", uuid::Uuid::new_v4()));
         let mut temp_guard = TempFileGuard::new(temp_path.clone());
 
         let _ = app.emit(
@@ -444,18 +446,41 @@ impl HubAttachmentCoordinator {
             original_name.to_string()
         };
 
-        // Sniff actual magic bytes so extension-renamed gallery images/PDFs never fail
-        // ChatCore's `415 TYPE_MISMATCH` check.
         let base_mime = mime_hint
             .and_then(|raw| file_manager::normalize_attachment_mime(raw).ok())
             .filter(|m| m != "application/octet-stream")
             .unwrap_or_else(|| cas.mime_type.clone());
+        let epoch = hub_epoch.unwrap_or_default();
+
+        // Fast path: check `uploaded_cache` BEFORE opening the file to sniff magic bytes.
+        let initial_safe_name =
+            sanitize_upload_filename(&display_name, &normalized_hash, &base_mime);
+        let initial_ext = chatcore_extension(&initial_safe_name).to_string();
+        if !force {
+            if let Some(cached) = self.get_cached_upload(epoch, &normalized_hash, &initial_ext) {
+                return Ok(HubAttachmentUploadResponse {
+                    ok: true,
+                    existing: true,
+                    text_extraction: cached.text_extraction,
+                    attachment: HubUploadedAttachmentDto {
+                        hash: normalized_hash,
+                        internal_file_name: cached.internal_file_name,
+                        name: initial_safe_name,
+                        mime_type: cached.mime_type,
+                        size: cached.size,
+                        created_at: cached.created_at,
+                    },
+                });
+            }
+        }
+
+        // Sniff actual magic bytes so extension-renamed gallery images/PDFs never fail
+        // ChatCore's `415 TYPE_MISMATCH` check.
         let effective_mime = sniff_upload_mime(&cas.path, &base_mime).await;
         let safe_name = sanitize_upload_filename(&display_name, &normalized_hash, &effective_mime);
         let desktop_ext = chatcore_extension(&safe_name).to_string();
 
-        let epoch = hub_epoch.unwrap_or_default();
-        if !force {
+        if !force && desktop_ext != initial_ext {
             if let Some(cached) = self.get_cached_upload(epoch, &normalized_hash, &desktop_ext) {
                 return Ok(HubAttachmentUploadResponse {
                     ok: true,
@@ -508,6 +533,11 @@ impl HubAttachmentCoordinator {
         desktop_ext: &str,
         effective_mime: &str,
     ) -> Result<HubAttachmentUploadResponse, String> {
+        let _permit = self
+            .upload_semaphore
+            .acquire()
+            .await
+            .map_err(|_| "附件上传并发控制已关闭".to_string())?;
         let _ = app.emit(
             "vcp-hub-attachment-upload-status",
             HubAttachmentUploadStatusEvent {
@@ -519,7 +549,13 @@ impl HubAttachmentCoordinator {
         );
 
         match client
-            .upload_attachment(&cas.path, &cas.sha256, display_name, effective_mime)
+            .upload_attachment(
+                &cas.path,
+                &cas.sha256,
+                display_name,
+                effective_mime,
+                Some(cas.size_bytes),
+            )
             .await
         {
             Ok(uploaded) => {
@@ -549,112 +585,6 @@ impl HubAttachmentCoordinator {
                 Err(msg)
             }
         }
-    }
-
-    /// Upload all unique local CAS attachments of a committed message with bounded concurrency.
-    pub async fn upload_message_attachments<R: tauri::Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        db: &DbState,
-        client: Option<HubClient>,
-        hub_epoch: Option<String>,
-        targets: Vec<HubAttachmentUploadTarget>,
-        force: bool,
-    ) -> Vec<(String, Result<HubAttachmentUploadResponse, String>)> {
-        let attachments_dir = match file_manager::get_attachments_root_dir(app) {
-            Ok(dir) => dir,
-            Err(err) => {
-                return targets
-                    .into_iter()
-                    .map(|t| (t.hash, Err(err.clone())))
-                    .collect();
-            }
-        };
-        self.upload_message_attachments_at(
-            app,
-            db,
-            attachments_dir,
-            client,
-            hub_epoch,
-            targets,
-            force,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn upload_message_attachments_at<R: tauri::Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        db: &DbState,
-        attachments_dir: PathBuf,
-        client: Option<HubClient>,
-        hub_epoch: Option<String>,
-        targets: Vec<HubAttachmentUploadTarget>,
-        force: bool,
-    ) -> Vec<(String, Result<HubAttachmentUploadResponse, String>)> {
-        let mut seen = HashSet::new();
-        let unique: Vec<HubAttachmentUploadTarget> = targets
-            .into_iter()
-            .filter_map(|mut t| {
-                t.hash = t.hash.trim().to_ascii_lowercase();
-                if !is_valid_cas_hash(&t.hash) {
-                    return None;
-                }
-                let ext = chatcore_extension(&sanitize_upload_filename(
-                    &t.name,
-                    &t.hash,
-                    t.mime_type.as_deref().unwrap_or("application/octet-stream"),
-                ))
-                .to_string();
-                if seen.insert((t.hash.clone(), ext)) {
-                    Some(t)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let mut results = Vec::with_capacity(unique.len());
-        let mut futures = futures_util::stream::FuturesUnordered::new();
-
-        for target in unique {
-            let sem = self.upload_semaphore.clone();
-            let client_c = client.clone();
-            let epoch_c = hub_epoch.clone();
-            let dir_c = attachments_dir.clone();
-            futures.push(async move {
-                let _permit = match sem.acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        return (
-                            target.hash,
-                            Err("附件上传并发控制已关闭".to_string()),
-                        );
-                    }
-                };
-                let res = self
-                    .upload_cas_attachment_at(
-                        app,
-                        db,
-                        dir_c,
-                        client_c,
-                        epoch_c.as_deref(),
-                        &target.hash,
-                        &target.name,
-                        target.mime_type.as_deref(),
-                        force,
-                    )
-                    .await;
-                (target.hash, res)
-            });
-        }
-
-        use futures_util::StreamExt;
-        while let Some(item) = futures.next().await {
-            results.push(item);
-        }
-        results
     }
 }
 

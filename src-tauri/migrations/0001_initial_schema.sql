@@ -45,12 +45,15 @@ CREATE TABLE IF NOT EXISTS agents (
     PRIMARY KEY (owner_type, agent_id)
 );
 
--- 群组配置表
+-- 群组配置表（统一共享群配置：mode / modeSettings / 上下文窗口与桌面完全双向对齐）
 CREATE TABLE IF NOT EXISTS groups (
     owner_type TEXT NOT NULL CHECK (owner_type = 'group'),
     group_id TEXT NOT NULL,
     name TEXT NOT NULL,
     mode TEXT NOT NULL DEFAULT 'sequential',
+    mode_settings_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(mode_settings_json)),
+    enable_context_message_window INTEGER NOT NULL DEFAULT 0,
+    context_message_window_size INTEGER NOT NULL DEFAULT 100,
     group_prompt TEXT,
     invite_prompt TEXT,
     use_unified_model INTEGER NOT NULL DEFAULT 0,
@@ -73,33 +76,6 @@ CREATE TABLE IF NOT EXISTS group_members (
     updated_at BIGINT NOT NULL,
     PRIMARY KEY (group_id, agent_id)
 );
-
--- 群组本机行为设置（无外键以支持先导入备份、后同步群身份）
-CREATE TABLE IF NOT EXISTS group_local_settings (
-    group_id TEXT PRIMARY KEY NOT NULL,
-    settings_json TEXT NOT NULL CHECK (json_valid(settings_json)),
-    updated_at BIGINT NOT NULL
-);
-
-CREATE TRIGGER IF NOT EXISTS cleanup_group_local_settings_tombstone
-AFTER UPDATE OF deleted_at ON groups
-WHEN NEW.deleted_at IS NOT NULL
-BEGIN
-    DELETE FROM group_local_settings WHERE group_id = NEW.group_id;
-END;
-
-CREATE TRIGGER IF NOT EXISTS cleanup_group_local_settings_deleted
-AFTER DELETE ON groups
-BEGIN
-    DELETE FROM group_local_settings WHERE group_id = OLD.group_id;
-END;
-
-CREATE TRIGGER IF NOT EXISTS cleanup_group_local_settings_new_tombstone
-AFTER INSERT ON groups
-WHEN NEW.deleted_at IS NOT NULL
-BEGIN
-    DELETE FROM group_local_settings WHERE group_id = NEW.group_id;
-END;
 
 -- ============================================================================
 -- 2. 话题、消息、渲染缓存、附件与 VChat Hub 连续区间状态
@@ -133,7 +109,30 @@ CREATE TABLE IF NOT EXISTS topics (
     loaded_ranges_json TEXT NOT NULL DEFAULT '[]',
     remote_change_seq INTEGER NOT NULL DEFAULT 0,
     last_synced_seq INTEGER NOT NULL DEFAULT 0,
+    is_archived INTEGER NOT NULL DEFAULT 0,
+    archived_at BIGINT,
     PRIMARY KEY (owner_type, owner_id, topic_id)
+);
+
+-- VChat Hub 统一离线/在线优先写队列（Step 3/4/5 共用，op_type 由 Rust 强类型校验）
+CREATE TABLE IF NOT EXISTS offline_outbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_id TEXT NOT NULL UNIQUE,
+    scope_key TEXT NOT NULL,
+    op_type TEXT NOT NULL,
+    owner_type TEXT NOT NULL DEFAULT '',
+    owner_id TEXT NOT NULL DEFAULT '',
+    topic_id TEXT NOT NULL DEFAULT '',
+    target_id TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN (
+        'pending', 'inflight', 'retry_wait', 'rejected', 'dead_letter'
+    )),
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    next_retry_at BIGINT NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
 );
 
 -- 消息历史表（VCPMobile 2.0 仅存在 'local' 与 'hub' 两种来源）
@@ -308,18 +307,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 CREATE TRIGGER IF NOT EXISTS after_messages_physical_delete
 AFTER DELETE ON messages
 BEGIN
-    DELETE FROM messages_fts
-    WHERE owner_type = old.owner_type AND owner_id = old.owner_id
-      AND topic_id = old.topic_id AND msg_id = old.msg_id;
+    DELETE FROM messages_fts WHERE rowid = old.rowid;
 END;
 
 CREATE TRIGGER IF NOT EXISTS after_messages_logical_delete
 AFTER UPDATE OF deleted_at ON messages
 WHEN new.deleted_at IS NOT NULL
 BEGIN
-    DELETE FROM messages_fts
-    WHERE owner_type = new.owner_type AND owner_id = new.owner_id
-      AND topic_id = new.topic_id AND msg_id = new.msg_id;
+    DELETE FROM messages_fts WHERE rowid = new.rowid;
 END;
 
 -- ============================================================================
@@ -353,3 +348,12 @@ CREATE INDEX IF NOT EXISTS idx_messages_agent_id
 
 CREATE INDEX IF NOT EXISTS idx_messages_role
     ON messages(role);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_scope_status_seq
+    ON offline_outbox(scope_key, status, seq);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_pending_schedule
+    ON offline_outbox(status, next_retry_at, seq);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_target_lookup
+    ON offline_outbox(owner_type, owner_id, topic_id, target_id, status);

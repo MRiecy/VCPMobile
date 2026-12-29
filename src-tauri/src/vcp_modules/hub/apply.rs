@@ -5,18 +5,29 @@
 //! Database locks are NEVER held across network/filesystem awaits.
 //! Every upsert uses `ON CONFLICT(...) DO UPDATE` (never `INSERT OR REPLACE`)
 //! so `PRAGMA foreign_keys = 1` cascades (`render_cache`, `message_attachments`,
-//! `message_live_references`) and `group_local_settings` cleanup triggers stay safe.
+//! `message_live_references`) stay safe.
 
+use super::outbox::{
+    has_pending_avatar_outbox, has_pending_owner_outbox,
+    has_pending_topic_destructive_outbox, has_pending_topic_meta_outbox,
+    pending_outbox_message_ids,
+};
 use super::types::{
     clamp_loaded_ranges, merge_loaded_ranges, parse_loaded_ranges, ranges_contain,
     serialize_loaded_ranges, AvatarFetchTarget, HubAttachmentDto, HubAvatarMetaDto,
     HubBootstrapResponse, HubChangesResponse, HubLiveReferenceDto, HubMessageDto, HubOwnerDto,
     HubTopicDto, HubTopicMessagesResponse, LoadedRange, HUB_PROTOCOL_VERSION,
 };
+use crate::vcp_modules::content_parser::ContentBlock;
 use crate::vcp_modules::db_manager::DbState;
-use crate::vcp_modules::group_types::{serialize_member_tags, MemberTags};
+use crate::vcp_modules::group_types::{
+    parse_group_mode_settings, serialize_member_tags, MemberTags,
+};
 use crate::vcp_modules::infra::file_manager;
 use crate::vcp_modules::infra::utils::{calculate_sha256, is_valid_cas_hash, now_millis};
+use crate::vcp_modules::message_repository::{
+    compile_and_serialize_render_async, RENDERER_SCHEMA_VERSION,
+};
 use crate::vcp_modules::sync_dto::{
     AgentSyncDTO, AgentTopicSyncDTO, GroupSyncDTO, GroupTopicSyncDTO,
 };
@@ -25,7 +36,7 @@ use crate::vcp_modules::sync_types::is_valid_avatar_owner;
 use crate::vcp_modules::topic_types::{OwnerKey, TopicKey};
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const KEY_HUB_EPOCH: &str = "hub_epoch";
 pub const KEY_LAST_APPLIED_SEQ: &str = "last_applied_seq";
@@ -63,6 +74,7 @@ pub struct ChangesApplyOutcome {
     pub dirty_topics: Vec<TopicKey>,
     pub history_reset_topics: Vec<TopicKey>,
     pub recovered_topics: Vec<TopicKey>,
+    pub archived_topics: Vec<TopicKey>,
     pub unbound_topics: Vec<TopicKey>,
     pub soft_deleted_topics: Vec<TopicKey>,
     pub soft_deleted_owners: Vec<OwnerKey>,
@@ -97,15 +109,6 @@ pub(crate) struct ResolvedCasAttachment {
     pub status: &'static str,
     pub src: String,
     pub internal_path: String,
-}
-
-/// Step 3 guard hook: returns `true` when the topic has pending offline outbox
-/// mutations that must flush before remote overwrites apply. Always `false` in Step 1.
-pub(crate) async fn has_pending_outbox(
-    _tx: &mut SqliteConnection,
-    _key: &TopicKey,
-) -> Result<bool, String> {
-    Ok(false)
 }
 
 pub async fn read_hub_sync_state(pool: &SqlitePool) -> Result<HubSyncStateRecord, String> {
@@ -456,11 +459,125 @@ fn normalize_group_tag_match_mode(meta: &serde_json::Value) -> String {
     }
 }
 
+struct BootstrapPrefetch {
+    pending_owner_outbox: HashSet<(String, String)>,
+    pending_topic_meta_outbox: HashSet<TopicKey>,
+    pending_topic_destructive_outbox: HashSet<TopicKey>,
+    tombstoned_agents: HashSet<String>,
+    topics_with_remote_messages: HashSet<TopicKey>,
+    topics_with_local_or_deleted_msgs: HashSet<TopicKey>,
+}
+
+async fn load_bootstrap_prefetch(pool: &SqlitePool) -> Result<BootstrapPrefetch, String> {
+    let mut pending_owner_outbox = HashSet::new();
+    let mut pending_topic_meta_outbox = HashSet::new();
+    let mut pending_topic_destructive_outbox = HashSet::new();
+
+    let outbox_rows = sqlx::query(
+        "SELECT op_type, owner_type, owner_id, topic_id FROM offline_outbox
+         WHERE status IN ('pending', 'inflight', 'retry_wait')",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    for row in outbox_rows {
+        let op_type: String = row.try_get("op_type").map_err(|e| e.to_string())?;
+        let owner_type: String = row.try_get("owner_type").map_err(|e| e.to_string())?;
+        let owner_id: String = row.try_get("owner_id").map_err(|e| e.to_string())?;
+        let topic_id: String = row.try_get("topic_id").map_err(|e| e.to_string())?;
+        match op_type.as_str() {
+            "owner.create" | "owner.patch" | "owner.delete" => {
+                pending_owner_outbox.insert((owner_type, owner_id));
+            }
+            "topic.create" | "topic.patch" | "topic.archive" | "topic.unarchive" => {
+                if !topic_id.is_empty() {
+                    pending_topic_meta_outbox.insert(TopicKey::new(owner_type, owner_id, topic_id));
+                }
+            }
+            "topic.delete" | "topic.branch" => {
+                if !topic_id.is_empty() {
+                    let key = TopicKey::new(owner_type, owner_id, topic_id);
+                    pending_topic_meta_outbox.insert(key.clone());
+                    pending_topic_destructive_outbox.insert(key);
+                }
+            }
+            "messages.truncate_after" => {
+                if !topic_id.is_empty() {
+                    pending_topic_destructive_outbox
+                        .insert(TopicKey::new(owner_type, owner_id, topic_id));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let tombstoned_agents: HashSet<String> = sqlx::query_scalar(
+        "SELECT agent_id FROM agents WHERE owner_type = 'agent' AND deleted_at IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?
+    .into_iter()
+    .collect();
+
+    let remote_rows = sqlx::query(
+        "SELECT DISTINCT owner_type, owner_id, topic_id FROM messages
+         WHERE NOT (sync_origin = 'local' AND remote_ordinal IS NULL)",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut topics_with_remote_messages = HashSet::with_capacity(remote_rows.len());
+    for row in remote_rows {
+        topics_with_remote_messages.insert(TopicKey::new(
+            row.try_get::<String, _>("owner_type").map_err(|e| e.to_string())?,
+            row.try_get::<String, _>("owner_id").map_err(|e| e.to_string())?,
+            row.try_get::<String, _>("topic_id").map_err(|e| e.to_string())?,
+        ));
+    }
+
+    let local_or_del_rows = sqlx::query(
+        "SELECT DISTINCT owner_type, owner_id, topic_id FROM messages
+         WHERE (sync_origin = 'local' AND remote_ordinal IS NULL AND deleted_at IS NULL)
+            OR (remote_ordinal IS NOT NULL AND deleted_at IS NOT NULL)",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut topics_with_local_or_deleted_msgs = HashSet::with_capacity(local_or_del_rows.len());
+    for row in local_or_del_rows {
+        topics_with_local_or_deleted_msgs.insert(TopicKey::new(
+            row.try_get::<String, _>("owner_type").map_err(|e| e.to_string())?,
+            row.try_get::<String, _>("owner_id").map_err(|e| e.to_string())?,
+            row.try_get::<String, _>("topic_id").map_err(|e| e.to_string())?,
+        ));
+    }
+
+    Ok(BootstrapPrefetch {
+        pending_owner_outbox,
+        pending_topic_meta_outbox,
+        pending_topic_destructive_outbox,
+        tombstoned_agents,
+        topics_with_remote_messages,
+        topics_with_local_or_deleted_msgs,
+    })
+}
+
 async fn upsert_owner_in_tx(
     tx: &mut SqliteConnection,
     owner: &HubOwnerDto,
+    prefetch: Option<&BootstrapPrefetch>,
 ) -> Result<(), String> {
     if owner.owner_id.is_empty() {
+        return Ok(());
+    }
+    let has_pending = match prefetch {
+        Some(pf) => pf
+            .pending_owner_outbox
+            .contains(&(owner.owner_type.clone(), owner.owner_id.clone())),
+        None => has_pending_owner_outbox(tx, &owner.owner_type, &owner.owner_id).await?,
+    };
+    if has_pending {
         return Ok(());
     }
     let meta = &owner.metadata;
@@ -586,16 +703,24 @@ async fn upsert_owner_in_tx(
                 .unwrap_or_default();
 
             let mut canonical_members = Vec::with_capacity(raw_members.len());
-            for member in raw_members {
-                let tombstoned: Option<Option<i64>> = sqlx::query_scalar(
-                    "SELECT deleted_at FROM agents WHERE owner_type = 'agent' AND agent_id = ?",
-                )
-                .bind(&member)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
-                if !matches!(tombstoned, Some(Some(_))) {
-                    canonical_members.push(member);
+            if let Some(pf) = prefetch {
+                for member in raw_members {
+                    if !pf.tombstoned_agents.contains(&member) {
+                        canonical_members.push(member);
+                    }
+                }
+            } else {
+                for member in raw_members {
+                    let tombstoned: Option<Option<i64>> = sqlx::query_scalar(
+                        "SELECT deleted_at FROM agents WHERE owner_type = 'agent' AND agent_id = ?",
+                    )
+                    .bind(&member)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    if !matches!(tombstoned, Some(Some(_))) {
+                        canonical_members.push(member);
+                    }
                 }
             }
 
@@ -613,16 +738,38 @@ async fn upsert_owner_in_tx(
             });
             let member_tags_json = serialize_member_tags(Some(&member_tags))?;
 
-            // ON CONFLICT DO UPDATE (NEVER INSERT OR REPLACE) so group_local_settings cleanup trigger is not fired.
+            let has_mode_settings = meta.get("modeSettings").is_some_and(|v| v.is_object());
+            let mode_settings_json = if has_mode_settings {
+                let raw_ms = meta
+                    .get("modeSettings")
+                    .and_then(|v| serde_json::to_string(v).ok());
+                let parsed_ms = parse_group_mode_settings(raw_ms.as_deref());
+                serde_json::to_string(&parsed_ms).unwrap_or_else(|_| "{}".to_string())
+            } else {
+                "{}".to_string()
+            };
+            let remote_enable_win: Option<i32> = meta
+                .get("enableContextMessageWindow")
+                .and_then(|v| v.as_bool())
+                .map(|b| if b { 1 } else { 0 });
+            let remote_win_size: Option<i32> = json_i64(meta, "contextMessageWindowSize")
+                .filter(|&v| (1..=10_000).contains(&v))
+                .map(|v| v as i32);
+
             sqlx::query(
                 "INSERT INTO groups (
-                    owner_type, group_id, name, mode, group_prompt, invite_prompt,
+                    owner_type, group_id, name, mode, mode_settings_json,
+                    enable_context_message_window, context_message_window_size,
+                    group_prompt, invite_prompt,
                     use_unified_model, unified_model, tag_match_mode, member_tags,
                     created_at, config_hash, updated_at, deleted_at
-                 ) VALUES ('group', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                 ) VALUES ('group', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                  ON CONFLICT(owner_type, group_id) DO UPDATE SET
                     name = excluded.name,
                     mode = excluded.mode,
+                    mode_settings_json = CASE WHEN ? THEN excluded.mode_settings_json ELSE groups.mode_settings_json END,
+                    enable_context_message_window = COALESCE(?, groups.enable_context_message_window),
+                    context_message_window_size = COALESCE(?, groups.context_message_window_size),
                     group_prompt = excluded.group_prompt,
                     invite_prompt = excluded.invite_prompt,
                     use_unified_model = excluded.use_unified_model,
@@ -637,6 +784,9 @@ async fn upsert_owner_in_tx(
             .bind(&owner.owner_id)
             .bind(&name)
             .bind(&mode)
+            .bind(&mode_settings_json)
+            .bind(remote_enable_win.unwrap_or(0))
+            .bind(remote_win_size.unwrap_or(100))
             .bind(&group_prompt)
             .bind(&invite_prompt)
             .bind(if use_unified_model { 1_i32 } else { 0_i32 })
@@ -646,6 +796,9 @@ async fn upsert_owner_in_tx(
             .bind(created_at)
             .bind(&config_hash)
             .bind(updated_at)
+            .bind(if has_mode_settings { 1_i32 } else { 0_i32 })
+            .bind(remote_enable_win)
+            .bind(remote_win_size)
             .execute(&mut *tx)
             .await
             .map_err(|e| format!("写入 Group({}) 失败: {e}", owner.owner_id))?;
@@ -684,6 +837,9 @@ async fn remove_owner_in_tx(
     soft_deleted_out: &mut Vec<TopicKey>,
     soft_deleted_owners_out: &mut Vec<OwnerKey>,
 ) -> Result<(), String> {
+    if has_pending_owner_outbox(tx, owner_type, owner_id).await? {
+        return Ok(());
+    }
     let exists: bool = match owner_type {
         "agent" => sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE owner_type = 'agent' AND agent_id = ?)",
@@ -777,6 +933,7 @@ struct NormalizedTopicMeta {
     updated_at: i64,
     locked: bool,
     unread: bool,
+    archived_at: Option<i64>,
     config_hash: String,
     content_hash: String,
     remote_msg_count: i64,
@@ -809,18 +966,32 @@ fn normalize_topic_dto(topic: &HubTopicDto) -> NormalizedTopicMeta {
         .or_else(|| parse_embedded_topic_timestamp(&topic.topic_id))
         .unwrap_or(updated_at);
 
-    let (locked, unread) = if topic.owner_type == "group" {
-        (true, false)
+    // Step 4 Q5-A: map desktop `marker.deleteProtected` to mobile `locked` for both agents & groups.
+    let delete_protected = topic
+        .metadata
+        .get("marker")
+        .and_then(|m| m.get("deleteProtected"))
+        .and_then(|v| v.as_bool());
+    let locked = delete_protected
+        .or(topic.locked)
+        .or_else(|| topic.metadata.get("locked").and_then(|v| v.as_bool()))
+        .unwrap_or(true);
+    let unread = if topic.owner_type == "group" {
+        false
     } else {
-        let locked = topic
-            .locked
-            .or_else(|| topic.metadata.get("locked").and_then(|v| v.as_bool()))
-            .unwrap_or(true);
-        let unread = topic
+        topic
             .unread
             .or_else(|| topic.metadata.get("unread").and_then(|v| v.as_bool()))
-            .unwrap_or(false);
-        (locked, unread)
+            .unwrap_or(false)
+    };
+    let archived_at = if topic.is_archived {
+        Some(
+            json_i64(&topic.metadata, "archivedAt")
+                .filter(|&v| v > 0)
+                .unwrap_or(updated_at),
+        )
+    } else {
+        None
     };
 
     let config_hash = if topic.owner_type == "group" {
@@ -851,6 +1022,7 @@ fn normalize_topic_dto(topic: &HubTopicDto) -> NormalizedTopicMeta {
         updated_at,
         locked,
         unread,
+        archived_at,
         config_hash,
         content_hash: topic.content_revision.to_string(),
         remote_msg_count: topic.msg_count.max(0),
@@ -860,18 +1032,28 @@ fn normalize_topic_dto(topic: &HubTopicDto) -> NormalizedTopicMeta {
     }
 }
 
-async fn upsert_topic_bootstrap_in_tx(
+async fn upsert_archived_topic_in_tx(
     tx: &mut SqliteConnection,
     topic: &HubTopicDto,
+    prefetch: Option<&BootstrapPrefetch>,
 ) -> Result<(), String> {
     let key = topic.key();
     if !key.is_valid() {
         return Ok(());
     }
+    let has_pending = match prefetch {
+        Some(pf) => pf.pending_topic_meta_outbox.contains(&key),
+        None => has_pending_topic_meta_outbox(tx, &key).await?,
+    };
+    if has_pending {
+        return Ok(());
+    }
     let meta = normalize_topic_dto(topic);
-
-    // Bootstrap resets loaded_ranges_json and last_synced_seq and clears stale remote cache rows.
-    purge_remote_messages_in_topic(tx, &key, false).await?;
+    let archived_at = meta.archived_at.unwrap_or_else(now_millis);
+    let needs_recompute = match prefetch {
+        Some(pf) => pf.topics_with_local_or_deleted_msgs.contains(&key),
+        None => true,
+    };
 
     sqlx::query(
         "INSERT INTO topics (
@@ -879,24 +1061,24 @@ async fn upsert_topic_bootstrap_in_tx(
             last_message_updated_at, locked, unread, unread_count, msg_count,
             config_hash, content_hash, deleted_at,
             remote_msg_count, remote_last_message_at, remote_revision,
-            loaded_ranges_json, remote_change_seq, last_synced_seq
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?, ?, '[]', ?, 0)
+            loaded_ranges_json, remote_change_seq, last_synced_seq,
+            is_archived, archived_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?, ?, '[]', ?, 0, 1, ?)
          ON CONFLICT(owner_type, owner_id, topic_id) DO UPDATE SET
             title = excluded.title,
-            created_at = excluded.created_at,
-            updated_at = excluded.updated_at,
+            updated_at = MAX(topics.updated_at, excluded.updated_at),
+            last_message_updated_at = MAX(topics.last_message_updated_at, excluded.last_message_updated_at),
             locked = excluded.locked,
-            unread = excluded.unread,
-            unread_count = CASE WHEN excluded.unread = 0 THEN 0 ELSE topics.unread_count END,
+            msg_count = CASE WHEN ? THEN topics.msg_count ELSE excluded.msg_count END,
             config_hash = excluded.config_hash,
             content_hash = excluded.content_hash,
             deleted_at = NULL,
             remote_msg_count = excluded.remote_msg_count,
             remote_last_message_at = excluded.remote_last_message_at,
             remote_revision = excluded.remote_revision,
-            loaded_ranges_json = '[]',
-            remote_change_seq = excluded.remote_change_seq,
-            last_synced_seq = 0",
+            remote_change_seq = MAX(topics.remote_change_seq, excluded.remote_change_seq),
+            is_archived = 1,
+            archived_at = COALESCE(excluded.archived_at, topics.archived_at)",
     )
     .bind(&key.owner_type)
     .bind(&key.owner_id)
@@ -914,11 +1096,96 @@ async fn upsert_topic_bootstrap_in_tx(
     .bind(meta.remote_last_message_at)
     .bind(&meta.remote_revision)
     .bind(meta.remote_change_seq)
+    .bind(archived_at)
+    .bind(if needs_recompute { 1_i32 } else { 0_i32 })
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("写入归档话题({}) 失败: {e}", key.topic_id))?;
+
+    if needs_recompute {
+        recompute_topic_activity(tx, &key).await?;
+    }
+    Ok(())
+}
+
+async fn upsert_topic_bootstrap_in_tx(
+    tx: &mut SqliteConnection,
+    topic: &HubTopicDto,
+    prefetch: &BootstrapPrefetch,
+) -> Result<(), String> {
+    let key = topic.key();
+    if !key.is_valid() {
+        return Ok(());
+    }
+    if prefetch.pending_topic_meta_outbox.contains(&key)
+        || prefetch.pending_topic_destructive_outbox.contains(&key)
+    {
+        return Ok(());
+    }
+    let meta = normalize_topic_dto(topic);
+
+    // Bootstrap resets loaded_ranges_json and last_synced_seq and clears stale remote cache rows
+    // ONLY for topics that actually hold remote messages locally.
+    if prefetch.topics_with_remote_messages.contains(&key) {
+        purge_remote_messages_in_topic(tx, &key, false).await?;
+    }
+    let needs_recompute = prefetch.topics_with_local_or_deleted_msgs.contains(&key);
+
+    sqlx::query(
+        "INSERT INTO topics (
+            owner_type, owner_id, topic_id, title, created_at, updated_at,
+            last_message_updated_at, locked, unread, unread_count, msg_count,
+            config_hash, content_hash, deleted_at,
+            remote_msg_count, remote_last_message_at, remote_revision,
+            loaded_ranges_json, remote_change_seq, last_synced_seq,
+            is_archived, archived_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?, ?, '[]', ?, 0, 0, NULL)
+         ON CONFLICT(owner_type, owner_id, topic_id) DO UPDATE SET
+            title = excluded.title,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            last_message_updated_at = CASE WHEN ? THEN topics.last_message_updated_at ELSE excluded.last_message_updated_at END,
+            locked = excluded.locked,
+            unread = excluded.unread,
+            unread_count = CASE WHEN excluded.unread = 0 THEN 0 ELSE topics.unread_count END,
+            msg_count = CASE WHEN ? THEN topics.msg_count ELSE excluded.msg_count END,
+            config_hash = excluded.config_hash,
+            content_hash = excluded.content_hash,
+            deleted_at = NULL,
+            remote_msg_count = excluded.remote_msg_count,
+            remote_last_message_at = excluded.remote_last_message_at,
+            remote_revision = excluded.remote_revision,
+            loaded_ranges_json = '[]',
+            remote_change_seq = excluded.remote_change_seq,
+            last_synced_seq = 0,
+            is_archived = 0,
+            archived_at = NULL",
+    )
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .bind(&meta.title)
+    .bind(meta.created_at)
+    .bind(meta.updated_at)
+    .bind(meta.remote_last_message_at)
+    .bind(if meta.locked { 1_i32 } else { 0_i32 })
+    .bind(if meta.unread { 1_i32 } else { 0_i32 })
+    .bind(meta.remote_msg_count)
+    .bind(&meta.config_hash)
+    .bind(&meta.content_hash)
+    .bind(meta.remote_msg_count)
+    .bind(meta.remote_last_message_at)
+    .bind(&meta.remote_revision)
+    .bind(meta.remote_change_seq)
+    .bind(if needs_recompute { 1_i32 } else { 0_i32 })
+    .bind(if needs_recompute { 1_i32 } else { 0_i32 })
     .execute(&mut *tx)
     .await
     .map_err(|e| format!("Bootstrap 写入话题({}) 失败: {e}", key.topic_id))?;
 
-    recompute_topic_activity(tx, &key).await?;
+    if needs_recompute {
+        recompute_topic_activity(tx, &key).await?;
+    }
     Ok(())
 }
 
@@ -927,8 +1194,17 @@ async fn reconcile_avatar_meta_in_tx(
     avatar: &HubAvatarMetaDto,
     to_fetch: &mut Vec<AvatarFetchTarget>,
     restored_flag: &mut bool,
+    existing_map: Option<&HashMap<(String, String), (String, Option<i64>)>>,
+    pending_outbox: Option<&HashSet<(String, String)>>,
 ) -> Result<(), String> {
     if !is_valid_avatar_owner(&avatar.owner_type, &avatar.owner_id) {
+        return Ok(());
+    }
+    let has_pending = match pending_outbox {
+        Some(set) => set.contains(&(avatar.owner_type.clone(), avatar.owner_id.clone())),
+        None => has_pending_avatar_outbox(tx, &avatar.owner_type, &avatar.owner_id).await?,
+    };
+    if has_pending {
         return Ok(());
     }
     if avatar.deleted_at.is_some() {
@@ -943,18 +1219,27 @@ async fn reconcile_avatar_meta_in_tx(
     if avatar.hash.is_empty() {
         return Ok(());
     }
-    let existing = sqlx::query(
-        "SELECT avatar_hash, deleted_at FROM avatars WHERE owner_type = ? AND owner_id = ?",
-    )
-    .bind(&avatar.owner_type)
-    .bind(&avatar.owner_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
+    let existing: Option<(String, Option<i64>)> = match existing_map {
+        Some(map) => map
+            .get(&(avatar.owner_type.clone(), avatar.owner_id.clone()))
+            .cloned(),
+        None => sqlx::query(
+            "SELECT avatar_hash, deleted_at FROM avatars WHERE owner_type = ? AND owner_id = ?",
+        )
+        .bind(&avatar.owner_type)
+        .bind(&avatar.owner_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|row| {
+            Ok::<_, sqlx::Error>((row.try_get("avatar_hash")?, row.try_get("deleted_at")?))
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?,
+    };
 
-    if let Some(row) = existing {
-        let local_hash: String = row.try_get("avatar_hash").map_err(|e| e.to_string())?;
-        let deleted_at: Option<i64> = row.try_get("deleted_at").map_err(|e| e.to_string())?;
+    let mut existing_etag: Option<String> = None;
+    if let Some((local_hash, deleted_at)) = existing {
         if local_hash == avatar.hash {
             if deleted_at.is_some() {
                 // Restore tombstoned avatar unconditionally even when hash matches (zero download!).
@@ -972,12 +1257,16 @@ async fn reconcile_avatar_meta_in_tx(
             }
             return Ok(());
         }
+        if deleted_at.is_none() && !local_hash.is_empty() {
+            existing_etag = Some(local_hash);
+        }
     }
 
     to_fetch.push(AvatarFetchTarget {
         owner_type: avatar.owner_type.clone(),
         owner_id: avatar.owner_id.clone(),
         expected_hash: avatar.hash.clone(),
+        existing_etag,
     });
     Ok(())
 }
@@ -1000,6 +1289,10 @@ pub async fn apply_bootstrap(
         last_applied_seq: payload.latest_seq,
         ..Default::default()
     };
+
+    // Pre-fetch outbox shields, tombstoned agents, and topic message residency ONCE
+    // before chunk loops so bootstrap avoids thousands of per-entity N+1 queries.
+    let mut prefetch = load_bootstrap_prefetch(&db.pool).await?;
 
     // 1. Upsert agents first, then groups (so group_members references see live agents).
     let mut agents: Vec<&HubOwnerDto> = Vec::new();
@@ -1026,7 +1319,14 @@ pub async fn apply_bootstrap(
     for chunk in agents.chunks(BOOTSTRAP_BATCH_SIZE) {
         let mut tx = db.write_transaction("hub.apply").await?;
         for owner in chunk {
-            upsert_owner_in_tx(&mut tx, owner).await?;
+            upsert_owner_in_tx(&mut tx, owner, Some(&prefetch)).await?;
+            // A live agent upserted without pending owner outbox is no longer tombstoned.
+            if !prefetch
+                .pending_owner_outbox
+                .contains(&("agent".to_string(), owner.owner_id.clone()))
+            {
+                prefetch.tombstoned_agents.remove(&owner.owner_id);
+            }
         }
         tx.commit().await?;
     }
@@ -1034,20 +1334,26 @@ pub async fn apply_bootstrap(
     for chunk in groups.chunks(BOOTSTRAP_BATCH_SIZE) {
         let mut tx = db.write_transaction("hub.apply").await?;
         for owner in chunk {
-            upsert_owner_in_tx(&mut tx, owner).await?;
+            upsert_owner_in_tx(&mut tx, owner, Some(&prefetch)).await?;
         }
         tx.commit().await?;
     }
 
-    // 2. Upsert active non-archived topics in <=250 chunks.
+    // 2. Upsert active and archived topics in <=250 chunks.
     let mut active_topics: Vec<&HubTopicDto> = Vec::new();
+    let mut archived_topics: Vec<&HubTopicDto> = Vec::new();
     let mut live_topic_keys: HashSet<TopicKey> = HashSet::new();
     for topic in &payload.topics {
-        if topic.deleted_at.is_some() || topic.is_archived {
+        if topic.deleted_at.is_some() {
             continue;
         }
         let key = topic.key();
-        if key.is_valid() {
+        if !key.is_valid() {
+            continue;
+        }
+        if topic.is_archived {
+            archived_topics.push(topic);
+        } else {
             live_topic_keys.insert(key);
             active_topics.push(topic);
         }
@@ -1056,7 +1362,15 @@ pub async fn apply_bootstrap(
     for chunk in active_topics.chunks(BOOTSTRAP_BATCH_SIZE) {
         let mut tx = db.write_transaction("hub.apply").await?;
         for topic in chunk {
-            upsert_topic_bootstrap_in_tx(&mut tx, topic).await?;
+            upsert_topic_bootstrap_in_tx(&mut tx, topic, &prefetch).await?;
+        }
+        tx.commit().await?;
+    }
+
+    for chunk in archived_topics.chunks(BOOTSTRAP_BATCH_SIZE) {
+        let mut tx = db.write_transaction("hub.apply").await?;
+        for topic in chunk {
+            upsert_archived_topic_in_tx(&mut tx, topic, Some(&prefetch)).await?;
         }
         tx.commit().await?;
     }
@@ -1065,10 +1379,11 @@ pub async fn apply_bootstrap(
     let mut tx = db.write_transaction("hub.apply").await?;
     let now = now_millis();
 
-    // 3a. Orphaned Hub topics (synced previously via Hub, absent from current bootstrap)
+    // 3a. Orphaned active Hub topics (synced previously via Hub, absent from current bootstrap).
+    // Preserve archived topics and topics with pending outbox mutations.
     let orphan_topic_rows = sqlx::query(
         "SELECT owner_type, owner_id, topic_id FROM topics
-         WHERE deleted_at IS NULL AND remote_msg_count IS NOT NULL",
+         WHERE deleted_at IS NULL AND is_archived = 0 AND remote_msg_count IS NOT NULL",
     )
     .fetch_all(&mut *tx)
     .await
@@ -1079,7 +1394,7 @@ pub async fn apply_bootstrap(
             row.try_get::<String, _>("owner_id").map_err(|e| e.to_string())?,
             row.try_get::<String, _>("topic_id").map_err(|e| e.to_string())?,
         );
-        if !live_topic_keys.contains(&key) {
+        if !live_topic_keys.contains(&key) && !has_pending_topic_meta_outbox(&mut tx, &key).await? {
             match remove_or_unbind_topic(&mut tx, &key, now).await? {
                 TopicRemovalResult::Unbound => outcome.unbound_topics.push(key),
                 TopicRemovalResult::SoftDeleted => outcome.soft_deleted_topics.push(key),
@@ -1155,34 +1470,67 @@ pub async fn apply_bootstrap(
         }
     }
 
-    // 3c. Reconcile avatar metadata
+    // 3c. Reconcile avatar metadata (single prefetch of existing avatars + pending outbox)
+    let pending_avatar_outbox: HashSet<(String, String)> = sqlx::query(
+        "SELECT owner_type, owner_id FROM offline_outbox
+         WHERE op_type = 'avatar.upload' AND status IN ('pending', 'inflight', 'retry_wait')",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .into_iter()
+    .map(|row| {
+        Ok::<_, sqlx::Error>((row.try_get("owner_type")?, row.try_get("owner_id")?))
+    })
+    .collect::<Result<_, _>>()
+    .map_err(|e| e.to_string())?;
+
+    let existing_avatar_rows =
+        sqlx::query("SELECT owner_type, owner_id, avatar_hash, deleted_at FROM avatars")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    let mut existing_avatars_map: HashMap<(String, String), (String, Option<i64>)> =
+        HashMap::with_capacity(existing_avatar_rows.len());
+    for row in existing_avatar_rows {
+        let ot: String = row.try_get("owner_type").map_err(|e| e.to_string())?;
+        let oid: String = row.try_get("owner_id").map_err(|e| e.to_string())?;
+        let h: String = row.try_get("avatar_hash").map_err(|e| e.to_string())?;
+        let del: Option<i64> = row.try_get("deleted_at").map_err(|e| e.to_string())?;
+        existing_avatars_map.insert((ot, oid), (h, del));
+    }
+
     let mut remote_avatar_keys: HashSet<(String, String)> = HashSet::new();
     let mut restored_dummy = false;
     for avatar in &payload.avatars {
         if avatar.deleted_at.is_none() && is_valid_avatar_owner(&avatar.owner_type, &avatar.owner_id) {
             remote_avatar_keys.insert((avatar.owner_type.clone(), avatar.owner_id.clone()));
         }
-        reconcile_avatar_meta_in_tx(&mut tx, avatar, &mut outcome.avatars_to_fetch, &mut restored_dummy)
-            .await?;
+        reconcile_avatar_meta_in_tx(
+            &mut tx,
+            avatar,
+            &mut outcome.avatars_to_fetch,
+            &mut restored_dummy,
+            Some(&existing_avatars_map),
+            Some(&pending_avatar_outbox),
+        )
+        .await?;
     }
     // Remove avatars whose owner is in bootstrap but avatar was removed on desktop
-    let existing_avatars = sqlx::query("SELECT owner_type, owner_id FROM avatars")
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-    for row in existing_avatars {
-        let ot: String = row.try_get("owner_type").map_err(|e| e.to_string())?;
-        let oid: String = row.try_get("owner_id").map_err(|e| e.to_string())?;
+    for (ot, oid) in existing_avatars_map.keys() {
         let owner_in_snapshot = match ot.as_str() {
             "user" => true,
-            "agent" => live_agents.contains(&oid),
-            "group" => live_groups.contains(&oid),
+            "agent" => live_agents.contains(oid),
+            "group" => live_groups.contains(oid),
             _ => false,
         };
-        if owner_in_snapshot && !remote_avatar_keys.contains(&(ot.clone(), oid.clone())) {
+        if owner_in_snapshot
+            && !remote_avatar_keys.contains(&(ot.clone(), oid.clone()))
+            && !pending_avatar_outbox.contains(&(ot.clone(), oid.clone()))
+        {
             sqlx::query("DELETE FROM avatars WHERE owner_type = ? AND owner_id = ?")
-                .bind(&ot)
-                .bind(&oid)
+                .bind(ot)
+                .bind(oid)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1233,10 +1581,10 @@ pub async fn apply_changes(
         }
     }
     for owner in live_agents {
-        upsert_owner_in_tx(&mut tx, owner).await?;
+        upsert_owner_in_tx(&mut tx, owner, None).await?;
     }
     for owner in live_groups {
-        upsert_owner_in_tx(&mut tx, owner).await?;
+        upsert_owner_in_tx(&mut tx, owner, None).await?;
     }
     for owner in deleted_owners {
         remove_owner_in_tx(
@@ -1251,13 +1599,17 @@ pub async fn apply_changes(
         .await?;
     }
 
-    // 2. Topics: archive / delete / recovery / historyResetSeq guard / metadata update.
+    // 2. Topics: delete / archive / recovery / historyResetSeq guard / metadata update.
     for topic in &payload.topics {
         let key = topic.key();
         if !key.is_valid() {
             continue;
         }
-        if topic.deleted_at.is_some() || topic.is_archived {
+        let meta_shielded = has_pending_topic_meta_outbox(&mut tx, &key).await?;
+        if topic.deleted_at.is_some() {
+            if meta_shielded {
+                continue;
+            }
             let del_ts = topic.deleted_at.unwrap_or(now);
             match remove_or_unbind_topic(&mut tx, &key, del_ts).await? {
                 TopicRemovalResult::Unbound => {
@@ -1270,10 +1622,17 @@ pub async fn apply_changes(
             }
             continue;
         }
+        if topic.is_archived {
+            if !meta_shielded {
+                upsert_archived_topic_in_tx(&mut tx, topic, None).await?;
+                outcome.archived_topics.push(key);
+            }
+            continue;
+        }
 
         let meta = normalize_topic_dto(topic);
         let existing = sqlx::query(
-            "SELECT deleted_at, remote_msg_count, remote_revision, last_synced_seq, loaded_ranges_json
+            "SELECT deleted_at, is_archived, remote_msg_count, remote_revision, last_synced_seq, loaded_ranges_json
              FROM topics WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
         )
         .bind(&key.owner_type)
@@ -1291,6 +1650,7 @@ pub async fn apply_changes(
 
         if let Some(row) = existing {
             let deleted_at: Option<i64> = row.try_get("deleted_at").map_err(|e| e.to_string())?;
+            let was_archived: i64 = row.try_get("is_archived").unwrap_or(0);
             let prev_remote_msg_count: Option<i64> =
                 row.try_get("remote_msg_count").map_err(|e| e.to_string())?;
             let prev_revision: Option<String> =
@@ -1307,8 +1667,8 @@ pub async fn apply_changes(
             let reset_by_seq = prev_synced_seq > 0 && topic.history_reset_seq > prev_synced_seq;
             let reset_by_rev = (prev_synced_seq > 0 || has_loaded_ranges) && revision_changed;
 
-            // Recovery rule: ONLY when previously soft-deleted or unbound (remote_msg_count IS NULL).
-            if deleted_at.is_some() || prev_remote_msg_count.is_none() {
+            // Recovery rule: previously soft-deleted, archived, or unbound (remote_msg_count IS NULL).
+            if deleted_at.is_some() || was_archived != 0 || prev_remote_msg_count.is_none() {
                 is_recovery = true;
                 reset_ranges = true;
                 // Clear stale soft-deleted remote tombstones (preserve 'local' & active_generations).
@@ -1331,52 +1691,81 @@ pub async fn apply_changes(
             next_loaded_ranges_json = "[]".to_string();
         }
 
-        sqlx::query(
-            "INSERT INTO topics (
-                owner_type, owner_id, topic_id, title, created_at, updated_at,
-                last_message_updated_at, locked, unread, unread_count, msg_count,
-                config_hash, content_hash, deleted_at,
-                remote_msg_count, remote_last_message_at, remote_revision,
-                loaded_ranges_json, remote_change_seq, last_synced_seq
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(owner_type, owner_id, topic_id) DO UPDATE SET
-                title = excluded.title,
-                created_at = excluded.created_at,
-                updated_at = excluded.updated_at,
-                locked = excluded.locked,
-                unread = excluded.unread,
-                unread_count = CASE WHEN excluded.unread = 0 THEN 0 ELSE topics.unread_count END,
-                config_hash = excluded.config_hash,
-                content_hash = excluded.content_hash,
-                deleted_at = NULL,
-                remote_msg_count = excluded.remote_msg_count,
-                remote_last_message_at = excluded.remote_last_message_at,
-                remote_revision = excluded.remote_revision,
-                loaded_ranges_json = excluded.loaded_ranges_json,
-                remote_change_seq = MAX(topics.remote_change_seq, excluded.remote_change_seq),
-                last_synced_seq = excluded.last_synced_seq",
-        )
-        .bind(&key.owner_type)
-        .bind(&key.owner_id)
-        .bind(&key.topic_id)
-        .bind(&meta.title)
-        .bind(meta.created_at)
-        .bind(meta.updated_at)
-        .bind(meta.remote_last_message_at)
-        .bind(if meta.locked { 1_i32 } else { 0_i32 })
-        .bind(if meta.unread { 1_i32 } else { 0_i32 })
-        .bind(meta.remote_msg_count)
-        .bind(&meta.config_hash)
-        .bind(&meta.content_hash)
-        .bind(meta.remote_msg_count)
-        .bind(meta.remote_last_message_at)
-        .bind(&meta.remote_revision)
-        .bind(&next_loaded_ranges_json)
-        .bind(meta.remote_change_seq)
-        .bind(next_last_synced_seq)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("应用话题变更({}) 失败: {e}", key.topic_id))?;
+        if meta_shielded {
+            // Preserve locally pending title/locked/unread/is_archived while advancing remote watermarks.
+            sqlx::query(
+                "UPDATE topics
+                 SET remote_msg_count = ?,
+                     remote_last_message_at = ?,
+                     remote_revision = ?,
+                     loaded_ranges_json = ?,
+                     remote_change_seq = MAX(remote_change_seq, ?),
+                     last_synced_seq = ?
+                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+            )
+            .bind(meta.remote_msg_count)
+            .bind(meta.remote_last_message_at)
+            .bind(&meta.remote_revision)
+            .bind(&next_loaded_ranges_json)
+            .bind(meta.remote_change_seq)
+            .bind(next_last_synced_seq)
+            .bind(&key.owner_type)
+            .bind(&key.owner_id)
+            .bind(&key.topic_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("更新话题远端水位({}) 失败: {e}", key.topic_id))?;
+        } else {
+            sqlx::query(
+                "INSERT INTO topics (
+                    owner_type, owner_id, topic_id, title, created_at, updated_at,
+                    last_message_updated_at, locked, unread, unread_count, msg_count,
+                    config_hash, content_hash, deleted_at,
+                    remote_msg_count, remote_last_message_at, remote_revision,
+                    loaded_ranges_json, remote_change_seq, last_synced_seq,
+                    is_archived, archived_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 0, NULL)
+                 ON CONFLICT(owner_type, owner_id, topic_id) DO UPDATE SET
+                    title = excluded.title,
+                    created_at = excluded.created_at,
+                    updated_at = excluded.updated_at,
+                    locked = excluded.locked,
+                    unread = excluded.unread,
+                    unread_count = CASE WHEN excluded.unread = 0 THEN 0 ELSE topics.unread_count END,
+                    config_hash = excluded.config_hash,
+                    content_hash = excluded.content_hash,
+                    deleted_at = NULL,
+                    remote_msg_count = excluded.remote_msg_count,
+                    remote_last_message_at = excluded.remote_last_message_at,
+                    remote_revision = excluded.remote_revision,
+                    loaded_ranges_json = excluded.loaded_ranges_json,
+                    remote_change_seq = MAX(topics.remote_change_seq, excluded.remote_change_seq),
+                    last_synced_seq = excluded.last_synced_seq,
+                    is_archived = 0,
+                    archived_at = NULL",
+            )
+            .bind(&key.owner_type)
+            .bind(&key.owner_id)
+            .bind(&key.topic_id)
+            .bind(&meta.title)
+            .bind(meta.created_at)
+            .bind(meta.updated_at)
+            .bind(meta.remote_last_message_at)
+            .bind(if meta.locked { 1_i32 } else { 0_i32 })
+            .bind(if meta.unread { 1_i32 } else { 0_i32 })
+            .bind(meta.remote_msg_count)
+            .bind(&meta.config_hash)
+            .bind(&meta.content_hash)
+            .bind(meta.remote_msg_count)
+            .bind(meta.remote_last_message_at)
+            .bind(&meta.remote_revision)
+            .bind(&next_loaded_ranges_json)
+            .bind(meta.remote_change_seq)
+            .bind(next_last_synced_seq)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("应用话题变更({}) 失败: {e}", key.topic_id))?;
+        }
 
         recompute_topic_activity(&mut tx, &key).await?;
 
@@ -1398,6 +1787,8 @@ pub async fn apply_changes(
             avatar,
             &mut outcome.avatars_to_fetch,
             &mut outcome.avatars_restored,
+            None,
+            None,
         )
         .await?;
     }
@@ -1410,14 +1801,17 @@ pub async fn apply_changes(
 
 /// Resolve CAS attachment readiness OUTSIDE the SQLite write transaction so no
 /// disk I/O runs while holding the writer lock.
-pub(crate) async fn resolve_cas_attachments_for_batch(
+pub(crate) async fn resolve_cas_attachments_for_batch<M: std::borrow::Borrow<HubMessageDto>>(
     pool: &SqlitePool,
     attachments_root: Option<&Path>,
-    messages: &[HubMessageDto],
+    messages: &[M],
 ) -> Result<HashMap<String, ResolvedCasAttachment>, String> {
+    let Some(root) = attachments_root else {
+        return Ok(HashMap::new());
+    };
     let mut hash_sizes: HashMap<String, u64> = HashMap::new();
     for msg in messages {
-        for att in &msg.attachments {
+        for att in &msg.borrow().attachments {
             let h = att.hash.to_ascii_lowercase();
             if is_valid_cas_hash(&h) {
                 hash_sizes.entry(h).or_insert(att.size);
@@ -1453,15 +1847,19 @@ pub(crate) async fn resolve_cas_attachments_for_batch(
             }
         }
     }
+    if existing_cas.is_empty() {
+        return Ok(HashMap::new());
+    }
 
-    let root_owned: Option<PathBuf> = attachments_root.map(Path::to_path_buf);
+    let root_owned = root.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let mut resolved = HashMap::with_capacity(hash_sizes.len());
-        for (hash, remote_size) in hash_sizes {
-            let (stored_path, local_size) = existing_cas
-                .get(&hash)
-                .cloned()
-                .unwrap_or_else(|| (String::new(), 0));
+        let canonical_root = match std::fs::canonicalize(&root_owned) {
+            Ok(p) => p,
+            Err(_) => return HashMap::new(),
+        };
+        let mut resolved = HashMap::with_capacity(existing_cas.len());
+        for (hash, (stored_path, local_size)) in existing_cas {
+            let remote_size = hash_sizes.get(&hash).copied().unwrap_or(0);
             // Prefer the locally verified CAS size when present so remote DTOs with
             // missing/zero or stale size never demote an already-downloaded attachment.
             let expected_size = if local_size > 0 {
@@ -1469,20 +1867,15 @@ pub(crate) async fn resolve_cas_attachments_for_batch(
             } else {
                 remote_size
             };
-            let existing = if !stored_path.is_empty() {
-                root_owned.as_deref().and_then(|root| {
-                    file_manager::resolve_existing_attachment_path(
-                        root,
-                        &hash,
-                        &stored_path,
-                        expected_size,
-                    )
-                    .ok()
-                    .flatten()
-                })
-            } else {
-                None
-            };
+            let existing = file_manager::resolve_existing_attachment_path_with_canonical_root(
+                &root_owned,
+                &canonical_root,
+                &hash,
+                &stored_path,
+                expected_size,
+            )
+            .ok()
+            .flatten();
             let (status, src) = match existing {
                 Some(path) => ("ready", format!("file://{}", path.to_string_lossy())),
                 None => ("desktop_only", String::new()),
@@ -1531,7 +1924,7 @@ struct LiveRefTuple {
     hidden_in_context: bool,
 }
 
-fn normalized_message_hash(msg: &HubMessageDto) -> String {
+pub(crate) fn normalized_message_hash(msg: &HubMessageDto) -> String {
     let lower = msg.content_hash.to_ascii_lowercase();
     if is_valid_cas_hash(&lower) {
         return lower;
@@ -1555,18 +1948,19 @@ fn normalized_message_hash(msg: &HubMessageDto) -> String {
 
 /// Core batched message upsert implementing the full §4.3 cache invalidation matrix.
 /// Shared by `apply_topic_messages_page` and `bulk.rs`.
-pub(crate) async fn upsert_hub_messages_in_tx(
+pub(crate) async fn upsert_hub_messages_in_tx<M: std::borrow::Borrow<HubMessageDto>>(
     tx: &mut SqliteConnection,
     key: &TopicKey,
-    messages: &[HubMessageDto],
+    messages: &[M],
     cas_map: &HashMap<String, ResolvedCasAttachment>,
 ) -> Result<usize, String> {
     if messages.is_empty() {
         return Ok(0);
     }
-    if has_pending_outbox(tx, key).await? {
+    if has_pending_topic_destructive_outbox(tx, key).await? {
         return Ok(0);
     }
+    let pending_msg_ids = pending_outbox_message_ids(tx, key).await?;
 
     // 1. Pre-fetch active_generations for this topic.
     let active_gens: HashSet<String> = sqlx::query_scalar(
@@ -1582,12 +1976,12 @@ pub(crate) async fn upsert_hub_messages_in_tx(
     .into_iter()
     .collect();
 
-    // 2. Pre-fetch existing message rows, attachments, and live_references in chunks.
+    // 2. Pre-fetch existing message rows, and ONLY query child tables when existing rows exist.
     let mut existing_msgs: HashMap<String, ExistingMsgRow> = HashMap::new();
     let mut existing_atts: HashMap<String, Vec<AttachmentTuple>> = HashMap::new();
     let mut existing_refs: HashMap<String, Vec<LiveRefTuple>> = HashMap::new();
 
-    let msg_ids: Vec<&str> = messages.iter().map(|m| m.id.as_str()).collect();
+    let msg_ids: Vec<&str> = messages.iter().map(|m| m.borrow().id.as_str()).collect();
     for chunk in msg_ids.chunks(400) {
         let mut q = QueryBuilder::<Sqlite>::new(
             "SELECT msg_id, content, content_hash, updated_at, finish_reason, remote_ordinal, deleted_at
@@ -1623,69 +2017,74 @@ pub(crate) async fn upsert_hub_messages_in_tx(
                 },
             );
         }
+    }
 
-        let mut aq = QueryBuilder::<Sqlite>::new(
-            "SELECT msg_id, attachment_order, hash, display_name, COALESCE(src, '') AS src,
-                    COALESCE(status, '') AS status, hidden_in_context
-             FROM message_attachments WHERE owner_type = ",
-        );
-        aq.push_bind(&key.owner_type)
-            .push(" AND owner_id = ")
-            .push_bind(&key.owner_id)
-            .push(" AND topic_id = ")
-            .push_bind(&key.topic_id)
-            .push(" AND msg_id IN (");
-        let mut asep = aq.separated(",");
-        for id in chunk {
-            asep.push_bind(*id);
-        }
-        asep.push_unseparated(") ORDER BY msg_id, attachment_order ASC");
-        let arows = aq
-            .build()
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        for row in arows {
-            let id: String = row.try_get("msg_id").map_err(|e| e.to_string())?;
-            existing_atts.entry(id).or_default().push(AttachmentTuple {
-                order: row.try_get("attachment_order").map_err(|e| e.to_string())?,
-                hash: row.try_get("hash").map_err(|e| e.to_string())?,
-                display_name: row.try_get("display_name").map_err(|e| e.to_string())?,
-                src: row.try_get("src").map_err(|e| e.to_string())?,
-                status: row.try_get("status").map_err(|e| e.to_string())?,
-                hidden_in_context: row.try_get::<i64, _>("hidden_in_context").map_err(|e| e.to_string())? != 0,
-            });
-        }
+    if !existing_msgs.is_empty() {
+        let existing_ids: Vec<&str> = existing_msgs.keys().map(String::as_str).collect();
+        for chunk in existing_ids.chunks(400) {
+            let mut aq = QueryBuilder::<Sqlite>::new(
+                "SELECT msg_id, attachment_order, hash, display_name, COALESCE(src, '') AS src,
+                        COALESCE(status, '') AS status, hidden_in_context
+                 FROM message_attachments WHERE owner_type = ",
+            );
+            aq.push_bind(&key.owner_type)
+                .push(" AND owner_id = ")
+                .push_bind(&key.owner_id)
+                .push(" AND topic_id = ")
+                .push_bind(&key.topic_id)
+                .push(" AND msg_id IN (");
+            let mut asep = aq.separated(",");
+            for id in chunk {
+                asep.push_bind(*id);
+            }
+            asep.push_unseparated(") ORDER BY msg_id, attachment_order ASC");
+            let arows = aq
+                .build()
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            for row in arows {
+                let id: String = row.try_get("msg_id").map_err(|e| e.to_string())?;
+                existing_atts.entry(id).or_default().push(AttachmentTuple {
+                    order: row.try_get("attachment_order").map_err(|e| e.to_string())?,
+                    hash: row.try_get("hash").map_err(|e| e.to_string())?,
+                    display_name: row.try_get("display_name").map_err(|e| e.to_string())?,
+                    src: row.try_get("src").map_err(|e| e.to_string())?,
+                    status: row.try_get("status").map_err(|e| e.to_string())?,
+                    hidden_in_context: row.try_get::<i64, _>("hidden_in_context").map_err(|e| e.to_string())? != 0,
+                });
+            }
 
-        let mut rq = QueryBuilder::<Sqlite>::new(
-            "SELECT msg_id, ref_order, display_name, source_path, live_source, hidden_in_context
-             FROM message_live_references WHERE owner_type = ",
-        );
-        rq.push_bind(&key.owner_type)
-            .push(" AND owner_id = ")
-            .push_bind(&key.owner_id)
-            .push(" AND topic_id = ")
-            .push_bind(&key.topic_id)
-            .push(" AND msg_id IN (");
-        let mut rsep = rq.separated(",");
-        for id in chunk {
-            rsep.push_bind(*id);
-        }
-        rsep.push_unseparated(") ORDER BY msg_id, ref_order ASC");
-        let rrows = rq
-            .build()
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        for row in rrows {
-            let id: String = row.try_get("msg_id").map_err(|e| e.to_string())?;
-            existing_refs.entry(id).or_default().push(LiveRefTuple {
-                order: row.try_get("ref_order").map_err(|e| e.to_string())?,
-                display_name: row.try_get("display_name").map_err(|e| e.to_string())?,
-                source_path: row.try_get("source_path").map_err(|e| e.to_string())?,
-                live_source: row.try_get("live_source").map_err(|e| e.to_string())?,
-                hidden_in_context: row.try_get::<i64, _>("hidden_in_context").map_err(|e| e.to_string())? != 0,
-            });
+            let mut rq = QueryBuilder::<Sqlite>::new(
+                "SELECT msg_id, ref_order, display_name, source_path, live_source, hidden_in_context
+                 FROM message_live_references WHERE owner_type = ",
+            );
+            rq.push_bind(&key.owner_type)
+                .push(" AND owner_id = ")
+                .push_bind(&key.owner_id)
+                .push(" AND topic_id = ")
+                .push_bind(&key.topic_id)
+                .push(" AND msg_id IN (");
+            let mut rsep = rq.separated(",");
+            for id in chunk {
+                rsep.push_bind(*id);
+            }
+            rsep.push_unseparated(") ORDER BY msg_id, ref_order ASC");
+            let rrows = rq
+                .build()
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            for row in rrows {
+                let id: String = row.try_get("msg_id").map_err(|e| e.to_string())?;
+                existing_refs.entry(id).or_default().push(LiveRefTuple {
+                    order: row.try_get("ref_order").map_err(|e| e.to_string())?,
+                    display_name: row.try_get("display_name").map_err(|e| e.to_string())?,
+                    source_path: row.try_get("source_path").map_err(|e| e.to_string())?,
+                    live_source: row.try_get("live_source").map_err(|e| e.to_string())?,
+                    hidden_in_context: row.try_get::<i64, _>("hidden_in_context").map_err(|e| e.to_string())? != 0,
+                });
+            }
         }
     }
 
@@ -1698,8 +2097,12 @@ pub(crate) async fn upsert_hub_messages_in_tx(
     };
 
     let mut written = 0usize;
-    for msg in messages {
-        if msg.id.is_empty() || active_gens.contains(&msg.id) {
+    for msg_item in messages {
+        let msg = msg_item.borrow();
+        if msg.id.is_empty()
+            || active_gens.contains(&msg.id)
+            || pending_msg_ids.contains(&msg.id)
+        {
             continue;
         }
         let content_hash = normalized_message_hash(msg);
@@ -1788,6 +2191,7 @@ pub(crate) async fn upsert_hub_messages_in_tx(
             None
         };
 
+        let mut msg_rowid: Option<i64> = None;
         if is_new
             || content_changed
             || hash_changed
@@ -1796,7 +2200,7 @@ pub(crate) async fn upsert_hub_messages_in_tx(
             || ordinal_or_finish_changed
         {
             // ON CONFLICT DO UPDATE (never INSERT OR REPLACE) preserves render_cache & FK children!
-            sqlx::query(
+            let rowid: i64 = sqlx::query_scalar(
                 "INSERT INTO messages (
                     owner_type, owner_id, topic_id, msg_id, role, name, agent_id, content,
                     timestamp, is_group_message, group_id, finish_reason, content_hash,
@@ -1815,7 +2219,8 @@ pub(crate) async fn upsert_hub_messages_in_tx(
                     updated_at = excluded.updated_at,
                     deleted_at = NULL,
                     sync_origin = 'hub',
-                    remote_ordinal = excluded.remote_ordinal",
+                    remote_ordinal = excluded.remote_ordinal
+                 RETURNING rowid",
             )
             .bind(&key.owner_type)
             .bind(&key.owner_id)
@@ -1833,9 +2238,10 @@ pub(crate) async fn upsert_hub_messages_in_tx(
             .bind(msg.timestamp)
             .bind(effective_updated_at)
             .bind(msg.remote_ordinal)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| format!("写入 Hub 消息({}) 失败: {e}", msg.id))?;
+            msg_rowid = Some(rowid);
             written += 1;
         }
 
@@ -1855,24 +2261,35 @@ pub(crate) async fn upsert_hub_messages_in_tx(
             .map_err(|e| e.to_string())?;
         }
 
-        // FTS: update ONLY on new row or content text change.
+        // FTS: update ONLY on new row or content text change, anchored on `rowid = messages.rowid`.
         if is_new || content_changed {
-            sqlx::query(
-                "DELETE FROM messages_fts
-                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?",
-            )
-            .bind(&key.owner_type)
-            .bind(&key.owner_id)
-            .bind(&key.topic_id)
-            .bind(&msg.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+            let rowid = match msg_rowid {
+                Some(id) => id,
+                None => sqlx::query_scalar::<_, i64>(
+                    "SELECT rowid FROM messages
+                     WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?",
+                )
+                .bind(&key.owner_type)
+                .bind(&key.owner_id)
+                .bind(&key.topic_id)
+                .bind(&msg.id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?,
+            };
+            if !is_new {
+                sqlx::query("DELETE FROM messages_fts WHERE rowid = ?")
+                    .bind(rowid)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
 
             sqlx::query(
-                "INSERT INTO messages_fts (msg_id, topic_id, content, owner_type, owner_id)
-                 VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id)
+                 VALUES (?, ?, ?, ?, ?, ?)",
             )
+            .bind(rowid)
             .bind(&msg.id)
             .bind(&key.topic_id)
             .bind(&msg.content)
@@ -1885,124 +2302,132 @@ pub(crate) async fn upsert_hub_messages_in_tx(
 
         // Attachments: unconditionally diffed & updated (preserves CAS internal_path/thumbnail/extracted_text/image_frames/extraction_version).
         if is_new || attachments_changed {
-            for (idx, (att, hash, status, src, internal_path)) in valid_atts.iter().enumerate() {
-                let att_created = att.created_at.unwrap_or(msg.timestamp);
-                let size_i64 = i64::try_from(att.size).unwrap_or(i64::MAX);
-                sqlx::query(
-                    "INSERT INTO attachments (
-                        hash, mime_type, size, internal_path, created_at, updated_at
-                     ) VALUES (?, ?, ?, ?, ?, ?)
-                     ON CONFLICT(hash) DO UPDATE SET
-                        mime_type = CASE
-                            WHEN attachments.internal_path <> '' AND attachments.mime_type <> '' THEN attachments.mime_type
-                            WHEN excluded.mime_type <> '' THEN excluded.mime_type
-                            ELSE attachments.mime_type
-                        END,
-                        size = CASE
-                            WHEN attachments.internal_path <> '' AND attachments.size > 0 THEN attachments.size
-                            WHEN excluded.size > 0 THEN excluded.size
-                            ELSE attachments.size
-                        END,
-                        internal_path = CASE WHEN attachments.internal_path <> '' THEN attachments.internal_path ELSE excluded.internal_path END,
-                        updated_at = MAX(attachments.updated_at, excluded.updated_at)",
-                )
-                .bind(hash)
-                .bind(&att.mime_type)
-                .bind(size_i64)
-                .bind(*internal_path)
-                .bind(att_created)
-                .bind(now)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| format!("写入附件索引({}) 失败: {e}", hash))?;
+            if !valid_atts.is_empty() {
+                for (idx, (att, hash, status, src, internal_path)) in valid_atts.iter().enumerate() {
+                    let att_created = att.created_at.unwrap_or(msg.timestamp);
+                    let size_i64 = i64::try_from(att.size).unwrap_or(i64::MAX);
+                    sqlx::query(
+                        "INSERT INTO attachments (
+                            hash, mime_type, size, internal_path, created_at, updated_at
+                         ) VALUES (?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(hash) DO UPDATE SET
+                            mime_type = CASE
+                                WHEN attachments.internal_path <> '' AND attachments.mime_type <> '' THEN attachments.mime_type
+                                WHEN excluded.mime_type <> '' THEN excluded.mime_type
+                                ELSE attachments.mime_type
+                            END,
+                            size = CASE
+                                WHEN attachments.internal_path <> '' AND attachments.size > 0 THEN attachments.size
+                                WHEN excluded.size > 0 THEN excluded.size
+                                ELSE attachments.size
+                            END,
+                            internal_path = CASE WHEN attachments.internal_path <> '' THEN attachments.internal_path ELSE excluded.internal_path END,
+                            updated_at = MAX(attachments.updated_at, excluded.updated_at)",
+                    )
+                    .bind(hash)
+                    .bind(&att.mime_type)
+                    .bind(size_i64)
+                    .bind(*internal_path)
+                    .bind(att_created)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| format!("写入附件索引({}) 失败: {e}", hash))?;
 
+                    sqlx::query(
+                        "INSERT INTO message_attachments (
+                            owner_type, owner_id, topic_id, msg_id, hash, attachment_order,
+                            display_name, src, status, created_at, hidden_in_context
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(owner_type, owner_id, topic_id, msg_id, attachment_order)
+                         DO UPDATE SET
+                            hash = excluded.hash,
+                            display_name = excluded.display_name,
+                            src = excluded.src,
+                            status = excluded.status,
+                            created_at = excluded.created_at,
+                            hidden_in_context = excluded.hidden_in_context",
+                    )
+                    .bind(&key.owner_type)
+                    .bind(&key.owner_id)
+                    .bind(&key.topic_id)
+                    .bind(&msg.id)
+                    .bind(hash)
+                    .bind(idx as i32)
+                    .bind(&att.name)
+                    .bind(*src)
+                    .bind(*status)
+                    .bind(att_created)
+                    .bind(if att.hidden_in_context { 1_i64 } else { 0_i64 })
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| format!("写入消息附件关联({}) 失败: {e}", msg.id))?;
+                }
+            }
+
+            if !is_new && prev_att_tuples.len() > valid_atts.len() {
                 sqlx::query(
-                    "INSERT INTO message_attachments (
-                        owner_type, owner_id, topic_id, msg_id, hash, attachment_order,
-                        display_name, src, status, created_at, hidden_in_context
-                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                     ON CONFLICT(owner_type, owner_id, topic_id, msg_id, attachment_order)
-                     DO UPDATE SET
-                        hash = excluded.hash,
-                        display_name = excluded.display_name,
-                        src = excluded.src,
-                        status = excluded.status,
-                        created_at = excluded.created_at,
-                        hidden_in_context = excluded.hidden_in_context",
+                    "DELETE FROM message_attachments
+                     WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
+                       AND attachment_order >= ?",
                 )
                 .bind(&key.owner_type)
                 .bind(&key.owner_id)
                 .bind(&key.topic_id)
                 .bind(&msg.id)
-                .bind(hash)
-                .bind(idx as i32)
-                .bind(&att.name)
-                .bind(*src)
-                .bind(*status)
-                .bind(att_created)
-                .bind(if att.hidden_in_context { 1_i64 } else { 0_i64 })
+                .bind(valid_atts.len() as i32)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("写入消息附件关联({}) 失败: {e}", msg.id))?;
+                .map_err(|e| e.to_string())?;
             }
-
-            sqlx::query(
-                "DELETE FROM message_attachments
-                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
-                   AND attachment_order >= ?",
-            )
-            .bind(&key.owner_type)
-            .bind(&key.owner_id)
-            .bind(&key.topic_id)
-            .bind(&msg.id)
-            .bind(valid_atts.len() as i32)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
         }
 
         // Live references (Q4-B): unconditionally diffed & updated into message_live_references.
         if is_new || live_refs_changed {
-            for lr in &desired_ref_tuples {
+            if !desired_ref_tuples.is_empty() {
+                for lr in &desired_ref_tuples {
+                    sqlx::query(
+                        "INSERT INTO message_live_references (
+                            owner_type, owner_id, topic_id, msg_id, ref_order,
+                            display_name, source_path, live_source, hidden_in_context
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(owner_type, owner_id, topic_id, msg_id, ref_order)
+                         DO UPDATE SET
+                            display_name = excluded.display_name,
+                            source_path = excluded.source_path,
+                            live_source = excluded.live_source,
+                            hidden_in_context = excluded.hidden_in_context",
+                    )
+                    .bind(&key.owner_type)
+                    .bind(&key.owner_id)
+                    .bind(&key.topic_id)
+                    .bind(&msg.id)
+                    .bind(lr.order)
+                    .bind(&lr.display_name)
+                    .bind(&lr.source_path)
+                    .bind(&lr.live_source)
+                    .bind(if lr.hidden_in_context { 1_i64 } else { 0_i64 })
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| format!("写入实时引用({}) 失败: {e}", msg.id))?;
+                }
+            }
+
+            if !is_new && prev_ref_tuples.len() > desired_ref_tuples.len() {
                 sqlx::query(
-                    "INSERT INTO message_live_references (
-                        owner_type, owner_id, topic_id, msg_id, ref_order,
-                        display_name, source_path, live_source, hidden_in_context
-                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                     ON CONFLICT(owner_type, owner_id, topic_id, msg_id, ref_order)
-                     DO UPDATE SET
-                        display_name = excluded.display_name,
-                        source_path = excluded.source_path,
-                        live_source = excluded.live_source,
-                        hidden_in_context = excluded.hidden_in_context",
+                    "DELETE FROM message_live_references
+                     WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
+                       AND ref_order >= ?",
                 )
                 .bind(&key.owner_type)
                 .bind(&key.owner_id)
                 .bind(&key.topic_id)
                 .bind(&msg.id)
-                .bind(lr.order)
-                .bind(&lr.display_name)
-                .bind(&lr.source_path)
-                .bind(&lr.live_source)
-                .bind(if lr.hidden_in_context { 1_i64 } else { 0_i64 })
+                .bind(desired_ref_tuples.len() as i32)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("写入实时引用({}) 失败: {e}", msg.id))?;
+                .map_err(|e| e.to_string())?;
             }
-
-            sqlx::query(
-                "DELETE FROM message_live_references
-                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
-                   AND ref_order >= ?",
-            )
-            .bind(&key.owner_type)
-            .bind(&key.owner_id)
-            .bind(&key.topic_id)
-            .bind(&msg.id)
-            .bind(desired_ref_tuples.len() as i32)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
         }
     }
 
@@ -2116,11 +2541,11 @@ pub async fn apply_topic_messages_page(
         }
     }
 
-    // 3. Filter incoming messages for SinceSeq (avoid creating islands outside loaded ranges).
-    let messages_to_write: Vec<HubMessageDto> = match mode {
+    // 3. Filter incoming messages for SinceSeq (borrowing without cloning HubMessageDto).
+    let written_messages = match mode {
         HubPageApplyMode::SinceSeq { cur_tail_hi } => {
             let allow_tail_extension = response.tail_contiguous == Some(true);
-            response
+            let filtered: Vec<&HubMessageDto> = response
                 .messages
                 .iter()
                 .filter(|m| {
@@ -2136,20 +2561,22 @@ pub async fn apply_topic_messages_page(
                     }
                     false
                 })
-                .cloned()
-                .collect()
+                .collect();
+            upsert_hub_messages_in_tx(&mut tx, key, &filtered, &cas_map).await?
         }
-        _ => response.messages.clone(),
+        _ => upsert_hub_messages_in_tx(&mut tx, key, &response.messages, &cas_map).await?,
     };
 
-    // 5. Upsert messages with full cache invalidation matrix.
-    let written_messages =
-        upsert_hub_messages_in_tx(&mut tx, key, &messages_to_write, &cas_map).await?;
-
-    // 6. Apply explicit deletedIds (strictly keeping 'local' unsynced & active_generations).
+    // 6. Apply explicit deletedIds (strictly keeping 'local' unsynced, active_generations & pending outbox).
     let mut deleted_messages = 0usize;
-    if !response.deleted_ids.is_empty() {
-        for chunk in response.deleted_ids.chunks(400) {
+    if !response.deleted_ids.is_empty() && !has_pending_topic_destructive_outbox(&mut tx, key).await? {
+        let pending_msg_ids = pending_outbox_message_ids(&mut tx, key).await?;
+        let filtered_deleted_ids: Vec<&String> = response
+            .deleted_ids
+            .iter()
+            .filter(|id| !pending_msg_ids.contains(id.as_str()))
+            .collect();
+        for chunk in filtered_deleted_ids.chunks(400) {
             for table in ["render_cache", "message_attachments", "message_live_references"] {
                 let mut q = QueryBuilder::<Sqlite>::new(format!("DELETE FROM {table} WHERE owner_type = "));
                 q.push_bind(&key.owner_type)
@@ -2274,75 +2701,195 @@ pub async fn apply_topic_messages_page(
     })
 }
 
-/// Persist a freshly downloaded avatar image (`dominant_color = NULL`, `deleted_at = NULL`).
-pub async fn apply_avatar_download(
+/// Atomically persist the terminal `HubMessageDto` attached to a `/ws-hub` `turn_end` frame,
+/// pre-compiling its `render_cache` blocks outside SQLite so the UI settles with zero extra fetch.
+pub(crate) async fn apply_single_hub_message_from_turn_end(
     db: &DbState,
-    owner_type: &str,
-    owner_id: &str,
-    mime_type: &str,
-    bytes: &[u8],
-) -> Result<String, String> {
-    if !is_valid_avatar_owner(owner_type, owner_id) {
-        return Err(format!("无效头像所有者 {owner_type}/{owner_id}"));
-    }
-    let hash = calculate_sha256(bytes);
+    attachments_root: Option<&Path>,
+    key: &TopicKey,
+    msg: &HubMessageDto,
+) -> Result<(Vec<ContentBlock>, u64, i64), String> {
+    let (blocks, render_bytes) = compile_and_serialize_render_async(msg.content.clone()).await?;
+    let cas_map =
+        resolve_cas_attachments_for_batch(&db.pool, attachments_root, std::slice::from_ref(msg))
+            .await?;
+
+    let mut tx = db.write_transaction("hub.apply.turn_end").await?;
+    upsert_hub_messages_in_tx(&mut tx, key, std::slice::from_ref(msg), &cas_map).await?;
+
+    let content_hash = normalized_message_hash(msg);
     let now = now_millis();
-
-    let mut tx = db.write_transaction("hub.apply").await?;
-    let parent_is_live = match owner_type {
-        "user" => true,
-        "agent" => sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM agents WHERE owner_type = 'agent' AND agent_id = ? AND deleted_at IS NULL)",
-        )
-        .bind(owner_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?,
-        "group" => sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM groups WHERE owner_type = 'group' AND group_id = ? AND deleted_at IS NULL)",
-        )
-        .bind(owner_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?,
-        _ => false,
-    };
-    if !parent_is_live {
-        tx.commit().await?;
-        return Ok(hash);
-    }
-
     sqlx::query(
-        "INSERT INTO avatars (
-            owner_type, owner_id, avatar_hash, mime_type, image_data,
-            dominant_color, updated_at, deleted_at
-         ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL)
-         ON CONFLICT(owner_type, owner_id) DO UPDATE SET
-            avatar_hash = excluded.avatar_hash,
-            mime_type = excluded.mime_type,
-            image_data = excluded.image_data,
-            dominant_color = NULL,
-            updated_at = excluded.updated_at,
-            deleted_at = NULL",
+        "INSERT INTO render_cache (
+            owner_type, owner_id, topic_id, msg_id, render_content, content_hash,
+            renderer_schema_version, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(owner_type, owner_id, topic_id, msg_id) DO UPDATE SET
+            render_content = excluded.render_content,
+            content_hash = excluded.content_hash,
+            renderer_schema_version = excluded.renderer_schema_version,
+            updated_at = excluded.updated_at",
     )
-    .bind(owner_type)
-    .bind(owner_id)
-    .bind(&hash)
-    .bind(mime_type)
-    .bind(bytes)
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .bind(&msg.id)
+    .bind(render_bytes)
+    .bind(&content_hash)
+    .bind(RENDERER_SCHEMA_VERSION)
     .bind(now)
     .execute(&mut *tx)
     .await
-    .map_err(|e| format!("保存 Hub 头像({owner_type}/{owner_id}) 失败: {e}"))?;
+    .map_err(|e| format!("写入 turn_end render_cache 失败: {e}"))?;
+
+    // Merge remote_ordinal into topic ranges and advance remote_msg_count.
+    if let Some((ranges_json, cur_remote_count)) = sqlx::query_as::<_, (String, Option<i64>)>(
+        "SELECT loaded_ranges_json, remote_msg_count FROM topics
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+    )
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    {
+        let next_count = cur_remote_count
+            .unwrap_or(0)
+            .max(msg.remote_ordinal.saturating_add(1));
+        let prev_ranges = parse_loaded_ranges(&ranges_json);
+        let merged = if msg.remote_ordinal >= 0 {
+            merge_loaded_ranges(
+                prev_ranges,
+                Some(LoadedRange(msg.remote_ordinal, msg.remote_ordinal)),
+            )
+        } else {
+            prev_ranges
+        };
+        let clamped = clamp_loaded_ranges(merged, next_count);
+        let next_ranges_json = serialize_loaded_ranges(&clamped);
+        sqlx::query(
+            "UPDATE topics
+             SET remote_msg_count = ?,
+                 remote_last_message_at = MAX(remote_last_message_at, ?),
+                 loaded_ranges_json = ?
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+        )
+        .bind(next_count)
+        .bind(msg.updated_at.max(msg.timestamp))
+        .bind(&next_ranges_json)
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    recompute_topic_activity(&mut tx, key).await?;
+    let topic_updated_at: i64 = sqlx::query_scalar(
+        "SELECT MAX(updated_at, last_message_updated_at) FROM topics
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+    )
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .unwrap_or(now);
+
     tx.commit().await?;
-    Ok(hash)
+    Ok((blocks, msg.timestamp.max(0) as u64, topic_updated_at))
+}
+
+/// Persist a batch of freshly downloaded avatar images in a single SQLite write transaction
+/// (`dominant_color = NULL`, `deleted_at = NULL`).
+pub async fn apply_avatar_downloads_batch(
+    db: &DbState,
+    batch: &[(String, String, String, Vec<u8>)],
+) -> Result<usize, String> {
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    let prepared: Vec<(&str, &str, &str, &[u8], String)> = batch
+        .iter()
+        .filter(|(owner_type, owner_id, _, _)| is_valid_avatar_owner(owner_type, owner_id))
+        .map(|(owner_type, owner_id, mime_type, bytes)| {
+            let hash = calculate_sha256(bytes);
+            (
+                owner_type.as_str(),
+                owner_id.as_str(),
+                mime_type.as_str(),
+                bytes.as_slice(),
+                hash,
+            )
+        })
+        .collect();
+    if prepared.is_empty() {
+        return Ok(0);
+    }
+    let now = now_millis();
+
+    let mut tx = db.write_transaction("hub.apply").await?;
+    let mut written = 0usize;
+    for (owner_type, owner_id, mime_type, bytes, hash) in prepared {
+        let parent_is_live = match owner_type {
+            "user" => true,
+            "agent" => sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE owner_type = 'agent' AND agent_id = ? AND deleted_at IS NULL)",
+            )
+            .bind(owner_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?,
+            "group" => sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM groups WHERE owner_type = 'group' AND group_id = ? AND deleted_at IS NULL)",
+            )
+            .bind(owner_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?,
+            _ => false,
+        };
+        if !parent_is_live {
+            continue;
+        }
+
+        sqlx::query(
+            "INSERT INTO avatars (
+                owner_type, owner_id, avatar_hash, mime_type, image_data,
+                dominant_color, updated_at, deleted_at
+             ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL)
+             ON CONFLICT(owner_type, owner_id) DO UPDATE SET
+                avatar_hash = excluded.avatar_hash,
+                mime_type = excluded.mime_type,
+                image_data = excluded.image_data,
+                dominant_color = NULL,
+                updated_at = excluded.updated_at,
+                deleted_at = NULL",
+        )
+        .bind(owner_type)
+        .bind(owner_id)
+        .bind(&hash)
+        .bind(mime_type)
+        .bind(bytes)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("保存 Hub 头像({owner_type}/{owner_id}) 失败: {e}"))?;
+        written += 1;
+    }
+    tx.commit().await?;
+    Ok(written)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::vcp_modules::hub::types::{HubAttachmentDto, HubLiveReferenceDto};
     use serde_json::json;
+    use std::path::PathBuf;
 
     pub(crate) async fn create_hub_test_db() -> DbState {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -2445,9 +2992,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_conflict_preserves_agent_protected_cols_and_group_local_settings() {
+    async fn on_conflict_preserves_agent_protected_cols_and_updates_unified_group() {
         let db = create_hub_test_db().await;
-        // Pre-seed mobile-only columns and group_local_settings
+        // Pre-seed mobile-only columns on agent and unified group settings
         sqlx::query(
             "INSERT INTO agents (owner_type, agent_id, name, system_prompt, mobile_system_prompt, model, use_temperature, voice_config, updated_at)
              VALUES ('agent', 'a1', 'Old', 'old', 'MY MOBILE PROMPT', 'old-model', 1, '{\"enabled\":true}', 10)",
@@ -2456,10 +3003,8 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO groups (owner_type, group_id, name, mode, updated_at)
-             VALUES ('group', 'g1', 'OldGroup', 'sequential', 10);
-             INSERT INTO group_local_settings (group_id, settings_json, updated_at)
-             VALUES ('g1', '{\"chatMode\":\"jev\"}', 10);",
+            "INSERT INTO groups (owner_type, group_id, name, mode, enable_context_message_window, context_message_window_size, updated_at)
+             VALUES ('group', 'g1', 'OldGroup', 'jev', 1, 55, 10);",
         )
         .execute(&db.pool)
         .await
@@ -2487,14 +3032,16 @@ mod tests {
         assert_eq!(use_temp, 1);
         assert_eq!(voice_cfg, r#"{"enabled":true}"#);
 
-        // group_local_settings MUST survive ON CONFLICT DO UPDATE (cleanup trigger not fired)
-        let local_settings: String = sqlx::query_scalar(
-            "SELECT settings_json FROM group_local_settings WHERE group_id = 'g1'",
+        // Unified group adopts desktop mode and preserves unspecified window columns
+        let (group_mode, win_enabled, win_size): (String, i64, i64) = sqlx::query_as(
+            "SELECT mode, enable_context_message_window, context_message_window_size FROM groups WHERE group_id = 'g1'",
         )
         .fetch_one(&db.pool)
         .await
         .unwrap();
-        assert_eq!(local_settings, r#"{"chatMode":"jev"}"#);
+        assert_eq!(group_mode, "sequential");
+        assert_eq!(win_enabled, 1);
+        assert_eq!(win_size, 55);
 
         let state = read_hub_sync_state(&db.pool).await.unwrap();
         assert_eq!(state.hub_epoch.as_deref(), Some("ep-1"));
@@ -2739,9 +3286,10 @@ mod tests {
         .unwrap();
         assert_eq!(surviving, vec!["h1", "local-1"]);
 
-        // Now archive topic via /hub/changes -> because local-1 exists, topic is UNBOUND (not soft-deleted)!
+        // Now archive topic via /hub/changes -> Step 4 marks is_archived = 1 & preserves local-1!
         let mut archived_topic = sample_topic("agent", "a1", "t1", 1, 20);
         archived_topic.is_archived = true;
+        archived_topic.metadata = json!({ "archivedAt": 123456 });
         let changes = HubChangesResponse {
             hub_epoch: "ep1".into(),
             latest_seq: 20,
@@ -2751,8 +3299,34 @@ mod tests {
             avatars: Vec::new(),
         };
         let archive_outcome = apply_changes(&db, &changes).await.unwrap();
-        assert_eq!(archive_outcome.unbound_topics, vec![key.clone()]);
+        assert_eq!(archive_outcome.archived_topics, vec![key.clone()]);
         assert!(archive_outcome.soft_deleted_topics.is_empty());
+
+        let (deleted_at, is_archived, archived_at): (Option<i64>, i64, Option<i64>) =
+            sqlx::query_as(
+                "SELECT deleted_at, is_archived, archived_at FROM topics WHERE topic_id = 't1'",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert!(deleted_at.is_none());
+        assert_eq!(is_archived, 1);
+        assert_eq!(archived_at, Some(123456));
+
+        // Now delete topic via /hub/changes -> because local-1 exists, topic is UNBOUND (not soft-deleted)!
+        let mut deleted_topic = sample_topic("agent", "a1", "t1", 1, 21);
+        deleted_topic.deleted_at = Some(21000);
+        let del_changes = HubChangesResponse {
+            hub_epoch: "ep1".into(),
+            latest_seq: 21,
+            truncated: false,
+            owners: Vec::new(),
+            topics: vec![deleted_topic],
+            avatars: Vec::new(),
+        };
+        let del_outcome = apply_changes(&db, &del_changes).await.unwrap();
+        assert_eq!(del_outcome.unbound_topics, vec![key.clone()]);
+        assert!(del_outcome.soft_deleted_topics.is_empty());
 
         let (deleted_at, remote_count, msg_count): (Option<i64>, Option<i64>, i64) =
             sqlx::query_as(

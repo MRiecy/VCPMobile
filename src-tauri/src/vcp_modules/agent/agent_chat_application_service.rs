@@ -2,10 +2,20 @@ use crate::vcp_modules::agent_service::{read_agent_config_internal, AgentConfigS
 use crate::vcp_modules::chat::voice_service::VoiceReplyPolicy;
 use crate::vcp_modules::chat_manager::ChatMessage;
 use crate::vcp_modules::db_manager::DbState;
+use crate::vcp_modules::hub::outbox::{
+    scope_allows_pre_submit_local_fallback, OutboxFlushError,
+};
+use crate::vcp_modules::hub::stream_bridge::{
+    await_hub_turn, build_hub_submit_message, build_submit_receipt, inspect_message_remote_state,
+    submit_chat_with_attachment_heal, HubTurnOutcome,
+};
+use crate::vcp_modules::hub::surface::{build_agent_surface_spec, surface_to_submit_options};
+use crate::vcp_modules::hub::types::{HubChatSubmitRequest, HubTopicRef};
+use crate::vcp_modules::hub::HubConnectionManager;
 use crate::vcp_modules::infra::vcp_http_endpoint::ChatRequestPurpose;
 use crate::vcp_modules::infra::vcp_ws_activity::ChatActivityGuard;
 use crate::vcp_modules::message_service;
-use crate::vcp_modules::settings_manager::{read_config, ChatEndpointMode, SettingsState};
+use crate::vcp_modules::settings_manager::{read_config, ChatEndpointMode, Settings, SettingsState};
 use crate::vcp_modules::topic_types::{MessageKey, TopicKey};
 use crate::vcp_modules::vcp_client::{
     freeze_chat_connection, message_transport_request_id, perform_vcp_request_registered,
@@ -66,6 +76,235 @@ impl PreparedAgentRequest {
     }
 }
 
+enum HubAgentAttempt {
+    Handled(Value),
+    FallbackToLocal,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_hub_agent_chat(
+    app_handle: &AppHandle,
+    agent_state: &AgentConfigState,
+    db_state: &DbState,
+    settings: &Settings,
+    payload: &AgentChatPayload,
+    stream_channel: Option<Channel<StreamEvent>>,
+    reply_policy: Option<Arc<VoiceReplyPolicy>>,
+    cancel: &CancellationToken,
+) -> Result<HubAgentAttempt, String> {
+    let Some(hub) = app_handle.try_state::<HubConnectionManager>() else {
+        return Ok(HubAgentAttempt::FallbackToLocal);
+    };
+    let topic_key = TopicKey::new("agent", &payload.agent_id, &payload.topic_id);
+    let Some(client) = hub
+        .resolve_online_chat_client(db_state, &topic_key, cancel)
+        .await
+    else {
+        return Ok(HubAgentAttempt::FallbackToLocal);
+    };
+
+    if cancel.is_cancelled() {
+        return Ok(HubAgentAttempt::Handled(json!({ "status": "cancelled" })));
+    }
+
+    let _activity = ChatActivityGuard::acquire(app_handle);
+    let bridge = hub.stream_bridge();
+    let (request_id, done_rx) = bridge
+        .begin_preparing_turn(
+            app_handle,
+            topic_key.clone(),
+            Some(payload.user_message.id.clone()),
+            stream_channel,
+            cancel.clone(),
+        )
+        .await;
+
+    // 1. Flush owner + topic Outbox barrier (uploads raw CAS attachments, flushes edits/truncations/topic.create).
+    if let Err(err) = hub
+        .outbox()
+        .flush_scope(app_handle, hub.inner(), &topic_key, cancel)
+        .await
+    {
+        match err {
+            OutboxFlushError::Cancelled => {
+                bridge
+                    .finish_preparing(request_id, HubTurnOutcome::Cancelled)
+                    .await;
+                return Ok(HubAgentAttempt::Handled(json!({ "status": "cancelled" })));
+            }
+            OutboxFlushError::Offline(msg) => {
+                // Step 3 Q4-A: BEFORE `submit` is sent, if only attachment uploads remain and
+                // local ToolBox URL is configured, allow graceful fallback to LocalDirectBackend.
+                let can_fallback = scope_allows_pre_submit_local_fallback(&db_state.pool, &topic_key)
+                    .await
+                    .unwrap_or(false)
+                    && freeze_chat_connection(settings, ChatRequestPurpose::Interactive).is_ok();
+                bridge
+                    .finish_preparing(request_id, HubTurnOutcome::Detached)
+                    .await;
+                if can_fallback {
+                    log::info!(
+                        "[AgentChatAppService] Hub went offline during pre-submit flush; falling back to LocalDirectBackend"
+                    );
+                    return Ok(HubAgentAttempt::FallbackToLocal);
+                }
+                return Err(format!("发送前同步失败: {msg}"));
+            }
+            other => {
+                bridge
+                    .finish_preparing(request_id, HubTurnOutcome::Failed(other.to_string()))
+                    .await;
+                return Err(format!("发送前同步失败: {other}"));
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        bridge
+            .finish_preparing(request_id, HubTurnOutcome::Cancelled)
+            .await;
+        return Ok(HubAgentAttempt::Handled(json!({ "status": "cancelled" })));
+    }
+
+    // 2. Build SurfaceSpec from local AgentConfig + mobile injection rules + optional voice guidance.
+    let agent_config =
+        match read_agent_config_internal(app_handle, agent_state, &payload.agent_id, Some(true))
+            .await
+        {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                bridge
+                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                    .await;
+                return Err(err);
+            }
+        };
+    let surface = match build_agent_surface_spec(
+        db_state,
+        &topic_key,
+        &agent_config,
+        reply_policy.as_deref(),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            bridge
+                .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                .await;
+            return Err(err);
+        }
+    };
+    let options = match surface_to_submit_options(surface) {
+        Ok(opt) => Some(opt),
+        Err(err) => {
+            bridge
+                .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                .await;
+            return Err(err);
+        }
+    };
+
+    // 3. Distinguish edit_resend (message already on desktop -> trigger="reply", NO duplicate message)
+    //    vs brand-new user message (message=Some(...)).
+    let (is_remote, updated_at) =
+        inspect_message_remote_state(&db_state.pool, &topic_key, &payload.user_message.id)
+            .await
+            .unwrap_or((false, 0));
+
+    let submit_req = if is_remote {
+        let receipt = build_submit_receipt(
+            &topic_key,
+            "edit_resend",
+            &format!("{}:{updated_at}", payload.user_message.id),
+            &format!(
+                "edit_resend:{}:{updated_at}:{}",
+                payload.user_message.id, payload.user_message.content
+            ),
+        );
+        HubChatSubmitRequest {
+            topic: HubTopicRef::from(&topic_key),
+            message: None,
+            remove_from: None,
+            remove: None,
+            trigger: Some("reply".to_string()),
+            prompt: None,
+            immediate: None,
+            speakers: None,
+            opening: None,
+            receipt,
+            options,
+        }
+    } else {
+        let submit_msg =
+            match build_hub_submit_message(&db_state.pool, &topic_key, &payload.user_message).await
+            {
+                Ok(m) => m,
+                Err(err) => {
+                    bridge
+                        .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                        .await;
+                    return Err(err);
+                }
+            };
+        let receipt = build_submit_receipt(
+            &topic_key,
+            "send",
+            &payload.user_message.id,
+            &format!("send:{}:{}", payload.user_message.id, payload.user_message.content),
+        );
+        HubChatSubmitRequest {
+            topic: HubTopicRef::from(&topic_key),
+            message: Some(submit_msg),
+            remove_from: None,
+            remove: None,
+            trigger: None,
+            prompt: None,
+            immediate: None,
+            speakers: None,
+            opening: None,
+            receipt,
+            options,
+        }
+    };
+
+    // 4. Submit to Desktop Hub (once dispatched, NEVER fall back to LocalDirectBackend!).
+    let submit_resp =
+        match submit_chat_with_attachment_heal(app_handle, hub.inner(), &client, &submit_req).await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let msg = err.to_string();
+                bridge
+                    .finish_preparing(request_id, HubTurnOutcome::Failed(msg.clone()))
+                    .await;
+                return Err(msg);
+            }
+        };
+
+    bridge
+        .mark_submitted(request_id, submit_resp.entry_id.clone())
+        .await;
+
+    // 5. Await authoritative turn settlement via /ws-hub (turn_snapshot / turn_delta / turn_end).
+    let outcome = await_hub_turn(app_handle, hub.inner(), &topic_key, request_id, done_rx, cancel).await;
+    match outcome {
+        HubTurnOutcome::Settled { reply_id, .. } => Ok(HubAgentAttempt::Handled(json!({
+            "status": "sent",
+            "messageId": reply_id,
+        }))),
+        HubTurnOutcome::Cancelled => Ok(HubAgentAttempt::Handled(json!({
+            "status": "cancelled",
+        }))),
+        HubTurnOutcome::OrphanReconciled | HubTurnOutcome::Detached => {
+            Ok(HubAgentAttempt::Handled(json!({
+                "status": "recovery_pending",
+            })))
+        }
+        HubTurnOutcome::Failed(err) => Err(err),
+    }
+}
+
 #[tauri::command]
 pub async fn handle_agent_chat_message(
     app_handle: AppHandle,
@@ -76,6 +315,24 @@ pub async fn handle_agent_chat_message(
     payload: AgentChatPayload,
     stream_channel: Channel<crate::vcp_modules::vcp_client::StreamEvent>,
 ) -> Result<Value, String> {
+    let settings = read_config(app_handle.clone(), settings_state).await?;
+    let cancel = CancellationToken::new();
+    match try_hub_agent_chat(
+        &app_handle,
+        &agent_state,
+        &db_state,
+        &settings,
+        &payload,
+        Some(stream_channel.clone()),
+        None,
+        &cancel,
+    )
+    .await?
+    {
+        HubAgentAttempt::Handled(val) => return Ok(val),
+        HubAgentAttempt::FallbackToLocal => {}
+    }
+
     let request = PreparedAgentRequest::acquire(
         &app_handle,
         &active_requests,
@@ -83,9 +340,8 @@ pub async fn handle_agent_chat_message(
         &payload.topic_id,
         &payload.user_message.id,
         Some(stream_channel.clone()),
-        CancellationToken::new(),
+        cancel,
     )?;
-    let settings = read_config(app_handle.clone(), settings_state).await?;
     let endpoint_mode = settings.server.endpoint_mode;
     let connection = freeze_chat_connection(&settings, ChatRequestPurpose::Interactive)?;
     let wry_app = app_handle.clone();
@@ -159,25 +415,93 @@ fn infer_endpoint_mode_from_url(endpoint_url: &str) -> ChatEndpointMode {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn process_prepared_agent_chat_message(
-    app_handle: AppHandle<impl tauri::Runtime>,
+    app_handle: AppHandle,
     agent_state: State<'_, AgentConfigState>,
     db_state: State<'_, DbState>,
     request: PreparedAgentRequest,
     payload: AgentChatPayload,
-    connection: ChatConnectionSnapshot,
+    connection: Option<ChatConnectionSnapshot>,
     stream_channel: Option<Channel<StreamEvent>>,
     append_user_msg: bool,
     reply_policy: Option<Arc<VoiceReplyPolicy>>,
 ) -> Result<Value, String> {
+    let settings = read_config(app_handle.clone(), app_handle.state::<SettingsState>()).await?;
+    let cancel = request.cancellation_token.clone();
+
+    if !append_user_msg {
+        if let Some(hub) = app_handle.try_state::<HubConnectionManager>() {
+            let topic_key = TopicKey::new("agent", &payload.agent_id, &payload.topic_id);
+            if hub
+                .resolve_online_chat_client(&db_state, &topic_key, &cancel)
+                .await
+                .is_some()
+            {
+                // Release local fake-ID lease before HubStreamBridge takes ownership under authoritative replyId.
+                drop(request);
+                match try_hub_agent_chat(
+                    &app_handle,
+                    &agent_state,
+                    &db_state,
+                    &settings,
+                    &payload,
+                    stream_channel.clone(),
+                    reply_policy.clone(),
+                    &cancel,
+                )
+                .await?
+                {
+                    HubAgentAttempt::Handled(val) => return Ok(val),
+                    HubAgentAttempt::FallbackToLocal => {
+                        let reacquired = PreparedAgentRequest::acquire(
+                            &app_handle,
+                            &app_handle.state::<ActiveRequests>(),
+                            &payload.agent_id,
+                            &payload.topic_id,
+                            &payload.user_message.id,
+                            stream_channel.clone(),
+                            cancel,
+                        )?;
+                        let conn = match connection {
+                            Some(c) => c,
+                            None => {
+                                freeze_chat_connection(&settings, ChatRequestPurpose::Interactive)?
+                            }
+                        };
+                        let wry_app = app_handle.clone();
+                        return process_prepared_agent_chat_message_inner(
+                            app_handle,
+                            Some(wry_app),
+                            Some(settings.server.endpoint_mode),
+                            agent_state,
+                            db_state,
+                            reacquired,
+                            payload,
+                            conn,
+                            stream_channel,
+                            append_user_msg,
+                            reply_policy,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+
+    let conn = match connection {
+        Some(c) => c,
+        None => freeze_chat_connection(&settings, ChatRequestPurpose::Interactive)?,
+    };
+    let wry_app = app_handle.clone();
     process_prepared_agent_chat_message_inner(
         app_handle,
-        None,
-        None,
+        Some(wry_app),
+        Some(settings.server.endpoint_mode),
         agent_state,
         db_state,
         request,
         payload,
-        connection,
+        conn,
         stream_channel,
         append_user_msg,
         reply_policy,

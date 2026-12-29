@@ -15,9 +15,9 @@ use tauri::Manager;
 // =================================================================
 // 本模块承载了整个 VCP 大模型会话上下文注入的核心生命周期：
 // 1. 【微观编织阶段】(assemble_history_for_vcp)：逐条迭代 SQLite 强类型 ChatMessage，
-//    将分钟级时间戳 (带 \n 物理 Token 防火墙) 以及发言人前缀消歧编织进每条消息正文。
-// 2. 【宏观拦截阶段】(apply_tarven_pipeline)：针对已序列化好的 messages 列表，
-//    进行 System Metadata 环境真理注入、System/User Tavern 规则终极前后拼接拼接与虚拟节点插入。
+//    将发言人前缀消歧及多模态附件引用编织进每条消息正文。
+// 2. 【宏观拦截阶段】(apply_tarven_pipeline_with_mode)：针对已序列化好的 messages 列表，
+//    执行统一官方预设与自定义 Tavern 规则（System/User 前后拼接与虚拟节点插入）。
 // 3. 【统一装配外观】(orchestrate_chat_context)：向单聊与群聊业务模块提供极度纯净的 Facade 入口。
 
 pub(crate) struct OrchestratedChatContext {
@@ -181,10 +181,8 @@ pub(crate) async fn orchestrate_chat_context_with_plugins(
     invite_prompt: Option<String>,
     reply_policy: Option<&VoiceReplyPolicy>,
 ) -> Result<OrchestratedChatContext, String> {
-    // One normalized snapshot drives both time anchoring and rule injection.
     let scope = topic.owner_type.as_str();
     let rules = crate::vcp_modules::chat::context_injection::fetch_active_rules(db, scope).await?;
-    let enable_time_anchoring = rules.iter().any(|rule| rule.id == "time_anchoring_v2");
 
     let (plugin_mode, active_local_plugins) = if endpoint_mode == ChatEndpointMode::VcpTools {
         (TarvenPluginMode::VcpToolsServer, Vec::new())
@@ -205,9 +203,9 @@ pub(crate) async fn orchestrate_chat_context_with_plugins(
         )
     };
 
-    // 2. 第一阶段：微观编织。进行强类型的发言人前缀及物理 Token 换行符时间隔离注入
+    // 2. 第一阶段：微观编织。进行强类型的发言人前缀消歧与附件引用编译
     let is_group = scope == "group";
-    let mut messages = assemble_history_for_vcp(history, is_group, enable_time_anchoring);
+    let mut messages = assemble_history_for_vcp(history, is_group);
 
     // 3. 如果是群聊且存在主动邀请词 (Invite Prompt)，将其作为最新一轮用户消息拼装，以接受后续 Tavern 规则注入
     if let Some(invite) = invite_prompt {
@@ -607,27 +605,13 @@ pub fn strip_hidden_tool_results(text: &str) -> String {
     collapsed
 }
 
-pub fn assemble_history_for_vcp(
-    history: &[ChatMessage],
-    is_group: bool,
-    enable_time_anchoring: bool,
-) -> Vec<Value> {
+pub fn assemble_history_for_vcp(history: &[ChatMessage], is_group: bool) -> Vec<Value> {
     let mut result = Vec::new();
 
     for msg in history
         .iter()
         .filter(|msg| !msg.is_thinking.unwrap_or(false))
     {
-        use chrono::TimeZone;
-        let formatted_time = if let Some(dt) = chrono::Local
-            .timestamp_millis_opt(msg.timestamp as i64)
-            .single()
-        {
-            dt.format("%Y-%m-%d %H:%M").to_string()
-        } else {
-            chrono::Local::now().format("%Y-%m-%d %H:%M").to_string()
-        };
-
         let mut combined_text = String::new();
 
         // 2. 发言人消歧前缀 (元数据 B) + 物理换行 2
@@ -776,20 +760,6 @@ pub fn assemble_history_for_vcp(
             combined_text.push_str("(用户消息中的附件已从上下文隐藏)");
         }
 
-        // 4. 新版时间锚定机制 (元数据 A - 伪系统/user内联块格式)
-        if enable_time_anchoring && msg.role == "user" {
-            // 对于 user 消息块，直接在内部注入
-            let username = msg
-                .name
-                .as_deref()
-                .filter(|n| !n.is_empty())
-                .unwrap_or("User");
-            combined_text.push_str(&format!(
-                "\n<system_meta>[系统提示]：{}发送于{}.</system_meta>",
-                username, formatted_time
-            ));
-        }
-
         if !combined_text.trim().is_empty() {
             content_parts.insert(
                 0,
@@ -823,23 +793,6 @@ pub fn assemble_history_for_vcp(
         }
         // 将当前消息推入结果列表
         result.push(val);
-
-        // 如果是 非user 消息且启用了时间锚定，在后面追加一个伪系统 user 块
-        if enable_time_anchoring && msg.role != "user" {
-            let agent_name = msg
-                .name
-                .as_deref()
-                .filter(|n| !n.is_empty())
-                .unwrap_or("AI");
-            let pseudo_user_msg = json!({
-                "role": "user",
-                "content": format!(
-                    "<system_meta>[系统提示]：上条消息由{}发送于{}.</system_meta>",
-                    agent_name, formatted_time
-                )
-            });
-            result.push(pseudo_user_msg);
-        }
     }
 
     result

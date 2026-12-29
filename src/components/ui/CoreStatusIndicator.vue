@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
-import { useNotificationStore } from '../../core/stores/notification';
+import { invoke } from '@tauri-apps/api/core';
+import { useNotificationStore, type HubOutboxStatusDto } from '../../core/stores/notification';
 import { useSettingsStore } from '../../core/stores/settings';
 
 const notificationStore = useNotificationStore();
@@ -10,9 +11,65 @@ const rootRef = ref<HTMLElement | null>(null);
 const cardOpen = ref(false);
 
 const hubStatus = computed(() => notificationStore.hubStatus);
+const outboxStatus = computed(() => notificationStore.hubOutboxStatus);
 const coreStatus = computed(() => notificationStore.vcpCoreStatus);
 const logStatus = computed(() => notificationStore.vcpStatus);
 const hasToolBoxUrl = computed(() => Boolean(settingsStore.settings?.server.url?.trim()));
+const outboxBusy = ref(false);
+
+const outboxActiveCount = computed(
+  () =>
+    outboxStatus.value.pendingCount
+    + outboxStatus.value.inflightCount
+    + outboxStatus.value.retryWaitCount,
+);
+const outboxFailedCount = computed(
+  () => outboxStatus.value.rejectedCount + outboxStatus.value.deadLetterCount,
+);
+const outboxTotalCount = computed(() => outboxActiveCount.value + outboxFailedCount.value);
+
+const outboxSummaryText = computed(() => {
+  const parts: string[] = [];
+  if (outboxActiveCount.value > 0) parts.push(`${outboxActiveCount.value} PENDING`);
+  if (outboxFailedCount.value > 0) parts.push(`${outboxFailedCount.value} REJECTED`);
+  return parts.length > 0 ? `OUTBOX: ${parts.join(' · ')}` : '';
+});
+
+const refreshOutboxStatus = async () => {
+  if (!hubStatus.value.enabled) return;
+  try {
+    const next = await invoke<HubOutboxStatusDto>('hub_get_outbox_status');
+    notificationStore.updateHubOutboxStatus(next);
+  } catch (err) {
+    console.warn('[CoreStatusIndicator] Failed to read outbox status:', err);
+  }
+};
+
+const handleRetryOutbox = async () => {
+  if (outboxBusy.value) return;
+  outboxBusy.value = true;
+  try {
+    const next = await invoke<HubOutboxStatusDto>('hub_retry_rejected_outbox', {});
+    notificationStore.updateHubOutboxStatus(next);
+  } catch (err) {
+    console.warn('[CoreStatusIndicator] Failed to retry rejected outbox:', err);
+  } finally {
+    outboxBusy.value = false;
+  }
+};
+
+const handleClearOutbox = async () => {
+  if (outboxBusy.value) return;
+  outboxBusy.value = true;
+  try {
+    const next = await invoke<HubOutboxStatusDto>('hub_clear_rejected_outbox', {});
+    notificationStore.updateHubOutboxStatus(next);
+  } catch (err) {
+    console.warn('[CoreStatusIndicator] Failed to clear rejected outbox:', err);
+  } finally {
+    outboxBusy.value = false;
+  }
+};
 
 const statusConfig = computed(() => {
   const core = coreStatus.value.status;
@@ -156,6 +213,9 @@ const handleKeydown = (event: KeyboardEvent) => {
 };
 
 watch(cardOpen, (open) => {
+  if (open && hubStatus.value.enabled) {
+    void refreshOutboxStatus();
+  }
   if (typeof document === 'undefined') return;
   if (open) {
     document.addEventListener('pointerdown', handleDocumentPointerDown, true);
@@ -223,6 +283,36 @@ onUnmounted(() => {
         <p v-if="bulkLine" class="text-[10px] font-mono text-amber-600 dark:text-amber-400 truncate tabular-nums">
           {{ bulkLine }}
         </p>
+        <div
+          v-if="hubStatus.enabled && outboxTotalCount > 0"
+          data-testid="hub-outbox-row"
+          class="flex items-center justify-between gap-2 pt-1"
+        >
+          <span
+            class="text-[10px] font-mono truncate tabular-nums"
+            :class="outboxFailedCount > 0 ? 'text-red-500 dark:text-red-400' : 'opacity-65'"
+          >
+            {{ outboxSummaryText }}
+          </span>
+          <div v-if="outboxFailedCount > 0" class="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              :disabled="outboxBusy"
+              class="px-1.5 py-0.5 rounded font-mono text-[9px] border border-black/10 dark:border-white/15 bg-transparent text-[var(--primary-text)] active:opacity-60 disabled:opacity-40 cursor-pointer"
+              @click="handleRetryOutbox"
+            >
+              重试
+            </button>
+            <button
+              type="button"
+              :disabled="outboxBusy"
+              class="px-1.5 py-0.5 rounded font-mono text-[9px] border border-black/10 dark:border-white/15 bg-transparent text-[var(--secondary-text)] active:opacity-60 disabled:opacity-40 cursor-pointer"
+              @click="handleClearOutbox"
+            >
+              清除
+            </button>
+          </div>
+        </div>
       </div>
 
       <div class="space-y-1 border-t border-black/5 dark:border-white/10 pt-2">

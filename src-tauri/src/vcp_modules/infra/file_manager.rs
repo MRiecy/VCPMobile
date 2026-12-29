@@ -264,15 +264,53 @@ pub(crate) fn resolve_existing_attachment_path(
     stored_path: &str,
     expected_size: u64,
 ) -> Result<Option<PathBuf>, String> {
+    let canonical_root = match fs::canonicalize(attachments_root) {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot resolve attachment CAS root: {error}")),
+    };
+    resolve_existing_attachment_path_with_canonical_root(
+        attachments_root,
+        &canonical_root,
+        hash,
+        stored_path,
+        expected_size,
+    )
+}
+
+/// Batch-optimized variant that reuses a pre-canonicalized `attachments_root` and
+/// performs a single `symlink_metadata` stat per candidate file.
+pub(crate) fn resolve_existing_attachment_path_with_canonical_root(
+    attachments_root: &Path,
+    canonical_root: &Path,
+    hash: &str,
+    stored_path: &str,
+    expected_size: u64,
+) -> Result<Option<PathBuf>, String> {
     let Some(candidate) = current_attachment_path(attachments_root, hash, stored_path)? else {
         return Ok(None);
     };
-    match fs::symlink_metadata(&candidate) {
+    let source_metadata = match fs::symlink_metadata(&candidate) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("cannot inspect attachment CAS file: {error}")),
-        Ok(_) => {}
+        Ok(meta) => meta,
+    };
+    if !source_metadata.file_type().is_file() || source_metadata.len() != expected_size {
+        return Err("attachment CAS file is not the expected real regular file".to_string());
     }
-    validate_attachment_cas_path(attachments_root, &candidate, hash, expected_size).map(Some)
+    let canonical = fs::canonicalize(&candidate)
+        .map_err(|error| format!("cannot resolve attachment CAS file: {error}"))?;
+    if canonical.parent() != Some(canonical_root) {
+        return Err("attachment CAS file escaped its fixed root".to_string());
+    }
+    let stem = canonical
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| "attachment CAS file name is invalid".to_string())?;
+    if stem != hash {
+        return Err("attachment CAS file name does not match its hash".to_string());
+    }
+    Ok(Some(canonical))
 }
 
 fn current_thumbnail_path(root: &Path, hash: &str, stored: Option<&str>) -> Option<String> {
@@ -623,6 +661,7 @@ pub(crate) fn normalize_attachment_mime(value: &str) -> Result<String, String> {
     Ok(mime)
 }
 
+#[cfg(test)]
 fn validate_attachment_cas_path(
     attachments_root: &Path,
     candidate: &Path,
@@ -1346,11 +1385,22 @@ pub(crate) async fn ingest_verified_attachment_file_at<R: tauri::Runtime>(
     let _operation_lifetime = operations::FinishOnDrop(id);
     let _active_hash = operations::track_hash(&normalized_hash);
 
-    let uploads_root = &roots.uploads_dir;
-    tokio::fs::create_dir_all(uploads_root)
+    // Allow staging inside `attachments_dir` (same filesystem as CAS -> O(1) atomic rename(2)
+    // on Android, avoiding cross-mount EXDEV re-copies) as well as legacy `uploads_dir`.
+    let attachments_dir = &roots.attachments_dir;
+    tokio::fs::create_dir_all(attachments_dir)
         .await
-        .map_err(|e| format!("无法创建下载暂存目录: {e}"))?;
-    let source_path = canonical_staged_file(uploads_root, staged_path, "Hub 附件")?;
+        .map_err(|e| format!("无法创建附件存储目录: {e}"))?;
+    let source_path = match canonical_staged_file(attachments_dir, staged_path, "Hub 附件") {
+        Ok(path) => path,
+        Err(_) => {
+            let uploads_root = &roots.uploads_dir;
+            tokio::fs::create_dir_all(uploads_root)
+                .await
+                .map_err(|e| format!("无法创建下载暂存目录: {e}"))?;
+            canonical_staged_file(uploads_root, staged_path, "Hub 附件")?
+        }
+    };
 
     let meta = tokio::fs::metadata(&source_path)
         .await
@@ -1396,10 +1446,6 @@ pub(crate) async fn ingest_verified_attachment_file_at<R: tauri::Runtime>(
         None => normalized_hash.clone(),
     };
 
-    let attachments_dir = &roots.attachments_dir;
-    tokio::fs::create_dir_all(attachments_dir)
-        .await
-        .map_err(|e| format!("无法创建附件存储目录: {e}"))?;
     let dest_path = attachments_dir.join(&internal_file_name);
     let dest_path_str = dest_path
         .to_str()

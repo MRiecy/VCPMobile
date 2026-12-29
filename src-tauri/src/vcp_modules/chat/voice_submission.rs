@@ -14,13 +14,10 @@ use crate::vcp_modules::group_chat_application_service::{
     process_prepared_group_chat_message, GroupChatParams,
 };
 use crate::vcp_modules::group_service::GroupManagerState;
-use crate::vcp_modules::infra::vcp_http_endpoint::ChatRequestPurpose;
 use crate::vcp_modules::message_service::{self, MessageWriteResultDto};
 use crate::vcp_modules::settings_manager::{read_config, SettingsState};
 use crate::vcp_modules::topic_types::TopicKey;
-use crate::vcp_modules::vcp_client::{
-    freeze_chat_connection, ActiveGroupTurnLease, ActiveGroupTurns, ActiveRequests,
-};
+use crate::vcp_modules::vcp_client::{ActiveGroupTurnLease, ActiveGroupTurns, ActiveRequests};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
@@ -142,7 +139,8 @@ impl PreparedVoiceSubmission {
         if !persist_voice_message(&app, &target, &mut message, &cancellation, on_persisted).await? {
             return Ok(json!({ "status": "cancelled" }));
         }
-        let connection = freeze_chat_connection(&settings, ChatRequestPurpose::Interactive)?;
+        // D5: freeze_chat_connection is deferred into LocalDirectBackend so Hub-only
+        // users without a local vcp_url can place single & group voice calls seamlessly.
         match owner {
             PreparedChatOwner::Agent(request) => {
                 process_prepared_agent_chat_message(
@@ -155,7 +153,7 @@ impl PreparedVoiceSubmission {
                         topic_id: target.topic_id,
                         user_message: message,
                     },
-                    connection,
+                    None,
                     None,
                     false,
                     Some(reply_policy),
@@ -174,7 +172,7 @@ impl PreparedVoiceSubmission {
                         group_id: target.owner_id,
                         topic_id: target.topic_id,
                         user_message: message,
-                        connection,
+                        connection: None,
                         stream_channel: None,
                     },
                     false,

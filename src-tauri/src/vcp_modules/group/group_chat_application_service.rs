@@ -14,13 +14,22 @@ use crate::vcp_modules::group_context_assembler::assemble_group_context;
 use crate::vcp_modules::group_service::{read_group_config, GroupManagerState};
 use crate::vcp_modules::group_speaking_policy::{
     append_jev_history, build_jev_request, determine_naturerandom_speakers,
-    determine_sequential_speakers, fallback_jev_decision, parse_jev_decision,
-    GroupMemberHistoryStats,
+    determine_sequential_speakers, extract_clean_group_mentions, fallback_jev_decision,
+    parse_jev_decision, GroupMemberHistoryStats,
 };
 use crate::vcp_modules::group_types::GroupChatMode;
+use crate::vcp_modules::hub::outbox::{scope_allows_pre_submit_local_fallback, OutboxFlushError};
+use crate::vcp_modules::hub::stream_bridge::{
+    await_hub_turn, build_hub_submit_message, build_submit_receipt, inspect_message_remote_state,
+    submit_chat_with_attachment_heal, HubTurnOutcome,
+};
+use crate::vcp_modules::hub::surface::{build_group_surface_spec, surface_to_submit_options};
+use crate::vcp_modules::hub::types::{HubChatSubmitRequest, HubTopicRef};
+use crate::vcp_modules::hub::HubConnectionManager;
 use crate::vcp_modules::infra::vcp_http_endpoint::ChatRequestPurpose;
+use crate::vcp_modules::infra::vcp_ws_activity::ChatActivityGuard;
 use crate::vcp_modules::message_service;
-use crate::vcp_modules::settings_manager::{read_config, SettingsState};
+use crate::vcp_modules::settings_manager::{read_config, Settings, SettingsState};
 use crate::vcp_modules::topic_types::{MessageKey, TopicKey};
 use crate::vcp_modules::vcp_client::{
     freeze_chat_connection, message_transport_request_id, perform_vcp_request_registered,
@@ -48,7 +57,7 @@ pub struct GroupChatParams {
     pub group_id: String,
     pub topic_id: String,
     pub user_message: ChatMessage,
-    pub connection: ChatConnectionSnapshot,
+    pub connection: Option<ChatConnectionSnapshot>,
     pub stream_channel: Option<Channel<crate::vcp_modules::vcp_client::StreamEvent>>,
 }
 
@@ -445,11 +454,80 @@ pub(crate) async fn process_prepared_group_chat_message(
     let group_id = params.group_id;
     let topic_id = params.topic_id;
     let user_message = params.user_message;
-    let connection = params.connection;
     let topic_key = TopicKey::new("group", &group_id, &topic_id);
     if group_turn.is_cancelled() {
         return Ok(json!({ "status": "cancelled" }));
     }
+
+    // D5 & Online Group Chat routing: when Hub is online and this topic is Hub-backed,
+    // hand off to VChatHubBackend (releasing local ActiveGroupTurnLease first so Hub's
+    // `group_round` stream is the single owner).
+    let settings = read_config(app_handle.clone(), app_handle.state::<SettingsState>()).await?;
+    let effective_cancel = voice_cancellation
+        .clone()
+        .unwrap_or_else(|| group_turn.child_token());
+    if !append_user_msg {
+        if let Some(hub) = app_handle.try_state::<HubConnectionManager>() {
+            if hub
+                .resolve_online_chat_client(&db_state, &topic_key, &effective_cancel)
+                .await
+                .is_some()
+            {
+                drop(group_turn);
+                match try_hub_group_chat_message(
+                    &app_handle,
+                    &group_state,
+                    &agent_state,
+                    &db_state,
+                    &settings,
+                    &group_id,
+                    &topic_id,
+                    &user_message,
+                    stream_channel.clone(),
+                    reply_policy.clone(),
+                    &effective_cancel,
+                )
+                .await?
+                {
+                    HubGroupAttempt::Handled(val) => return Ok(val),
+                    HubGroupAttempt::FallbackToLocal => {
+                        let reacquired = app_handle
+                            .state::<ActiveGroupTurns>()
+                            .try_acquire(topic_key.clone())?;
+                        reacquired.set_origin_user_message(&user_message.id)?;
+                        reacquired.bind_optional_output(&app_handle, stream_channel.clone())?;
+                        return Box::pin(process_prepared_group_chat_message(
+                            app_handle,
+                            group_state,
+                            agent_state,
+                            db_state,
+                            active_requests,
+                            reacquired,
+                            GroupChatParams {
+                                group_id,
+                                topic_id,
+                                user_message,
+                                connection: Some(freeze_chat_connection(
+                                    &settings,
+                                    ChatRequestPurpose::Interactive,
+                                )?),
+                                stream_channel,
+                            },
+                            append_user_msg,
+                            reply_policy,
+                            voice_cancellation,
+                        ))
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+
+    let connection = match params.connection {
+        Some(c) => c,
+        None => freeze_chat_connection(&settings, ChatRequestPurpose::Interactive)?,
+    };
 
     log::info!(
         "[GroupChatAppService] process_group_chat_message invoked for group: {}",
@@ -639,39 +717,11 @@ async fn load_group_member_history_stats(
 }
 
 fn extract_group_mentions(content: &str, members: &[(String, String)]) -> Vec<String> {
-    let mut names = std::collections::BTreeSet::new();
-    let mut candidates = members
+    let refs: Vec<(&str, &str)> = members
         .iter()
-        .filter_map(|(id, name)| {
-            let name = name.trim().to_lowercase();
-            (!name.is_empty() && names.insert(name.clone())).then_some((name, id.as_str()))
-        })
-        .collect::<Vec<_>>();
-    if candidates.is_empty() {
-        return Vec::new();
-    }
-    // Match the existing composer precedence: one longest name per occurrence,
-    // then preserve appearance order and invite each member once.
-    candidates.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
-    let text = content.to_lowercase();
-    let mut offset = 0;
-    let mut seen = std::collections::BTreeSet::new();
-    let mut mentions = Vec::new();
-    while let Some(relative) = text[offset..].find('@') {
-        let start = offset + relative + 1;
-        if let Some((name, id)) = candidates
-            .iter()
-            .find(|(name, _)| text[start..].starts_with(name))
-        {
-            if seen.insert(*id) {
-                mentions.push((*id).to_owned());
-            }
-            offset = start + name.len();
-        } else {
-            offset = start;
-        }
-    }
-    mentions
+        .map(|(id, name)| (id.as_str(), name.as_str()))
+        .collect();
+    extract_clean_group_mentions(content, &refs)
 }
 
 pub(crate) async fn submit_group_session_input(
@@ -1015,6 +1065,248 @@ pub struct GroupSessionControlPayload {
     pub action: String,
 }
 
+enum HubGroupAttempt {
+    Handled(Value),
+    FallbackToLocal,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_hub_group_chat_message(
+    app_handle: &AppHandle,
+    group_state: &GroupManagerState,
+    agent_state: &AgentConfigState,
+    db_state: &DbState,
+    settings: &Settings,
+    group_id: &str,
+    topic_id: &str,
+    user_message: &ChatMessage,
+    stream_channel: Option<Channel<StreamEvent>>,
+    reply_policy: Option<Arc<VoiceReplyPolicy>>,
+    cancel: &CancellationToken,
+) -> Result<HubGroupAttempt, String> {
+    let Some(hub) = app_handle.try_state::<HubConnectionManager>() else {
+        return Ok(HubGroupAttempt::FallbackToLocal);
+    };
+    let topic_key = TopicKey::new("group", group_id, topic_id);
+    let Some(client) = hub
+        .resolve_online_chat_client(db_state, &topic_key, cancel)
+        .await
+    else {
+        return Ok(HubGroupAttempt::FallbackToLocal);
+    };
+
+    if cancel.is_cancelled() {
+        return Ok(HubGroupAttempt::Handled(json!({ "status": "cancelled" })));
+    }
+
+    let _activity = ChatActivityGuard::acquire(app_handle);
+    let bridge = hub.stream_bridge();
+    let (request_id, done_rx) = bridge
+        .begin_preparing_turn(
+            app_handle,
+            topic_key.clone(),
+            Some(user_message.id.clone()),
+            stream_channel,
+            cancel.clone(),
+        )
+        .await;
+
+    if let Err(err) = hub
+        .outbox()
+        .flush_scope(app_handle, hub.inner(), &topic_key, cancel)
+        .await
+    {
+        match err {
+            OutboxFlushError::Cancelled => {
+                bridge
+                    .finish_preparing(request_id, HubTurnOutcome::Cancelled)
+                    .await;
+                return Ok(HubGroupAttempt::Handled(json!({ "status": "cancelled" })));
+            }
+            OutboxFlushError::Offline(msg) => {
+                let can_fallback =
+                    scope_allows_pre_submit_local_fallback(&db_state.pool, &topic_key)
+                        .await
+                        .unwrap_or(false)
+                        && freeze_chat_connection(settings, ChatRequestPurpose::Interactive)
+                            .is_ok();
+                bridge
+                    .finish_preparing(request_id, HubTurnOutcome::Detached)
+                    .await;
+                if can_fallback {
+                    return Ok(HubGroupAttempt::FallbackToLocal);
+                }
+                return Err(format!("发送前同步失败: {msg}"));
+            }
+            other => {
+                bridge
+                    .finish_preparing(request_id, HubTurnOutcome::Failed(other.to_string()))
+                    .await;
+                return Err(format!("发送前同步失败: {other}"));
+            }
+        }
+    }
+
+    let group_config = match crate::vcp_modules::group_service::read_group_config_internal(
+        app_handle,
+        group_state,
+        group_id,
+    )
+    .await
+    {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            bridge
+                .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                .await;
+            return Err(err);
+        }
+    };
+    let mut members = Vec::new();
+    for member_id in &group_config.members {
+        if let Ok(cfg) = read_agent_config_internal(app_handle, agent_state, member_id, Some(false)).await {
+            members.push(cfg);
+        }
+    }
+    let surface = match build_group_surface_spec(
+        db_state,
+        &topic_key,
+        &group_config,
+        &members,
+        reply_policy.as_deref(),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            bridge
+                .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                .await;
+            return Err(err);
+        }
+    };
+    let options = match surface_to_submit_options(surface) {
+        Ok(opt) => Some(opt),
+        Err(err) => {
+            bridge
+                .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                .await;
+            return Err(err);
+        }
+    };
+
+    let (is_remote, updated_at) =
+        inspect_message_remote_state(&db_state.pool, &topic_key, &user_message.id)
+            .await
+            .unwrap_or((false, 0));
+
+    let invite_only_mode = group_config.effective_mode() == GroupChatMode::InviteOnly;
+    let mentioned_speakers: Option<Vec<String>> = if invite_only_mode {
+        let pairs: Vec<(String, String)> = members
+            .iter()
+            .map(|m| (m.id.clone(), m.name.clone()))
+            .collect();
+        let found = extract_group_mentions(&user_message.content, &pairs);
+        (!found.is_empty()).then_some(found)
+    } else {
+        None
+    };
+
+    let submit_req = if is_remote {
+        let receipt = build_submit_receipt(
+            &topic_key,
+            "edit_resend",
+            &format!("{}:{updated_at}", user_message.id),
+            &format!("group_edit_resend:{}:{updated_at}:{}", user_message.id, user_message.content),
+        );
+        HubChatSubmitRequest {
+            topic: HubTopicRef::from(&topic_key),
+            message: None,
+            remove_from: None,
+            remove: None,
+            trigger: Some("reply".to_string()),
+            prompt: None,
+            immediate: None,
+            speakers: mentioned_speakers.clone(),
+            opening: None,
+            receipt,
+            options,
+        }
+    } else {
+        let submit_msg = match build_hub_submit_message(&db_state.pool, &topic_key, user_message).await
+        {
+            Ok(m) => m,
+            Err(err) => {
+                bridge
+                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                    .await;
+                return Err(err);
+            }
+        };
+        let receipt = build_submit_receipt(
+            &topic_key,
+            "send",
+            &user_message.id,
+            &format!("group_send:{}:{}", user_message.id, user_message.content),
+        );
+        HubChatSubmitRequest {
+            topic: HubTopicRef::from(&topic_key),
+            message: Some(submit_msg),
+            remove_from: None,
+            remove: None,
+            trigger: None,
+            prompt: None,
+            immediate: None,
+            speakers: mentioned_speakers.clone(),
+            opening: None,
+            receipt,
+            options,
+        }
+    };
+
+    let submit_resp =
+        match submit_chat_with_attachment_heal(app_handle, hub.inner(), &client, &submit_req).await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                let msg = err.to_string();
+                bridge
+                    .finish_preparing(request_id, HubTurnOutcome::Failed(msg.clone()))
+                    .await;
+                return Err(msg);
+            }
+        };
+
+    bridge
+        .mark_submitted(request_id, submit_resp.entry_id.clone())
+        .await;
+    bridge
+        .set_group_round_origin(&topic_key, Some(user_message.id.clone()))
+        .await;
+
+    if invite_only_mode && mentioned_speakers.is_none() {
+        bridge.detach_async_group_submit(request_id).await;
+        return Ok(HubGroupAttempt::Handled(json!({
+            "status": "no_ai_response",
+            "reason": "invite_only",
+        })));
+    }
+
+    if reply_policy.is_some() {
+        let outcome =
+            await_hub_turn(app_handle, hub.inner(), &topic_key, request_id, done_rx, cancel).await;
+        return match outcome {
+            HubTurnOutcome::Cancelled => Ok(HubGroupAttempt::Handled(json!({ "status": "cancelled" }))),
+            HubTurnOutcome::Failed(err) => Err(err),
+            _ => Ok(HubGroupAttempt::Handled(json!({ "status": "completed" }))),
+        };
+    }
+
+    // For interactive text group chat, streams & group_round flow asynchronously via /ws-hub.
+    bridge.detach_async_group_submit(request_id).await;
+    Ok(HubGroupAttempt::Handled(json!({ "status": "accepted" })))
+}
+
 #[tauri::command]
 pub async fn control_group_session(
     app_handle: AppHandle,
@@ -1034,11 +1326,84 @@ pub async fn control_group_session(
         return Err("当前群组未启用 JEV 模式".into());
     }
     let key = TopicKey::new("group", &payload.group_id, &payload.topic_id);
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM topics WHERE owner_type='group' AND owner_id=? AND topic_id=? AND deleted_at IS NULL)")
-        .bind(&payload.group_id).bind(&payload.topic_id).fetch_one(&app_handle.state::<DbState>().pool).await.map_err(|e| e.to_string())?;
+    let db_state = app_handle.state::<DbState>();
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM topics WHERE owner_type='group' AND owner_id=? AND topic_id=? AND deleted_at IS NULL AND is_archived = 0)")
+        .bind(&payload.group_id).bind(&payload.topic_id).fetch_one(&db_state.pool).await.map_err(|e| e.to_string())?;
     if !exists {
         return Err("群聊话题不存在".into());
     }
+
+    // Step 4 Online JEV routing (`opening: "random" | "continue"`).
+    if let Some(hub) = app_handle.try_state::<HubConnectionManager>() {
+        let cancel = CancellationToken::new();
+        if let Some(client) = hub
+            .resolve_online_chat_client(&db_state, &key, &cancel)
+            .await
+        {
+            if payload.action == "continue" {
+                app_handle.state::<ActiveGroupTurns>().accept_continue(
+                    &key,
+                    config.local_settings.mode_settings.jev.continue_debounce_ms,
+                )?;
+            }
+            let bridge = hub.stream_bridge();
+            let (request_id, _done_rx) = bridge
+                .begin_preparing_turn(&app_handle, key.clone(), None, Some(stream_channel), cancel.clone())
+                .await;
+            if let Err(err) = hub.outbox().flush_scope(&app_handle, hub.inner(), &key, &cancel).await {
+                bridge
+                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.to_string()))
+                    .await;
+                return Err(format!("操作前同步失败: {err}"));
+            }
+            let mut members = Vec::new();
+            let agent_state = app_handle.state::<AgentConfigState>();
+            for id in &config.members {
+                if let Ok(m) = read_agent_config_internal(&app_handle, &agent_state, id, Some(false)).await {
+                    members.push(m);
+                }
+            }
+            let surface =
+                match build_group_surface_spec(&db_state, &key, &config, &members, None).await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        bridge
+                            .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                            .await;
+                        return Err(err);
+                    }
+                };
+            let options = match surface_to_submit_options(surface) {
+                Ok(opt) => Some(opt),
+                Err(err) => {
+                    bridge
+                        .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                        .await;
+                    return Err(err);
+                }
+            };
+            let opening = if payload.action == "start" { "random" } else { "continue" };
+            let nonce = uuid::Uuid::new_v4().to_string();
+            let submit_req = HubChatSubmitRequest {
+                topic: HubTopicRef::from(&key),
+                message: None,
+                remove_from: None,
+                remove: None,
+                trigger: Some("reply".to_string()),
+                prompt: None,
+                immediate: None,
+                speakers: None,
+                opening: Some(opening.to_string()),
+                receipt: build_submit_receipt(&key, "opening", &nonce, &format!("opening:{opening}:{nonce}")),
+                options,
+            };
+            let res = submit_chat_with_attachment_heal(&app_handle, hub.inner(), &client, &submit_req).await;
+            bridge.detach_async_group_submit(request_id).await;
+            res.map_err(|e| e.to_string())?;
+            return Ok(json!({"status": "accepted"}));
+        }
+    }
+
     let turn = app_handle
         .state::<ActiveGroupTurns>()
         .try_acquire(key.clone())?;
@@ -1102,6 +1467,26 @@ pub async fn handle_group_chat_message(
     );
 
     let settings = read_config(app_handle.clone(), settings_state).await?;
+    let cancel = CancellationToken::new();
+    match try_hub_group_chat_message(
+        &app_handle,
+        &group_state,
+        &agent_state,
+        &db_state,
+        &settings,
+        &payload.group_id,
+        &payload.topic_id,
+        &payload.user_message,
+        Some(stream_channel.clone()),
+        None,
+        &cancel,
+    )
+    .await?
+    {
+        HubGroupAttempt::Handled(val) => return Ok(val),
+        HubGroupAttempt::FallbackToLocal => {}
+    }
+
     let connection = freeze_chat_connection(&settings, ChatRequestPurpose::Interactive)?;
 
     internal_process_group_chat_message(
@@ -1115,7 +1500,7 @@ pub async fn handle_group_chat_message(
             group_id: payload.group_id,
             topic_id: payload.topic_id,
             user_message: payload.user_message,
-            connection,
+            connection: Some(connection),
             stream_channel: Some(stream_channel),
         },
         false, // append_user_msg
@@ -1168,6 +1553,107 @@ pub async fn invite_group_member_to_speak(
         payload.group_id.clone(),
     )
     .await?;
+
+    // Step 4 Online group member invitation (`speakers: [...]`).
+    if let Some(hub) = app_handle.try_state::<HubConnectionManager>() {
+        let cancel = CancellationToken::new();
+        if let Some(client) = hub
+            .resolve_online_chat_client(&db_state, &topic_key, &cancel)
+            .await
+        {
+            if payload.agent_ids.is_empty() {
+                return Err("请至少邀请一位群成员".to_string());
+            }
+            let mut invited_ids = Vec::new();
+            for agent_id in &payload.agent_ids {
+                if !group_config.members.contains(agent_id) {
+                    return Err(format!("成员 {} 不属于群组 {}", agent_id, payload.group_id));
+                }
+                if !invited_ids.contains(agent_id) {
+                    invited_ids.push(agent_id.clone());
+                }
+            }
+            let bridge = hub.stream_bridge();
+            let (request_id, _done_rx) = bridge
+                .begin_preparing_turn(
+                    &app_handle,
+                    topic_key.clone(),
+                    payload.origin_user_message_id.clone(),
+                    Some(stream_channel),
+                    cancel.clone(),
+                )
+                .await;
+            if let Err(err) = hub
+                .outbox()
+                .flush_scope(&app_handle, hub.inner(), &topic_key, &cancel)
+                .await
+            {
+                bridge
+                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.to_string()))
+                    .await;
+                return Err(format!("邀请前同步失败: {err}"));
+            }
+            let mut members = Vec::new();
+            for id in &group_config.members {
+                if let Ok(m) =
+                    read_agent_config_internal(&app_handle, &agent_state, id, Some(false)).await
+                {
+                    members.push(m);
+                }
+            }
+            let surface = match build_group_surface_spec(
+                &db_state,
+                &topic_key,
+                &group_config,
+                &members,
+                None,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    bridge
+                        .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                        .await;
+                    return Err(err);
+                }
+            };
+            let options = match surface_to_submit_options(surface) {
+                Ok(opt) => Some(opt),
+                Err(err) => {
+                    bridge
+                        .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                        .await;
+                    return Err(err);
+                }
+            };
+            let nonce = uuid::Uuid::new_v4().to_string();
+            let submit_req = HubChatSubmitRequest {
+                topic: HubTopicRef::from(&topic_key),
+                message: None,
+                remove_from: None,
+                remove: None,
+                trigger: Some("reply".to_string()),
+                prompt: None,
+                immediate: None,
+                speakers: Some(invited_ids.clone()),
+                opening: None,
+                receipt: build_submit_receipt(
+                    &topic_key,
+                    "invite",
+                    &nonce,
+                    &format!("invite:{}:{nonce}", invited_ids.join(",")),
+                ),
+                options,
+            };
+            let res = submit_chat_with_attachment_heal(&app_handle, hub.inner(), &client, &submit_req)
+                .await;
+            bridge.detach_async_group_submit(request_id).await;
+            res.map_err(|e| e.to_string())?;
+            return Ok(json!({ "status": "accepted" }));
+        }
+    }
+
     if group_config.effective_mode() == GroupChatMode::Jev {
         if payload.agent_ids.is_empty()
             || payload

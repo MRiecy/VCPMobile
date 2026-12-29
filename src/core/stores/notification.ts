@@ -50,6 +50,50 @@ export interface HubStatusSnapshot {
   bulk: HubBulkProgress;
 }
 
+export interface HubOutboxItemDto {
+  opId: string;
+  scopeKey: string;
+  opType: string;
+  ownerType: string;
+  ownerId: string;
+  topicId: string;
+  targetId: string;
+  status: string;
+  retryCount: number;
+  lastError?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface HubOutboxStatusDto {
+  pendingCount: number;
+  inflightCount: number;
+  retryWaitCount: number;
+  rejectedCount: number;
+  deadLetterCount: number;
+  rejectedItems: HubOutboxItemDto[];
+}
+
+export interface HubOutboxRejectedEvent {
+  opId: string;
+  opType: string;
+  scopeKey: string;
+  ownerType: string;
+  ownerId: string;
+  topicId: string;
+  targetId: string;
+  message: string;
+}
+
+const createDefaultHubOutboxStatus = (): HubOutboxStatusDto => ({
+  pendingCount: 0,
+  inflightCount: 0,
+  retryWaitCount: 0,
+  rejectedCount: 0,
+  deadLetterCount: 0,
+  rejectedItems: [],
+});
+
 const createDefaultHubBulkProgress = (): HubBulkProgress => ({
   status: 'idle',
   completedTopics: 0,
@@ -90,6 +134,7 @@ export const useNotificationStore = defineStore('notification', () => {
   });
 
   const hubStatus = ref<HubStatusSnapshot>(createDefaultHubStatus());
+  const hubOutboxStatus = ref<HubOutboxStatusDto>(createDefaultHubOutboxStatus());
 
   const updateStatus = (payload: VcpStatus) => {
     vcpStatus.value = payload;
@@ -108,12 +153,26 @@ export const useNotificationStore = defineStore('notification', () => {
       ...payload,
       bulk: payload.bulk ? { ...payload.bulk } : hubStatus.value.bulk,
     };
+    if (!payload.enabled) {
+      hubOutboxStatus.value = createDefaultHubOutboxStatus();
+    }
   };
 
   const updateHubBulkProgress = (progress: HubBulkProgress) => {
     hubStatus.value = {
       ...hubStatus.value,
       bulk: { ...progress },
+    };
+  };
+
+  const updateHubOutboxStatus = (payload: HubOutboxStatusDto) => {
+    hubOutboxStatus.value = {
+      pendingCount: payload.pendingCount ?? 0,
+      inflightCount: payload.inflightCount ?? 0,
+      retryWaitCount: payload.retryWaitCount ?? 0,
+      rejectedCount: payload.rejectedCount ?? 0,
+      deadLetterCount: payload.deadLetterCount ?? 0,
+      rejectedItems: Array.isArray(payload.rejectedItems) ? [...payload.rejectedItems] : [],
     };
   };
 
@@ -291,10 +350,12 @@ export const useNotificationStore = defineStore('notification', () => {
     vcpStatus,
     vcpCoreStatus,
     hubStatus,
+    hubOutboxStatus,
     updateStatus,
     updateCoreStatus,
     updateHubStatus,
     updateHubBulkProgress,
+    updateHubOutboxStatus,
     addNotification,
     clearHistory,
     removeHistoryItem,

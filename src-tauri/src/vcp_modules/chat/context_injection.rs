@@ -7,6 +7,14 @@ use sqlx::{sqlite::SqliteRow, Pool, Row, Sqlite};
 use std::collections::HashMap;
 use tauri::State;
 
+pub const OFFICIAL_SYSTEM_META_ID: &str = "system_meta_injection";
+const OFFICIAL_SYSTEM_META_NAME: &str = "系统环境元数据注入";
+const OFFICIAL_SYSTEM_META_TEMPLATE: &str = "<system_metadata>\n- 运行环境: VCPMobile v{{AppVersion}} ({{PlatformName}})\n- 当前话题创建于: {{TopicCreatedAt}}\n</system_metadata>";
+
+pub fn is_official_preset_id(id: &str) -> bool {
+    id == OFFICIAL_SYSTEM_META_ID
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TarvenRule {
@@ -18,7 +26,7 @@ pub struct TarvenRule {
     pub scope: String, // 'global' | 'agent' | 'group'
     pub wrap: bool,
 
-    // context_inject专用
+    // context_inject 专用
     pub role: Option<String>, // 'user' | 'assistant'
     pub depth: Option<i32>,
 
@@ -26,6 +34,25 @@ pub struct TarvenRule {
     pub position: Option<String>, // 'prepend' | 'append'
 
     pub sort_order: i32,
+
+    // 官方预设元数据（由已知官方预设 ID 派生，无需变更 DB Schema）
+    #[serde(default)]
+    pub is_official: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SurfaceInjectionRule {
+    #[serde(rename = "type")]
+    pub rule_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
+    pub wrap: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u32>,
+    pub content: String,
 }
 
 impl Default for TarvenRule {
@@ -42,6 +69,7 @@ impl Default for TarvenRule {
             depth: Some(0),
             position: Some("append".into()),
             sort_order: 0,
+            is_official: false,
         }
     }
 }
@@ -67,40 +95,34 @@ pub enum TarvenPluginMode {
 
 impl TarvenRule {
     pub(crate) fn defaults_for_id(id: &str) -> Self {
-        let mut rule = Self {
+        if id == OFFICIAL_SYSTEM_META_ID {
+            return Self {
+                id: OFFICIAL_SYSTEM_META_ID.into(),
+                name: OFFICIAL_SYSTEM_META_NAME.into(),
+                rule_type: "system_suffix".into(),
+                is_enabled: true,
+                content: OFFICIAL_SYSTEM_META_TEMPLATE.into(),
+                scope: "global".into(),
+                wrap: false,
+                role: None,
+                depth: None,
+                position: Some("append".into()),
+                sort_order: 0,
+                is_official: true,
+            };
+        }
+        Self {
             id: id.into(),
             ..Self::default()
-        };
-        let preset = match id {
-            "system_meta_injection" => Some(("系统元数据注入", true,
-                "将运行环境及话题创建时间元数据注入系统提示词末尾。")),
-            "time_anchoring_v2" => Some(("消息时间线感知 V2", false,
-                "为上下文中每条消息注入伪系统发送时间戳，使大模型具备精确的时间线感知，防止其对物理时间产生幻觉。")),
-            _ => None,
-        };
-        if let Some((name, enabled, content)) = preset {
-            rule.name = name.into();
-            rule.rule_type = id.into();
-            rule.is_enabled = enabled;
-            rule.content = content.into();
-            rule.wrap = false;
-            rule.role = None;
-            rule.depth = None;
-            rule.position = None;
-            rule.sort_order = -100;
         }
-        rule
     }
 
     fn normalize(&mut self) {
         let defaults = Self::defaults_for_id(&self.id);
+        self.is_official = is_official_preset_id(&self.id);
         if !matches!(
             self.rule_type.as_str(),
-            "system_suffix"
-                | "user_suffix"
-                | "context_inject"
-                | "system_meta_injection"
-                | "time_anchoring_v2"
+            "system_suffix" | "user_suffix" | "context_inject"
         ) {
             self.rule_type = defaults.rule_type;
         }
@@ -115,6 +137,22 @@ impl TarvenRule {
         }
         if self.depth.is_some_and(|depth| depth < 0) {
             self.depth = defaults.depth;
+        }
+        match self.rule_type.as_str() {
+            "system_suffix" | "user_suffix" => {
+                if self.position.is_none() {
+                    self.position = Some("append".into());
+                }
+            }
+            "context_inject" => {
+                if self.role.is_none() {
+                    self.role = Some("user".into());
+                }
+                if self.depth.is_none() {
+                    self.depth = Some(0);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -158,6 +196,7 @@ fn decode_rule(row: &SqliteRow) -> Result<(TarvenRule, bool), String> {
     };
     let is_enabled = boolean("is_enabled", defaults.is_enabled)?;
     let wrap = boolean("wrap", defaults.wrap)?;
+    let is_official = is_official_preset_id(&id);
     let mut rule = TarvenRule {
         id,
         is_enabled,
@@ -170,6 +209,7 @@ fn decode_rule(row: &SqliteRow) -> Result<(TarvenRule, bool), String> {
         depth: stored_rule_field(row, "depth", defaults.depth, &mut changed)?,
         position: stored_rule_field(row, "position", defaults.position, &mut changed)?,
         sort_order: stored_rule_field(row, "sort_order", defaults.sort_order, &mut changed)?,
+        is_official,
     };
     let before = rule.clone();
     rule.normalize();
@@ -266,13 +306,71 @@ fn expand_local_placeholders_in_text(
     }
 }
 
+struct RuntimeTemplateVars<'a> {
+    app_version: &'a str,
+    platform_name: &'a str,
+    topic_created_at: Option<&'a str>,
+    agent_name: &'a str,
+}
+
+fn current_platform_name() -> &'static str {
+    #[cfg(target_os = "ios")]
+    {
+        "iOS 移动端"
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        "Android 移动端"
+    }
+}
+
+fn expand_topic_created_at(text: &str, topic_created_at: Option<&str>) -> String {
+    if !text.contains("{{TopicCreatedAt}}") {
+        return text.to_string();
+    }
+    if let Some(ts) = topic_created_at.filter(|value| !value.trim().is_empty()) {
+        return text.replace("{{TopicCreatedAt}}", ts);
+    }
+    let mut kept = Vec::new();
+    for line in text.split('\n') {
+        let trimmed = line.trim();
+        if trimmed.ends_with("{{TopicCreatedAt}}") {
+            let prefix = trimmed.trim_end_matches("{{TopicCreatedAt}}").trim_end();
+            if prefix.is_empty() || prefix.ends_with(':') || prefix.ends_with('：') {
+                continue;
+            }
+        }
+        kept.push(line.replace("{{TopicCreatedAt}}", ""));
+    }
+    kept.join("\n")
+}
+
+/// 展开本机运行时模板变量（保留 `{{VCP...}}` 服务端占位符原样透传）。
+fn expand_runtime_template_vars(text: &str, vars: &RuntimeTemplateVars<'_>) -> String {
+    let mut out = expand_topic_created_at(text, vars.topic_created_at);
+    if out.contains("{{AppVersion}}") {
+        out = out.replace("{{AppVersion}}", vars.app_version);
+    }
+    if out.contains("{{PlatformName}}") {
+        out = out.replace("{{PlatformName}}", vars.platform_name);
+    }
+    if out.contains("{{AgentName}}") {
+        out = out.replace("{{AgentName}}", vars.agent_name);
+    }
+    out
+}
+
 fn render_rule_content_with_mode(
     rule: &TarvenRule,
     plugin_mode: &TarvenPluginMode,
+    vars: &RuntimeTemplateVars<'_>,
 ) -> Option<String> {
-    let mut body = rule.content.clone();
+    let mut body = expand_runtime_template_vars(&rule.content, vars);
     if let TarvenPluginMode::LocalIsomorphic { plugins } = plugin_mode {
         expand_local_placeholders_in_text(&mut body, plugins);
+    }
+    if body.trim().is_empty() {
+        return None;
     }
 
     if rule.wrap {
@@ -305,6 +403,7 @@ fn apply_user_suffix_rules(
     messages: &mut [serde_json::Value],
     rules: &[&TarvenRule],
     plugin_mode: &TarvenPluginMode,
+    vars: &RuntimeTemplateVars<'_>,
 ) {
     if rules.is_empty() {
         return;
@@ -319,7 +418,7 @@ fn apply_user_suffix_rules(
     let mut prepend_parts = Vec::new();
     let mut append_parts = Vec::new();
     for rule in rules {
-        let Some(rendered) = render_rule_content_with_mode(rule, plugin_mode) else {
+        let Some(rendered) = render_rule_content_with_mode(rule, plugin_mode, vars) else {
             continue;
         };
         if rule.position.as_deref() == Some("prepend") {
@@ -358,33 +457,7 @@ pub async fn fetch_active_rules(db: &DbState, scope: &str) -> Result<Vec<TarvenR
         .collect())
 }
 
-fn format_system_metadata(created_at_str: Option<&str>, system_prompt: &mut String) {
-    let mut metadata = format!(
-        "<system_metadata>\n\
-         - 运行环境: VCPMobile v{} (Android 移动端)\n",
-        env!("CARGO_PKG_VERSION")
-    );
-
-    if let Some(created_at) = created_at_str {
-        metadata.push_str(&format!("- 当前话题创建于: {}\n", created_at));
-    }
-
-    metadata.push_str("</system_metadata>");
-
-    if system_prompt.is_empty() {
-        *system_prompt = metadata;
-    } else {
-        *system_prompt = format!("{}\n\n{}", system_prompt, metadata);
-    }
-}
-
-async fn inject_base_environment(
-    pool: &Pool<Sqlite>,
-    topic: &TopicKey,
-    system_prompt: &mut String,
-) {
-    let mut created_at_str = None;
-
+async fn fetch_topic_created_at(pool: &Pool<Sqlite>, topic: &TopicKey) -> Option<String> {
     match sqlx::query(
         "SELECT created_at FROM topics
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
@@ -396,34 +469,100 @@ async fn inject_base_environment(
     .await
     {
         Ok(Some(row)) => {
-            use sqlx::Row;
             let created_at: i64 = row.get("created_at");
-            if let Some(dt) = Local.timestamp_millis_opt(created_at).single() {
-                created_at_str = Some(dt.format("%Y-%m-%d %H:%M:%S %Z").to_string());
-            }
+            Local
+                .timestamp_millis_opt(created_at)
+                .single()
+                .map(|dt| dt.format("%Y-%m-%d %H:%M:%S %Z").to_string())
         }
-        Ok(None) => {}
+        Ok(None) => None,
         Err(e) => {
             warn!(
                 "Failed to fetch topic created_at for topic_id {}: {:?}",
                 topic.topic_id, e
             );
+            None
         }
     }
-
-    format_system_metadata(created_at_str.as_deref(), system_prompt);
 }
 
-// 核心流水线：将 VCP 待发送消息列表进行就地拦截与多方位注入
-pub async fn apply_tarven_pipeline_with_mode(
+fn render_surface_injection_rules(
+    rules: &[TarvenRule],
+    vars: &RuntimeTemplateVars<'_>,
+) -> Vec<SurfaceInjectionRule> {
+    let mut rendered_rules = Vec::with_capacity(rules.len());
+    for rule in rules.iter().filter(|rule| rule.is_enabled) {
+        let content = expand_runtime_template_vars(&rule.content, vars);
+        if content.trim().is_empty() {
+            continue;
+        }
+        match rule.rule_type.as_str() {
+            "system_suffix" | "user_suffix" => {
+                rendered_rules.push(SurfaceInjectionRule {
+                    rule_type: rule.rule_type.clone(),
+                    position: Some(
+                        rule.position
+                            .clone()
+                            .unwrap_or_else(|| "append".to_string()),
+                    ),
+                    wrap: rule.wrap,
+                    role: None,
+                    depth: None,
+                    content,
+                });
+            }
+            "context_inject" => {
+                rendered_rules.push(SurfaceInjectionRule {
+                    rule_type: rule.rule_type.clone(),
+                    position: None,
+                    wrap: rule.wrap,
+                    role: Some(rule.role.clone().unwrap_or_else(|| "user".to_string())),
+                    depth: Some(rule.depth.unwrap_or(0).max(0) as u32),
+                    content,
+                });
+            }
+            _ => {}
+        }
+    }
+    rendered_rules
+}
+
+/// 为 VChat Hub `SurfaceSpec` 构建已展开本机模板变量的有序注入规则列表。
+pub async fn build_surface_injection_rules(
     pool: &Pool<Sqlite>,
     topic: &TopicKey,
     agent_name: &str,
+    scope: &str,
+    db: &DbState,
+) -> Result<Vec<SurfaceInjectionRule>, String> {
+    let rules = fetch_active_rules(db, scope).await?;
+    if rules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let needs_topic_created_at = rules
+        .iter()
+        .any(|rule| rule.content.contains("{{TopicCreatedAt}}"));
+    let topic_created_at = if needs_topic_created_at {
+        fetch_topic_created_at(pool, topic).await
+    } else {
+        None
+    };
+    let vars = RuntimeTemplateVars {
+        app_version: env!("CARGO_PKG_VERSION"),
+        platform_name: current_platform_name(),
+        topic_created_at: topic_created_at.as_deref(),
+        agent_name,
+    };
+    Ok(render_surface_injection_rules(&rules, &vars))
+}
+
+fn apply_tarven_pipeline_inner(
     rules: &[TarvenRule],
     messages: &mut Vec<serde_json::Value>,
     plugin_mode: &TarvenPluginMode,
-) -> Result<(), String> {
-    // 2. 处理 System Prompt 注入
+    vars: &RuntimeTemplateVars<'_>,
+) {
+    // 1. 处理 System Prompt 注入
     let system_index = messages
         .iter()
         .position(|m| m["role"].as_str() == Some("system"));
@@ -431,24 +570,26 @@ pub async fn apply_tarven_pipeline_with_mode(
     let mut system_content = if let Some(idx) = system_index {
         messages[idx]["content"].as_str().unwrap_or("").to_string()
     } else {
-        "".to_string()
+        String::new()
     };
 
     if let TarvenPluginMode::LocalIsomorphic { plugins } = plugin_mode {
         expand_local_placeholders_in_text(&mut system_content, plugins);
     }
+    if system_content.contains("{{AgentName}}") {
+        system_content = system_content.replace("{{AgentName}}", vars.agent_name);
+    }
 
-    // 过滤 system_suffix 规则并按位置拼接
     let system_rules: Vec<&TarvenRule> = rules
         .iter()
-        .filter(|r| r.rule_type == "system_suffix")
+        .filter(|r| r.is_enabled && r.rule_type == "system_suffix")
         .collect();
 
     let mut system_prepend_parts = Vec::new();
     let mut system_append_parts = Vec::new();
 
     for rule in system_rules {
-        let Some(rendered) = render_rule_content_with_mode(rule, plugin_mode) else {
+        let Some(rendered) = render_rule_content_with_mode(rule, plugin_mode, vars) else {
             continue;
         };
         if rule.position.as_deref() == Some("prepend") {
@@ -476,17 +617,6 @@ pub async fn apply_tarven_pipeline_with_mode(
         }
     }
 
-    // 检查是否启用了系统环境元数据注入（固定置于系统提示词最末尾，避免击穿 KV 缓存）
-    if rules.iter().any(|r| r.id == "system_meta_injection") {
-        inject_base_environment(pool, topic, &mut system_content).await;
-    }
-
-    // 替换占位符
-    system_content = system_content
-        .replace("{{AgentName}}", agent_name)
-        .replace("{{VCPChatAgentName}}", agent_name);
-
-    // 回写或插入首部 system 消息
     if let Some(idx) = system_index {
         messages[idx]["content"] = serde_json::Value::String(system_content);
     } else if !system_content.is_empty() {
@@ -499,18 +629,18 @@ pub async fn apply_tarven_pipeline_with_mode(
         );
     }
 
-    // 3. 处理 User Suffix 注入（追加到最新一轮用户输入文本中，仅在大模型上下文生效，不写历史记录表）
+    // 2. 处理 User Suffix 注入（追加到最新一轮用户输入文本中，仅在大模型上下文生效，不写历史记录表）
     let user_rules: Vec<&TarvenRule> = rules
         .iter()
-        .filter(|r| r.rule_type == "user_suffix")
+        .filter(|r| r.is_enabled && r.rule_type == "user_suffix")
         .collect();
 
-    apply_user_suffix_rules(messages, &user_rules, plugin_mode);
+    apply_user_suffix_rules(messages, &user_rules, plugin_mode, vars);
 
-    // 4. 处理 Context Inject 上下文独立节点插入
+    // 3. 处理 Context Inject 上下文独立节点插入
     let context_rules: Vec<&TarvenRule> = rules
         .iter()
-        .filter(|r| r.rule_type == "context_inject")
+        .filter(|r| r.is_enabled && r.rule_type == "context_inject")
         .collect();
 
     if !context_rules.is_empty() {
@@ -534,11 +664,11 @@ pub async fn apply_tarven_pipeline_with_mode(
         });
 
         for rule in sorted_context_rules {
-            let Some(rendered) = render_rule_content_with_mode(rule, plugin_mode) else {
+            let Some(rendered) = render_rule_content_with_mode(rule, plugin_mode, vars) else {
                 continue;
             };
             let role = rule.role.as_deref().unwrap_or("user");
-            let depth = rule.depth.unwrap_or(0) as usize;
+            let depth = rule.depth.unwrap_or(0).max(0) as usize;
             let insert_index = if non_system_msgs.len() > depth {
                 non_system_msgs.len() - depth
             } else {
@@ -554,11 +684,35 @@ pub async fn apply_tarven_pipeline_with_mode(
             non_system_msgs.insert(insert_index, virtual_msg);
         }
 
-        // 重组
         messages.extend(system_msgs);
         messages.extend(non_system_msgs);
     }
+}
 
+// 核心流水线：将 VCP 待发送消息列表进行就地拦截与多方位注入
+pub async fn apply_tarven_pipeline_with_mode(
+    pool: &Pool<Sqlite>,
+    topic: &TopicKey,
+    agent_name: &str,
+    rules: &[TarvenRule],
+    messages: &mut Vec<serde_json::Value>,
+    plugin_mode: &TarvenPluginMode,
+) -> Result<(), String> {
+    let needs_topic_created_at = rules
+        .iter()
+        .any(|rule| rule.is_enabled && rule.content.contains("{{TopicCreatedAt}}"));
+    let topic_created_at = if needs_topic_created_at {
+        fetch_topic_created_at(pool, topic).await
+    } else {
+        None
+    };
+    let vars = RuntimeTemplateVars {
+        app_version: env!("CARGO_PKG_VERSION"),
+        platform_name: current_platform_name(),
+        topic_created_at: topic_created_at.as_deref(),
+        agent_name,
+    };
+    apply_tarven_pipeline_inner(rules, messages, plugin_mode, &vars);
     Ok(())
 }
 
@@ -621,8 +775,8 @@ pub async fn save_tarven_rule(
 
 #[tauri::command]
 pub async fn delete_tarven_rule(db_state: State<'_, DbState>, id: String) -> Result<(), String> {
-    if id == "system_meta_injection" || id == "time_anchoring_v2" {
-        return Err("系统内置高级注入规则禁止被删除".to_string());
+    if is_official_preset_id(&id) {
+        return Err("官方预设规则不可删除，可关闭或编辑其内容".to_string());
     }
 
     let mut tx = db_state.write_transaction("context.rule.delete").await?;
@@ -695,182 +849,42 @@ pub async fn preview_tarven_injection(
         ]
     });
 
-    // 1. 处理 System Prompt
-    let system_index = messages
-        .iter()
-        .position(|m| m["role"].as_str() == Some("system"));
-    let mut system_content = if let Some(idx) = system_index {
-        messages[idx]["content"].as_str().unwrap_or("").to_string()
-    } else {
-        "".to_string()
+    let mock_created_at = Local::now().format("%Y-%m-%d %H:%M:%S %Z").to_string();
+    let vars = RuntimeTemplateVars {
+        app_version: env!("CARGO_PKG_VERSION"),
+        platform_name: current_platform_name(),
+        topic_created_at: Some(&mock_created_at),
+        agent_name: "秋水智能体",
     };
-
-    // 过滤 system_suffix 规则并按位置拼接
-    let system_rules: Vec<&TarvenRule> = rules
-        .iter()
-        .filter(|r| r.rule_type == "system_suffix" && r.is_enabled)
-        .collect();
-
-    let mut system_prepend_parts = Vec::new();
-    let mut system_append_parts = Vec::new();
-    let preview_mode = TarvenPluginMode::VcpToolsServer;
-
-    for rule in system_rules {
-        let Some(rendered) = render_rule_content_with_mode(rule, &preview_mode) else {
-            continue;
-        };
-        if rule.position.as_deref() == Some("prepend") {
-            system_prepend_parts.push(rendered);
-        } else {
-            system_append_parts.push(rendered);
-        }
-    }
-
-    if !system_prepend_parts.is_empty() {
-        let prepend_str = system_prepend_parts.join("\n\n");
-        if !system_content.is_empty() {
-            system_content = format!("{}\n\n{}", prepend_str, system_content);
-        } else {
-            system_content = prepend_str;
-        }
-    }
-
-    if !system_append_parts.is_empty() {
-        let append_str = system_append_parts.join("\n\n");
-        if !system_content.is_empty() {
-            system_content = format!("{}\n\n{}", system_content, append_str);
-        } else {
-            system_content = append_str;
-        }
-    }
-
-    // 检查是否启用了系统环境元数据注入（固定置于系统提示词最末尾，避免击穿 KV 缓存）
-    if rules
-        .iter()
-        .any(|r| r.id == "system_meta_injection" && r.is_enabled)
-    {
-        let mock_created_at = Local::now().format("%Y-%m-%d %H:%M:%S %Z").to_string();
-        format_system_metadata(Some(&mock_created_at), &mut system_content);
-    }
-
-    system_content = system_content
-        .replace("{{AgentName}}", "秋水智能体")
-        .replace("{{VCPChatAgentName}}", "秋水智能体");
-
-    if let Some(idx) = system_index {
-        messages[idx]["content"] = serde_json::Value::String(system_content);
-    } else {
-        messages.insert(
-            0,
-            serde_json::json!({ "role": "system", "content": system_content }),
-        );
-    }
-
-    // 2. 处理 User Suffix
-    let user_rules: Vec<&TarvenRule> = rules
-        .iter()
-        .filter(|r| r.rule_type == "user_suffix" && r.is_enabled)
-        .collect();
-
-    apply_user_suffix_rules(&mut messages, &user_rules, &preview_mode);
-
-    // 3. 处理 Context Inject
-    let context_rules: Vec<&TarvenRule> = rules
-        .iter()
-        .filter(|r| r.rule_type == "context_inject" && r.is_enabled)
-        .collect();
-
-    if !context_rules.is_empty() {
-        let mut system_msgs = Vec::new();
-        let mut non_system_msgs = Vec::new();
-
-        for msg in messages.drain(..) {
-            if msg["role"].as_str() == Some("system") {
-                system_msgs.push(msg);
-            } else {
-                non_system_msgs.push(msg);
-            }
-        }
-
-        let mut sorted_context_rules = context_rules;
-        sorted_context_rules.sort_by(|a, b| {
-            let depth_b = b.depth.unwrap_or(0);
-            let depth_a = a.depth.unwrap_or(0);
-            depth_b.cmp(&depth_a)
-        });
-
-        for rule in sorted_context_rules {
-            let Some(rendered) = render_rule_content_with_mode(rule, &preview_mode) else {
-                continue;
-            };
-            let role = rule.role.as_deref().unwrap_or("user");
-            let depth = rule.depth.unwrap_or(0) as usize;
-            let insert_index = if non_system_msgs.len() > depth {
-                non_system_msgs.len() - depth
-            } else {
-                0
-            };
-
-            let virtual_msg = serde_json::json!({
-                "role": role,
-                "content": rendered,
-                "__tavernInjected": true
-            });
-
-            non_system_msgs.insert(insert_index, virtual_msg);
-        }
-
-        messages.extend(system_msgs);
-        messages.extend(non_system_msgs);
-    }
+    apply_tarven_pipeline_inner(&rules, &mut messages, &TarvenPluginMode::VcpToolsServer, &vars);
 
     Ok(messages)
 }
 
 pub async fn sync_system_preset_rules(pool: &Pool<Sqlite>) -> Result<(), String> {
     let now = chrono::Local::now().timestamp_millis();
-    for id in ["system_meta_injection", "time_anchoring_v2"] {
-        let preset = TarvenRule::defaults_for_id(id);
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tarven_rules WHERE id = ?)")
-                .bind(id)
-                .fetch_one(pool)
-                .await
-                .map_err(|e| format!("Failed to query tarven_rules existence: {}", e))?;
-
-        if exists {
-            // 已存在，只热覆盖更新内容、名称、规则类型等，但不篡改用户的 is_enabled 状态
-            sqlx::query(
-                "UPDATE tarven_rules 
-                 SET name = ?, rule_type = ?, content = ?, updated_at = ? 
-                 WHERE id = ?",
-            )
-            .bind(&preset.name)
-            .bind(&preset.rule_type)
-            .bind(&preset.content)
-            .bind(now)
-            .bind(id)
-            .execute(pool)
-            .await
-            .map_err(|e| format!("Failed to update system preset rule: {}", e))?;
-        } else {
-            // 不存在，执行完整插入
-            sqlx::query(
-                "INSERT INTO tarven_rules (id, name, rule_type, is_enabled, content, scope, wrap, sort_order, created_at, updated_at) 
-                 VALUES (?, ?, ?, ?, ?, 'global', 0, -100, ?, ?)"
-            )
-            .bind(id)
-            .bind(&preset.name)
-            .bind(&preset.rule_type)
-            .bind(preset.is_enabled)
-            .bind(&preset.content)
-            .bind(now)
-            .bind(now)
-            .execute(pool)
-            .await
-            .map_err(|e| format!("Failed to insert system preset rule: {}", e))?;
-        }
-    }
+    let preset = TarvenRule::defaults_for_id(OFFICIAL_SYSTEM_META_ID);
+    sqlx::query(
+        "INSERT OR IGNORE INTO tarven_rules
+         (id, name, rule_type, is_enabled, content, scope, wrap, role, depth, position, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&preset.id)
+    .bind(&preset.name)
+    .bind(&preset.rule_type)
+    .bind(if preset.is_enabled { 1i64 } else { 0i64 })
+    .bind(&preset.content)
+    .bind(&preset.scope)
+    .bind(if preset.wrap { 1i64 } else { 0i64 })
+    .bind(&preset.role)
+    .bind(preset.depth)
+    .bind(&preset.position)
+    .bind(preset.sort_order)
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("Failed to seed official preset rule: {}", e))?;
 
     Ok(())
 }
@@ -883,84 +897,144 @@ pub async fn import_tarven_rules(
         if rule.id.trim().is_empty() {
             continue;
         }
-        let is_preset = rule.sort_order == -100
-            || rule.id == "system_meta_injection"
-            || rule.id == "time_anchoring_v2";
+        let mut normalized = rule.clone();
+        normalized.normalize();
+        let now = chrono::Local::now().timestamp_millis();
+        let is_enabled_int = if normalized.is_enabled { 1i64 } else { 0i64 };
+        let wrap_int = if normalized.wrap { 1i64 } else { 0i64 };
 
-        if is_preset {
-            let is_enabled_int = if rule.is_enabled { 1i64 } else { 0i64 };
-            let now = chrono::Local::now().timestamp_millis();
-
-            // 预置规则：仅更新 is_enabled 与 updated_at，绝不覆盖 content / name / meta
-            let affected =
-                sqlx::query("UPDATE tarven_rules SET is_enabled = ?, updated_at = ? WHERE id = ?")
-                    .bind(is_enabled_int)
-                    .bind(now)
-                    .bind(&rule.id)
-                    .execute(&mut *connection)
-                    .await
-                    .map_err(|e| format!("更新预置规则状态失败 {}: {}", rule.id, e))?
-                    .rows_affected();
-
-            if affected == 0 {
-                // 空库容错：从内置代码取权威默认定义，并应用备份中的 is_enabled 开关
-                let preset = TarvenRule::defaults_for_id(&rule.id);
-                sqlx::query(
-                    "INSERT INTO tarven_rules (id, name, rule_type, is_enabled, content, scope, wrap, sort_order, created_at, updated_at)
-                     VALUES (?, ?, ?, ?, ?, 'global', 0, -100, ?, ?)"
-                )
-                .bind(&preset.id)
-                .bind(&preset.name)
-                .bind(&preset.rule_type)
-                .bind(is_enabled_int)
-                .bind(&preset.content)
-                .bind(now)
-                .bind(now)
-                .execute(&mut *connection)
-                .await
-                .map_err(|e| format!("初始化预置规则失败 {}: {}", preset.id, e))?;
-            }
-        } else {
-            // 用户自定义规则：先归一化校验，再执行全字段 UPSERT
-            let mut normalized = rule.clone();
-            normalized.normalize();
-            let now = chrono::Local::now().timestamp_millis();
-            let is_enabled_int = if normalized.is_enabled { 1i64 } else { 0i64 };
-            let wrap_int = if normalized.wrap { 1i64 } else { 0i64 };
-
-            sqlx::query(
-                "INSERT INTO tarven_rules (id, name, rule_type, is_enabled, content, scope, wrap, role, depth, position, sort_order, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    rule_type = excluded.rule_type,
-                    is_enabled = excluded.is_enabled,
-                    content = excluded.content,
-                    scope = excluded.scope,
-                    wrap = excluded.wrap,
-                    role = excluded.role,
-                    depth = excluded.depth,
-                    position = excluded.position,
-                    sort_order = excluded.sort_order,
-                    updated_at = excluded.updated_at"
-            )
-            .bind(&normalized.id)
-            .bind(&normalized.name)
-            .bind(&normalized.rule_type)
-            .bind(is_enabled_int)
-            .bind(&normalized.content)
-            .bind(&normalized.scope)
-            .bind(wrap_int)
-            .bind(&normalized.role)
-            .bind(normalized.depth)
-            .bind(&normalized.position)
-            .bind(normalized.sort_order)
-            .bind(now)
-            .bind(now)
-            .execute(&mut *connection)
-            .await
-            .map_err(|e| format!("写入自定义规则失败 {}: {}", normalized.id, e))?;
-        }
+        sqlx::query(
+            "INSERT INTO tarven_rules (id, name, rule_type, is_enabled, content, scope, wrap, role, depth, position, sort_order, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                rule_type = excluded.rule_type,
+                is_enabled = excluded.is_enabled,
+                content = excluded.content,
+                scope = excluded.scope,
+                wrap = excluded.wrap,
+                role = excluded.role,
+                depth = excluded.depth,
+                position = excluded.position,
+                sort_order = excluded.sort_order,
+                updated_at = excluded.updated_at",
+        )
+        .bind(&normalized.id)
+        .bind(&normalized.name)
+        .bind(&normalized.rule_type)
+        .bind(is_enabled_int)
+        .bind(&normalized.content)
+        .bind(&normalized.scope)
+        .bind(wrap_int)
+        .bind(&normalized.role)
+        .bind(normalized.depth)
+        .bind(&normalized.position)
+        .bind(normalized.sort_order)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *connection)
+        .await
+        .map_err(|e| format!("写入注入规则失败 {}: {}", normalized.id, e))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_preset_uses_standard_system_suffix_and_rejects_fake_types() {
+        let preset = TarvenRule::defaults_for_id(OFFICIAL_SYSTEM_META_ID);
+        assert_eq!(preset.rule_type, "system_suffix");
+        assert_eq!(preset.position.as_deref(), Some("append"));
+        assert_eq!(preset.scope, "global");
+        assert!(!preset.wrap);
+        assert!(preset.is_enabled);
+        assert!(preset.is_official);
+
+        let mut legacy_fake = TarvenRule {
+            id: "custom_1".into(),
+            rule_type: "time_anchoring_v2".into(),
+            ..TarvenRule::default()
+        };
+        legacy_fake.normalize();
+        assert_eq!(legacy_fake.rule_type, "system_suffix");
+        assert!(!legacy_fake.is_official);
+    }
+
+    #[test]
+    fn runtime_template_expander_handles_vars_and_preserves_vcp_placeholders() {
+        let vars = RuntimeTemplateVars {
+            app_version: "2.0.0",
+            platform_name: "Android 移动端",
+            topic_created_at: Some("2026-12-29 20:00:00 +08:00"),
+            agent_name: "Nova",
+        };
+        let rendered = expand_runtime_template_vars(
+            "<system_metadata>\n- 运行环境: VCPMobile v{{AppVersion}} ({{PlatformName}})\n- 当前话题创建于: {{TopicCreatedAt}}\n- 角色: {{AgentName}} / {{VCPChatAgentName}} / {{VCPDailyNote}}\n</system_metadata>",
+            &vars,
+        );
+        assert!(rendered.contains("VCPMobile v2.0.0 (Android 移动端)"));
+        assert!(rendered.contains("- 当前话题创建于: 2026-12-29 20:00:00 +08:00"));
+        assert!(rendered.contains("- 角色: Nova / {{VCPChatAgentName}} / {{VCPDailyNote}}"));
+
+        let without_topic_time = RuntimeTemplateVars {
+            topic_created_at: None,
+            ..vars
+        };
+        let omitted = expand_runtime_template_vars(OFFICIAL_SYSTEM_META_TEMPLATE, &without_topic_time);
+        assert_eq!(
+            omitted,
+            "<system_metadata>\n- 运行环境: VCPMobile v2.0.0 (Android 移动端)\n</system_metadata>"
+        );
+    }
+
+    #[test]
+    fn surface_injection_rules_skip_blank_and_serialize_clean_contract() {
+        let vars = RuntimeTemplateVars {
+            app_version: "2.0.0",
+            platform_name: "Android 移动端",
+            topic_created_at: None,
+            agent_name: "Nova",
+        };
+        let rules = vec![
+            TarvenRule::defaults_for_id(OFFICIAL_SYSTEM_META_ID),
+            TarvenRule {
+                id: "blank".into(),
+                rule_type: "user_suffix".into(),
+                content: "{{TopicCreatedAt}}".into(),
+                is_enabled: true,
+                ..TarvenRule::default()
+            },
+            TarvenRule {
+                id: "ctx".into(),
+                rule_type: "context_inject".into(),
+                content: "你好 {{AgentName}} {{VCPMemory}}".into(),
+                role: Some("user".into()),
+                depth: Some(1),
+                wrap: true,
+                is_enabled: true,
+                ..TarvenRule::default()
+            },
+        ];
+
+        let surface = render_surface_injection_rules(&rules, &vars);
+        assert_eq!(surface.len(), 2);
+
+        let first = serde_json::to_value(&surface[0]).unwrap();
+        assert_eq!(first["type"], "system_suffix");
+        assert_eq!(first["position"], "append");
+        assert_eq!(first["wrap"], false);
+        assert!(first.get("role").is_none());
+        assert!(first.get("depth").is_none());
+
+        let second = serde_json::to_value(&surface[1]).unwrap();
+        assert_eq!(second["type"], "context_inject");
+        assert_eq!(second["role"], "user");
+        assert_eq!(second["depth"], 1);
+        assert_eq!(second["wrap"], true);
+        assert!(second.get("position").is_none());
+        assert_eq!(second["content"], "你好 Nova {{VCPMemory}}");
+    }
 }

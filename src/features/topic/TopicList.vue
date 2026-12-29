@@ -2,7 +2,11 @@
 import { computed, watch, ref, nextTick, onUnmounted } from "vue";
 import { useRouter } from "vue-router";
 import { useVirtualList } from "@vueuse/core";
-import { useTopicStore, type Topic } from "../../core/stores/topicListManager";
+import {
+  useTopicStore,
+  type ArchivedTopicListItem,
+  type Topic,
+} from "../../core/stores/topicListManager";
 import { useChatSessionStore } from "../../core/stores/chatSessionStore";
 import { useLayoutStore } from "../../core/stores/layout";
 import { useOverlayStore } from "../../core/stores/overlay";
@@ -10,7 +14,21 @@ import { useNotificationStore } from "../../core/stores/notification";
 import { allowChatMutation, chatMutationBlockReason } from "../chat/chatMutationPolicy";
 import TopicExportSheet from "./TopicExportSheet.vue";
 import type { OverlayActionItem } from "../../core/types/overlay";
-import { Edit3, Lock, LockOpen, CheckCircle, Trash2, Copy, Pin, PinOff, Download } from "@lucide/vue";
+import {
+  Archive,
+  ArchiveRestore,
+  ChevronRight,
+  Edit3,
+  Eye,
+  Lock,
+  LockOpen,
+  CheckCircle,
+  Trash2,
+  Copy,
+  Pin,
+  PinOff,
+  Download,
+} from "@lucide/vue";
 
 const emit = defineEmits<{
   (e: "select-topic"): void;
@@ -25,10 +43,13 @@ const router = useRouter();
 
 const exportSheetOpen = ref(false);
 const exportTargetTopic = ref<Topic | null>(null);
+const archivedExpanded = ref(false);
 
 type TopicListRow =
   | { kind: "section"; id: string; label: string; pinned: boolean }
-  | { kind: "topic"; id: string; topic: Topic };
+  | { kind: "topic"; id: string; topic: Topic }
+  | { kind: "archived-toggle"; id: string; count: number; expanded: boolean }
+  | { kind: "archived-topic"; id: string; topic: ArchivedTopicListItem };
 
 const topicRow = (topic: Topic): TopicListRow => ({
   kind: "topic",
@@ -36,30 +57,75 @@ const topicRow = (topic: Topic): TopicListRow => ({
   topic,
 });
 
+const archivedTopicRow = (topic: ArchivedTopicListItem): TopicListRow => ({
+  kind: "archived-topic",
+  id: JSON.stringify(["archived", topic.ownerType, topic.ownerId, topic.id]),
+  topic,
+});
+
+const filteredArchivedTopics = computed(() => {
+  const term = topicListStore.searchTerm.toLowerCase().trim();
+  if (!term) return topicListStore.archivedTopics;
+  return topicListStore.archivedTopics.filter((topic) =>
+    topic.name.toLowerCase().includes(term) || topic.id.toLowerCase().includes(term),
+  );
+});
+
+const archivedHeaderCount = computed(() => {
+  const term = topicListStore.searchTerm.trim();
+  return term
+    ? filteredArchivedTopics.value.length
+    : Math.max(topicListStore.archivedTotal, topicListStore.archivedTopics.length);
+});
+
 const currentRows = computed<TopicListRow[]>(() => {
   const { pinned, regular } = topicListStore.topicSections;
-  if (pinned.length === 0) return regular.map(topicRow);
+  const rows: TopicListRow[] = [];
 
-  return [
-    { kind: "section", id: "section:pinned", label: "置顶", pinned: true },
-    ...pinned.map(topicRow),
-    ...(regular.length > 0
-      ? [
-          {
-            kind: "section" as const,
-            id: "section:regular",
-            label: "其他话题",
-            pinned: false,
-          },
-          ...regular.map(topicRow),
-        ]
-      : []),
-  ];
+  if (pinned.length === 0) {
+    rows.push(...regular.map(topicRow));
+  } else {
+    rows.push(
+      { kind: "section", id: "section:pinned", label: "置顶", pinned: true },
+      ...pinned.map(topicRow),
+    );
+    if (regular.length > 0) {
+      rows.push(
+        {
+          kind: "section",
+          id: "section:regular",
+          label: "其他话题",
+          pinned: false,
+        },
+        ...regular.map(topicRow),
+      );
+    }
+  }
+
+  if (archivedHeaderCount.value > 0) {
+    rows.push({
+      kind: "archived-toggle",
+      id: "section:archived-toggle",
+      count: archivedHeaderCount.value,
+      expanded: archivedExpanded.value,
+    });
+    if (archivedExpanded.value) {
+      rows.push(...filteredArchivedTopics.value.map(archivedTopicRow));
+    }
+  }
+
+  return rows;
 });
 
 // 虚拟列表实现
 const { list, containerProps, wrapperProps, scrollTo } = useVirtualList(currentRows, {
-  itemHeight: (index) => currentRows.value[index]?.kind === "section" ? 32 : 74,
+  itemHeight: (index) => {
+    const kind = currentRows.value[index]?.kind;
+    if (kind === "section") return 32;
+    if (kind === "archived-toggle") return 40;
+    if (kind === "archived-topic") return 66;
+    return 74;
+  },
   overscan: 10,
 });
 
@@ -148,55 +214,66 @@ const showTopicContextMenu = (topicId: string) => {
     },
   ];
 
-  // 仅在 Agent 模式下显示锁定和未读切换（Group 模式固定为 Locked/Read）
-  if (ownerType === "agent") {
-    menuItems.push(
-      {
-        label: topic.locked ? "解锁话题" : "锁定话题",
-        icon: topic.locked ? LockOpen : Lock,
-        handler: () => {
-          topicListStore.toggleTopicLock(itemId, ownerType, topic.id);
-        },
-      },
-      {
-        label: topic.unread ? "标为已读" : "标为未读",
-        icon: CheckCircle,
-        handler: () => {
-          topicListStore.setTopicUnread(
-            itemId,
-            ownerType,
-            topic.id,
-            !topic.unread,
-          );
-        },
-      },
-    );
-  }
-
+  // 锁定 / 解锁（对齐桌面 deleteProtected，单聊与群聊均可切换）
   menuItems.push({
-    label: "删除话题",
-    icon: Trash2,
-    danger: true,
-    get disabled() { return chatMutationBlockReason(mutationScope) !== null; },
-    handler: async () => {
-      if (!allowChatMutation(mutationScope)) return;
-      const confirm1 = await overlayStore.showConfirm({
-        title: "删除话题",
-        message: `确定要删除话题 "${topic.name}" 吗？此操作不可逆转。`,
-        isDanger: true
-      });
-      if (confirm1) {
-        const confirm2 = await overlayStore.showConfirm({
-          title: "最终确认",
-          message: `【最终确认】真的要永久删除 "${topic.name}" 吗？`,
-          isDanger: true
-        });
-        if (confirm2) {
-          await topicListStore.deleteTopic(itemId, ownerType, topic.id);
-        }
-      }
+    label: topic.locked ? "解锁话题" : "锁定话题",
+    icon: topic.locked ? LockOpen : Lock,
+    handler: () => {
+      topicListStore.toggleTopicLock(itemId, ownerType, topic.id);
     },
   });
+
+  // 未读标记仅限单聊（群聊不维护未读计数）
+  if (ownerType === "agent") {
+    menuItems.push({
+      label: topic.unread ? "标为已读" : "标为未读",
+      icon: CheckCircle,
+      handler: () => {
+        topicListStore.setTopicUnread(
+          itemId,
+          ownerType,
+          topic.id,
+          !topic.unread,
+        );
+      },
+    });
+  }
+
+  menuItems.push(
+    {
+      label: "归档话题",
+      icon: Archive,
+      get disabled() { return chatMutationBlockReason(mutationScope) !== null; },
+      handler: async () => {
+        if (!allowChatMutation(mutationScope)) return;
+        await topicListStore.archiveTopic(itemId, ownerType, topic.id);
+      },
+    },
+    {
+      label: "删除话题",
+      icon: Trash2,
+      danger: true,
+      get disabled() { return chatMutationBlockReason(mutationScope) !== null; },
+      handler: async () => {
+        if (!allowChatMutation(mutationScope)) return;
+        const confirm1 = await overlayStore.showConfirm({
+          title: "删除话题",
+          message: `确定要删除话题 "${topic.name}" 吗？此操作不可逆转。`,
+          isDanger: true
+        });
+        if (confirm1) {
+          const confirm2 = await overlayStore.showConfirm({
+            title: "最终确认",
+            message: `【最终确认】真的要永久删除 "${topic.name}" 吗？`,
+            isDanger: true
+          });
+          if (confirm2) {
+            await topicListStore.deleteTopic(itemId, ownerType, topic.id);
+          }
+        }
+      },
+    },
+  );
 
   const pinned = topicListStore.isTopicPinned(itemId, ownerType, topic.id);
   overlayStore.openContextMenu(menuItems, "Topic Options", {
@@ -210,7 +287,84 @@ const showTopicContextMenu = (topicId: string) => {
 };
 
 const showTopicRowContextMenu = (row: TopicListRow) => {
-  if (row.kind === "topic") showTopicContextMenu(row.topic.id);
+  if (row.kind === "topic") {
+    showTopicContextMenu(row.topic.id);
+  } else if (row.kind === "archived-topic") {
+    showArchivedTopicContextMenu(row.topic);
+  }
+};
+
+const toggleArchivedSection = () => {
+  archivedExpanded.value = !archivedExpanded.value;
+  if (archivedExpanded.value) {
+    const selected = sessionStore.currentSelectedItem;
+    if (selected?.id && (selected.type === "agent" || selected.type === "group")) {
+      void topicListStore.loadArchivedTopics(selected.id, selected.type).catch(() => {});
+    }
+  }
+};
+
+const isArchivedPreviewActive = (topic: ArchivedTopicListItem) => {
+  const preview = topicListStore.archivedPreview;
+  return Boolean(
+    preview
+    && preview.topic.id === topic.id
+    && preview.topic.ownerId === topic.ownerId
+    && preview.topic.ownerType === topic.ownerType,
+  );
+};
+
+const formatArchivedDate = (ts: number) => {
+  if (!ts || !Number.isFinite(ts)) return "";
+  const ms = ts > 1e11 ? ts : ts * 1000;
+  const date = new Date(ms);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+};
+
+const openArchivedTopic = async (topic: ArchivedTopicListItem) => {
+  layoutStore.setLeftDrawer(false);
+  if (router.currentRoute.value.path !== "/chat") {
+    await router.push("/chat");
+  }
+  emit("select-topic");
+  await topicListStore.openArchivedPreview(topic);
+};
+
+const showArchivedTopicContextMenu = (topic: ArchivedTopicListItem) => {
+  const actions: OverlayActionItem[] = [
+    {
+      label: "只读预览",
+      icon: Eye,
+      handler: () => {
+        void openArchivedTopic(topic);
+      },
+    },
+    {
+      label: "取消归档",
+      icon: ArchiveRestore,
+      handler: async () => {
+        await topicListStore.unarchiveTopic(topic);
+      },
+    },
+    {
+      label: "复制 ID",
+      icon: Copy,
+      handler: async () => {
+        try {
+          await navigator.clipboard.writeText(topic.id);
+          notificationStore.addNotification({
+            type: "info",
+            title: "复制成功",
+            message: "话题 ID 已复制到剪贴板",
+            toastOnly: true,
+          });
+        } catch (err) {
+          console.error("Failed to copy archived topic ID:", err);
+        }
+      },
+    },
+  ];
+  overlayStore.openContextMenu(actions, "归档话题");
 };
 
 // 兜底同步：当聊天上下文的选中项变化时，自动重新加载对应 Agent/Group 的话题列表
@@ -220,6 +374,7 @@ watch(
     () => sessionStore.currentSelectedItem?.type,
   ] as const,
   ([ownerId, ownerType]) => {
+    archivedExpanded.value = false;
     if (ownerId && (ownerType === "agent" || ownerType === "group")) {
       void topicListStore.loadTopicList(ownerId, ownerType).catch(() => {});
     }
@@ -235,6 +390,7 @@ const selectTopic = async (
   ownerType: "agent" | "group",
   topicId: string,
 ) => {
+  topicListStore.closeArchivedPreview();
   const intent = sessionStore.beginNavigation();
   pendingIntent = intent;
   const isCurrent = () => !disposed && sessionStore.isNavigationCurrent(intent);
@@ -288,7 +444,7 @@ onUnmounted(() => {
     </svg>
   </div>
 
-  <div v-else-if="!topicListStore.topics || topicListStore.topics.length === 0"
+  <div v-else-if="topicListStore.topics.length === 0 && archivedHeaderCount === 0"
     class="p-8 opacity-30 text-center flex flex-col items-center gap-2">
     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
       <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
@@ -298,13 +454,55 @@ onUnmounted(() => {
 
   <div v-else :ref="bindContainerRef" :style="containerProps.style" @scroll="containerProps.onScroll" class="h-full overflow-y-auto vcp-scrollable px-4 py-4 no-rubber-band">
     <div v-bind="wrapperProps" class="flex flex-col">
-      <div v-for="item in list" :key="item.data.id" :class="item.data.kind === 'topic' ? 'pb-2' : ''">
+      <div v-for="item in list" :key="item.data.id" :class="item.data.kind === 'topic' || item.data.kind === 'archived-topic' ? 'pb-2' : ''">
         <div v-if="item.data.kind === 'section'"
           class="h-8 flex items-center gap-2 px-1 text-[10px] font-black tracking-[0.14em] uppercase text-secondary-text"
           :aria-label="`${item.data.label}分区`">
           <Pin v-if="item.data.pinned" :size="11" class="text-[var(--highlight-text)]" />
           <span>{{ item.data.label }}</span>
           <span class="h-px flex-1 bg-black/5 dark:bg-white/10" aria-hidden="true"></span>
+        </div>
+
+        <button
+          v-else-if="item.data.kind === 'archived-toggle'"
+          type="button"
+          data-testid="archived-topics-toggle"
+          class="h-10 w-full flex items-center gap-2 px-1 pt-1 text-[10px] font-bold tracking-[0.12em] uppercase text-secondary-text hover:text-primary-text active:opacity-70 transition-opacity bg-transparent border-0 cursor-pointer select-none"
+          :aria-expanded="item.data.expanded"
+          @click="toggleArchivedSection"
+        >
+          <ChevronRight
+            :size="12"
+            class="shrink-0 transition-transform duration-150"
+            :class="{ 'rotate-90': item.data.expanded }"
+          />
+          <Archive :size="11" class="shrink-0 opacity-75" />
+          <span>已归档</span>
+          <span class="font-mono tabular-nums opacity-80">· {{ item.data.count }}</span>
+          <span class="h-px flex-1 bg-black/5 dark:bg-white/10" aria-hidden="true"></span>
+        </button>
+
+        <div
+          v-else-if="item.data.kind === 'archived-topic'"
+          data-testid="archived-topic-row"
+          @click="openArchivedTopic(item.data.topic)"
+          v-longpress="() => showTopicRowContextMenu(item.data)"
+          class="h-[58px] px-3 rounded-lg border border-black/5 dark:border-white/10 border-l-2 bg-black/[0.02] dark:bg-white/[0.03] flex items-center justify-between gap-2.5 cursor-pointer opacity-75 active:opacity-100 transition-opacity select-none"
+          :class="isArchivedPreviewActive(item.data.topic) ? 'border-l-primary opacity-100 bg-primary/5' : 'border-l-transparent'"
+        >
+          <div class="flex flex-col min-w-0 flex-1">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span class="text-[13px] font-semibold truncate text-primary-text">
+                {{ item.data.topic.name }}
+              </span>
+              <span class="px-1.5 py-0.5 rounded font-mono text-[9px] font-bold bg-black/5 dark:bg-white/10 text-secondary-text shrink-0">
+                归档
+              </span>
+            </div>
+            <span class="text-[10px] font-mono tabular-nums text-secondary-text opacity-70 truncate mt-0.5">
+              {{ formatArchivedDate(item.data.topic.archivedAt) }} · {{ item.data.topic.remoteMsgCount ?? item.data.topic.msgCount }} 条
+            </span>
+          </div>
         </div>
 
         <div v-else @click="
@@ -316,7 +514,7 @@ onUnmounted(() => {
           " v-longpress="() => showTopicRowContextMenu(item.data)">
           <div class="relative p-3 glass-panel rounded-xl flex items-center gap-3 border shadow-sm cursor-pointer transition-[background-color,border-color,transform,box-shadow] duration-300 z-10 w-full active:scale-[0.98] origin-center"
             :class="[
-              sessionStore.currentTopicId === item.data.topic.id
+              !topicListStore.archivedPreview && sessionStore.currentTopicId === item.data.topic.id
                 ? 'glass-panel-active'
                 : 'border-transparent hover:bg-black/5 dark:hover:bg-white/5'
             ]">

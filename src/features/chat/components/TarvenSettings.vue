@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref, onMounted, watch, computed } from 'vue';
 import {
+  getOfficialPresetDefault,
+  isOfficialPresetRule,
   useTarvenStore,
   type TarvenPreviewMessage,
   type TarvenRule,
@@ -71,6 +73,27 @@ const editingWrapModel = computed({
   },
 });
 
+const isEditingOfficialPreset = computed(() =>
+  Boolean(editingRule.value.id) &&
+  isOfficialPresetRule({
+    id: editingRule.value.id || '',
+    isOfficial: editingRule.value.isOfficial,
+  }),
+);
+
+const resetEditingOfficialPreset = () => {
+  const id = editingRule.value.id;
+  if (!id) return;
+  const preset = getOfficialPresetDefault(id);
+  if (!preset) return;
+  editingRule.value = {
+    ...preset,
+    isEnabled: editingRule.value.isEnabled !== false,
+    sortOrder: editingRule.value.sortOrder ?? 0,
+  };
+  updatePreview();
+};
+
 // ---------------------------------------------------------
 // 注入实时预览机制 (WYSIWYG)
 // ---------------------------------------------------------
@@ -96,6 +119,7 @@ const updatePreview = async () => {
       depth: editingRule.value.depth ?? 0,
       position: editingRule.value.position || 'append',
       sortOrder: 0,
+      isOfficial: editingRule.value.isOfficial,
     };
     
     const res = await tarvenStore.previewInjection([draftRule]);
@@ -185,6 +209,7 @@ const handleSave = async () => {
     depth: depth ?? 0,
     position: position || 'append',
     sortOrder: sortOrder ?? 0,
+    isOfficial: editingRule.value.isOfficial,
   };
 
   await tarvenStore.saveRule(ruleData);
@@ -258,16 +283,6 @@ watch(currentView, (val) => {
   }
 });
 
-const enableSystemMetadata = computed({
-  get: () => tarvenStore.rules.find(r => r.id === 'system_meta_injection')?.isEnabled ?? true,
-  set: () => tarvenStore.toggleRule('system_meta_injection')
-});
-
-const enableTimeAnchoring = computed({
-  get: () => tarvenStore.rules.find(r => r.id === 'time_anchoring_v2')?.isEnabled ?? false,
-  set: () => tarvenStore.toggleRule('time_anchoring_v2')
-});
-
 onMounted(() => {
   if (props.isOpen) {
     tarvenStore.fetchRules();
@@ -306,36 +321,6 @@ watch(() => props.isOpen, (val) => {
         <!-- 视图 A: 规则列表 (按类型分区展示与排序) -->
         <div v-if="currentView === 'list'" class="flex flex-col gap-4 animate-fade-in pb-16">
           
-          <!-- 内置高级注入开关卡片 -->
-          <div class="flex flex-col p-4 rounded-2xl bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 gap-3.5">
-            <div class="flex items-center gap-2 border-b border-black/5 dark:border-white/5 pb-2">
-              <div class="w-1.5 h-4 bg-emerald-500 rounded-full"></div>
-              <span class="text-[12.5px] font-extrabold text-[var(--primary-text)] tracking-wide">系统内置高级注入开关</span>
-            </div>
-
-            <!-- 系统环境元数据注入 -->
-            <div class="flex items-center justify-between">
-              <div class="flex flex-col min-w-0 pr-4">
-                <span class="text-[13px] font-bold text-[var(--primary-text)]">系统环境元数据注入</span>
-                <span class="text-[10.5px] text-[var(--secondary-text)] mt-0.5 leading-normal font-medium">
-                  流式请求时在 System Prompt 末尾自动注入运行环境及话题创建时间。
-                </span>
-              </div>
-              <SettingsSwitch v-model="enableSystemMetadata" class="shrink-0" />
-            </div>
-
-            <!-- 时间锚定机制 V2 (重命名为 消息时间线感知) -->
-            <div class="flex items-center justify-between border-t border-black/5 dark:border-white/5 pt-3.5">
-              <div class="flex flex-col min-w-0 pr-4">
-                <span class="text-[13px] font-bold text-[var(--primary-text)]">消息时间线感知</span>
-                <span class="text-[10.5px] text-[var(--secondary-text)] mt-0.5 leading-normal font-medium">
-                  为上下文中每条消息注入发送时间戳，使大模型具备精确的时间线感知，防止其对物理时间产生幻觉。
-                </span>
-              </div>
-              <SettingsSwitch v-model="enableTimeAnchoring" class="shrink-0" />
-            </div>
-          </div>
-
           <!-- 创建新规则虚线按钮 -->
           <button @click="openForm()"
             class="flex items-center justify-center gap-2 p-3.5 rounded-xl border border-dashed border-black/15 dark:border-white/15 text-[var(--secondary-text)] hover:text-[var(--primary-text)] active:scale-[0.98] transition-all bg-black/5 dark:bg-white/5 w-full">
@@ -366,8 +351,14 @@ watch(() => props.isOpen, (val) => {
                 @click="handleToggle(rule.id)">
                 <div class="flex items-center justify-between">
                   <div class="flex flex-col min-w-0 pr-4">
-                    <span class="text-[14px] font-bold text-[var(--primary-text)] truncate transition-colors"
-                      :class="{ 'text-emerald-500 dark:text-emerald-400 font-black': rule.isEnabled }">{{ rule.name }}</span>
+                    <div class="flex items-center gap-1.5 min-w-0">
+                      <span class="text-[14px] font-bold text-[var(--primary-text)] truncate transition-colors"
+                        :class="{ 'text-emerald-500 dark:text-emerald-400 font-black': rule.isEnabled }">{{ rule.name }}</span>
+                      <span v-if="isOfficialPresetRule(rule)"
+                        class="px-1.5 py-0.5 rounded font-mono text-[9px] font-bold tracking-wider bg-zinc-200/80 dark:bg-zinc-700/80 text-[var(--primary-text)] border border-black/10 dark:border-white/15 shrink-0">
+                        官方预设
+                      </span>
+                    </div>
                     
                     <div class="flex flex-wrap items-center gap-1.5 mt-1.5">
                       <span class="px-2 py-0.5 rounded-md text-[9px] font-bold uppercase tracking-wider bg-blue-500/10 text-blue-500 border border-blue-500/20">
@@ -394,7 +385,7 @@ watch(() => props.isOpen, (val) => {
                     <button @click="openForm(rule)" class="p-1.5 rounded-lg text-[var(--secondary-text)] hover:text-[var(--primary-text)] active:scale-90 transition-all">
                       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
                     </button>
-                    <button @click="confirmDelete(rule.id)" class="p-1.5 rounded-lg text-[var(--secondary-text)] hover:text-danger active:scale-90 transition-all">
+                    <button v-if="!isOfficialPresetRule(rule)" @click="confirmDelete(rule.id)" class="p-1.5 rounded-lg text-[var(--secondary-text)] hover:text-danger active:scale-90 transition-all">
                       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
                     </button>
                   </div>
@@ -427,8 +418,14 @@ watch(() => props.isOpen, (val) => {
                 @click="handleToggle(rule.id)">
                 <div class="flex items-center justify-between">
                   <div class="flex flex-col min-w-0 pr-4">
-                    <span class="text-[14px] font-bold text-[var(--primary-text)] truncate transition-colors"
-                      :class="{ 'text-emerald-500 dark:text-emerald-400 font-black': rule.isEnabled }">{{ rule.name }}</span>
+                    <div class="flex items-center gap-1.5 min-w-0">
+                      <span class="text-[14px] font-bold text-[var(--primary-text)] truncate transition-colors"
+                        :class="{ 'text-emerald-500 dark:text-emerald-400 font-black': rule.isEnabled }">{{ rule.name }}</span>
+                      <span v-if="isOfficialPresetRule(rule)"
+                        class="px-1.5 py-0.5 rounded font-mono text-[9px] font-bold tracking-wider bg-zinc-200/80 dark:bg-zinc-700/80 text-[var(--primary-text)] border border-black/10 dark:border-white/15 shrink-0">
+                        官方预设
+                      </span>
+                    </div>
                     
                     <div class="flex flex-wrap items-center gap-1.5 mt-1.5">
                       <span class="px-2 py-0.5 rounded-md text-[9px] font-bold uppercase tracking-wider bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
@@ -455,7 +452,7 @@ watch(() => props.isOpen, (val) => {
                     <button @click="openForm(rule)" class="p-1.5 rounded-lg text-[var(--secondary-text)] hover:text-[var(--primary-text)] active:scale-90 transition-all">
                       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
                     </button>
-                    <button @click="confirmDelete(rule.id)" class="p-1.5 rounded-lg text-[var(--secondary-text)] hover:text-danger active:scale-90 transition-all">
+                    <button v-if="!isOfficialPresetRule(rule)" @click="confirmDelete(rule.id)" class="p-1.5 rounded-lg text-[var(--secondary-text)] hover:text-danger active:scale-90 transition-all">
                       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
                     </button>
                   </div>
@@ -488,8 +485,14 @@ watch(() => props.isOpen, (val) => {
                 @click="handleToggle(rule.id)">
                 <div class="flex items-center justify-between">
                   <div class="flex flex-col min-w-0 pr-4">
-                    <span class="text-[14px] font-bold text-[var(--primary-text)] truncate transition-colors"
-                      :class="{ 'text-emerald-500 dark:text-emerald-400 font-black': rule.isEnabled }">{{ rule.name }}</span>
+                    <div class="flex items-center gap-1.5 min-w-0">
+                      <span class="text-[14px] font-bold text-[var(--primary-text)] truncate transition-colors"
+                        :class="{ 'text-emerald-500 dark:text-emerald-400 font-black': rule.isEnabled }">{{ rule.name }}</span>
+                      <span v-if="isOfficialPresetRule(rule)"
+                        class="px-1.5 py-0.5 rounded font-mono text-[9px] font-bold tracking-wider bg-zinc-200/80 dark:bg-zinc-700/80 text-[var(--primary-text)] border border-black/10 dark:border-white/15 shrink-0">
+                        官方预设
+                      </span>
+                    </div>
                     
                     <div class="flex flex-wrap items-center gap-1.5 mt-1.5">
                       <span class="px-2 py-0.5 rounded-md text-[9px] font-bold uppercase tracking-wider bg-orange-500/10 text-orange-500 border border-orange-500/20">
@@ -516,7 +519,7 @@ watch(() => props.isOpen, (val) => {
                     <button @click="openForm(rule)" class="p-1.5 rounded-lg text-[var(--secondary-text)] hover:text-[var(--primary-text)] active:scale-90 transition-all">
                       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
                     </button>
-                    <button @click="confirmDelete(rule.id)" class="p-1.5 rounded-lg text-[var(--secondary-text)] hover:text-danger active:scale-90 transition-all">
+                    <button v-if="!isOfficialPresetRule(rule)" @click="confirmDelete(rule.id)" class="p-1.5 rounded-lg text-[var(--secondary-text)] hover:text-danger active:scale-90 transition-all">
                       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
                     </button>
                   </div>
@@ -697,8 +700,24 @@ watch(() => props.isOpen, (val) => {
 
           <!-- 规则内容输入框（纯自由文本提示词注入） -->
           <div class="flex flex-col gap-2 p-4.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10">
-            <label class="text-[11px] font-bold uppercase tracking-wider text-[var(--secondary-text)]">预制提示词内容</label>
-            <textarea v-model="editingRule.content" rows="8" placeholder="自由输入预制提示词文本（可直接手写指令、工具说明或粘贴 {{VCP...}} 占位符）"
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5">
+                <label class="text-[11px] font-bold uppercase tracking-wider text-[var(--secondary-text)]">预制提示词内容</label>
+                <span v-if="isEditingOfficialPreset"
+                  class="px-1.5 py-0.5 rounded font-mono text-[9px] font-bold tracking-wider bg-zinc-200/80 dark:bg-zinc-700/80 text-[var(--primary-text)] border border-black/10 dark:border-white/15">
+                  官方预设
+                </span>
+              </div>
+              <button
+                v-if="isEditingOfficialPreset"
+                type="button"
+                @click="resetEditingOfficialPreset"
+                class="px-2 py-1 rounded-md font-mono text-[10px] font-bold text-[var(--secondary-text)] hover:text-[var(--primary-text)] border border-black/10 dark:border-white/15 active:opacity-75 transition-opacity"
+              >
+                恢复官方默认
+              </button>
+            </div>
+            <textarea v-model="editingRule.content" rows="8" placeholder="自由输入预制提示词文本（支持 {{AppVersion}} / {{PlatformName}} / {{TopicCreatedAt}} / {{AgentName}} 及 {{VCP...}} 占位符）"
               class="w-full px-3.5 py-3 rounded-xl bg-black/5 dark:bg-black/20 border border-black/10 dark:border-white/10 focus:outline-none focus:border-primary/50 focus:ring-2 focus:ring-primary/10 text-[12px] font-medium text-[var(--primary-text)] leading-relaxed resize-y scrollbar-none"></textarea>
           </div>
 

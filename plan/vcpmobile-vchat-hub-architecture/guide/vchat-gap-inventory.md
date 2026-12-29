@@ -1,8 +1,8 @@
-# VCPChat（`0a1e492c`）× VCPToolBox × VCPMobile 全量差异与兼容边界摸底
+# VCPChat（`9df86f6e`）× VCPToolBox × VCPMobile 全量差异与兼容边界摸底
 
-> 维护属性：**活态参考文档**（双仓大版本合并时更新） · 核对基准：2026-12-28
+> 维护属性：**活态参考文档**（双仓大版本合并时更新） · 核对基准：2026-12-29
 >
-> 代码基线：`E:\VCPChat`（合并 `origin/main` `41464eb6` 后本地 `0a1e492c`，含 PR `#576` `Rust VCP Chat Core` 及最近 60 个合并 PR `#514`–`#587`）、`E:\VCPMobile`、`E:\VCPToolBox`（只读）。
+> 代码基线：`E:\VCPChat`（合并 `origin/main` `9df86f6e` 后本地 `6cdbda79`，含 PR `#576` `Rust VCP Chat Core`、最近合并 PR `#514`–`#599`、`fcf7011c` `messageRenderer` 拆分与 `d488a04d` Main/Renderer 管线重构）、`E:\VCPMobile`（`b1cd18d0`）、`E:\VCPToolBox`（只读）。
 
 ---
 
@@ -57,7 +57,7 @@
 | **Layer 3：服务端语义折叠 V1/V2** | VCPToolBox `CONTEXT_FOLDING_V2_DEVPLAN.md` | 动态折叠旧工具清单与低相关远距离回复，不改历史。 | 客户端零侵入，仅作压力估算偏差的已知背景。 |
 
 > **实证补充：托盘隐藏（`mainWindow.hide()`）会不会触发 `chatCoreHost.js:103-107` 无主窗口压缩失败？**
-> **不会！** 经直读 `E:\VCPChat\main.js:859-861, 887-924, 1002-1011, 1487-1525` 与 `contextCompactionService.js` 核实：
+> **不会！** 经直读 `E:\VCPChat\main.js:631, 639, 1516`（`d488a04d` 重构后最新锚点）与 `contextCompactionService.js` 核实：
 > 1. 托盘隐藏主窗口（包括托盘点击“显示/隐藏主窗口”、macOS 关窗、Windows 开着 V桌面关主窗）调用的都是 `mainWindow.hide()`，**`mainWindow.webContents` 并未销毁，`chatCoreHost.js:50` 的 `liveContents()` 依然有效**；且 `ipcRenderer` 收发事件与 `fetch` 压缩流不受 Chromium 后台节流阻止。
 > 2. 压缩核心 `contextCompactionService.js` 本身几乎零 DOM 耦合（仅 `fetch` + 主进程 `coreHistoryWriter` + 主进程心流锁）。`chatCoreHost.js:103-107` 仅会在极少数 `mainWindow` 真正销毁的瞬间（如主渲染进程崩溃重启中，或 Windows 未开 V桌面时关掉主窗但另留 RAG 子窗撑住进程）触发，用来防 Rust Core 空等 25 分钟超时。
 > **工程结论**：**托盘常驻完全支持单聊自动压缩**，无需为此修改 VChat 主仓；仅在未来需要“彻底无 Electron 窗口的纯命令行无头守护进程”时，才需要考虑下沉压缩服务或改交 Layer 2 服务端接管。
@@ -71,10 +71,10 @@
 
 ---
 
-## 3. 近期上游 PR（`#514`–`#587`）与周边生态分级总表
+## 3. 近期上游 PR（`#514`–`#599` + 年末/新年大扫除）与周边生态分级总表
 
 | 档位 | 包含范围 | 处置原则 |
 | --- | --- | --- |
-| **P0 · 数据与协议底线** | `Rust VCP Chat Core`（`#576`）边界、`contextCompaction` 检查点、`assistantSegments`（托管原生 FC）、`isLiveReference` 防反向擦除与 `hiddenInContext`、`archived-topics` 只读防线、`[HIDDEN]` 工具块剥离、`#539` `vcpchatExtensions` 4 项增量缺口、`sync.rs:2649/2739` & `sync_wire.rs:400` 3 处失效 fixture 测试引用 | 纳入 **Step 0–5** 主线彻底收口 |
-| **P1 · 低成本折叠与单点吸收** | 解析层折叠 `DESKTOP_PUSH` / `Flowlock` / `vcp-chart` / `<!--emo/persona-->` / `[VCP_TOPIC_RIVER_V2]`；**VCPMobile 当前尚无话题归档/取消归档表列、IPC 与 UI（Step 1 由 CDS `topics.is_archived` 过滤与 `hub_apply` 隐藏/恢复清理闭环且不提前建死列，Step 4 补齐 `0003_*`、`GET /hub/archived-topics`、归档 UI 与 Unified Outbox，与桌面 `archived-topics/` 对齐）**；`#568` JEV 点名过滤（剥离代码块/工具块 + 词边界）；VCPMobile **5 处 `marked` 入口**（`safeMarkdown.ts`、`diaryMarkdown.ts`、`ToolResultDetails.vue`、`RagPayloadDetail.vue`、`UpdatePrompt.vue`）单 `~` 与中文裸链策略 + `pulldown-cmark 0.13.4` 空白/标点包夹单 `~` 评估；工具卡 `[HIDDEN]` 切换与 PowerShell 审批摘要；可选 `peleRepair` | 折叠项随 **Step 0** 完成；归档功能按 Step 1 过滤契约 + **Step 4** 补齐；其余与主线解耦，按需单点吸收 |
-| **P2 · 桌面隔离区（不追适配）** | `#577/#580` `VCPHumanToolBox V2`（本机 `VCPToolBox` 尚未合入 V2 后端，Mobile 已有 `human_tool.rs` 对接生产 `/v1/human/tool`）；`#573/#574/#579/#585/#587` 书签与 `#seq` 簇（独立 `bookmarks.json` + 运行时投影，零污染历史）；`#533/#536/#554/#555/#556` Tavern 双库 UI（`conversationOverrides` 经核实不会被同步擦除）；`#569` 跨容器拖拽；`#553/#570/#571` 侧栏插件卡；`#560` 双曲场图；`#552` 长图导出；`#545` 默认头像；V工程、V桌面、共笔文坊、VCP Loom、V学术、工作区副屏、`rust_assistant_engine`/`rust_voice_input_engine`/V画布/桌宠/VMusic、NextUI/`VCPUI`、桌面 `marked`/`hljs` 专属补丁 | **归入 D8 桌面隔离边界**：在线态由桌面透明运行，移动端不移植、不陷入上游兼容循环 |
+| **P0 · 数据与协议底线** | `Rust VCP Chat Core`（`#576`）边界、`contextCompaction` 检查点、`assistantSegments`（托管原生 FC）、`isLiveReference` 防反向擦除与 `hiddenInContext`、`archived-topics` 只读防线、`[HIDDEN]` 工具块剥离、`#539` `vcpchatExtensions` 4 项增量缺口；**新增（`#588–#595`）**：`#590`/`#594` `asyncResultDelivery.js` + `submit.unlessSent`（在线态经中枢自动复用、`projector.rs` 已兼容署名 `"后台任务"`）、`#595` `c6741f78` `hostedToolHistory.js: mayBecomeReceipt`（Step 3 托管原生 FC 流式投影须防工具回执未闭合前闪烁当正文渲染）、`#588` `chatCoreClient.js` `orphans` 视图重连残影对账（Step 3 移动 `/ws-hub` 流订阅须在 WS 重连后对失踪活跃回合触发历史增量对账） | 纳入 **Step 0–5** 主线彻底收口（旧 `sync.rs`/`sync_wire.rs` 已于 Step 1.5 连根删除） |
+| **P1 · 低成本折叠与单点吸收** | 解析层折叠 `DESKTOP_PUSH` / `Flowlock` / `vcp-chart` / `<!--emo/persona-->` / `[VCP_TOPIC_RIVER_V2]`；**VCPMobile 话题归档/取消归档补齐**（Step 1 由 CDS `topics.is_archived` 过滤与 `hub_apply` 隐藏/恢复清理闭环，Step 4 补齐 `0003_*`、`GET /hub/archived-topics`、归档 UI 与 Unified Outbox）；`#568` JEV 点名过滤（剥离代码块/工具块 + 词边界）；`#592` `dailyNoteBody.js` 独立 `Tag` 拼接去重（已核实 Mobile `content_parser.rs:1733-1736` 当前无条件追加 `\n\nTag:`）；VCPMobile **5 处 `marked` 入口**单 `~` 与中文裸链策略 + `pulldown-cmark 0.13.4` 评估；工具卡 `[HIDDEN]` 切换与 PowerShell 审批摘要；可选 `peleRepair` | 折叠项随 **Step 0** 完成；归档功能按 Step 1 过滤契约 + **Step 4** 补齐；`#592` 等其余项与主线解耦，按需单点吸收 |
+| **P2 · 桌面隔离区（不追适配）** | `fcf7011c`（`messageRenderer.js` 拆分为 18 个 `modules/renderer/*`）与 `d488a04d`（`main.js`/`renderer.js` 管线拆解，零破坏 Hub 宿主契约）；`#598`/`#599` 存活侧聊与分形分支父话题活跃时间聚合（纯内存/IPC 排序计算、不改写 `history.json`，侧聊仍属 P2）；`#595` 切话题「直接显示」/「回到上次离开的位置」（`readingPositions.js`）、`#596` `music-metadata@13`、`#597` TextViewer 重启恢复（`textViewerRestoreStore.js`）、`#589` 桌面 `contentPipeline.js`/`inlineDollarMath.js` 粗体与 LaTeX 补丁；`#577/#580` `VCPHumanToolBox V2`（Mobile 已有 `human_tool.rs` 对接生产 `/v1/human/tool`）；`#573/#574/#579/#585/#587` 书签与 `#seq` 簇；`#533/#536/#554/#555/#556` Tavern 双库 UI；`#569` 跨容器拖拽；`#553/#570/#571` 侧栏插件卡；`#560` 双曲场图；`#552` 长图导出；`#545` 默认头像；V工程、V桌面、共笔文坊、VCP Loom、V学术、工作区副屏、`rust_assistant_engine`/`rust_voice_input_engine`/V画布/桌宠/VMusic、NextUI/`VCPUI`、桌面 `marked`/`hljs` 专属补丁 | **归入 D8 桌面隔离边界**：在线态由桌面透明运行，移动端不移植、不陷入上游兼容循环 |

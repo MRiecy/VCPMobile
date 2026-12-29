@@ -1,10 +1,10 @@
 # VCPMobile × VChat 中枢化架构重构
 
-> 立项日期：2026-12-25 · 最近更新：2026-12-29 · 当前状态：**Step 0 ✅ · Step 1 ✅ · Step 1.5（VChat 卸载旧 `VCPMobileSync` + CDS Hub-Native Schema v5 + Mobile 2.0 从零建库 & 双仓测试大精简）✅ · Step 2（附件发后单向上传原语 + 点开按需下载 MVP-2）✅ → 下一入口：Step 3（在线单聊 + SurfaceSpec + Unified Outbox）**
+> 立项日期：2026-12-25 · 最近更新：2026-12-29 · 当前状态：**Step 0 ✅ · Step 1 + 1.5 ✅ · Step 2 ✅ · Step 3 ✅（已落地·待编译体验）· Step 4 ✅（已落地·待编译体验）→ 终局入口：Step 5（离线回合回灌 + 旧同步彻底拆除，已拍板·待施工）**
 >
 > **文档演进原则**：本目录下文档提供**当前代码事实与推荐架构基线**，除工作区读写红线与客观代码行为外，**没有一成不变的硬性教条**。集群或单 Agent 施工时若对照生产代码发现更简洁、高效、低耦合的方案，应优先采用更优实现并同步更新文档，切忌为了迁就旧文档措辞去堆砌兼容胶水。
 >
-> 代码基线：`E:\VCPChat` 已合并 `origin/main` 至 `0a1e492c`（含 `Rust VCP Chat Core`），并已完成旧 `VCPMobileSync` 卸载（`25e159ab`）、CDS Hub-Native Schema v5 重塑（`ec8fa6dd`，彻底删除 `sync.rs`/`sync_wire.rs`/`/v3/sync/*` 与旧哈希/排序字段、拆分 `msg_change_seq` 正文水位）及核心测试精简（`b3c9dcc9`）；`E:\VCPMobile` 已将 SQLite 收口为 VCPMobile 2.0 单一起始基线 `0001_initial_schema.sql` 并完成测试精简（`121db4ad`）。
+> 代码基线：`E:\VCPChat` 已合并 `origin/main` 至 `9df86f6e`（本地合并提交 `6cdbda79`，涵盖 `Rust VCP Chat Core`、PR `#588–#599`、`fcf7011c` `messageRenderer` 拆分与 `d488a04d` Main/Renderer 管线重构），并已完成旧 `VCPMobileSync` 卸载（`25e159ab`）、CDS Hub-Native Schema v5 重塑（`ec8fa6dd`，彻底删除 `sync.rs`/`sync_wire.rs`/`/v3/sync/*` 与旧哈希/排序字段、拆分 `msg_change_seq` 正文水位）及核心测试精简（`b3c9dcc9`）；`E:\VCPMobile` 已将 SQLite 收口为 VCPMobile 2.0 单一起始基线 `0001_initial_schema.sql`、完成测试精简（`121db4ad`）及全仓 1.x 迁移/兼容清扫（`b1cd18d0`）。
 
 ---
 
@@ -39,7 +39,7 @@ plan/vcpmobile-vchat-hub-architecture/
 ├── guide/                             # 【类别一：客观信息与长期指导（活态维护，不编流水号）】
 │   ├── architecture.md                # 目标架构拓扑（VChat 根目录独立 rust_mobile_hub + 一等托管服务）、三态机、设计原则
 │   ├── codebase-facts.md              # 双仓客观代码基线（含 Rust VCP Chat Core 实证接口与必避坑点）
-│   ├── vchat-gap-inventory.md         # VCPChat (0a1e492c) × ToolBox × Mobile 全量差异与 P0/P1/P2 隔离摸底
+│   ├── vchat-gap-inventory.md         # VCPChat (9df86f6e) × ToolBox × Mobile 全量差异与 P0/P1/P2 隔离摸底
 │   ├── decisions.md                   # 决策账本（当前共识基线 + 按步延迟决策，随施工持续演进）
 │   └── roadmap.md                     # 逐步演进路线图（Step 0 → Step 5，每步独立闭环）
 └── tasks/                             # 【类别二：具体任务规划与执行暂存（按阶段建目录，完结留档）】
@@ -51,6 +51,21 @@ plan/vcpmobile-vchat-hub-architecture/
         └── 02-待讨论与拍板清单.md
     └── step-2-attachments-cas/        # ✅ Step 2 附件发后上传 + 点开按需下载实施回执
         └── 01-实施回执.md
+    └── step-3-online-single-chat/     # ✅ Step 3 在线单聊 + 注入解耦 + SurfaceSpec + Outbox（已落地）
+        ├── README.md                  # 总览、端到端流程图与 Q1–Q6 拍板清单
+        ├── 01-桌面端改造.md           # ChatCore 视角层 + CDS 写辅助 + 网关流式转发
+        ├── 02-移动端改造.md           # 上下文注入去硬编码 + Outbox + 在线单聊 + 前端微调
+        └── 03-接口与数据契约.md       # JSON / HTTP / WS / SQLite 速查与施工拆分
+    └── step-4-group-and-entities/     # ✅ Step 4 在线群聊/JEV + 实体/话题/分支/归档 + D5（已落地）
+        ├── README.md                  # 总览、端到端流程图与 Q1–Q6 拍板清单（含 D5）
+        ├── 01-桌面端改造.md           # 群聊直连 CDS + 既有管道直调主进程句柄 + CDS 归档索引
+        ├── 02-移动端改造.md           # 在线群聊/#568 + 实体/分支 Outbox + 归档 UI + D5 收口
+        └── 03-接口与数据契约.md       # 群聊与管理 REST/WS、Outbox 新 op_type 与施工拆分
+    └── step-5-offline-replay-and-cleanup/ # 📝 Step 5 离线回合回灌 + 旧同步彻底拆除（模块化文档）
+        ├── README.md                  # 总览、流程图、6 处审计深坑与 Q1–Q6 拍板清单（含 D4）
+        ├── 01-桌面端改造与清扫.md     # ChatCore 空闲锁 + turns/append + VChat 6 处残余清扫
+        ├── 02-移动端改造与拆除.md     # TurnAppend 动态物化 + 抽离公共函数 + 拆除 ~1.7 万行旧同步
+        └── 03-接口契约与耦合清单.md   # turns/append 契约 + 双仓逐文件耦合核销表 + 施工拆分
 ```
 
 **三步工作闭环**：
@@ -81,15 +96,15 @@ plan/vcpmobile-vchat-hub-architecture/
 | **Step 0**（移动端轻量前置增强） | ✅ 已完成 | 迁移 `0108` + 附件左上角小眼睛隐藏（`hiddenInContext`）+ 出站剥离 `[HIDDEN]` + P1 桌面协议轻量折叠（`RENDERER_SCHEMA_VERSION = 4`，0 触碰旧 `sync.rs`） | [roadmap.md §2](./guide/roadmap.md#2-step-0-验收回执已完成) |
 | **Step 1 + 1.5**（只读 Rust 中枢 MVP-1 + Hub-Native Schema v5 彻底去兼容） | ✅ **已落地** | `lifecycle.js` 移除旧 `schemaVersion` 校验 + VChat 彻底卸载 `VCPMobileSync`（`archiveFence.js` 迁入 `modules/services/`）+ CDS 重塑为 Hub-Native Schema v5（彻底删除 `sync.rs`/`sync_wire.rs`/`/v3/sync/*` 与旧同步哈希/排序列，拆分 `topics.change_seq` 目录水位与 `topics.msg_change_seq` 正文水位 + WAL 读写分离 + `hub_feed.rs` 白名单/归档/侧聊过滤 + Tantivy 搜索 + 全量流）；VChat 根目录无状态网关 `rust_mobile_hub` + `modules/services/mobileHub/`；Mobile 收口为 2.0 `0001_initial_schema.sql`、`autoCacheHistory` 双策略 + 一键全量缓存、零开关双通道搜索与连续区间防空洞分页；双仓测试大精简至极速核心不变量 | [01-架构蓝图](./tasks/step-1-readonly-rust-hub/01-架构蓝图与源码级详规.md) · [02-关键设计备忘](./tasks/step-1-readonly-rust-hub/02-待讨论与拍板清单.md) |
 | **Step 2**（附件发送后上传 + 按需下载 MVP-2） | ✅ **已落地·待编译体验** | `rust_mobile_hub` 流式代理 `POST /hub/attachments`（64 MiB、脱敏回执）与 `GET /hub/attachments/{id}[?thumb=...]`（`Range`/`ETag`/`304`/`416`、跳过二次压缩、`hub.attachments.v1`）；Mobile `hub/attachments.rs` 双层 Single-Flight 按需下载 + 本地 CAS 快路径 + `file_manager` 原子升级 `ready` + 卡片状态机与自动打开预览；`message_service.rs` 仅在真实发送提交后触发非阻塞后台上传原语（零暂存预上传、魔数嗅探防 `415`，离线持久化重试队列留待 Step 3 Unified Outbox） | [01-实施回执](./tasks/step-2-attachments-cas/01-实施回执.md) |
-| **Step 3**（在线单聊实时流 MVP-3） | ⏳ 待启动 | 经 `chatCoreHost` 提交单聊 + `/v1/chat/view` 流式推入 `AuroraBuffer` + 回合级冻结；落地 Unified Outbox 底座（`0002_*`） | [roadmap.md §1](./guide/roadmap.md#1-六步演进总览step-0--step-5) |
-| **Step 4**（群聊/JEV 与实体/归档管理 MVP-4） | ⏳ 待启动 | 接管在线群聊/JEV + 经 `{agentHandlers, groupChatHandlers, topicLibraryHandlers}` 与 `topicArchiveHost.js` 打通实体/话题 CRUD 与 `topic.branch` + 补齐 Mobile 缺失归档能力（`0003_*`、`GET /hub/archived-topics`、Unified Outbox）+ 离线 `#568` 点名过滤 | [roadmap.md §1](./guide/roadmap.md#1-六步演进总览step-0--step-5) |
-| **Step 5**（离线回灌与 Mobile 旧同步拆除） | ⏳ 规划中 | `offline_outbox` 经 `ChatCore /v1/chat/history` 无损合流；彻底移除 Mobile 残余旧 `vcp_modules/{sync,sync_executor}/`、`syncSession.ts` 与表上旧哈希列（`DeleteExecutor` 迁入 `maintenance_manager.rs`；VChat 侧旧插件与 CDS `sync.rs` 已提前在 Step 1.5 清净） | [roadmap.md §1](./guide/roadmap.md#1-六步演进总览step-0--step-5) |
+| **Step 3**（在线单聊实时流 MVP-3） | ✅ **已落地·待编译体验** | 手机上下文注入去硬编码（官方预设同源重构）+ 桌面 Tavern 补齐 `position: prepend` + CDS 回环 `SurfaceSpec`（整份 `injectionRules`）单聊执行 + `/v1/chat/view` 流式推入 `AuroraBuffer`（含 `#595` 回执防抖与 `#588` 孤儿对账）+ Unified Outbox 底座（合入 `0001_initial_schema.sql`） | [Step 3 总览](./tasks/step-3-online-single-chat/README.md) · [桌面端](./tasks/step-3-online-single-chat/01-桌面端改造.md) · [移动端](./tasks/step-3-online-single-chat/02-移动端改造.md) · [接口契约](./tasks/step-3-online-single-chat/03-接口与数据契约.md) |
+| **Step 4**（群聊/JEV 与实体/归档管理 MVP-4） | ✅ **已落地·待编译体验** | 群聊/JEV 回环直连 CDS + 复用既有 `stdin`/`stdout` 管道直调主进程句柄（实体/话题 CRUD、`topic.branch`、头像、归档与桌面实时刷新，零额外内部 HTTP 服务）+ 修复 CDS 冷启动归档盲区 + 统一 `groups` 消除 `group_local_settings` 分裂 + 手机归档能力（合入 `0001_initial_schema.sql`）+ 离线 `#568` + D5 语音闭环 | [Step 4 总览](./tasks/step-4-group-and-entities/README.md) · [桌面端](./tasks/step-4-group-and-entities/01-桌面端改造.md) · [移动端](./tasks/step-4-group-and-entities/02-移动端改造.md) · [接口契约](./tasks/step-4-group-and-entities/03-接口与数据契约.md) |
+| **Step 5**（离线回灌与旧同步彻底拆除） | 📋 **已拍板·待施工** | `offline_outbox` 补齐 `turn.append` 动态物化回灌（`ChatCore` 空闲锁 + 附件 422 自愈 + 幂等去重 + D4-A 尾追合流 + 失败消息全量原样回灌）+ 3 处离线漏网修复；撤掉 `hub.enabled` 改为默认 Hub 架构 + 互斥「单机模式 (`hub.standaloneMode`)」开关；复用右侧边栏「同步中心」换装轻量 `HubSyncCenterView.vue`，并将 `db_write_queue.rs` 的 `rusqlite` 多行 Chunked `INSERT` Turbo 引擎浓缩移植进 `hub/bulk.rs`；先抽 5 个 Rust 公共函数与 2 处 Vue 隐藏依赖，再彻底拆除 Mobile `sync/**`、`db_write_queue.rs`、`syncSession.ts`、`SyncConfig` 与 6 个旧哈希列，并清扫 VChat 6 处残余死代码与 `mobile_sync.yml` | [Step 5 总览](./tasks/step-5-offline-replay-and-cleanup/README.md) · [桌面端](./tasks/step-5-offline-replay-and-cleanup/01-桌面端改造与清扫.md) · [移动端](./tasks/step-5-offline-replay-and-cleanup/02-移动端改造与拆除.md) · [契约与耦合清单](./tasks/step-5-offline-replay-and-cleanup/03-接口契约与耦合清单.md) |
 
 ---
 
 ## 5. 按需阅读指引
 
-- **要查 VCPChat（`0a1e492c`）× ToolBox × Mobile 全量差异与 P0/P1/P2 边界** → 读 [guide/vchat-gap-inventory.md](./guide/vchat-gap-inventory.md)
+- **要查 VCPChat（`9df86f6e`）× ToolBox × Mobile 全量差异与 P0/P1/P2 边界** → 读 [guide/vchat-gap-inventory.md](./guide/vchat-gap-inventory.md)
 - **要看立刻能动手的 Step 0 → Step 5 逐步演进路线** → 读 [guide/roadmap.md](./guide/roadmap.md)
 - **要了解自立独立 Rust 中枢架构、三态机与不变量** → 读 [guide/architecture.md](./guide/architecture.md)
 - **要查 `ChatCore` / CDS / `VCPMobileSync` / `VCPMobile` 真实代码路径与坑点** → 读 [guide/codebase-facts.md](./guide/codebase-facts.md)

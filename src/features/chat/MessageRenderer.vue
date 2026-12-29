@@ -68,6 +68,7 @@ const props = defineProps<{
   agentId?: string;
   depth?: number;
   isBackground?: boolean;
+  readOnly?: boolean;
 }>();
 
 const overlayStore = useOverlayStore();
@@ -865,6 +866,40 @@ watch(
 
 // === Context Menu ===
 const showMessageContextMenu = async () => {
+  if (props.readOnly) {
+    const text = props.message.content || "";
+    overlayStore.openContextMenu(
+      [
+        {
+          label: "复制内容",
+          icon: Copy,
+          handler: async () => {
+            try {
+              if (!text) throw new Error("此消息没有可复制的文字。");
+              if (!navigator.clipboard?.writeText) throw new Error("当前环境无法访问剪贴板。");
+              await navigator.clipboard.writeText(text);
+              notificationStore.addNotification({
+                type: "success",
+                title: "复制成功",
+                message: "内容已复制到剪贴板",
+                toastOnly: true,
+              });
+            } catch (error) {
+              notificationStore.addNotification({
+                type: "error",
+                title: "复制失败",
+                message: error instanceof Error ? error.message : String(error),
+                toastOnly: true,
+              });
+            }
+          },
+        },
+      ],
+      "归档消息",
+    );
+    return;
+  }
+
   const messageKey = historyStore.captureMessageActionKey(props.message.id);
   if (!messageKey) return;
   const actions: OverlayActionItem[] = [];
@@ -1344,8 +1379,10 @@ onUnmounted(() => {
             v-if="bubbleIndex === 0 && ((message.attachments && message.attachments.length > 0) || (message.liveReferences && message.liveReferences.length > 0))" 
             :attachments="message.attachments || []"
             :live-references="message.liveReferences"
-            :message-id="message.id"
+            :message-id="readOnly ? undefined : message.id"
             :topic-id="message.topicId || sessionStore.currentTopicId || undefined"
+            :removable="readOnly ? false : undefined"
+            :hideable="readOnly ? false : undefined"
             class="pt-3 border-t border-black/5 dark:border-white/5" 
           />
 

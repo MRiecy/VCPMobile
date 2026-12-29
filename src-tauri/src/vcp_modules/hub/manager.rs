@@ -3,15 +3,17 @@
 //! and Tauri IPC commands.
 
 use super::apply::{
-    apply_avatar_download, apply_bootstrap, apply_changes, read_hub_sync_state,
+    apply_avatar_downloads_batch, apply_bootstrap, apply_changes, read_hub_sync_state,
 };
 use super::attachments::HubAttachmentCoordinator;
 use super::bulk::run_bulk_cache;
 use super::client::{HubAvatarFetch, HubClient, HubClientError};
+use super::outbox::{has_pending_topic_create_or_branch, OutboxEngine};
 use super::paginator::{EnsureOutcome, HubPaginator, WindowEnsureMode};
+use super::stream_bridge::HubStreamBridge;
 use super::types::{
     AvatarFetchTarget, HubAttachmentDownloadResult, HubAttachmentUploadResponse,
-    HubAttachmentUploadTarget, HubBulkProgress, HubBulkStatus, HubConnectionState,
+    HubBulkProgress, HubBulkStatus, HubConnectionState,
     HubConnectionTestResult, HubSearchRequest, HubSearchResponse, HubStatusSnapshot, HubWsFrame,
 };
 use crate::vcp_modules::chat::chat_focus::DeleteScope;
@@ -31,8 +33,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::{watch, Mutex, RwLock, Semaphore};
-use tokio_tungstenite::connect_async;
+use tokio::sync::{watch, Mutex, Notify, RwLock, Semaphore};
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
@@ -50,15 +52,32 @@ pub struct ActiveTopicView {
     pub anchor_id: Option<String>,
 }
 
+struct PendingReconcile {
+    client: HubClient,
+    hub_epoch: String,
+    latest_seq: i64,
+    is_hello: bool,
+    resubscribe_after: bool,
+    query_info_first: bool,
+}
+
 struct HubManagerInner {
     config_tx: watch::Sender<(u64, HubConfig)>,
     _config_rx: watch::Receiver<(u64, HubConfig)>,
+    state_tx: watch::Sender<HubConnectionState>,
+    _state_rx: watch::Receiver<HubConnectionState>,
+    enabled: AtomicBool,
     started: AtomicBool,
     status: RwLock<HubStatusSnapshot>,
     active_client: RwLock<Option<HubClient>>,
     reconcile_lock: Mutex<()>,
+    pending_reconcile: std::sync::Mutex<Option<PendingReconcile>>,
+    reconcile_notify: Arc<Notify>,
+    reconcile_worker_started: AtomicBool,
     paginator: Arc<HubPaginator>,
     attachments: Arc<HubAttachmentCoordinator>,
+    outbox: Arc<OutboxEngine>,
+    stream_bridge: Arc<HubStreamBridge>,
     active_topic: RwLock<Option<ActiveTopicView>>,
     bulk_progress: Arc<RwLock<HubBulkProgress>>,
     bulk_cancel: Mutex<Option<CancellationToken>>,
@@ -67,8 +86,6 @@ struct HubManagerInner {
     dirty_debounce_cancel: Mutex<Option<CancellationToken>>,
     avatar_inflight: Mutex<HashSet<(String, String)>>,
     avatar_semaphore: Arc<Semaphore>,
-    #[cfg(test)]
-    test_attachments_dir: RwLock<Option<PathBuf>>,
 }
 
 #[derive(Clone)]
@@ -85,16 +102,25 @@ impl Default for HubConnectionManager {
 impl HubConnectionManager {
     pub fn new() -> Self {
         let (config_tx, config_rx) = watch::channel((0_u64, HubConfig::default()));
+        let (state_tx, state_rx) = watch::channel(HubConnectionState::Disabled);
         Self {
             inner: Arc::new(HubManagerInner {
                 config_tx,
                 _config_rx: config_rx,
+                state_tx,
+                _state_rx: state_rx,
+                enabled: AtomicBool::new(false),
                 started: AtomicBool::new(false),
                 status: RwLock::new(HubStatusSnapshot::default()),
                 active_client: RwLock::new(None),
                 reconcile_lock: Mutex::new(()),
+                pending_reconcile: std::sync::Mutex::new(None),
+                reconcile_notify: Arc::new(Notify::new()),
+                reconcile_worker_started: AtomicBool::new(false),
                 paginator: Arc::new(HubPaginator::new()),
                 attachments: Arc::new(HubAttachmentCoordinator::new()),
+                outbox: Arc::new(OutboxEngine::new()),
+                stream_bridge: Arc::new(HubStreamBridge::new()),
                 active_topic: RwLock::new(None),
                 bulk_progress: Arc::new(RwLock::new(HubBulkProgress::default())),
                 bulk_cancel: Mutex::new(None),
@@ -103,8 +129,6 @@ impl HubConnectionManager {
                 dirty_debounce_cancel: Mutex::new(None),
                 avatar_inflight: Mutex::new(HashSet::new()),
                 avatar_semaphore: Arc::new(Semaphore::new(AVATAR_CONCURRENCY)),
-                #[cfg(test)]
-                test_attachments_dir: RwLock::new(None),
             }),
         }
     }
@@ -112,6 +136,7 @@ impl HubConnectionManager {
     /// Start supervision loop once during `lifecycle_manager::bootstrap`.
     pub async fn start(&self, app: AppHandle, initial_config: HubConfig) {
         self.reconcile_settings(&app, initial_config).await;
+        self.inner.outbox.ensure_started(app.clone(), self.clone());
         if !self.inner.started.swap(true, Ordering::SeqCst) {
             let manager = self.clone();
             let app_clone = app.clone();
@@ -130,6 +155,8 @@ impl HubConnectionManager {
             || prev_cfg.token.trim() != config.token.trim();
         let auto_cache_enabled_now = !prev_cfg.auto_cache_history && config.auto_cache_history;
 
+        self.inner.enabled.store(config.enabled, Ordering::Release);
+
         let client_opt = if config.enabled {
             HubClient::new(&config.url, &config.token).ok()
         } else {
@@ -146,8 +173,13 @@ impl HubConnectionManager {
                 st.state = HubConnectionState::Disabled;
                 st.cds_ready = false;
                 st.last_error = None;
+                let _ = self.inner.state_tx.send(HubConnectionState::Disabled);
             } else if connection_changed && st.state == HubConnectionState::Disabled {
                 st.state = HubConnectionState::ToolBoxFallback;
+                let _ = self
+                    .inner
+                    .state_tx
+                    .send(HubConnectionState::ToolBoxFallback);
             }
         }
 
@@ -169,6 +201,7 @@ impl HubConnectionManager {
         });
 
         self.emit_status(app).await;
+        self.inner.outbox.ensure_started(app.clone(), self.clone());
 
         if !self.inner.started.swap(true, Ordering::SeqCst) {
             let manager = self.clone();
@@ -179,6 +212,22 @@ impl HubConnectionManager {
         } else if auto_cache_enabled_now && !connection_changed && self.is_online().await {
             let _ = self.spawn_bulk_cache(app.clone(), None).await;
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.inner.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn outbox(&self) -> Arc<OutboxEngine> {
+        self.inner.outbox.clone()
+    }
+
+    pub fn stream_bridge(&self) -> Arc<HubStreamBridge> {
+        self.inner.stream_bridge.clone()
+    }
+
+    pub fn notify_outbox(&self) {
+        self.inner.outbox.notify();
     }
 
     pub async fn snapshot(&self) -> HubStatusSnapshot {
@@ -199,14 +248,110 @@ impl HubConnectionManager {
         self.inner.active_client.read().await.clone()
     }
 
+    /// Turn-level freeze helper: if Hub is currently in `HubReconciling`, wait up to
+    /// `1.5s` (cancellable) for it to reach `HubOnline`, then return an online client
+    /// ONLY if the topic is Hub-backed (`remote_msg_count IS NOT NULL`) or has a pending
+    /// `topic.create` / `topic.branch` in `offline_outbox`.
+    pub async fn resolve_online_chat_client(
+        &self,
+        db: &DbState,
+        key: &TopicKey,
+        cancel: &CancellationToken,
+    ) -> Option<HubClient> {
+        if !self.is_enabled() {
+            return None;
+        }
+        if *self.inner.state_tx.borrow() == HubConnectionState::HubReconciling {
+            let mut rx = self.inner.state_tx.subscribe();
+            let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+                loop {
+                    if *rx.borrow_and_update() != HubConnectionState::HubReconciling {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        res = rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .await;
+        }
+        let client = self.online_client().await?;
+        let remote_count: Option<Option<i64>> = sqlx::query_scalar(
+            "SELECT remote_msg_count FROM topics
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
+               AND deleted_at IS NULL AND is_archived = 0",
+        )
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .fetch_optional(&db.pool)
+        .await
+        .ok();
+        let topic_is_hub = matches!(remote_count, Some(Some(_)))
+            || has_pending_topic_create_or_branch(&db.pool, key)
+                .await
+                .unwrap_or(false);
+        topic_is_hub.then_some(client)
+    }
+
+    /// Refresh a specific topic on demand (e.g. after `#588` orphan reconciliation or `409` bounce).
+    pub fn refresh_topic_on_demand(&self, app: AppHandle, key: TopicKey) {
+        let manager = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let Some(client) = manager.online_client().await else {
+                return;
+            };
+            let view = ActiveTopicView {
+                key,
+                pinned: false,
+                anchor_id: None,
+            };
+            manager.refresh_active_topic(&app, &client, view, false).await;
+        });
+    }
+
+    /// Trigger directory + topic reconcile when Desktop rejects an Outbox op with `409`/`404`.
+    pub fn trigger_reconcile_after_rejection(&self, app: AppHandle, topic: Option<TopicKey>) {
+        let manager = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let Some(client) = manager.online_client().await else {
+                return;
+            };
+            if let Ok(info) = client.info().await {
+                if info.cds_ready {
+                    manager
+                        .reconcile_from_signal(&app, &client, &info.hub_epoch, info.latest_seq, false)
+                        .await;
+                }
+            }
+            if let Some(key) = topic {
+                let view = ActiveTopicView {
+                    key,
+                    pinned: false,
+                    anchor_id: None,
+                };
+                manager
+                    .refresh_active_topic(&app, &client, view, false)
+                    .await;
+            }
+        });
+    }
+
     #[allow(dead_code)] // Wired in M1.4 chat_window / chat_navigation
     pub fn paginator(&self) -> Arc<HubPaginator> {
         self.inner.paginator.clone()
     }
 
-    #[allow(dead_code)] // Wired in M1.4 chat_window / chat_navigation
     pub async fn set_active_topic_view(&self, view: Option<ActiveTopicView>) {
+        let viewed_key = view.as_ref().map(|v| v.key.clone());
         *self.inner.active_topic.write().await = view;
+        self.inner.stream_bridge.set_viewed_topic(viewed_key).await;
     }
 
     pub async fn active_topic_view(&self) -> Option<ActiveTopicView> {
@@ -333,70 +478,6 @@ impl HubConnectionManager {
             .await
     }
 
-    /// Step 2/3 primitive: upload all unique ready local CAS attachments of a sent message.
-    pub async fn upload_message_attachments<R: tauri::Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        targets: Vec<HubAttachmentUploadTarget>,
-        force: bool,
-    ) -> Result<Vec<(String, Result<HubAttachmentUploadResponse, String>)>, String> {
-        let db = app
-            .try_state::<DbState>()
-            .ok_or_else(|| "数据库尚未初始化".to_string())?;
-        let client = self.online_client().await;
-        let hub_epoch = self.inner.status.read().await.hub_epoch.clone();
-        #[cfg(test)]
-        if let Some(dir) = self.inner.test_attachments_dir.read().await.clone() {
-            return Ok(self
-                .inner
-                .attachments
-                .upload_message_attachments_at(app, db.inner(), dir, client, hub_epoch, targets, force)
-                .await);
-        }
-        Ok(self
-            .inner
-            .attachments
-            .upload_message_attachments(app, db.inner(), client, hub_epoch, targets, force)
-            .await)
-    }
-    /// Step 2 best-effort post-send hook: only invoked AFTER a user message with ready
-    /// local CAS attachments has committed to SQLite. No-ops cleanly when Hub is offline
-    /// (durable offline-retry upload queuing arrives in Step 3's Unified Outbox).
-    pub fn spawn_post_send_upload<R: tauri::Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        targets: Vec<HubAttachmentUploadTarget>,
-    ) {
-        if targets.is_empty() {
-            return;
-        }
-        let manager = self.clone();
-        let app_handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            if !manager.is_online().await {
-                return;
-            }
-            match manager
-                .upload_message_attachments(&app_handle, targets, false)
-                .await
-            {
-                Ok(outcomes) => {
-                    for (hash, outcome) in outcomes {
-                        if let Err(err) = outcome {
-                            log::warn!(
-                                "[Hub] Post-send attachment upload failed for {hash}: {err}"
-                            );
-                        }
-                    }
-                }
-                Err(err) => {
-                    log::warn!("[Hub] Post-send attachment upload skipped: {err}");
-                }
-            }
-        });
-    }
-
-    #[allow(dead_code)] // Consumed by Step 3 retry-on-missing-attachment path
     pub fn invalidate_uploaded_attachment_hash(&self, hash: &str) {
         self.inner.attachments.invalidate_uploaded_hash(hash);
     }
@@ -422,6 +503,10 @@ impl HubConnectionManager {
             if let Some(err) = last_error {
                 st.last_error = err;
             }
+        }
+        let _ = self.inner.state_tx.send(state);
+        if state == HubConnectionState::HubOnline {
+            self.inner.outbox.notify();
         }
         self.emit_status(app).await;
     }
@@ -554,7 +639,10 @@ impl HubConnectionManager {
                     continue 'outer;
                 }
                 _ = vcp_ws_activity::until_idle(&mut activity_rx) => continue 'outer,
-                res = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(request)) => res,
+                res = tokio::time::timeout(
+                    WS_CONNECT_TIMEOUT,
+                    connect_async_with_config(request, None, true),
+                ) => res,
             };
 
             let ws_stream = match connect_res {
@@ -590,6 +678,8 @@ impl HubConnectionManager {
             };
 
             let (mut ws_writer, mut ws_reader) = ws_stream.split();
+            let (ws_out_tx, mut ws_out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            self.inner.stream_bridge.on_ws_connected(ws_out_tx).await;
             let mut heartbeat = Heartbeat::new(*activity_rx.borrow_and_update());
             let mut socket_healthy = false;
             let mut active_cfg = cfg;
@@ -619,6 +709,15 @@ impl HubConnectionManager {
                             continue 'outer;
                         }
                         heartbeat.update(next_activity);
+                    }
+                    Some(outbound_text) = ws_out_rx.recv() => {
+                        if let Err(err) = tokio::time::timeout(
+                            WS_WRITE_TIMEOUT,
+                            ws_writer.send(Message::Text(outbound_text.into())),
+                        ).await {
+                            log::warn!("[Hub] /ws-hub send timed out: {err}");
+                            break 'connected;
+                        }
                     }
                     event = heartbeat.next(&mut ws_reader) => {
                         match event {
@@ -671,6 +770,7 @@ impl HubConnectionManager {
             }
 
             let healthy = socket_healthy || heartbeat.confirmed();
+            self.inner.stream_bridge.on_ws_disconnected(&app).await;
             self.set_state(
                 &app,
                 HubConnectionState::ToolBoxFallback,
@@ -691,6 +791,121 @@ impl HubConnectionManager {
             || old.token.trim() != new.token.trim()
     }
 
+    fn schedule_reconcile(&self, app: &AppHandle, req: PendingReconcile) {
+        {
+            let mut slot = self
+                .inner
+                .pending_reconcile
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match slot.as_mut() {
+                Some(prev) => {
+                    prev.client = req.client;
+                    if req.query_info_first {
+                        prev.query_info_first = true;
+                    } else if prev.hub_epoch == req.hub_epoch && !req.hub_epoch.is_empty() {
+                        prev.latest_seq = prev.latest_seq.max(req.latest_seq);
+                    } else if !req.hub_epoch.is_empty() {
+                        prev.hub_epoch = req.hub_epoch;
+                        prev.latest_seq = req.latest_seq;
+                    }
+                    prev.is_hello |= req.is_hello;
+                    prev.resubscribe_after |= req.resubscribe_after;
+                }
+                None => {
+                    *slot = Some(req);
+                }
+            }
+        }
+
+        if !self
+            .inner
+            .reconcile_worker_started
+            .swap(true, Ordering::SeqCst)
+        {
+            let manager = self.clone();
+            let app_c = app.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let notified = manager.inner.reconcile_notify.notified();
+                    let next = {
+                        manager
+                            .inner
+                            .pending_reconcile
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                    };
+                    let Some(req) = next else {
+                        notified.await;
+                        continue;
+                    };
+
+                    if req.query_info_first {
+                        match req.client.info().await {
+                            Ok(info) if info.cds_ready => {
+                                manager
+                                    .reconcile_from_signal(
+                                        &app_c,
+                                        &req.client,
+                                        &info.hub_epoch,
+                                        info.latest_seq,
+                                        req.is_hello,
+                                    )
+                                    .await;
+                                if req.resubscribe_after {
+                                    manager
+                                        .inner
+                                        .stream_bridge
+                                        .on_ws_ready_resubscribe()
+                                        .await;
+                                }
+                            }
+                            Ok(_) => {
+                                manager
+                                    .set_state(
+                                        &app_c,
+                                        HubConnectionState::ToolBoxFallback,
+                                        Some(false),
+                                        None,
+                                    )
+                                    .await;
+                            }
+                            Err(err) => {
+                                manager
+                                    .set_state(
+                                        &app_c,
+                                        HubConnectionState::ToolBoxFallback,
+                                        Some(false),
+                                        Some(Some(err.to_string())),
+                                    )
+                                    .await;
+                            }
+                        }
+                    } else {
+                        manager
+                            .reconcile_from_signal(
+                                &app_c,
+                                &req.client,
+                                &req.hub_epoch,
+                                req.latest_seq,
+                                req.is_hello,
+                            )
+                            .await;
+                        if req.resubscribe_after {
+                            manager
+                                .inner
+                                .stream_bridge
+                                .on_ws_ready_resubscribe()
+                                .await;
+                        }
+                    }
+                }
+            });
+        }
+        self.inner.reconcile_notify.notify_one();
+    }
+
     async fn handle_ws_frame(&self, app: &AppHandle, client: &HubClient, frame: HubWsFrame) {
         match frame {
             HubWsFrame::Hello {
@@ -709,18 +924,123 @@ impl HubConnectionManager {
                     .await;
                     return;
                 }
-                self.reconcile_from_signal(app, client, &hub_epoch, latest_seq, true)
-                    .await;
+                self.schedule_reconcile(
+                    app,
+                    PendingReconcile {
+                        client: client.clone(),
+                        hub_epoch,
+                        latest_seq,
+                        is_hello: true,
+                        resubscribe_after: true,
+                        query_info_first: false,
+                    },
+                );
             }
             HubWsFrame::SeqAdvance {
                 hub_epoch,
                 latest_seq,
             } => {
-                self.reconcile_from_signal(app, client, &hub_epoch, latest_seq, false)
-                    .await;
+                self.schedule_reconcile(
+                    app,
+                    PendingReconcile {
+                        client: client.clone(),
+                        hub_epoch,
+                        latest_seq,
+                        is_hello: false,
+                        resubscribe_after: false,
+                        query_info_first: false,
+                    },
+                );
             }
             HubWsFrame::Activity { items } => {
                 let _ = app.emit("vcp-hub-activity", &items);
+            }
+            HubWsFrame::ViewReset {
+                topic,
+                active_reply_ids,
+            } => {
+                self.inner
+                    .stream_bridge
+                    .handle_view_reset(app, self, topic, active_reply_ids)
+                    .await;
+            }
+            HubWsFrame::TurnSnapshot {
+                topic,
+                reply_id,
+                entry_id,
+                question_id,
+                speaker,
+                phase,
+                seq,
+                content,
+            } => {
+                self.inner
+                    .stream_bridge
+                    .handle_turn_snapshot(
+                        app,
+                        topic,
+                        reply_id,
+                        entry_id,
+                        question_id,
+                        speaker,
+                        phase,
+                        seq,
+                        content,
+                    )
+                    .await;
+            }
+            HubWsFrame::TurnDelta {
+                topic,
+                reply_id,
+                speaker,
+                seq,
+                delta,
+            } => {
+                self.inner
+                    .stream_bridge
+                    .handle_turn_delta(app, topic, reply_id, speaker, seq, delta)
+                    .await;
+            }
+            HubWsFrame::TurnEnd {
+                topic,
+                reply_id,
+                entry_id,
+                question_id,
+                speaker,
+                phase,
+                error,
+                message,
+            } => {
+                // Detach active turn state synchronously (zero I/O, race-free), then offload
+                // AST compilation & SQLite persistence so the WS reader loop never stalls.
+                if let Some(detached) = self
+                    .inner
+                    .stream_bridge
+                    .detach_turn_end(
+                        app,
+                        topic,
+                        reply_id,
+                        entry_id,
+                        question_id,
+                        speaker,
+                        phase,
+                        error,
+                        message,
+                    )
+                    .await
+                {
+                    let app_c = app.clone();
+                    let hub_c = self.clone();
+                    tauri::async_runtime::spawn(async move {
+                        HubStreamBridge::finalize_detached_turn_end(app_c, hub_c, detached).await;
+                    });
+                }
+            }
+            HubWsFrame::GroupRound { topic, round } => {
+                self.inner
+                    .stream_bridge
+                    .handle_group_round(app, topic, round)
+                    .await;
             }
             HubWsFrame::CdsState { cds_ready } => {
                 if !cds_ready {
@@ -732,36 +1052,17 @@ impl HubConnectionManager {
                     )
                     .await;
                 } else {
-                    match client.info().await {
-                        Ok(info) if info.cds_ready => {
-                            self.reconcile_from_signal(
-                                app,
-                                client,
-                                &info.hub_epoch,
-                                info.latest_seq,
-                                true,
-                            )
-                            .await;
-                        }
-                        Ok(_) => {
-                            self.set_state(
-                                app,
-                                HubConnectionState::ToolBoxFallback,
-                                Some(false),
-                                None,
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            self.set_state(
-                                app,
-                                HubConnectionState::ToolBoxFallback,
-                                Some(false),
-                                Some(Some(err.to_string())),
-                            )
-                            .await;
-                        }
-                    }
+                    self.schedule_reconcile(
+                        app,
+                        PendingReconcile {
+                            client: client.clone(),
+                            hub_epoch: String::new(),
+                            latest_seq: 0,
+                            is_hello: true,
+                            resubscribe_after: true,
+                            query_info_first: true,
+                        },
+                    );
                 }
             }
         }
@@ -804,6 +1105,8 @@ impl HubConnectionManager {
                     st.state = HubConnectionState::HubOnline;
                     st.last_error = None;
                 }
+                let _ = self.inner.state_tx.send(HubConnectionState::HubOnline);
+                self.inner.outbox.notify();
                 self.emit_status(app).await;
                 if self.inner.config_tx.borrow().1.auto_cache_history {
                     let _ = self.spawn_bulk_cache(app.clone(), None).await;
@@ -869,6 +1172,8 @@ impl HubConnectionManager {
                             st.state = HubConnectionState::HubOnline;
                             st.last_error = None;
                         }
+                        let _ = self.inner.state_tx.send(HubConnectionState::HubOnline);
+                        self.inner.outbox.notify();
                         self.emit_status(app).await;
 
                         let _ = app.emit(
@@ -880,6 +1185,7 @@ impl HubConnectionManager {
                                 "dirtyTopics": outcome.dirty_topics,
                                 "historyResetTopics": outcome.history_reset_topics,
                                 "recoveredTopics": outcome.recovered_topics,
+                                "archivedTopics": outcome.archived_topics,
                                 "unboundTopics": outcome.unbound_topics,
                                 "softDeletedTopics": outcome.soft_deleted_topics,
                             }),
@@ -1012,6 +1318,8 @@ impl HubConnectionManager {
                 self.inner.attachments.clear_uploaded_cache();
             }
         }
+        let _ = self.inner.state_tx.send(HubConnectionState::HubOnline);
+        self.inner.outbox.notify();
         self.emit_status(app).await;
 
         let _ = app.emit(
@@ -1224,8 +1532,7 @@ impl HubConnectionManager {
                 return;
             };
             let db = db_state.inner().clone();
-            let updated_any = Arc::new(AtomicBool::new(false));
-            let mut handles = Vec::new();
+            let mut handles = Vec::with_capacity(targets.len());
 
             for target in targets {
                 let dedup_key = (target.owner_type.clone(), target.owner_id.clone());
@@ -1237,76 +1544,63 @@ impl HubConnectionManager {
                 }
                 let sem = manager.inner.avatar_semaphore.clone();
                 let client_c = client.clone();
-                let db_c = db.clone();
                 let manager_c = manager.clone();
-                let updated_c = updated_any.clone();
 
                 let handle = tokio::spawn(async move {
                     let _permit = match sem.acquire_owned().await {
                         Ok(p) => p,
                         Err(_) => {
                             manager_c.inner.avatar_inflight.lock().await.remove(&dedup_key);
-                            return;
+                            return None;
                         }
                     };
-                    let existing_etag: Option<String> = sqlx::query_scalar(
-                        "SELECT avatar_hash FROM avatars
-                         WHERE owner_type = ? AND owner_id = ? AND deleted_at IS NULL",
-                    )
-                    .bind(&target.owner_type)
-                    .bind(&target.owner_id)
-                    .fetch_optional(&db_c.pool)
-                    .await
-                    .ok()
-                    .flatten();
-
-                    match client_c
+                    let fetched = match client_c
                         .avatar(
                             &target.owner_type,
                             &target.owner_id,
-                            existing_etag.as_deref(),
+                            target.existing_etag.as_deref(),
                         )
                         .await
                     {
                         Ok(HubAvatarFetch::Fetched {
                             bytes, mime_type, ..
-                        }) => {
-                            if let Err(err) = apply_avatar_download(
-                                &db_c,
-                                &target.owner_type,
-                                &target.owner_id,
-                                &mime_type,
-                                &bytes,
-                            )
-                            .await
-                            {
-                                log::warn!(
-                                    "[Hub] Failed to store avatar {}/{}: {err}",
-                                    target.owner_type,
-                                    target.owner_id
-                                );
-                            } else {
-                                updated_c.store(true, Ordering::Release);
-                            }
-                        }
-                        Ok(HubAvatarFetch::NotModified | HubAvatarFetch::NotFound) => {}
+                        }) => Some((target.owner_type, target.owner_id, mime_type, bytes)),
+                        Ok(HubAvatarFetch::NotModified | HubAvatarFetch::NotFound) => None,
                         Err(err) => {
                             log::debug!(
                                 "[Hub] Avatar fetch skipped for {}/{}: {err}",
                                 target.owner_type,
                                 target.owner_id
                             );
+                            None
                         }
-                    }
+                    };
                     manager_c.inner.avatar_inflight.lock().await.remove(&dedup_key);
+                    fetched
                 });
                 handles.push(handle);
             }
 
+            let mut downloaded: Vec<(String, String, String, Vec<u8>)> = Vec::new();
             for h in handles {
-                let _ = h.await;
+                if let Ok(Some(item)) = h.await {
+                    downloaded.push(item);
+                }
             }
-            if updated_any.load(Ordering::Acquire) {
+
+            let mut wrote_any = false;
+            for chunk in downloaded.chunks(20) {
+                match apply_avatar_downloads_batch(&db, chunk).await {
+                    Ok(written) if written > 0 => {
+                        wrote_any = true;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        log::warn!("[Hub] Failed to store avatar batch ({} items): {err}", chunk.len());
+                    }
+                }
+            }
+            if wrote_any {
                 let _ = app.emit("vcp-hub-avatars-updated", serde_json::json!({}));
             }
         });

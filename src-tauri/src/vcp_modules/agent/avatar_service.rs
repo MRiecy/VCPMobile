@@ -120,10 +120,24 @@ pub async fn save_avatar_data<R: Runtime>(
             "Avatar {owner_type}/{owner_id} is tombstoned and cannot be overwritten"
         ));
     }
+    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+    if hub_enabled && matches!(owner_type.as_str(), "agent" | "group" | "user") {
+        crate::vcp_modules::hub::outbox::enqueue_avatar_upload_in_tx(
+            &mut transaction,
+            &owner_type,
+            &owner_id,
+            &avatar_hash,
+            &mime_type,
+        )
+        .await?;
+    }
     transaction
         .commit()
         .await
         .map_err(|error| error.to_string())?;
+    if hub_enabled && matches!(owner_type.as_str(), "agent" | "group" | "user") {
+        crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
+    }
     log::info!(
         "[AvatarService] Saved avatar for {} {}: hash={}, color={:?}",
         owner_type,

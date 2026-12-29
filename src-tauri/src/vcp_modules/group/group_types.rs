@@ -68,6 +68,15 @@ impl GroupChatMode {
             Self::Jev => "jev",
         }
     }
+
+    pub fn from_mode_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "naturerandom" => Self::NaturalRandom,
+            "invite_only" => Self::InviteOnly,
+            "jev" => Self::Jev,
+            _ => Self::Sequential,
+        }
+    }
 }
 
 impl std::fmt::Display for GroupChatMode {
@@ -447,15 +456,19 @@ impl<'de> Deserialize<'de> for JevModeSettings {
     }
 }
 
-pub fn parse_group_local_settings(raw: Option<&str>) -> GroupLocalSettings {
-    let defaults = serde_json::json!(GroupLocalSettings::default());
-    raw.and_then(|raw| {
-        serde_json::from_value(
-            crate::vcp_modules::settings_manager::schema::parse_config_json(raw, &defaults),
-        )
-        .ok()
-    })
-    .unwrap_or_default()
+pub fn parse_group_mode_settings(raw: Option<&str>) -> GroupModeSettings {
+    let defaults = serde_json::json!(GroupModeSettings::default());
+    let mut settings: GroupModeSettings = raw
+        .and_then(|raw| {
+            serde_json::from_value(
+                crate::vcp_modules::settings_manager::schema::parse_config_json(raw, &defaults),
+            )
+            .ok()
+        })
+        .unwrap_or_default();
+    settings.sequential.normalize();
+    settings.jev.normalize();
+    settings
 }
 
 /// 群组完整配置结构 (对齐桌面端 config.json)
@@ -529,6 +542,18 @@ impl Default for GroupConfig {
 impl GroupConfig {
     pub fn effective_mode(&self) -> GroupChatMode {
         self.local_settings.effective_mode()
+    }
+
+    /// Keep `mode` and flattened `local_settings.chat_mode` unified after edits.
+    pub fn sync_unified_mode(&mut self, prefer_chat_mode: bool) {
+        if prefer_chat_mode {
+            self.mode = self.local_settings.chat_mode.as_str().to_string();
+        } else {
+            let parsed = GroupChatMode::from_mode_str(&self.mode);
+            self.mode = parsed.as_str().to_string();
+            self.local_settings.chat_mode = parsed;
+        }
+        self.local_settings.normalize();
     }
 }
 

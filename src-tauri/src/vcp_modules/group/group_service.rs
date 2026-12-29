@@ -7,8 +7,8 @@ use crate::vcp_modules::chat::{
 };
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::group_types::{
-    parse_group_local_settings, parse_member_tags, serialize_member_tags, GroupConfig,
-    GroupLocalSettings, GroupLocalSettingsPatch, MemberTags,
+    parse_group_mode_settings, parse_member_tags, serialize_member_tags, GroupChatMode,
+    GroupConfig, GroupLocalSettings, GroupLocalSettingsPatch, MemberTags,
 };
 use crate::vcp_modules::infra::utils::desktop_compatible_id_base;
 use crate::vcp_modules::sync_dto::GroupSyncDTO;
@@ -78,97 +78,6 @@ impl GroupManagerState {
     }
 }
 
-fn canonical_local_settings_json(raw: Option<&str>) -> Result<String, String> {
-    serde_json::to_string(&parse_group_local_settings(raw)).map_err(|error| error.to_string())
-}
-
-fn stored_local_settings_json(row: &sqlx::sqlite::SqliteRow) -> Result<Option<String>, String> {
-    match row.try_get("settings_json") {
-        Ok(value) => Ok(value),
-        Err(sqlx::Error::ColumnDecode { .. }) => Ok(None),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-async fn stored_group_local_settings_rows<'a, E>(
-    executor: E,
-    group_id: Option<&str>,
-) -> Result<Vec<sqlx::sqlite::SqliteRow>, String>
-where
-    E: sqlx::Executor<'a, Database = sqlx::Sqlite>,
-{
-    match group_id {
-        Some(group_id) => {
-            sqlx::query("SELECT group_id,settings_json FROM group_local_settings WHERE group_id=?")
-                .bind(group_id)
-                .fetch_all(executor)
-                .await
-        }
-        None => {
-            sqlx::query("SELECT group_id,settings_json FROM group_local_settings")
-                .fetch_all(executor)
-                .await
-        }
-    }
-    .map_err(|error| error.to_string())
-}
-
-// Read again under the writer transaction. A normalization never writes the
-// earlier read snapshot over a settings import or a local editor's commit.
-async fn normalize_stored_group_local_settings(
-    connection: &mut SqliteConnection,
-    group_id: Option<&str>,
-) -> Result<bool, String> {
-    let rows = stored_group_local_settings_rows(&mut *connection, group_id).await?;
-    let mut changed = false;
-    for row in rows {
-        let group_id: String = row.try_get("group_id").map_err(|error| error.to_string())?;
-        let raw = stored_local_settings_json(&row)?;
-        let canonical = canonical_local_settings_json(raw.as_deref())?;
-        if Some(canonical.as_str()) == raw.as_deref() {
-            continue;
-        }
-        let result =
-            sqlx::query("UPDATE group_local_settings SET settings_json=? WHERE group_id=?")
-                .bind(canonical)
-                .bind(group_id)
-                .execute(&mut *connection)
-                .await
-                .map_err(|error| error.to_string())?;
-        changed |= result.rows_affected() > 0;
-    }
-    Ok(changed)
-}
-
-/// Config decoding persists typed defaults without changing business timestamps
-/// or shared sync data. Actual database errors still reach the caller.
-pub(crate) async fn normalize_group_local_settings(
-    db: &DbState,
-    group_id: Option<&str>,
-) -> Result<bool, String> {
-    let rows = stored_group_local_settings_rows(&db.pool, group_id).await?;
-    let mut needed = false;
-    for row in rows {
-        let raw = stored_local_settings_json(&row)?;
-        if Some(canonical_local_settings_json(raw.as_deref())?.as_str()) != raw.as_deref() {
-            needed = true;
-            break;
-        }
-    }
-    if needed {
-        let mut transaction = db
-            .write_transaction("identity.group.normalize_settings")
-            .await?;
-        let changed = normalize_stored_group_local_settings(&mut transaction, group_id).await?;
-        transaction
-            .commit()
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(changed);
-    }
-    Ok(false)
-}
-
 fn stored_group_field<T>(
     row: &sqlx::sqlite::SqliteRow,
     column: &str,
@@ -188,13 +97,64 @@ where
     }
 }
 
-/// Decode configuration leaves only. Identity, relations and sync metadata are
-/// not settings and remain checked by their respective storage owners.
+fn decode_group_local_settings_from_row(
+    row: &sqlx::sqlite::SqliteRow,
+    mode_str: &str,
+    changed: &mut bool,
+) -> Result<GroupLocalSettings, String> {
+    let defaults = GroupLocalSettings::default();
+    let chat_mode = GroupChatMode::from_mode_str(mode_str);
+    let raw_mode_settings: String =
+        stored_group_field(row, "mode_settings_json", "{}".into(), changed)?;
+    let mode_settings = parse_group_mode_settings(Some(&raw_mode_settings));
+    let canonical_ms = serde_json::to_string(&mode_settings).unwrap_or_else(|_| "{}".to_string());
+    if raw_mode_settings != canonical_ms {
+        *changed = true;
+    }
+    let enable_win_raw: i64 =
+        stored_group_field(row, "enable_context_message_window", 0, changed)?;
+    let enable_context_message_window = match enable_win_raw {
+        0 => false,
+        1 => true,
+        _ => {
+            *changed = true;
+            defaults.enable_context_message_window
+        }
+    };
+    let win_size_raw: i64 = stored_group_field(
+        row,
+        "context_message_window_size",
+        i64::from(defaults.context_message_window_size),
+        changed,
+    )?;
+    let context_message_window_size = if (1..=10_000).contains(&win_size_raw) {
+        win_size_raw as u32
+    } else {
+        *changed = true;
+        defaults.context_message_window_size
+    };
+    let mut settings = GroupLocalSettings {
+        chat_mode,
+        mode_settings,
+        enable_context_message_window,
+        context_message_window_size,
+    };
+    settings.normalize();
+    Ok(settings)
+}
+
+/// Decode unified group configuration leaves directly from `groups` table.
 fn decode_group_fields(row: &sqlx::sqlite::SqliteRow) -> Result<(GroupConfig, bool), String> {
     let defaults = GroupConfig::default();
     let mut changed = false;
     let name = stored_group_field(row, "name", defaults.name, &mut changed)?;
-    let mode = stored_group_field(row, "mode", defaults.mode, &mut changed)?;
+    let raw_mode = stored_group_field(row, "mode", defaults.mode, &mut changed)?;
+    let parsed_mode = GroupChatMode::from_mode_str(&raw_mode);
+    let mode = parsed_mode.as_str().to_string();
+    if raw_mode != mode {
+        changed = true;
+    }
+    let local_settings = decode_group_local_settings_from_row(row, &mode, &mut changed)?;
     let group_prompt =
         stored_group_field(row, "group_prompt", defaults.group_prompt, &mut changed)?;
     let invite_prompt =
@@ -254,6 +214,7 @@ fn decode_group_fields(row: &sqlx::sqlite::SqliteRow) -> Result<(GroupConfig, bo
             unified_model,
             tag_match_mode,
             member_tags: Some(member_tags),
+            local_settings,
             ..GroupConfig::default()
         },
         changed,
@@ -296,14 +257,12 @@ where
     let db = db.clone();
     let group_id = group_id.map(str::to_owned);
     tokio::spawn(async move {
-        let local_changed = normalize_group_local_settings(&db, group_id.as_deref()).await?;
-        if local_changed { on_repaired(); }
         let rows = stored_group_configuration_rows(&db.pool, group_id.as_deref()).await?;
         let mut needed = false;
         for row in &rows {
             if decode_group_fields(row)?.1 { needed = true; break; }
         }
-        if !needed { return Ok(local_changed); }
+        if !needed { return Ok(false); }
         let mut tx = db.write_transaction("identity.group.normalize_config").await?;
         let rows = stored_group_configuration_rows(&mut *tx, group_id.as_deref()).await?;
         let mut changed = false;
@@ -315,8 +274,15 @@ where
             config.members = sqlx::query_scalar("SELECT agent_id FROM group_members WHERE group_id=? ORDER BY sort_order ASC")
                 .bind(&config.id).fetch_all(&mut *tx).await.map_err(|error| error.to_string())?;
             let hash = HashAggregator::compute_group_config_hash(&GroupSyncDTO::from(&config));
-            sqlx::query("UPDATE groups SET name=?,mode=?,group_prompt=?,invite_prompt=?,use_unified_model=?,unified_model=?,tag_match_mode=?,member_tags=?,config_hash=?,updated_at=? WHERE owner_type='group' AND group_id=?")
-                .bind(&config.name).bind(&config.mode).bind(&config.group_prompt).bind(&config.invite_prompt)
+            let mode_settings_json = serde_json::to_string(&config.local_settings.mode_settings)
+                .map_err(|e| e.to_string())?;
+            sqlx::query("UPDATE groups SET name=?,mode=?,mode_settings_json=?,enable_context_message_window=?,context_message_window_size=?,group_prompt=?,invite_prompt=?,use_unified_model=?,unified_model=?,tag_match_mode=?,member_tags=?,config_hash=?,updated_at=? WHERE owner_type='group' AND group_id=?")
+                .bind(&config.name)
+                .bind(&config.mode)
+                .bind(&mode_settings_json)
+                .bind(i32::from(config.local_settings.enable_context_message_window))
+                .bind(config.local_settings.context_message_window_size as i32)
+                .bind(&config.group_prompt).bind(&config.invite_prompt)
                 .bind(i32::from(config.use_unified_model)).bind(&config.unified_model).bind(&config.tag_match_mode)
                 .bind(serialize_member_tags(config.member_tags.as_ref())?).bind(hash)
                 .bind(crate::vcp_modules::infra::utils::now_millis()).bind(&config.id)
@@ -325,32 +291,30 @@ where
         }
         tx.commit().await.map_err(|error| error.to_string())?;
         if changed { on_repaired(); }
-        Ok(changed || local_changed)
+        Ok(changed)
     }).await.map_err(|error| format!("群组配置修复任务异常：{error}"))?
 }
 
-/// 显式配置备份包含已经保存的本机群偏好，也保留尚未同步绑定的群 ID。
+/// Export group behavior preferences directly from the unified `groups` table.
 pub async fn export_group_local_settings(
     db: &DbState,
 ) -> Result<BTreeMap<String, GroupLocalSettings>, String> {
-    normalize_group_local_settings(db, None).await?;
     let rows = sqlx::query(
-        "SELECT l.group_id, l.settings_json FROM group_local_settings l
-         JOIN groups g ON g.owner_type = 'group' AND g.group_id = l.group_id
-         WHERE g.deleted_at IS NULL ORDER BY l.group_id",
+        "SELECT group_id, mode, mode_settings_json, enable_context_message_window, context_message_window_size
+         FROM groups WHERE owner_type = 'group' AND deleted_at IS NULL ORDER BY group_id",
     )
     .fetch_all(&db.pool)
     .await
     .map_err(|error| error.to_string())?;
-    rows.into_iter()
-        .map(|row| {
-            let group_id: String = row.try_get("group_id").map_err(|error| error.to_string())?;
-            Ok((
-                group_id,
-                parse_group_local_settings(stored_local_settings_json(&row)?.as_deref()),
-            ))
-        })
-        .collect()
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let group_id: String = row.try_get("group_id").map_err(|error| error.to_string())?;
+        let mode: String = row.try_get("mode").unwrap_or_else(|_| "sequential".into());
+        let mut ignored = false;
+        let settings = decode_group_local_settings_from_row(&row, &mode, &mut ignored)?;
+        out.insert(group_id, settings);
+    }
+    Ok(out)
 }
 
 pub fn parse_group_local_settings_backup(
@@ -372,50 +336,6 @@ pub fn parse_group_local_settings_backup(
     Ok(preferences)
 }
 
-fn is_local_settings_field(field: &str) -> bool {
-    matches!(
-        field,
-        "chatMode" | "modeSettings" | "enableContextMessageWindow" | "contextMessageWindowSize"
-    )
-}
-
-async fn read_stored_local_settings(
-    connection: &mut SqliteConnection,
-    group_id: &str,
-) -> Result<GroupLocalSettings, String> {
-    let row = sqlx::query("SELECT settings_json FROM group_local_settings WHERE group_id=?")
-        .bind(group_id)
-        .fetch_optional(connection)
-        .await
-        .map_err(|error| error.to_string())?;
-    let raw = row
-        .as_ref()
-        .map(stored_local_settings_json)
-        .transpose()?
-        .flatten();
-    Ok(parse_group_local_settings(raw.as_deref()))
-}
-
-async fn update_group_local_settings(
-    connection: &mut SqliteConnection,
-    group_id: &str,
-    updates: &serde_json::Map<String, serde_json::Value>,
-) -> Result<bool, String> {
-    if updates.keys().any(|key| !is_local_settings_field(key)) {
-        return Err("本机群设置补丁包含共享字段".into());
-    }
-    let live: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM groups WHERE owner_type='group' AND group_id=? AND deleted_at IS NULL)",
-    ).bind(group_id).fetch_one(&mut *connection).await.map_err(|error| error.to_string())?;
-    if !live {
-        return Err(format!("Group {group_id} not found"));
-    }
-    let current = read_stored_local_settings(connection, group_id).await?;
-    let settings = GroupLocalSettingsPatch::parse(&serde_json::Value::Object(updates.clone()))?
-        .apply(&current)?;
-    write_group_local_settings(connection, group_id, &settings).await
-}
-
 /// 调用者持有 settings 导入事务；本函数不提交，提交后须失效 GroupManagerState 缓存。
 /// 缺失字段保留原值；仅恢复本机已有存活群。返回是否有尚未同步的群，墓碑静默跳过。
 pub async fn import_group_local_settings(
@@ -427,53 +347,45 @@ pub async fn import_group_local_settings(
         if group_id.trim().is_empty() || patch.is_empty() {
             continue;
         }
-        let deleted_at: Option<Option<i64>> = sqlx::query_scalar(
-            "SELECT deleted_at FROM groups WHERE owner_type='group' AND group_id=?",
+        let row = sqlx::query(
+            "SELECT deleted_at, mode, mode_settings_json, enable_context_message_window, context_message_window_size
+             FROM groups WHERE owner_type='group' AND group_id=?",
         )
         .bind(group_id)
         .fetch_optional(&mut *connection)
         .await
         .map_err(|error| error.to_string())?;
-        match deleted_at {
-            None => {
-                missing_groups = true;
-                continue;
-            }
-            Some(Some(_)) => continue,
-            Some(None) => {}
+        let Some(row) = row else {
+            missing_groups = true;
+            continue;
+        };
+        let deleted_at: Option<i64> = row.try_get("deleted_at").map_err(|e| e.to_string())?;
+        if deleted_at.is_some() {
+            continue;
         }
-        let current = read_stored_local_settings(connection, group_id).await?;
-        let restored = patch.apply(&current)?;
-        write_group_local_settings(connection, group_id, &restored).await?;
+        let mode: String = row.try_get("mode").unwrap_or_else(|_| "sequential".into());
+        let mut ignored = false;
+        let current = decode_group_local_settings_from_row(&row, &mode, &mut ignored)?;
+        let mut restored = patch.apply(&current)?;
+        restored.normalize();
+        let mode_settings_json =
+            serde_json::to_string(&restored.mode_settings).map_err(|e| e.to_string())?;
+        sqlx::query(
+            "UPDATE groups
+             SET mode = ?, mode_settings_json = ?,
+                 enable_context_message_window = ?, context_message_window_size = ?
+             WHERE owner_type = 'group' AND group_id = ? AND deleted_at IS NULL",
+        )
+        .bind(restored.chat_mode.as_str())
+        .bind(&mode_settings_json)
+        .bind(i32::from(restored.enable_context_message_window))
+        .bind(restored.context_message_window_size as i32)
+        .bind(group_id)
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| error.to_string())?;
     }
     Ok(missing_groups)
-}
-
-async fn write_group_local_settings(
-    connection: &mut SqliteConnection,
-    group_id: &str,
-    settings: &GroupLocalSettings,
-) -> Result<bool, String> {
-    let mut settings = settings.clone();
-    settings.normalize();
-    let json = serde_json::to_string(&settings).map_err(|error| error.to_string())?;
-    let result = sqlx::query(
-        "INSERT INTO group_local_settings (group_id, settings_json, updated_at)
-         SELECT ?, ?, ? WHERE EXISTS (
-             SELECT 1 FROM groups WHERE owner_type = 'group' AND group_id = ? AND deleted_at IS NULL
-         )
-         ON CONFLICT(group_id) DO UPDATE SET
-             settings_json = excluded.settings_json, updated_at = excluded.updated_at
-         WHERE group_local_settings.settings_json IS NOT excluded.settings_json",
-    )
-    .bind(group_id)
-    .bind(json)
-    .bind(crate::vcp_modules::infra::utils::now_millis())
-    .bind(group_id)
-    .execute(connection)
-    .await
-    .map_err(|error| error.to_string())?;
-    Ok(result.rows_affected() > 0)
 }
 
 #[tauri::command]
@@ -515,10 +427,9 @@ async fn read_group_config_locked<R: Runtime>(
     let pool = &db_state.pool;
 
     let group_row: Option<sqlx::sqlite::SqliteRow> = sqlx::query(
-        "SELECT g.name, g.mode, g.group_prompt, g.invite_prompt, g.use_unified_model, g.unified_model, g.tag_match_mode, g.member_tags, g.created_at, av.dominant_color, l.settings_json
+        "SELECT g.name, g.mode, g.mode_settings_json, g.enable_context_message_window, g.context_message_window_size, g.group_prompt, g.invite_prompt, g.use_unified_model, g.unified_model, g.tag_match_mode, g.member_tags, g.created_at, av.dominant_color
          FROM groups g
          LEFT JOIN avatars av ON av.owner_id = g.group_id AND av.owner_type = 'group' AND av.deleted_at IS NULL
-         LEFT JOIN group_local_settings l ON l.group_id = g.group_id
          WHERE g.owner_type = 'group' AND g.group_id = ? AND g.deleted_at IS NULL"
     )
     .bind(group_id)
@@ -550,7 +461,7 @@ async fn read_group_config_locked<R: Runtime>(
 
         let topic_rows: Vec<sqlx::sqlite::SqliteRow> = sqlx::query(
             "SELECT topic_id, title, created_at, locked, unread, unread_count, msg_count 
-             FROM topics WHERE owner_type = 'group' AND owner_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC"
+             FROM topics WHERE owner_type = 'group' AND owner_id = ? AND deleted_at IS NULL AND is_archived = 0 ORDER BY updated_at DESC"
         )
         .bind(group_id)
         .fetch_all(pool)
@@ -572,8 +483,6 @@ async fn read_group_config_locked<R: Runtime>(
             });
         }
 
-        let local_settings =
-            parse_group_local_settings(stored_local_settings_json(&row)?.as_deref());
         let config = GroupConfig {
             id: group_id.to_string(),
             avatar_calculated_color,
@@ -582,7 +491,6 @@ async fn read_group_config_locked<R: Runtime>(
             created_at: row
                 .try_get("created_at")
                 .map_err(|error| error.to_string())?,
-            local_settings,
             ..fields
         };
 
@@ -597,18 +505,19 @@ async fn read_group_config_locked<R: Runtime>(
 pub async fn save_group_config(
     app_handle: AppHandle,
     state: State<'_, GroupManagerState>,
-    group: GroupConfig,
+    mut group: GroupConfig,
 ) -> Result<GroupConfig, String> {
     let group_id = if group.id.is_empty() {
         return Err("Group ID cannot be empty".to_string());
     } else {
         group.id.clone()
     };
+    group.sync_unified_mode(true);
 
     let mutex = state.acquire_lock(&group_id).await;
     let _lock = mutex.lock().await;
 
-    internal_write_group_config(&app_handle, &state, &group_id, &group, None).await
+    internal_write_group_config(&app_handle, &state, &group_id, &group).await
 }
 
 #[tauri::command]
@@ -630,10 +539,9 @@ pub async fn get_groups(
     let start_groups = std::time::Instant::now();
     // 1. 查询所有未删除群组的基础配置及 avatars 主色
     let group_rows = sqlx::query(
-        "SELECT g.group_id, g.name, g.mode, g.group_prompt, g.invite_prompt, g.use_unified_model, g.unified_model, g.tag_match_mode, g.member_tags, g.created_at, av.dominant_color, l.settings_json
+        "SELECT g.group_id, g.name, g.mode, g.mode_settings_json, g.enable_context_message_window, g.context_message_window_size, g.group_prompt, g.invite_prompt, g.use_unified_model, g.unified_model, g.tag_match_mode, g.member_tags, g.created_at, av.dominant_color
          FROM groups g
          LEFT JOIN avatars av ON av.owner_id = g.group_id AND av.owner_type = 'group' AND av.deleted_at IS NULL
-         LEFT JOIN group_local_settings l ON l.group_id = g.group_id
          WHERE g.owner_type = 'group' AND g.deleted_at IS NULL"
     )
     .fetch_all(pool)
@@ -688,8 +596,6 @@ pub async fn get_groups(
         let members = group_members.remove(&group_id).unwrap_or_default();
         let (fields, _) = decode_group_fields(&row)?;
 
-        let local_settings =
-            parse_group_local_settings(stored_local_settings_json(&row)?.as_deref());
         let config = GroupConfig {
             id: group_id.clone(),
             avatar_calculated_color,
@@ -698,7 +604,6 @@ pub async fn get_groups(
             created_at: row
                 .try_get("created_at")
                 .map_err(|error| error.to_string())?,
-            local_settings,
             ..fields
         };
 
@@ -730,26 +635,6 @@ pub async fn update_group_config(
     let updates_obj = updates
         .as_object()
         .ok_or_else(|| "群配置补丁必须为对象".to_string())?;
-    if updates_obj.keys().all(|key| is_local_settings_field(key)) {
-        if !updates_obj.is_empty() {
-            let db = app_handle.state::<DbState>();
-            let mut tx = db
-                .write_transaction("identity.group.local-settings")
-                .await?;
-            let changed = update_group_local_settings(&mut tx, &group_id, updates_obj).await?;
-            tx.commit().await.map_err(|error| error.to_string())?;
-            state.caches.remove(&group_id);
-            if changed {
-                if let Some(turns) =
-                    app_handle.try_state::<crate::vcp_modules::vcp_client::ActiveGroupTurns>()
-                {
-                    turns.notify_group_changed(&group_id);
-                }
-            }
-        }
-        state.caches.remove(&group_id);
-        return read_group_config_locked(&app_handle, &state, &group_id).await;
-    }
 
     // 增量编辑必须从最新持久视图读取；同步写入不通过 GroupManagerState 的缓存。
     state.caches.remove(&group_id);
@@ -757,29 +642,28 @@ pub async fn update_group_config(
 
     let mut config_val = serde_json::to_value(&config).map_err(|e| e.to_string())?;
 
-    if let Some(updates_obj) = updates.as_object() {
-        if let Some(config_obj) = config_val.as_object_mut() {
-            for (k, v) in updates_obj {
-                config_obj.insert(k.clone(), v.clone());
-            }
+    // Apply nested modeSettings / local settings patches cleanly without wiping untouched subfields.
+    let mut patched_local = config.local_settings.clone();
+    let local_patch = GroupLocalSettingsPatch::parse(&updates)?;
+    if !local_patch.is_empty() {
+        patched_local = local_patch.apply(&patched_local)?;
+    }
+
+    let prefer_chat_mode = updates_obj.contains_key("chatMode") || !updates_obj.contains_key("mode");
+    if let Some(config_obj) = config_val.as_object_mut() {
+        for (k, v) in updates_obj {
+            config_obj.insert(k.clone(), v.clone());
         }
     }
 
-    let new_config: GroupConfig = serde_json::from_value(config_val).map_err(|e| e.to_string())?;
+    let mut new_config: GroupConfig =
+        serde_json::from_value(config_val).map_err(|e| e.to_string())?;
+    if !local_patch.is_empty() {
+        new_config.local_settings = patched_local;
+    }
+    new_config.sync_unified_mode(prefer_chat_mode);
 
-    let local_updates = updates_obj
-        .iter()
-        .filter(|(key, _)| is_local_settings_field(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    internal_write_group_config(
-        &app_handle,
-        &state,
-        &group_id,
-        &new_config,
-        Some(&local_updates),
-    )
-    .await
+    internal_write_group_config(&app_handle, &state, &group_id, &new_config).await
 }
 
 #[tauri::command]
@@ -834,16 +718,23 @@ pub async fn create_group(
     let member_tags = serialize_member_tags(config.member_tags.as_ref())
         .map_err(|error| format!("Group {group_id} memberTags encode failed: {error}"))?;
 
+    let mode_settings_json =
+        serde_json::to_string(&config.local_settings.mode_settings).map_err(|e| e.to_string())?;
+
     sqlx::query(
         "INSERT INTO groups (
-            owner_type, group_id, name, mode,
+            owner_type, group_id, name, mode, mode_settings_json,
+            enable_context_message_window, context_message_window_size,
             group_prompt, invite_prompt, use_unified_model, unified_model,
             tag_match_mode, member_tags, created_at, config_hash, updated_at
-         ) VALUES ('group', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         ) VALUES ('group', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&group_id)
     .bind(&name)
     .bind(&config.mode)
+    .bind(&mode_settings_json)
+    .bind(i32::from(config.local_settings.enable_context_message_window))
+    .bind(config.local_settings.context_message_window_size as i32)
     .bind(&config.group_prompt)
     .bind(&config.invite_prompt)
     .bind(if config.use_unified_model { 1 } else { 0 })
@@ -878,9 +769,64 @@ pub async fn create_group(
 
     // 触发聚合哈希冒泡
     HashAggregator::bubble_group_hash(&mut tx, &group_id).await?;
+    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+    if hub_enabled {
+        let mut create_config = group_config_to_hub_json(&config);
+        if let Some(obj) = create_config.as_object_mut() {
+            obj.insert(
+                "topics".to_string(),
+                serde_json::Value::Array(
+                    config
+                        .topics
+                        .iter()
+                        .map(|t| {
+                            serde_json::json!({
+                                "id": t.id,
+                                "name": t.name,
+                                "createdAt": t.created_at,
+                            })
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        crate::vcp_modules::hub::outbox::enqueue_owner_create_in_tx(
+            &mut tx,
+            "group",
+            &group_id,
+            &config.name,
+            create_config,
+        )
+        .await?;
+        for topic in &config.topics {
+            let key = TopicKey::new("group", &group_id, &topic.id);
+            crate::vcp_modules::hub::outbox::enqueue_topic_create_in_tx(&mut tx, &key, &topic.name)
+                .await?;
+        }
+    }
     tx.commit().await.map_err(|e| e.to_string())?;
+    if hub_enabled {
+        crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
+    }
     state.insert_cache_if_current(group_id, config.clone(), cache_generation);
     Ok(config)
+}
+
+fn group_config_to_hub_json(config: &GroupConfig) -> serde_json::Value {
+    serde_json::json!({
+        "name": config.name,
+        "mode": config.mode,
+        "members": config.members,
+        "groupPrompt": config.group_prompt,
+        "invitePrompt": config.invite_prompt,
+        "useUnifiedModel": config.use_unified_model,
+        "unifiedModel": config.unified_model,
+        "tagMatchMode": config.tag_match_mode,
+        "memberTags": config.member_tags,
+        "modeSettings": config.local_settings.mode_settings,
+        "enableContextMessageWindow": config.local_settings.enable_context_message_window,
+        "contextMessageWindowSize": config.local_settings.context_message_window_size,
+    })
 }
 
 async fn internal_write_group_config<R: Runtime>(
@@ -888,17 +834,18 @@ async fn internal_write_group_config<R: Runtime>(
     state: &GroupManagerState,
     group_id: &str,
     config: &GroupConfig,
-    local_updates: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<GroupConfig, String> {
     let cache_generation = state.current_cache_generation();
     let db_state = app_handle.state::<DbState>();
+    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(app_handle);
 
     let now = crate::vcp_modules::infra::utils::now_millis();
 
     let mut tx = db_state.write_transaction("identity.group.save").await?;
 
-    let existing = sqlx::query_as::<_, (Option<i64>, String)>(
-        "SELECT deleted_at, config_hash FROM groups WHERE owner_type = 'group' AND group_id = ?",
+    let existing = sqlx::query_as::<_, (Option<i64>, String, String, i64, i64)>(
+        "SELECT deleted_at, config_hash, mode_settings_json, enable_context_message_window, context_message_window_size
+         FROM groups WHERE owner_type = 'group' AND group_id = ?",
     )
     .bind(group_id)
     .fetch_optional(&mut *tx)
@@ -906,7 +853,7 @@ async fn internal_write_group_config<R: Runtime>(
     .map_err(|e| e.to_string())?;
     if existing
         .as_ref()
-        .is_some_and(|(deleted_at, _)| deleted_at.is_some())
+        .is_some_and(|(deleted_at, _, _, _, _)| deleted_at.is_some())
     {
         tx.commit().await.map_err(|e| e.to_string())?;
         return Err(format!("Group {group_id} has been deleted"));
@@ -915,12 +862,6 @@ async fn internal_write_group_config<R: Runtime>(
     // 同步阶段允许 Group 比新 Agent 更早落库，因此只排除“明确已有墓碑”的成员；
     // 完全缺失的 Agent 仍作为前向引用保留，避免依赖 Phase 1 到达顺序。
     let mut canonical_config = config.clone();
-    if let Some(updates) = local_updates {
-        let current = read_stored_local_settings(&mut tx, group_id).await?;
-        canonical_config.local_settings =
-            GroupLocalSettingsPatch::parse(&serde_json::Value::Object(updates.clone()))?
-                .apply(&current)?;
-    }
     let mut live_members = Vec::with_capacity(config.members.len());
     for agent_id in &config.members {
         let deleted_at = sqlx::query_scalar::<_, Option<i64>>(
@@ -935,26 +876,36 @@ async fn internal_write_group_config<R: Runtime>(
         }
     }
     canonical_config.members = live_members;
-    canonical_config.local_settings.normalize();
+    canonical_config.sync_unified_mode(true);
     let dto = GroupSyncDTO::from(&canonical_config);
     let config_hash = HashAggregator::compute_group_config_hash(&dto);
     let member_tags = serialize_member_tags(canonical_config.member_tags.as_ref())
         .map_err(|error| format!("Group {group_id} memberTags encode failed: {error}"))?;
+    let mode_settings_json = serde_json::to_string(&canonical_config.local_settings.mode_settings)
+        .map_err(|e| e.to_string())?;
+    let enable_win = i32::from(canonical_config.local_settings.enable_context_message_window);
+    let win_size = canonical_config.local_settings.context_message_window_size as i32;
 
-    // 本机行为保存不能改变共享 Owner 或成员关系的版本。
-    let shared_changed = existing
-        .as_ref()
-        .is_none_or(|(_, hash)| hash != &config_hash);
-    if shared_changed {
+    let any_changed = existing.as_ref().is_none_or(|(_, hash, ms, ew, ws)| {
+        hash != &config_hash
+            || ms != &mode_settings_json
+            || *ew != i64::from(enable_win)
+            || *ws != i64::from(win_size)
+    });
+    if any_changed {
         sqlx::query(
             "INSERT INTO groups (
-            owner_type, group_id, name, mode,
+            owner_type, group_id, name, mode, mode_settings_json,
+            enable_context_message_window, context_message_window_size,
             group_prompt, invite_prompt, use_unified_model, unified_model, 
             tag_match_mode, member_tags, created_at, config_hash, updated_at
-        ) VALUES ('group', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES ('group', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(owner_type, group_id) DO UPDATE SET
             name = excluded.name,
             mode = excluded.mode,
+            mode_settings_json = excluded.mode_settings_json,
+            enable_context_message_window = excluded.enable_context_message_window,
+            context_message_window_size = excluded.context_message_window_size,
             group_prompt = excluded.group_prompt,
             invite_prompt = excluded.invite_prompt,
             use_unified_model = excluded.use_unified_model,
@@ -962,15 +913,15 @@ async fn internal_write_group_config<R: Runtime>(
             tag_match_mode = excluded.tag_match_mode,
             member_tags = excluded.member_tags,
             created_at = excluded.created_at,
-            updated_at = CASE
-                WHEN groups.config_hash IS NOT excluded.config_hash THEN excluded.updated_at
-                ELSE groups.updated_at
-            END,
+            updated_at = excluded.updated_at,
             config_hash = excluded.config_hash",
         )
         .bind(group_id)
         .bind(&canonical_config.name)
         .bind(&canonical_config.mode)
+        .bind(&mode_settings_json)
+        .bind(enable_win)
+        .bind(win_size)
         .bind(&canonical_config.group_prompt)
         .bind(&canonical_config.invite_prompt)
         .bind(if canonical_config.use_unified_model {
@@ -1008,20 +959,31 @@ async fn internal_write_group_config<R: Runtime>(
             .await
             .map_err(|e| e.to_string())?;
         }
+
+        if hub_enabled {
+            if let Some(patch_obj) = group_config_to_hub_json(&canonical_config).as_object().cloned()
+            {
+                crate::vcp_modules::hub::outbox::enqueue_owner_patch_in_tx(
+                    &mut tx,
+                    "group",
+                    group_id,
+                    patch_obj,
+                )
+                .await?;
+            }
+        }
     }
-    let local_changed = if local_updates.is_none_or(|updates| !updates.is_empty()) {
-        write_group_local_settings(&mut tx, group_id, &canonical_config.local_settings).await?
-    } else {
-        false
-    };
 
     tx.commit().await.map_err(|e| e.to_string())?;
+    if any_changed && hub_enabled {
+        crate::vcp_modules::hub::outbox::notify_outbox_for_app(app_handle);
+    }
     state.insert_cache_if_current(
         group_id.to_string(),
         canonical_config.clone(),
         cache_generation,
     );
-    if shared_changed || local_changed {
+    if any_changed {
         if let Some(turns) =
             app_handle.try_state::<crate::vcp_modules::vcp_client::ActiveGroupTurns>()
         {
@@ -1204,7 +1166,17 @@ pub async fn delete_group_internal<R: Runtime>(
         .await
         .map_err(|e| e.to_string())?;
 
+    let hub_enabled = requested_deleted_at.is_none()
+        && crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(app_handle);
+    if hub_enabled {
+        crate::vcp_modules::hub::outbox::enqueue_owner_delete_in_tx(&mut tx, "group", group_id)
+            .await?;
+    }
+
     tx.commit().await.map_err(|e| e.to_string())?;
+    if hub_enabled {
+        crate::vcp_modules::hub::outbox::notify_outbox_for_app(app_handle);
+    }
     if let Some(turns) = app_handle.try_state::<crate::vcp_modules::vcp_client::ActiveGroupTurns>()
     {
         turns.cancel_owner("group", group_id);

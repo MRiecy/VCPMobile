@@ -807,20 +807,19 @@ mod tests {
             .execute_batch(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .expect("create v2 initial schema");
 
-        // Group local settings survive remote group upsert
-        let mut local = crate::vcp_modules::group_types::GroupLocalSettings {
-            chat_mode: crate::vcp_modules::group_types::GroupChatMode::Jev,
-            ..Default::default()
-        };
-        local.mode_settings.sequential.speaker_order = vec!["b".into(), "a".into()];
-        local.mode_settings.jev.history_window = 23;
-        let raw = serde_json::to_string(&local).expect("encode local settings");
+        // Unified group config survives remote group upsert without losing mode_settings_json
+        let mut mode_settings = crate::vcp_modules::group_types::GroupModeSettings::default();
+        mode_settings.sequential.speaker_order = vec!["b".into(), "a".into()];
+        mode_settings.jev.history_window = 23;
+        let raw_mode_settings =
+            serde_json::to_string(&mode_settings).expect("encode mode settings");
         connection
             .execute(
-                "INSERT INTO group_local_settings VALUES('group',?1,7)",
-                [&raw],
+                "INSERT INTO groups(owner_type,group_id,name,mode,mode_settings_json,enable_context_message_window,context_message_window_size,updated_at)
+                 VALUES('group','group','old','jev',?1,1,42,7)",
+                [&raw_mode_settings],
             )
-            .expect("import preferences before remote owner exists");
+            .expect("seed group with mode settings");
         let group_dto: GroupSyncDTO = serde_json::from_value(serde_json::json!({
             "name":"Remote group","members":["a","b"],"mode":"sequential",
             "useUnifiedModel":false,"createdAt":1
@@ -830,24 +829,35 @@ mod tests {
         DbWriteQueue::rusqlite_upsert_group(&tx, "group", &group_dto)
             .expect("actual sync group writer");
         tx.commit().expect("commit sync group");
-        let stored_group: (String, i64) = connection
+        let (mode, tag_match_mode, hash, kept_mode_settings, kept_win, kept_win_size): (
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+        ) = connection
             .query_row(
-                "SELECT settings_json,updated_at FROM group_local_settings WHERE group_id='group'",
+                "SELECT mode,tag_match_mode,config_hash,mode_settings_json,enable_context_message_window,context_message_window_size FROM groups WHERE group_id='group'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("read preserved local state");
-        assert_eq!(stored_group, (raw, 7));
-        let (mode, tag_match_mode, hash): (String, String, String) = connection
-            .query_row(
-                "SELECT mode,tag_match_mode,config_hash FROM groups WHERE group_id='group'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
             )
             .expect("read remote shared state");
         assert_eq!(mode, "sequential");
         assert_eq!(tag_match_mode, "strict");
         assert_eq!(hash, HashAggregator::compute_group_config_hash(&group_dto));
+        assert_eq!(kept_mode_settings, raw_mode_settings);
+        assert_eq!(kept_win, 1);
+        assert_eq!(kept_win_size, 42);
 
         // Agent local voice config survives remote agent upsert and is excluded from DTO
         let mut agent = crate::vcp_modules::agent_service::create_default_config("a");
@@ -1057,8 +1067,9 @@ mod tests {
                 owner_type, owner_id, topic_id, msg_id, render_content, updated_at
              ) VALUES ('agent', 'agent', 'topic', 'message', x'09', 1);
              INSERT INTO messages_fts
-                (msg_id, topic_id, content, owner_type, owner_id)
-             VALUES ('message', 'topic', 'deleted-index', 'agent', 'agent');
+                (rowid, msg_id, topic_id, content, owner_type, owner_id)
+             SELECT rowid, 'message', 'topic', 'deleted-index', 'agent', 'agent'
+             FROM messages WHERE msg_id = 'message';
              INSERT INTO message_attachments (
                 owner_type, owner_id, topic_id, msg_id, hash, attachment_order,
                 display_name, created_at
@@ -2175,7 +2186,7 @@ impl DbWriteQueue {
             }
         }
 
-        // Phase 3.5: 全文检索 FTS5 批量同步
+        // Phase 3.5: 全文检索 FTS5 批量同步 (rowid = messages.rowid, O(log N) 删改查)
         let fts_writes = writes
             .iter()
             .filter(|write| {
@@ -2184,55 +2195,78 @@ impl DbWriteQueue {
                     .is_none_or(|(_, _, _, content)| content != &write.message.content)
             })
             .collect::<Vec<_>>();
-        let msg_ids_for_fts: Vec<String> = fts_writes
+        let mut fts_rowids: HashMap<String, i64> = HashMap::with_capacity(fts_writes.len());
+        let msg_ids_for_fts: Vec<&str> = fts_writes
             .iter()
-            .map(|write| write.message.id.clone())
+            .map(|write| write.message.id.as_str())
             .collect();
-        for chunk in msg_ids_for_fts.chunks(998) {
-            // SQLite 参数上限，预留 1 个给 topic_id
+        for chunk in msg_ids_for_fts.chunks(900) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
-            let sql_del_fts = format!(
-                "DELETE FROM messages_fts
+            let sql_rowids = format!(
+                "SELECT msg_id, rowid FROM messages
                  WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id IN ({})",
                 placeholders
             );
-            let mut stmt_del_fts = tx.prepare_cached(&sql_del_fts)?;
-
-            let mut params: Vec<String> = Vec::with_capacity(chunk.len() + 3);
-            params.push(key.owner_type.clone());
-            params.push(key.owner_id.clone());
-            params.push(key.topic_id.clone());
-            for id in chunk {
-                params.push(id.clone());
+            let mut stmt = tx.prepare_cached(&sql_rowids)?;
+            let mut params: Vec<&str> = Vec::with_capacity(chunk.len() + 3);
+            params.push(key.owner_type.as_str());
+            params.push(key.owner_id.as_str());
+            params.push(key.topic_id.as_str());
+            params.extend_from_slice(chunk);
+            let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let rowid: i64 = row.get(1)?;
+                fts_rowids.insert(id, rowid);
             }
-            stmt_del_fts.execute(rusqlite::params_from_iter(params))?;
         }
 
-        const PARAMS_PER_FTS: usize = 5;
+        let delete_rowids: Vec<i64> = fts_writes
+            .iter()
+            .filter(|w| existing_states.contains_key(&w.message.id))
+            .filter_map(|w| fts_rowids.get(&w.message.id).copied())
+            .collect();
+        for chunk in delete_rowids.chunks(900) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql_del_fts = format!("DELETE FROM messages_fts WHERE rowid IN ({})", placeholders);
+            tx.prepare_cached(&sql_del_fts)?
+                .execute(rusqlite::params_from_iter(chunk.iter().copied()))?;
+        }
+
+        const PARAMS_PER_FTS: usize = 6;
         let fts_chunk_size = MAX_PARAMS / PARAMS_PER_FTS;
         for chunk in fts_writes.chunks(fts_chunk_size) {
-            let mut sql_ins_fts =
-                String::from(
-                    "INSERT INTO messages_fts (msg_id, topic_id, content, owner_type, owner_id) VALUES ",
-                );
-            for i in 0..chunk.len() {
+            let valid: Vec<(&&PreparedMessageWrite, i64)> = chunk
+                .iter()
+                .filter_map(|w| fts_rowids.get(&w.message.id).copied().map(|rid| (w, rid)))
+                .collect();
+            if valid.is_empty() {
+                continue;
+            }
+            let mut sql_ins_fts = String::from(
+                "INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id) VALUES ",
+            );
+            for i in 0..valid.len() {
                 if i > 0 {
                     sql_ins_fts.push_str(", ");
                 }
-                sql_ins_fts.push_str("(?, ?, ?, ?, ?)");
+                sql_ins_fts.push_str("(?, ?, ?, ?, ?, ?)");
             }
             let mut stmt_ins_fts = tx.prepare_cached(&sql_ins_fts)?;
-            let mut params_fts: Vec<String> = Vec::new();
-            for write in chunk {
+            let mut params_fts: Vec<Box<dyn rusqlite::ToSql>> =
+                Vec::with_capacity(valid.len() * PARAMS_PER_FTS);
+            for (write, rowid) in valid {
                 let msg = &write.message;
-                // trigram 分词器（migration 0008 起）直接索引原文，无需 CJK 预处理
-                params_fts.push(msg.id.clone());
-                params_fts.push(key.topic_id.clone());
-                params_fts.push(msg.content.clone());
-                params_fts.push(key.owner_type.clone());
-                params_fts.push(key.owner_id.clone());
+                params_fts.push(Box::new(rowid));
+                params_fts.push(Box::new(msg.id.clone()));
+                params_fts.push(Box::new(key.topic_id.clone()));
+                params_fts.push(Box::new(msg.content.clone()));
+                params_fts.push(Box::new(key.owner_type.clone()));
+                params_fts.push(Box::new(key.owner_id.clone()));
             }
-            stmt_ins_fts.execute(rusqlite::params_from_iter(params_fts))?;
+            let refs_fts: Vec<&dyn rusqlite::ToSql> =
+                params_fts.iter().map(|p| p.as_ref()).collect();
+            stmt_ins_fts.execute(&*refs_fts)?;
         }
 
         // Phase 4: Attachment Optimization

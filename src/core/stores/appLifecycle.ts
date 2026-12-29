@@ -8,6 +8,8 @@ import { useThemeStore } from './theme';
 import {
   useNotificationStore,
   type HubBulkProgress,
+  type HubOutboxRejectedEvent,
+  type HubOutboxStatusDto,
   type HubStatusSnapshot,
   type VcpStatus,
 } from './notification';
@@ -47,9 +49,16 @@ interface SystemSnapshotDto {
   backgroundServiceFailures: Array<'guardian' | 'helper' | 'events'>;
 }
 
+interface HubDirectoryTopicKey {
+  ownerType: 'agent' | 'group';
+  ownerId: string;
+  topicId: string;
+}
+
 interface HubDirectoryUpdatedEvent {
   kind?: 'bootstrap' | 'changes';
   ownersChanged?: boolean;
+  archivedTopics?: HubDirectoryTopicKey[];
 }
 
 const LOG_STATUS_MESSAGES: Record<SystemSnapshotDto['log'], string> = {
@@ -154,12 +163,56 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
     }).catch(() => {});
   };
 
+  const refreshHubOutboxStatus = async () => {
+    if (!notificationStore.hubStatus.enabled) return;
+    try {
+      const status = await invoke<HubOutboxStatusDto>('hub_get_outbox_status');
+      if (!disposed) notificationStore.updateHubOutboxStatus(status);
+    } catch (err) {
+      console.warn('[Lifecycle] Hub outbox status refresh failed:', err);
+    }
+  };
+
   registerHubListener<HubStatusSnapshot>('vcp-hub-status-changed', (payload) => {
+    const previous = notificationStore.hubStatus;
+    const becameEnabled = payload.enabled && !previous.enabled;
+    const becameOnline = payload.enabled
+      && payload.state === 'online'
+      && payload.cdsReady
+      && !(previous.enabled && previous.state === 'online' && previous.cdsReady);
     notificationStore.updateHubStatus(payload);
+    if (becameEnabled || becameOnline) {
+      void refreshHubOutboxStatus();
+    }
+    if (becameOnline && state.value === 'READY') {
+      const sessionStore = useChatSessionStore();
+      const topicStore = useTopicStore();
+      const selected = sessionStore.currentSelectedItem;
+      if (selected?.id && (selected.type === 'agent' || selected.type === 'group')) {
+        void topicStore.loadArchivedTopics(selected.id, selected.type).catch(() => {});
+      }
+    }
   });
 
   registerHubListener<HubBulkProgress>('vcp-hub-bulk-progress', (payload) => {
     notificationStore.updateHubBulkProgress(payload);
+  });
+
+  registerHubListener<HubOutboxStatusDto>('vcp-hub-outbox-changed', (payload) => {
+    notificationStore.updateHubOutboxStatus(payload);
+  });
+
+  registerHubListener<HubOutboxRejectedEvent>('vcp-hub-outbox-rejected', (payload) => {
+    console.warn('[Lifecycle] Hub outbox rejected:', payload);
+    notificationStore.addNotification({
+      id: 'vcp_hub_outbox_rejected',
+      type: 'warning',
+      title: '同步冲突已刷新',
+      message: '桌面端状态已变更，已自动刷新',
+      toastOnly: true,
+      duration: 4500,
+    });
+    void refreshHubOutboxStatus();
   });
 
   registerHubListener<HubDirectoryUpdatedEvent>('vcp-hub-directory-updated', (payload) => {
@@ -177,6 +230,11 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
       void topicStore
         .loadTopicList(selected.id, selected.type)
         .catch((err) => console.warn('[Lifecycle] Hub directory topic refresh failed:', err));
+      if (payload?.archivedTopics?.length) {
+        void topicStore
+          .handleArchivedTopicsEvent(selected.id, selected.type, payload.archivedTopics)
+          .catch((err) => console.warn('[Lifecycle] Hub archived topic sync failed:', err));
+      }
     }
   });
 
@@ -395,6 +453,9 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
 
       if (snapshot.hub) {
         notificationStore.updateHubStatus(snapshot.hub);
+        if (snapshot.hub.enabled) {
+          void refreshHubOutboxStatus();
+        }
       }
 
       console.log('[Lifecycle] Snapshot hydrated:', JSON.stringify(snapshot));

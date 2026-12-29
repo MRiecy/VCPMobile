@@ -291,7 +291,13 @@ pub async fn delete_messages(
     msg_ids: Vec<String>,
 ) -> Result<TopicActivityDto, String> {
     let key = TopicKey::new(owner_type, owner_id, &topic_id);
-    let result = message_service::delete_messages(&db_state, &key, msg_ids, None).await?;
+    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+    let result =
+        message_service::delete_messages_with_outbox(&db_state, &key, msg_ids, None, hub_enabled)
+            .await?;
+    if hub_enabled {
+        crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
+    }
     if let Err(error) = crate::vcp_modules::chat::voice_service::stop_bubble_for_messages(
         &app_handle,
         &key,
@@ -374,9 +380,17 @@ pub async fn truncate_history_after_message(
     anchor_message_id: String,
 ) -> Result<TopicActivityDto, String> {
     let key = TopicKey::new(owner_type, owner_id, &topic_id);
-    let deletion =
-        message_service::truncate_history_after_message(&db_state, &key, &anchor_message_id)
-            .await?;
+    let hub_enabled = crate::vcp_modules::hub::outbox::is_hub_enabled_for_app(&app_handle);
+    let deletion = message_service::truncate_history_after_message_with_outbox(
+        &db_state,
+        &key,
+        &anchor_message_id,
+        hub_enabled,
+    )
+    .await?;
+    if hub_enabled {
+        crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
+    }
     finish_history_truncation(&app_handle, &key, &deletion).await;
     Ok(TopicActivityDto {
         msg_count: deletion.msg_count,

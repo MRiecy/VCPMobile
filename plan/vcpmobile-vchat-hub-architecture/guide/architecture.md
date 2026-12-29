@@ -21,7 +21,7 @@
 
 ## 2. 统一目标架构拓扑（基于已落地的 `Rust VCP Chat Core` + D10 独立 Rust 中枢）
 
-`E:\VCPChat`（`0a1e492c`）已合入 PR `#576`，在 `rust_chat_data_service/src/core/` 落地完整 `Rust VCP Chat Core`（单聊/群聊事务、请求体组装、`/v1/chat/view`、`/v1/chat/attachments`、`/v1/chat/history`），且 `chat_data.sqlite3` 已完整索引 `owners`/`avatars`/`topics`/`messages`（含原始 `metadata_json` 与 `idx_messages_topic_ordinal`）并自带 `notify` 监听与 Tantivy 搜索。因此桌面端采用 **单一事实源（复用唯一 `chat_data.sqlite3`：实体表内置单调 `change_seq` 水位列 + WAL 读写连接分离 + `topics` 预聚合 + 独立 `src/hub_feed.rs` 目录级增量）+ VChat 根目录无状态网关（`E:\VCPChat\rust_mobile_hub\`）+ 一等托管服务（`modules/services/mobileHub/`，`main.js` 仅 ~15 行挂载）**，零重复数据库、零变更日志表、零重复文件监听：
+`E:\VCPChat`（已合并至 `9df86f6e` / 本地 `6cdbda79`）已完成 PR `#576` `Rust VCP Chat Core` 及 `main.js`/`renderer.js`/`messageRenderer.js` 管线拆解，在 `rust_chat_data_service/src/core/` 落地完整 `Rust VCP Chat Core`（单聊/群聊事务、请求体组装、`/v1/chat/view`、`/v1/chat/attachments`、`/v1/chat/history`），且 `chat_data.sqlite3` 已完整索引 `owners`/`avatars`/`topics`/`messages`（含原始 `metadata_json` 与 `idx_messages_topic_ordinal`）并自带 `notify` 监听与 Tantivy 搜索。因此桌面端采用 **单一事实源（复用唯一 `chat_data.sqlite3`：实体表内置单调 `change_seq` 水位列 + WAL 读写连接分离 + `topics` 预聚合 + 独立 `src/hub_feed.rs` 目录级增量）+ VChat 根目录无状态网关（`E:\VCPChat\rust_mobile_hub\`）+ 一等托管服务（`modules/services/mobileHub/`，`main.js` 仅 ~15 行挂载并接入 `runCleanupSteps`）**，零重复数据库、零变更日志表、零重复文件监听：
 
 ```text
                              VCPToolBox
@@ -74,7 +74,7 @@
 
 > **为什么执行命令必须经主进程 `modules/services/mobileHub/` 走 `chatCoreHost.command(...)`，而不是裸连 `ChatCore` 端口或挂进分布式插件？**
 > 1. 经源码实核（[chatCoreHost.js](file:///E:/VCPChat/modules/services/chatCoreHost.js#L160-L162)），`submit`/`resume` 经 `chatCoreHost.command` 时会自动调用 `runtime.watchTopic(topicId)` 推送 V工程 `projectHome`、6 类 `materials`（图片帧/文档提取/实时引用/工作区/Canvas/净化）及 JEV 群聊裁决，从而把全部 P2 桌面生态能力无损留在桌面执行，移动端 0 跟随；
-> 2. 经源码实核（[main.js:474-500](file:///E:/VCPChat/main.js#L474-L500)、[VCPDistributedServer.js:169-181](file:///E:/VCPChat/VCPDistributedServer/VCPDistributedServer.js#L169-L181)），`VCPDistributedServer` 并未接收 `chatCoreHost` 且强依赖 VCPLog 启动链路；将 `mobileHub` 作为 `modules/services/` 一等服务在 `main.js` 同级挂载，既不依赖分布式服务器，也能在 Step 3+ 原地直连 `chatCoreHost`。
+> 2. 经源码实核（[main.js:404-431](file:///E:/VCPChat/main.js#L404-L431)、[VCPDistributedServer.js:169-181](file:///E:/VCPChat/VCPDistributedServer/VCPDistributedServer.js#L169-L181)），`VCPDistributedServer` 并未接收 `chatCoreHost` 且强依赖 VCPLog 启动链路；将 `mobileHub` 作为 `modules/services/` 一等服务在 `main.js` 同级挂载并纳入 `runCleanupSteps` 退出链，既不依赖分布式服务器，也能在 Step 3+ 原地直连 `chatCoreHost`。
 
 ---
 
@@ -107,7 +107,7 @@
 | --- | --- | --- |
 | **1. 单一索引双水位、目录级增量与线速全量流** | 复用 CDS 唯一 `chat_data.sqlite3`（Hub-Native Schema v5：实体表内置 `change_seq` 目录水位列 + `topics.msg_change_seq` 正文独立水位列 + `topics` 预聚合与 `is_sidechat`/`is_archived` 标记 + `owners.owner_mode` 白名单过滤 + WAL 独立只读连接池 + `src/hub_feed.rs`，零旧同步哈希/排序列），提供回环 `/v1/hub/{info,bootstrap,changes,topics/.../messages,bulk/messages,events}`；`rust_mobile_hub` 保持无状态，负责对外鉴权、JSON `zstd`/`gzip` 压缩、单连接 `zstd` 连续全量流、`/ws-hub` 推送与出口黑箱投影 | 零重复库/日志表/监听器，读写 0 阻塞；话题改名与顶部新建零正文误脏；目录全量实时同步，正文支持按需分页、自动后台全量纯文本镜像（`hub.autoCacheHistory`）与手动一键线速缓存三合一，彻底替代老 Wire 1.6 |
 | **2. 统一对话意图与历史写入** | 经 `modules/services/mobileHub/` 托管层调用 `chatCoreHost.command(...)` → `ChatCore` `POST /v1/chat/{submit,stop,withdraw,resume,history}`（带 `receipt` 幂等回执与 `expect` SHA-256 乐观锁）；实体/话题 CRUD、分支与归档由 `modules/services/mobileHub/` 复调 `pluginAgentOperationService`、主进程 `{agentHandlers, groupChatHandlers, topicLibraryHandlers}` 及 `topicArchiveHost.js` | 桌面原生执行单聊与白名单群聊（`sequential`/`naturerandom`/`invite_only`/`jev`）；完整保留原生 JSON；离线回灌经 `history` 串行合入且不擦除 `isLiveReference` |
-| **3. 实时流式订阅** | `rust_mobile_hub` 经 `viewToken` 直连 `ChatCore` `POST /v1/chat/view`（Step 1 以 `{ topics: [], intervalMs: 250 }` 订阅全局 `activity`，避开 `/v1/chat/host` 的 `sent_given` 副作用与冗余大包；Step 3 按手机活跃话题订阅流式增量，自带游标合并与 `intervalMs` 控频）并经 `/ws-hub` 转发 | 桌面与手机共享同一实时流源，手机 Rust 层喂入现有 `AuroraBuffer` |
+| **3. 实时流式订阅** | `rust_mobile_hub` 经 `viewToken` 直连 `ChatCore` `POST /v1/chat/view`（Step 1 以 `{ topics: [], intervalMs: 250 }` 订阅全局 `activity`，避开 `/v1/chat/host` 的 `sent_given` 副作用与冗余大包；Step 3 按手机活跃话题订阅流式增量，自带游标合并与 `intervalMs` 控频；托管原生 FC 流投影同步引入 `#595` `mayBecomeReceipt` 收口防抖，避免未闭合工具回执先按正文闪烁展开）并经 `/ws-hub` 转发 | 桌面与手机共享同一实时流源，手机 Rust 层喂入现有 `AuroraBuffer`（并在 WS 重连时对失踪活跃回合走 `#588` 同类孤儿回合历史对账） |
 | **4. 附件 CAS 与双通道全文检索** | 直接流式反代 `ChatCore` `POST /v1/chat/attachments`、`GET /v1/chat/attachments/{id}?thumb=...`（含 `Range`/`ETag`），并扩展 CDS 现有 Tantivy 搜索支持跨 owner 多维筛选；移动端按 D3 自动分流（在线中枢全库 + 本机未同步增量归并，离线/超时自动秒回本机 FTS5，零开关） | 闭环跨端多模态附件，兼顾在线全库检索与离线毫秒级本机检索，不建第二套桌面索引 |
 
 ---

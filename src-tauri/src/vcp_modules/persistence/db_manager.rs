@@ -28,7 +28,7 @@ impl DbState {
         self.writes.write_transaction(&self.pool, operation).await
     }
 
-    pub(super) fn write_coordinator(&self) -> &WriteCoordinator {
+    pub(crate) fn write_coordinator(&self) -> &WriteCoordinator {
         &self.writes
     }
 
@@ -705,10 +705,7 @@ pub async fn search_messages_fts_local(
                 snippet(messages_fts, 2, '<mark>', '</mark>', '…', 48) AS snippet,
                 NULL AS full_content
              FROM messages_fts
-             INNER JOIN messages m ON messages_fts.owner_type = m.owner_type
-                AND messages_fts.owner_id = m.owner_id
-                AND messages_fts.topic_id = m.topic_id
-                AND messages_fts.msg_id = m.msg_id
+             INNER JOIN messages m ON m.rowid = messages_fts.rowid
              INNER JOIN topics t ON m.owner_type = t.owner_type
                 AND m.owner_id = t.owner_id
                 AND m.topic_id = t.topic_id
@@ -1089,7 +1086,7 @@ mod tests {
             "active_generations",
             "render_cache",
             "config_domains",
-            "group_local_settings",
+            "offline_outbox",
             "hub_sync_state",
             "message_live_references",
             "messages_fts",
@@ -1102,6 +1099,17 @@ mod tests {
                     .expect("inspect table");
             assert!(exists, "fresh install must create {}", name);
         }
+
+        let has_group_local_settings: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'group_local_settings')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("inspect absent group_local_settings table");
+        assert!(
+            !has_group_local_settings,
+            "v2 schema must unify group settings into groups table"
+        );
 
         let has_current_share: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'current_share')",
@@ -1174,8 +1182,8 @@ mod tests {
         .await
         .expect("insert message");
         sqlx::query(
-            "INSERT INTO messages_fts (msg_id, topic_id, content, owner_type, owner_id)
-             SELECT msg_id, topic_id, content, owner_type, owner_id FROM messages",
+            "INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id)
+             SELECT rowid, msg_id, topic_id, content, owner_type, owner_id FROM messages",
         )
         .execute(&pool)
         .await
@@ -1237,8 +1245,8 @@ mod tests {
              VALUES
                ('agent', 'a1', 't1', 'm-hub', 'assistant', '中枢搜索关键词测试', 1000, 1000, 1000, 'hub', 0),
                ('agent', 'a1', 't1', 'm-local', 'user', '本地未同步关键词测试', 2000, 2000, 2000, 'local', NULL);
-             INSERT INTO messages_fts (msg_id, topic_id, content, owner_type, owner_id)
-             SELECT msg_id, topic_id, content, owner_type, owner_id FROM messages;",
+             INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id)
+             SELECT rowid, msg_id, topic_id, content, owner_type, owner_id FROM messages;",
         )
         .execute(&pool)
         .await

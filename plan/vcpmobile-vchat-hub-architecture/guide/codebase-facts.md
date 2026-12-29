@@ -2,7 +2,7 @@
 
 > 维护属性：**活态事实文档**（仅记录已核实的生产代码现状，任务完成后同步更新） · 最近核对：2026-12-29
 >
-> 代码基线：`E:\VCPChat` 已合并 `origin/main` 至 `0a1e492c`（含 `Rust VCP Chat Core`），并已完成旧 `VCPMobileSync` 卸载（`25e159ab`）、CDS Hub-Native Schema v5 重塑（`ec8fa6dd`）及测试精简（`b3c9dcc9`）；`E:\VCPMobile` 已落地 VCPMobile 2.0 `0001_initial_schema.sql` 与测试精简（`121db4ad`）；三仓全量功能差异见 [vchat-gap-inventory.md](./vchat-gap-inventory.md)。
+> 代码基线：`E:\VCPChat` 已合并 `origin/main` 至 `9df86f6e`（本地 `6cdbda79`，含 `Rust VCP Chat Core`、PR `#588–#599`、`fcf7011c` 渲染层拆分与 `d488a04d` Main/Renderer 管线重构），并已完成旧 `VCPMobileSync` 卸载（`25e159ab`）、CDS Hub-Native Schema v5 重塑（`ec8fa6dd`）及测试精简（`b3c9dcc9`）；`E:\VCPMobile` 已落地 VCPMobile 2.0 `0001_initial_schema.sql`、测试精简（`121db4ad`）与 1.x 全仓去兼容（`b1cd18d0`）；三仓全量功能差异见 [vchat-gap-inventory.md](./vchat-gap-inventory.md)。
 > 本文只陈述**当前真实存在的代码边界、可复用积木与已发现的源码坑点**，不含分期规划（见 [roadmap.md](./roadmap.md)）。
 
 ---
@@ -15,9 +15,9 @@
 
 | 维度 | 源码锚点与已核实事实 |
 | --- | --- |
-| **进程与安全边界** | `src/config.rs`、`src/main.rs`：仅允许绑定回环地址（`127.0.0.1` / `::1` / `localhost`）；握手输出 `auth_token`（服务令牌）、`view_token`（窗口只读令牌）与只增不改的 `CAPABILITIES`（含 `"hub.feed.v1"`） |
-| **协议与数据库版本** | `modules/services/chatDataService/lifecycle.js` 已彻底移除 `schemaVersion` 硬校验，统一守 `protocolVersion: 3` + `REQUIRED_CAPABILITIES`；CDS 镜像库为 **Hub-Native Schema v5**（`SCHEMA_VERSION = 5`，版本不匹配时自动删除一次性镜像 `chat_data.sqlite3`/`-wal`/`-shm` 与旧 Tantivy 索引自然重建并刷新 `hub_epoch`，零 v1→v4 迁移 SQL）；`history.json` 仍是磁盘真源，SQLite 与 Tantivy 是可重建镜像 |
-| **已落地的 `ChatCore` 路由** | `src/core/mod.rs`、`src/protocol.rs`：<br>• 事务写命令：`POST /v1/chat/{submit,stop,discard,hold,release,import,history,waiting,withdraw,resume,confirm-returned,prepared,runtime,materials}`<br>• 实时视图 SSE：`POST /v1/chat/view`（最多 64 话题、`intervalMs` 控频、变更留 30 秒；Step 1 以 `{ topics: [], intervalMs: 250 }` + `viewToken` 获取全局 `activity`）、`POST /v1/chat/host`（全量只读流）<br>• 附件 CAS：`POST /v1/chat/attachments`（64 MiB + 魔数校验）、`GET /v1/chat/attachments/{id}[?thumb=64\|128\|256\|512\|1024]`（`Range`/`ETag`/256 MiB 缓存） |
+| **进程与安全边界** | `src/config.rs`、`src/main.rs`：仅允许绑定回环地址（`127.0.0.1` / `::1` / `localhost`）；握手输出 `auth_token`（服务令牌）、`view_token`（窗口只读令牌）与只增不改的 `CAPABILITIES`（含上游新增 `"submit.unlessSent"` 与我方 `"hub.feed.v1"`） |
+| **协议与数据库版本** | `modules/services/chatDataService/lifecycle.js` 已彻底移除 `schemaVersion` 硬校验，统一守 `protocolVersion: 3` + `REQUIRED_CAPABILITIES`（含 `'submit.unlessSent'`）；CDS 镜像库为 **Hub-Native Schema v5**（`SCHEMA_VERSION = 5`，版本不匹配时自动删除一次性镜像 `chat_data.sqlite3`/`-wal`/`-shm` 与旧 Tantivy 索引自然重建并刷新 `hub_epoch`，零 v1→v4 迁移 SQL）；`history.json` 仍是磁盘真源，SQLite 与 Tantivy 是可重建镜像 |
+| **已落地的 `ChatCore` 路由** | `src/core/mod.rs`、`src/protocol.rs`：<br>• 事务写命令：`POST /v1/chat/{submit,stop,discard,hold,release,import,history,waiting,withdraw,resume,confirm-returned,prepared,runtime,materials}`（`submit` 已支持 `unlessSent` 与 `options`：`core/context/mod.rs` 已有 `pub struct Options` 作为 Step 3 `SurfaceSpec` 的自然挂点）<br>• 实时视图 SSE：`POST /v1/chat/view`（最多 64 话题、`intervalMs` 控频、变更留 30 秒；Step 1 以 `{ topics: [], intervalMs: 250 }` + `viewToken` 获取全局 `activity`）、`POST /v1/chat/host`（全量只读流）<br>• 附件 CAS：`POST /v1/chat/attachments`（64 MiB + 魔数校验）、`GET /v1/chat/attachments/{id}[?thumb=64\|128\|256\|512\|1024]`（`Range`/`ETag`/256 MiB 缓存） |
 | **其他既有 HTTP 端点** | `src/protocol.rs`、 `src/hub_feed.rs`：`/v1/{health,status,ingest/history-path,reconcile,search/messages,search/memories,flush,shutdown}` 与回环只读 `/v1/hub/{info,bootstrap,changes,topics/.../messages,bulk/messages,search/messages,events}`（老 Wire 1.6 `/v3/sync/*` 已彻底移除） |
 | **双水位与去兼容现状** | CDS 已彻底删除 `topic_ordinal`/`config_hash`/`content_hash`/`message_hash`/`last_revision`/`indexed_at`、墓碑锁与写盘修复逻辑；`topics` 表拆分目录元数据水位 `change_seq` 与消息正文水位 `msg_change_seq`（`HubTopicDto.messageChangeSeq`、`hub_topic_messages`/`hub_bulk_messages` 返回 `topic_seq = t.msg_change_seq`），彻底消除话题改名与顶部新建触发的误脏正文拉取 |
 
@@ -30,8 +30,11 @@
 
 ## 2. VChat 独立中枢托管层（`E:\VCPChat\rust_mobile_hub\` & `modules/services/mobileHub/`）
 
-- **旧 `VCPMobileSync` 已彻底卸载移除（`25e159ab`）**：原插件内唯一跨模块依赖 `archiveFence.js` 已迁入 `E:\VCPChat\modules\services\archiveFence.js`（由 `main.js` 直接引用），`VCPDistributedServer/Plugin/VCPMobileSync/`、`VCPDistributedServer.js` 绕过分支及 `package.json` 打包项均已清净。
-- **新中枢独立托管**：对标 `rust_chat_data_service`，源码位于 **`E:\VCPChat\rust_mobile_hub\`**，产物编至 `modules/services/mobileHub/bin/<platform>-<arch>/`，由 **`E:\VCPChat\modules\services\mobileHub\`** 作为一等服务挂载于 `main.js`（原地获取 `chatDataService`、`chatCoreHost`、`pluginAgentOperationService`、`appDataRoot`），配置复用 `AppData/settings.json` 4 字段（`mobileHubEnabled`/`mobileHubPort`/`mobileHubBindHost`/`mobileHubToken`）。
+- **旧 `VCPMobileSync` 已彻底卸载移除（`25e159ab`）**：原插件内唯一跨模块依赖 `archiveFence.js` 已迁入 `E:\VCPChat\modules\services\archiveFence.js`（由 `main.js` 直接引用），`VCPDistributedServer/Plugin/VCPMobileSync/`、`VCPDistributedServer.js` 绕过分支及 `package.json` 打包项均已清净；上游亦已将 `.github/workflows/mobile_sync.yml` 暂停为仅手动触发（`0756ac74`）。
+- **新中枢独立托管与 Main 管线重构兼容实核（`d488a04d` → `6cdbda79`）**：对标 `rust_chat_data_service`，源码位于 **`E:\VCPChat\rust_mobile_hub\`**，产物编至 `modules/services/mobileHub/bin/<platform>-<arch>/`，由 **`E:\VCPChat\modules\services\mobileHub\`** 作为一等服务挂载于 `main.js`（配置复用 `AppData/settings.json` 4 字段：`mobileHubEnabled`/`mobileHubPort`/`mobileHubBindHost`/`mobileHubToken`）。VCPChat 上游完成 `main.js`（瘦身 ~1,124 行，拆出 `modules/services/{mainLifecycle,vcpLogConnection,audioEngineSupervisor,applicationMenus}.js` 与 `modules/ipc/*`）和 `renderer.js`/`messageRenderer.js` 全面拆解后，经源码逐项核验：**`performQuitCleanup()` 已平滑接入 `runCleanupSteps`（`['mobile hub', () => mobileHub?.stop()]` 位于 `chat data service` 之前），且 Step 3/4 所需主进程契约（`chatCoreHost.js`、`chatCoreRuntime.js`、`chatCoreMaterials.js`、`chatCoreGroup.js`、`topicArchiveHost.js`、`pluginAgentOperationService.js`、`modules/ipc/{agentHandlers,groupChatHandlers,topicLibraryHandlers}.js`）全部原样稳定、零破坏**。
+- **上游 `#590`/`#594` 异步任务回传 & `#598`/`#599` 侧聊活跃聚合边界**：
+  - `modules/services/asyncResultDelivery.js` 在收到 VCPLog `plugin_callback_notification` 时按占位符 `{{VCP_ASYNC_RESULT::插件::任务}}` 找回发起话题并经 `topicSubmission.submit(..., unlessSent: true, speakers)` 投递署名 `"后台任务"` 的助理消息；在线态手机发起的异步插件任务将天然复用此桌面回传链路，`rust_mobile_hub/src/projector.rs` 已兼容其消息形态；
+  - `modules/services/historyMutationQueue.js`（`#598`/`#599`）对父话题活跃时间聚合存活 `sidechat_*` 仅在内存/IPC 读取侧计算，**不改写磁盘 `history.json`**，不影响 CDS `is_sidechat = 0` 过滤。
 - **Step 4 宿主 CRUD 实核与移动端归档缺失边界**：`modules/services/pluginAgentOperationService.js` 仅覆盖 `CreateTopic` 与提示词块操作，**不包含** Agent/Group 建改删及 Topic 改名/删除/归档（这些实现位于 `modules/ipc/{agentHandlers,groupChatHandlers,topicLibraryHandlers}.js` 与 `modules/services/topicArchiveHost.js`）；Step 4 由 `modules/services/mobileHub/` 复调上述主进程 handler 与 `topicArchiveHost.js` 封装薄桥。同时已核实 **VCPMobile 当前尚无话题归档/取消归档表列、IPC 与 UI**：Step 1 由 CDS `topics.is_archived` 过滤与 `hub_apply` 隐藏/恢复清理闭环（不提前建死列），Step 4 统一补齐移动端归档能力（`0003_*`、`GET /hub/archived-topics`、归档列表 UI 与 Unified Outbox 语义指令）。
 
 ---

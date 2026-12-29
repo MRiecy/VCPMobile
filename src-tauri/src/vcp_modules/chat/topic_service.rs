@@ -4,18 +4,40 @@
 use super::chat_focus::DeleteScope;
 use super::chat_navigation::observe_target_deletion;
 use super::voice_service::VoiceCallState;
+use crate::vcp_modules::agent_types::AgentConfig;
+use crate::vcp_modules::chat_manager::{Attachment, ChatMessage, LiveReferenceMeta};
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::group_types::GroupChatMode;
+use crate::vcp_modules::hub::outbox::{
+    enqueue_topic_archive_in_tx, enqueue_topic_branch_in_tx, enqueue_topic_create_in_tx,
+    enqueue_topic_delete_in_tx, enqueue_topic_patch_in_tx, enqueue_topic_unarchive_in_tx,
+    is_hub_enabled_for_app, notify_outbox_for_app, pending_unarchived_or_deleted_topic_ids,
+    OutboxFlushError,
+};
+use crate::vcp_modules::hub::stream_bridge::{
+    await_hub_turn, build_submit_receipt, submit_chat_with_attachment_heal, HubTurnOutcome,
+};
+use crate::vcp_modules::hub::surface::{
+    build_agent_surface_spec, build_group_surface_spec, surface_to_submit_options,
+};
+use crate::vcp_modules::hub::types::{
+    is_fully_loaded, parse_loaded_ranges, HubChatSubmitRequest, HubMessageDto, HubTopicRef,
+};
+use crate::vcp_modules::hub::HubConnectionManager;
 use crate::vcp_modules::infra::vcp_http_endpoint::ChatRequestPurpose;
+use crate::vcp_modules::infra::vcp_ws_activity::ChatActivityGuard;
+use crate::vcp_modules::message_repository::compile_render_async;
+use crate::vcp_modules::pre_renderer::precompute_shell;
 use crate::vcp_modules::settings_manager::SettingsState;
 use crate::vcp_modules::sync_hash::HashAggregator;
 use crate::vcp_modules::sync_service::{SyncCommand, SyncState};
 use crate::vcp_modules::sync_types::{DeleteTarget, SYNC_TOMBSTONE_HASH};
 use crate::vcp_modules::topic_types::{MessageKey, Topic, TopicKey};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sqlx::{sqlite::SqliteRow, Row};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tauri::{ipc::Channel, AppHandle, Manager, State};
+use tokio_util::sync::CancellationToken;
 
 pub(super) const TOPIC_LIST_QUERY: &str = "WITH topic_list AS (
          SELECT t.topic_id, t.title, t.created_at, t.locked, t.unread, t.unread_count, t.msg_count,
@@ -28,7 +50,7 @@ pub(super) const TOPIC_LIST_QUERY: &str = "WITH topic_list AS (
          LEFT JOIN messages m
            ON m.owner_type = t.owner_type AND m.owner_id = t.owner_id
           AND m.topic_id = t.topic_id AND m.deleted_at IS NULL
-         WHERE t.owner_id = ? AND t.owner_type = ? AND t.deleted_at IS NULL
+         WHERE t.owner_id = ? AND t.owner_type = ? AND t.deleted_at IS NULL AND t.is_archived = 0
          GROUP BY t.owner_type, t.owner_id, t.topic_id
      )
      SELECT * FROM topic_list
@@ -67,6 +89,47 @@ pub struct TopicUnreadMutationDto {
     pub updated_at: Option<i64>,
 }
 
+#[derive(Debug, serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicArchiveResultDto {
+    pub archived_at: i64,
+    pub replacement: Option<Topic>,
+}
+
+#[derive(Debug, serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedTopicListItemDto {
+    pub id: String,
+    pub name: String,
+    pub owner_id: String,
+    pub owner_type: String,
+    pub created_at: i64,
+    pub archived_at: i64,
+    pub updated_at: i64,
+    pub msg_count: i32,
+    pub remote_msg_count: Option<i64>,
+    pub locked: bool,
+}
+
+#[derive(Debug, serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedTopicsResponseDto {
+    pub items: Vec<ArchivedTopicListItemDto>,
+    pub total: usize,
+    pub source: String,
+}
+
+#[derive(Debug, serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedTopicMessagesDto {
+    pub remote_msg_count: i64,
+    pub range_start: Option<i64>,
+    pub range_end: Option<i64>,
+    pub has_more_older: bool,
+    pub messages: Vec<ChatMessage>,
+    pub source: String,
+}
+
 fn topic_list_item_from_row(row: &SqliteRow, owner_id: &str, owner_type: &str) -> TopicListItemDto {
     TopicListItemDto {
         topic: Topic {
@@ -96,7 +159,7 @@ pub async fn get_unread_counts(
                 CAST(COALESCE(SUM(unread_count), 0) AS INTEGER) as total_count,
                 MAX(CASE WHEN unread = 1 THEN 1 ELSE 0 END) as has_unread
          FROM topics 
-         WHERE deleted_at IS NULL
+         WHERE deleted_at IS NULL AND is_archived = 0
          GROUP BY owner_type, owner_id",
     )
     .fetch_all(pool)
@@ -191,7 +254,7 @@ pub async fn get_topics_streamed(
 
 #[tauri::command]
 pub async fn create_topic(
-    _app_handle: AppHandle,
+    app_handle: AppHandle,
     db_state: State<'_, DbState>,
     owner_id: String,
     owner_type: String,
@@ -217,6 +280,7 @@ pub async fn create_topic(
         owner_type: owner_type.clone(),
     };
 
+    let hub_enabled = is_hub_enabled_for_app(&app_handle);
     let mut tx = db_state.write_transaction("identity.topic.create").await?;
     sqlx::query(
         "INSERT INTO topics (topic_id, owner_id, owner_type, title, created_at, updated_at, msg_count, locked, unread, unread_count)
@@ -235,7 +299,13 @@ pub async fn create_topic(
     // 触发聚合哈希冒泡 (初始化 Topic Hash 并更新 Agent/Group 的 ContentHash)
     let key = TopicKey::new(&owner_type, &owner_id, &id);
     HashAggregator::bubble_from_topic(&mut tx, &key).await?;
+    if hub_enabled {
+        enqueue_topic_create_in_tx(&mut tx, &key, &name).await?;
+    }
     tx.commit().await.map_err(|e| e.to_string())?;
+    if hub_enabled {
+        notify_outbox_for_app(&app_handle);
+    }
 
     Ok(topic)
 }
@@ -287,21 +357,57 @@ fn branch_topic_title(base: &str, n: usize, time_label: &str) -> String {
 
 #[tauri::command]
 pub async fn create_topic_branch(
+    app_handle: AppHandle,
     db_state: State<'_, DbState>,
     owner_id: String,
     owner_type: String,
     topic_id: String,
     msg_id: String,
+    allow_partial: Option<bool>,
 ) -> Result<Topic, String> {
-    create_topic_branch_in_db(&db_state, owner_id, owner_type, topic_id, msg_id).await
+    let source_key = TopicKey::new(&owner_type, &owner_id, &topic_id);
+    let hub_enabled = is_hub_enabled_for_app(&app_handle);
+    let hub_online = if let Some(hub) = app_handle.try_state::<HubConnectionManager>() {
+        if hub
+            .stream_bridge()
+            .has_active_streams_in_topic(&source_key)
+            .await
+        {
+            return Err("分支范围内仍有消息正在生成，请稍后再试".to_string());
+        }
+        hub.is_online().await
+    } else {
+        false
+    };
+
+    let topic = create_topic_branch_in_db(
+        &db_state,
+        owner_id,
+        owner_type,
+        topic_id,
+        msg_id,
+        hub_enabled,
+        hub_online,
+        allow_partial.unwrap_or(false),
+    )
+    .await?;
+
+    if hub_enabled {
+        notify_outbox_for_app(&app_handle);
+    }
+    Ok(topic)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_topic_branch_in_db(
     db_state: &DbState,
     owner_id: String,
     owner_type: String,
     topic_id: String,
     msg_id: String,
+    hub_enabled: bool,
+    hub_online: bool,
+    allow_partial: bool,
 ) -> Result<Topic, String> {
     let source_key = TopicKey::new(&owner_type, &owner_id, &topic_id);
     if !source_key.is_valid() || msg_id.is_empty() {
@@ -310,8 +416,12 @@ async fn create_topic_branch_in_db(
 
     let mut tx = db_state.write_transaction("identity.topic.branch").await?;
 
-    let source_title: String = sqlx::query_scalar(
-        "SELECT title FROM topics
+    let (source_title, source_remote_msg_count, source_loaded_ranges_json): (
+        String,
+        Option<i64>,
+        String,
+    ) = sqlx::query_as(
+        "SELECT title, remote_msg_count, loaded_ranges_json FROM topics
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
     )
     .bind(&source_key.owner_type)
@@ -322,8 +432,8 @@ async fn create_topic_branch_in_db(
     .map_err(|e| e.to_string())?
     .ok_or_else(|| "源话题不存在或已删除".to_string())?;
 
-    let target_timestamp: i64 = sqlx::query_scalar(
-        "SELECT timestamp FROM messages
+    let (target_timestamp, target_remote_ordinal): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT timestamp, remote_ordinal FROM messages
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
            AND deleted_at IS NULL",
     )
@@ -335,6 +445,27 @@ async fn create_topic_branch_in_db(
     .await
     .map_err(|e| e.to_string())?
     .ok_or_else(|| "选定消息不存在或已删除".to_string())?;
+
+    let is_remote_hub_source = source_remote_msg_count.is_some() && target_remote_ordinal.is_some();
+
+    // Step 4 Q3-A: offline partial-cache guard. When online, desktop branches authoritatively
+    // from full history; when offline and missing prefix `[0, target_ordinal]`, require explicit
+    // confirmation (`allow_partial: true`) before branching over cached subset only.
+    if !hub_online && source_remote_msg_count.unwrap_or(0) > 0 {
+        let ranges = parse_loaded_ranges(&source_loaded_ranges_json);
+        let prefix_covered = match target_remote_ordinal {
+            Some(ord) if ord >= 0 => ranges
+                .first()
+                .is_some_and(|first| first.lo() == 0 && first.hi() >= ord),
+            _ => is_fully_loaded(&ranges, source_remote_msg_count.unwrap_or(0)),
+        };
+        if !prefix_covered && !allow_partial {
+            return Err(
+                "PARTIAL_CACHE:离线状态下该话题仅缓存了部分历史消息，继续分支将仅包含已缓存的消息；是否仍要基于已缓存部分创建分支？"
+                    .to_string(),
+            );
+        }
+    }
 
     let branch_msg_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM messages
@@ -354,7 +485,14 @@ async fn create_topic_branch_in_db(
     if branch_msg_count <= 0 {
         return Err("没有可用于创建分支的消息".to_string());
     }
-    let n = usize::try_from(branch_msg_count).map_err(|_| "分支消息数量超出范围".to_string())?;
+    let authoritative_count = if hub_online && is_remote_hub_source {
+        target_remote_ordinal
+            .and_then(|ord| usize::try_from(ord.saturating_add(1)).ok())
+            .filter(|&count| count > 0)
+            .unwrap_or(branch_msg_count as usize)
+    } else {
+        usize::try_from(branch_msg_count).map_err(|_| "分支消息数量超出范围".to_string())?
+    };
 
     let has_active_generation: bool = sqlx::query_scalar(
         "SELECT EXISTS(
@@ -390,7 +528,11 @@ async fn create_topic_branch_in_db(
         format!("topic_{now}")
     };
     let time_label = chrono::Local::now().format("%m-%d %H:%M").to_string();
-    let new_title = branch_topic_title(branch_base_title(&source_title), n, &time_label);
+    let new_title = branch_topic_title(
+        branch_base_title(&source_title),
+        authoritative_count,
+        &time_label,
+    );
 
     sqlx::query(
         "INSERT INTO topics (topic_id, owner_id, owner_type, title, created_at, updated_at, msg_count, locked, unread, unread_count)
@@ -508,8 +650,8 @@ async fn create_topic_branch_in_db(
     .map_err(|e| e.to_string())?;
 
     sqlx::query(
-        "INSERT INTO messages_fts (msg_id, topic_id, content, owner_type, owner_id)
-         SELECT msg_id, topic_id, content, owner_type, owner_id
+        "INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id)
+         SELECT rowid, msg_id, topic_id, content, owner_type, owner_id
          FROM messages
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
     )
@@ -522,7 +664,16 @@ async fn create_topic_branch_in_db(
 
     let new_key = TopicKey::new(&owner_type, &owner_id, &new_topic_id);
     let activity = HashAggregator::bubble_from_topic(&mut tx, &new_key).await?;
+    if hub_enabled && is_remote_hub_source {
+        enqueue_topic_branch_in_tx(&mut tx, &new_key, &topic_id, &msg_id, &new_title).await?;
+    }
     tx.commit().await.map_err(|e| e.to_string())?;
+
+    let reported_count = if hub_online && is_remote_hub_source {
+        i32::try_from(authoritative_count).unwrap_or(activity.msg_count)
+    } else {
+        activity.msg_count
+    };
 
     Ok(Topic {
         id: new_topic_id,
@@ -531,7 +682,7 @@ async fn create_topic_branch_in_db(
         locked: true,
         unread: false,
         unread_count: 0,
-        msg_count: activity.msg_count,
+        msg_count: reported_count,
         owner_id,
         owner_type,
     })
@@ -569,7 +720,8 @@ pub async fn delete_topic(
         owner_id: owner_id.clone(),
         owner_type: owner_type.clone(),
     };
-    let deletion = delete_topic_data_inner(&db_state, &key, now, Some(replacement))
+    let hub_enabled = is_hub_enabled_for_app(&app_handle);
+    let deletion = delete_topic_data_inner(&db_state, &key, now, Some(replacement), hub_enabled)
         .await?
         .ok_or_else(|| format!("Topic {topic_id} does not exist"))?;
     observe_target_deletion(&app_handle, &scope).await;
@@ -583,8 +735,23 @@ pub async fn delete_topic(
     {
         turns.cancel(&key);
     }
+    if let Some(hub) = app_handle.try_state::<HubConnectionManager>() {
+        let bridge = hub.stream_bridge();
+        let _ = bridge
+            .cancel_preparing_turns_in_topic(&app_handle, hub.inner(), &key, None)
+            .await;
+        if key.owner_type == "group" {
+            let _ = bridge
+                .interrupt_hub_group_turn(&app_handle, hub.inner(), &key)
+                .await;
+        }
+    }
     for message_key in deletion.active_messages {
         crate::vcp_modules::vcp_client::discard_deleted_generation(&app_handle, &message_key).await;
+    }
+
+    if hub_enabled {
+        notify_outbox_for_app(&app_handle);
     }
 
     if let Some(sync_state) = app_handle.try_state::<SyncState>() {
@@ -608,7 +775,7 @@ pub(crate) async fn delete_topic_data(
     key: &TopicKey,
     deleted_at: i64,
 ) -> Result<Option<TopicDeletionResult>, String> {
-    delete_topic_data_inner(db_state, key, deleted_at, None).await
+    delete_topic_data_inner(db_state, key, deleted_at, None, false).await
 }
 
 async fn delete_topic_data_inner(
@@ -616,6 +783,7 @@ async fn delete_topic_data_inner(
     key: &TopicKey,
     deleted_at: i64,
     replacement_if_last: Option<Topic>,
+    hub_enabled: bool,
 ) -> Result<Option<TopicDeletionResult>, String> {
     if key.owner_type.is_empty()
         || key.owner_id.is_empty()
@@ -704,7 +872,7 @@ async fn delete_topic_data_inner(
         let live_siblings: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM topics
              WHERE owner_type = ? AND owner_id = ? AND topic_id <> ?
-               AND deleted_at IS NULL",
+               AND deleted_at IS NULL AND is_archived = 0",
         )
         .bind(&key.owner_type)
         .bind(&key.owner_id)
@@ -806,11 +974,15 @@ async fn delete_topic_data_inner(
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
-        HashAggregator::bubble_topic_hash(
-            &mut tx,
-            &TopicKey::new(&topic.owner_type, &topic.owner_id, &topic.id),
-        )
-        .await?;
+        let replacement_key = TopicKey::new(&topic.owner_type, &topic.owner_id, &topic.id);
+        HashAggregator::bubble_topic_hash(&mut tx, &replacement_key).await?;
+        if !is_sync_delete && hub_enabled {
+            enqueue_topic_create_in_tx(&mut tx, &replacement_key, &topic.name).await?;
+        }
+    }
+
+    if !is_sync_delete && hub_enabled {
+        enqueue_topic_delete_in_tx(&mut tx, key).await?;
     }
 
     match key.owner_type.as_str() {
@@ -836,7 +1008,7 @@ async fn delete_topic_data_inner(
 
 #[tauri::command]
 pub async fn update_topic_title(
-    _app_handle: AppHandle,
+    app_handle: AppHandle,
     db_state: State<'_, DbState>,
     owner_id: String,
     owner_type: String,
@@ -845,6 +1017,7 @@ pub async fn update_topic_title(
     expected_title: Option<String>,
 ) -> Result<Option<i64>, String> {
     let now = crate::vcp_modules::infra::utils::now_millis();
+    let hub_enabled = is_hub_enabled_for_app(&app_handle);
 
     let mut tx = db_state.write_transaction("identity.topic.title").await?;
     let changed = sqlx::query(
@@ -868,8 +1041,16 @@ pub async fn update_topic_title(
     if changed.rows_affected() == 1 {
         let key = TopicKey::new(owner_type, owner_id, topic_id);
         HashAggregator::bubble_from_topic(&mut tx, &key).await?;
+        if hub_enabled {
+            let mut patch = Map::new();
+            patch.insert("title".to_string(), json!(title));
+            enqueue_topic_patch_in_tx(&mut tx, &key, patch).await?;
+        }
     }
     tx.commit().await.map_err(|e| e.to_string())?;
+    if changed.rows_affected() == 1 && hub_enabled {
+        notify_outbox_for_app(&app_handle);
+    }
 
     Ok((changed.rows_affected() == 1).then_some(now))
 }
@@ -896,23 +1077,28 @@ pub async fn summarize_topic(
 
 #[tauri::command]
 pub async fn toggle_topic_lock(
-    _app_handle: AppHandle,
+    app_handle: AppHandle,
     db_state: State<'_, DbState>,
     owner_id: String,
     owner_type: String,
     topic_id: String,
     locked: bool,
 ) -> Result<Option<i64>, String> {
+    if !matches!(owner_type.as_str(), "agent" | "group") {
+        return Err(format!("Unsupported owner_type for topic lock: {owner_type}"));
+    }
     let now = crate::vcp_modules::infra::utils::now_millis();
+    let hub_enabled = is_hub_enabled_for_app(&app_handle);
 
     let mut tx = db_state.write_transaction("identity.topic.lock").await?;
     let changed = sqlx::query(
         "UPDATE topics SET locked = ?, updated_at = ?
-         WHERE owner_type = 'agent' AND owner_id = ? AND topic_id = ?
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
            AND deleted_at IS NULL AND locked IS NOT ?",
     )
     .bind(locked)
     .bind(now)
+    .bind(&owner_type)
     .bind(&owner_id)
     .bind(&topic_id)
     .bind(locked)
@@ -923,15 +1109,24 @@ pub async fn toggle_topic_lock(
     if changed.rows_affected() == 1 {
         let key = TopicKey::new(owner_type, owner_id, topic_id);
         HashAggregator::bubble_from_topic(&mut tx, &key).await?;
+        if hub_enabled {
+            // Step 4 Q5-A: `locked` maps to desktop `marker.deleteProtected`.
+            let mut patch = Map::new();
+            patch.insert("deleteProtected".to_string(), json!(locked));
+            enqueue_topic_patch_in_tx(&mut tx, &key, patch).await?;
+        }
     }
     tx.commit().await.map_err(|e| e.to_string())?;
+    if changed.rows_affected() == 1 && hub_enabled {
+        notify_outbox_for_app(&app_handle);
+    }
 
     Ok((changed.rows_affected() == 1).then_some(now))
 }
 
 #[tauri::command]
 pub async fn set_topic_unread(
-    _app_handle: AppHandle,
+    app_handle: AppHandle,
     db_state: State<'_, DbState>,
     owner_id: String,
     owner_type: String,
@@ -939,7 +1134,12 @@ pub async fn set_topic_unread(
     unread: bool,
 ) -> Result<Option<i64>, String> {
     let key = TopicKey::new(owner_type, owner_id, topic_id);
-    set_topic_unread_in_db(&db_state, &key, unread).await
+    let hub_enabled = is_hub_enabled_for_app(&app_handle);
+    let updated = set_topic_unread_in_db(&db_state, &key, unread, hub_enabled).await?;
+    if updated.is_some() && hub_enabled {
+        notify_outbox_for_app(&app_handle);
+    }
+    Ok(updated)
 }
 
 fn validate_agent_topic_key(key: &TopicKey) -> Result<(), String> {
@@ -953,6 +1153,7 @@ async fn set_topic_unread_in_db(
     db_state: &DbState,
     key: &TopicKey,
     unread: bool,
+    hub_enabled: bool,
 ) -> Result<Option<i64>, String> {
     validate_agent_topic_key(key)?;
     let unread_int = if unread { 1 } else { 0 };
@@ -990,6 +1191,11 @@ async fn set_topic_unread_in_db(
 
     if changed.rows_affected() == 1 {
         HashAggregator::bubble_from_topic(&mut tx, key).await?;
+        if hub_enabled {
+            let mut patch = Map::new();
+            patch.insert("unread".to_string(), json!(unread));
+            enqueue_topic_patch_in_tx(&mut tx, key, patch).await?;
+        }
     }
     tx.commit().await.map_err(|e| e.to_string())?;
 
@@ -998,6 +1204,7 @@ async fn set_topic_unread_in_db(
 
 #[tauri::command]
 pub async fn increment_topic_unread_count(
+    app_handle: AppHandle,
     db_state: State<'_, DbState>,
     owner_id: String,
     owner_type: String,
@@ -1005,6 +1212,7 @@ pub async fn increment_topic_unread_count(
 ) -> Result<TopicUnreadMutationDto, String> {
     let key = TopicKey::new(owner_type, owner_id, topic_id);
     validate_agent_topic_key(&key)?;
+    let hub_enabled = is_hub_enabled_for_app(&app_handle);
 
     let mut tx = db_state
         .write_transaction("identity.topic.unread-count")
@@ -1042,6 +1250,11 @@ pub async fn increment_topic_unread_count(
     .map_err(|e| e.to_string())?;
     if promoted.rows_affected() == 1 {
         HashAggregator::bubble_from_topic(&mut tx, &key).await?;
+        if hub_enabled {
+            let mut patch = Map::new();
+            patch.insert("unread".to_string(), json!(true));
+            enqueue_topic_patch_in_tx(&mut tx, &key, patch).await?;
+        }
     }
 
     let unread_count = sqlx::query_scalar::<_, i32>(
@@ -1056,6 +1269,9 @@ pub async fn increment_topic_unread_count(
     .map_err(|e| e.to_string())?;
 
     tx.commit().await.map_err(|e| e.to_string())?;
+    if promoted.rows_affected() == 1 && hub_enabled {
+        notify_outbox_for_app(&app_handle);
+    }
     Ok(TopicUnreadMutationDto {
         unread_count,
         updated_at: (promoted.rows_affected() == 1).then_some(now),
@@ -1085,10 +1301,10 @@ pub async fn regenerate_topic_response(
         target_response_msg_id
     );
 
-    // 1. 以后端完整历史为准，找到目标回复之前最后一条用户消息。
+    // 1. 查询目标回复消息（含发言者与远端序号，以便决定走在线 Hub 还是离线本地路径）。
     let pool = &db_state.pool;
-    let target_order: (i64, String) = sqlx::query_as(
-        "SELECT timestamp, msg_id FROM messages
+    let target_row: (i64, String, Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT timestamp, msg_id, agent_id, remote_ordinal FROM messages
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
            AND role = 'assistant' AND deleted_at IS NULL",
     )
@@ -1101,7 +1317,9 @@ pub async fn regenerate_topic_response(
     .map_err(|e| e.to_string())?
     .ok_or_else(|| format!("Response message {target_response_msg_id} is missing or deleted"))?;
 
-    let row = sqlx::query(
+    let (target_ts, target_msg_id, target_agent_id, target_remote_ordinal) = target_row;
+
+    let preceding_user_row = sqlx::query(
         "SELECT msg_id, content, timestamp, role, name, agent_id, group_id, is_group_message
          FROM messages
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
@@ -1113,21 +1331,298 @@ pub async fn regenerate_topic_response(
     .bind(&key.owner_type)
     .bind(&key.owner_id)
     .bind(&key.topic_id)
-    .bind(target_order.0)
-    .bind(target_order.0)
-    .bind(&target_order.1)
+    .bind(target_ts)
+    .bind(target_ts)
+    .bind(&target_msg_id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| e.to_string())?
-    .ok_or_else(|| format!("No user message precedes response {target_response_msg_id}"))?;
+    .map_err(|e| e.to_string())?;
 
-    use sqlx::Row;
+    // 2. 在线 VChat Hub 路径（Step 3 单聊 removeFrom / Step 4 群聊全模式单成员 remove + speakers）。
+    //    严禁在在线模式下预先本地截断或强依赖本地 VCP 直连配置。
+    if target_remote_ordinal.is_some() {
+        if let Some(hub) = app_handle.try_state::<HubConnectionManager>() {
+            let cancel = CancellationToken::new();
+            if let Some(client) = hub
+                .resolve_online_chat_client(&db_state, &key, &cancel)
+                .await
+            {
+                let _activity = ChatActivityGuard::acquire(&app_handle);
+                let origin_user_msg_id = preceding_user_row
+                    .as_ref()
+                    .map(|r| r.get::<String, _>("msg_id"));
+                let bridge = hub.stream_bridge();
+                let (request_id, done_rx) = bridge
+                    .begin_preparing_turn(
+                        &app_handle,
+                        key.clone(),
+                        origin_user_msg_id,
+                        Some(stream_channel.clone()),
+                        cancel.clone(),
+                    )
+                    .await;
+
+                if let Err(err) = hub
+                    .outbox()
+                    .flush_scope(&app_handle, hub.inner(), &key, &cancel)
+                    .await
+                {
+                    match err {
+                        OutboxFlushError::Cancelled => {
+                            bridge
+                                .finish_preparing(request_id, HubTurnOutcome::Cancelled)
+                                .await;
+                            let msg_count: i32 = sqlx::query_scalar(
+                                "SELECT COUNT(*) FROM messages
+                                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+                            )
+                            .bind(&key.owner_type)
+                            .bind(&key.owner_id)
+                            .bind(&key.topic_id)
+                            .fetch_one(pool)
+                            .await
+                            .unwrap_or(0);
+                            return Ok(json!({
+                                "generation": { "status": "cancelled" },
+                                "msgCount": msg_count,
+                            }));
+                        }
+                        other => {
+                            bridge
+                                .finish_preparing(
+                                    request_id,
+                                    HubTurnOutcome::Failed(other.to_string()),
+                                )
+                                .await;
+                            return Err(format!("重新生成前同步失败: {other}"));
+                        }
+                    }
+                }
+
+                let now = crate::vcp_modules::infra::utils::now_millis();
+                let submit_req = match owner_type.as_str() {
+                    "agent" => {
+                        let agent_config = match crate::vcp_modules::agent_service::read_agent_config_internal(
+                            &app_handle,
+                            &agent_state,
+                            &owner_id,
+                            Some(true),
+                        )
+                        .await
+                        {
+                            Ok(cfg) => cfg,
+                            Err(err) => {
+                                bridge
+                                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                                    .await;
+                                return Err(err);
+                            }
+                        };
+                        let surface = match build_agent_surface_spec(
+                            &db_state,
+                            &key,
+                            &agent_config,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(s) => s,
+                            Err(err) => {
+                                bridge
+                                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                                    .await;
+                                return Err(err);
+                            }
+                        };
+                        let options = match surface_to_submit_options(surface) {
+                            Ok(o) => Some(o),
+                            Err(err) => {
+                                bridge
+                                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                                    .await;
+                                return Err(err);
+                            }
+                        };
+                        let receipt = build_submit_receipt(
+                            &key,
+                            "regen",
+                            &format!("{target_response_msg_id}:{now}"),
+                            &format!("regen:{target_response_msg_id}:{now}"),
+                        );
+                        HubChatSubmitRequest {
+                            topic: HubTopicRef::from(&key),
+                            message: None,
+                            remove_from: Some(target_response_msg_id.clone()),
+                            remove: None,
+                            trigger: Some("reply".to_string()),
+                            prompt: None,
+                            immediate: Some(true),
+                            speakers: None,
+                            opening: None,
+                            receipt,
+                            options,
+                        }
+                    }
+                    "group" => {
+                        let speaker_id = match target_agent_id.filter(|s| !s.trim().is_empty()) {
+                            Some(id) => id,
+                            None => {
+                                let msg = "该群聊回复缺少发言成员标识，无法重新生成".to_string();
+                                bridge
+                                    .finish_preparing(request_id, HubTurnOutcome::Failed(msg.clone()))
+                                    .await;
+                                return Err(msg);
+                            }
+                        };
+                        let group_config = match crate::vcp_modules::group_service::read_group_config(
+                            app_handle.clone(),
+                            group_state.clone(),
+                            owner_id.clone(),
+                        )
+                        .await
+                        {
+                            Ok(cfg) => cfg,
+                            Err(err) => {
+                                bridge
+                                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                                    .await;
+                                return Err(err);
+                            }
+                        };
+                        let mut members = Vec::new();
+                        for member_id in &group_config.members {
+                            if let Ok(cfg) = crate::vcp_modules::agent_service::read_agent_config_internal(
+                                &app_handle,
+                                &agent_state,
+                                member_id,
+                                Some(false),
+                            )
+                            .await
+                            {
+                                members.push(cfg);
+                            }
+                        }
+                        let surface = match build_group_surface_spec(
+                            &db_state,
+                            &key,
+                            &group_config,
+                            &members,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(s) => s,
+                            Err(err) => {
+                                bridge
+                                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                                    .await;
+                                return Err(err);
+                            }
+                        };
+                        let options = match surface_to_submit_options(surface) {
+                            Ok(o) => Some(o),
+                            Err(err) => {
+                                bridge
+                                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
+                                    .await;
+                                return Err(err);
+                            }
+                        };
+                        let receipt = build_submit_receipt(
+                            &key,
+                            "group_regen",
+                            &format!("{target_response_msg_id}:{speaker_id}:{now}"),
+                            &format!("group_regen:{target_response_msg_id}:{speaker_id}:{now}"),
+                        );
+                        HubChatSubmitRequest {
+                            topic: HubTopicRef::from(&key),
+                            message: None,
+                            remove_from: None,
+                            remove: Some(target_response_msg_id.clone()),
+                            trigger: Some("reply".to_string()),
+                            prompt: None,
+                            immediate: Some(true),
+                            speakers: Some(vec![speaker_id]),
+                            opening: None,
+                            receipt,
+                            options,
+                        }
+                    }
+                    other => {
+                        let msg = format!("Unsupported conversation owner type: {other}");
+                        bridge
+                            .finish_preparing(request_id, HubTurnOutcome::Failed(msg.clone()))
+                            .await;
+                        return Err(msg);
+                    }
+                };
+
+                let submitted = match submit_chat_with_attachment_heal(
+                    &app_handle,
+                    hub.inner(),
+                    &client,
+                    &submit_req,
+                )
+                .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        let msg = format!("在线重新生成提交失败: {err}");
+                        bridge
+                            .finish_preparing(request_id, HubTurnOutcome::Failed(msg.clone()))
+                            .await;
+                        return Err(msg);
+                    }
+                };
+                bridge.mark_submitted(request_id, submitted.entry_id).await;
+
+                let outcome =
+                    await_hub_turn(&app_handle, hub.inner(), &key, request_id, done_rx, &cancel)
+                        .await;
+                let generation_result = match outcome {
+                    HubTurnOutcome::Settled {
+                        reply_id,
+                        finish_reason,
+                    } => json!({
+                        "status": "completed",
+                        "messageId": reply_id,
+                        "finishReason": finish_reason,
+                    }),
+                    HubTurnOutcome::Cancelled => json!({ "status": "cancelled" }),
+                    HubTurnOutcome::OrphanReconciled | HubTurnOutcome::Detached => {
+                        json!({ "status": "completed" })
+                    }
+                    HubTurnOutcome::Failed(err) => return Err(err),
+                };
+
+                let msg_count: i32 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM messages
+                     WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+                )
+                .bind(&key.owner_type)
+                .bind(&key.owner_id)
+                .bind(&key.topic_id)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+
+                return Ok(json!({
+                    "generation": generation_result,
+                    "msgCount": msg_count,
+                }));
+            }
+        }
+    }
+
+    // 3. 离线 / 本地直连回退路径（保持既有行为）
+    let row = preceding_user_row
+        .ok_or_else(|| format!("No user message precedes response {target_response_msg_id}"))?;
+
     let target_user_msg_id: String = row.get("msg_id");
     let user_msg: String = row.get("content");
     let timestamp: i64 = row.get("timestamp");
 
-    // 2. 构造逻辑上的 ChatMessage 对象 (用于传给内部生成函数)
-    let chat_msg = crate::vcp_modules::chat_manager::ChatMessage {
+    let chat_msg = ChatMessage {
         id: target_user_msg_id.clone(),
         role: row.get("role"),
         name: row.get("name"),
@@ -1148,7 +1643,7 @@ pub async fn regenerate_topic_response(
         content_hash: None,
     };
 
-    // 3. 在写入任何墓碑前完成可确定的生成前检查。检查失败时前端重新加载
+    // 在写入任何墓碑前完成可确定的生成前检查。检查失败时前端重新加载
     // 历史即可恢复乐观隐藏的旧消息，无需设计墓碑撤销机制。
     let settings =
         crate::vcp_modules::settings_manager::read_config(app_handle.clone(), settings_state)
@@ -1261,7 +1756,7 @@ pub async fn regenerate_topic_response(
                 group_id: owner_id,
                 topic_id: topic_id.clone(),
                 user_message: chat_msg,
-                connection,
+                connection: Some(connection),
                 stream_channel: Some(stream_channel),
             },
             false, // skip append_user_msg
@@ -1289,4 +1784,806 @@ pub async fn regenerate_topic_response(
         "generation": generation_result,
         "msgCount": msg_count,
     }))
+}
+
+// ============================================================================
+// Step 4: Topic Archive / Unarchive / Read-Only Archived Preview
+// ============================================================================
+
+#[tauri::command]
+pub async fn archive_topic(
+    app_handle: AppHandle,
+    db_state: State<'_, DbState>,
+    owner_id: String,
+    owner_type: String,
+    topic_id: String,
+) -> Result<TopicArchiveResultDto, String> {
+    if !matches!(owner_type.as_str(), "agent" | "group") {
+        return Err(format!("不支持归档该会话类型: {owner_type}"));
+    }
+    let key = TopicKey::new(&owner_type, &owner_id, &topic_id);
+    if !key.is_valid() {
+        return Err("归档话题需要完整的会话与话题标识".to_string());
+    }
+
+    // 1. 活跃生成守卫（本地流 / 群组回合 / Hub 实时流 / 语音通话）
+    if let Some(requests) = app_handle.try_state::<crate::vcp_modules::vcp_client::ActiveRequests>()
+    {
+        if requests.0.iter().any(|entry| entry.key().topic == key) {
+            return Err("当前话题仍有消息正在生成，请先停止后再归档".to_string());
+        }
+    }
+    if let Some(turns) = app_handle.try_state::<crate::vcp_modules::vcp_client::ActiveGroupTurns>()
+    {
+        if turns.is_active(&key) {
+            return Err("当前群聊回合正在进行，请先停止后再归档".to_string());
+        }
+    }
+    if let Some(hub) = app_handle.try_state::<HubConnectionManager>() {
+        if hub.stream_bridge().has_active_streams_in_topic(&key).await {
+            return Err("当前话题仍有在线流正在生成，请先停止后再归档".to_string());
+        }
+    }
+
+    let scope = DeleteScope::Topic(key.clone());
+    let calls = app_handle.state::<VoiceCallState>();
+    let reservation = calls.reserve_local_delete(scope.clone())?;
+
+    let now = crate::vcp_modules::infra::utils::now_millis();
+    let hub_enabled = is_hub_enabled_for_app(&app_handle);
+    let candidate_replacement = Topic {
+        id: if owner_type == "group" {
+            format!("group_topic_{now}")
+        } else {
+            format!("topic_{now}")
+        },
+        name: if owner_type == "group" {
+            "主要群聊".to_string()
+        } else {
+            "主要对话".to_string()
+        },
+        created_at: now,
+        locked: true,
+        unread: false,
+        unread_count: 0,
+        msg_count: 0,
+        owner_id: owner_id.clone(),
+        owner_type: owner_type.clone(),
+    };
+
+    let mut tx = db_state.write_transaction("identity.topic.archive").await?;
+    let existing: Option<(Option<i64>, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT deleted_at, is_archived, archived_at FROM topics
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+    )
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some((deleted_at, is_archived, existing_archived_at)) = existing else {
+        return Err(format!("话题 {topic_id} 不存在"));
+    };
+    if deleted_at.is_some() {
+        return Err(format!("话题 {topic_id} 已删除"));
+    }
+    if is_archived != 0 {
+        tx.commit().await.map_err(|e| e.to_string())?;
+        drop(reservation);
+        return Ok(TopicArchiveResultDto {
+            archived_at: existing_archived_at.unwrap_or(now),
+            replacement: None,
+        });
+    }
+
+    let active_gen_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM active_generations
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+    )
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    if active_gen_count > 0 {
+        return Err("当前话题仍有消息正在生成，请先停止后再归档".to_string());
+    }
+
+    sqlx::query(
+        "UPDATE topics
+         SET is_archived = 1, archived_at = ?, updated_at = ?
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let live_siblings: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM topics
+         WHERE owner_type = ? AND owner_id = ? AND topic_id <> ?
+           AND deleted_at IS NULL AND is_archived = 0",
+    )
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let replacement = if live_siblings == 0 {
+        sqlx::query(
+            "INSERT INTO topics (
+                topic_id, owner_id, owner_type, title, created_at, updated_at,
+                msg_count, locked, unread, unread_count, is_archived, archived_at
+             ) VALUES (?, ?, ?, ?, ?, ?, 0, 1, 0, 0, 0, NULL)",
+        )
+        .bind(&candidate_replacement.id)
+        .bind(&candidate_replacement.owner_id)
+        .bind(&candidate_replacement.owner_type)
+        .bind(&candidate_replacement.name)
+        .bind(candidate_replacement.created_at)
+        .bind(candidate_replacement.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let rep_key = TopicKey::new(
+            &candidate_replacement.owner_type,
+            &candidate_replacement.owner_id,
+            &candidate_replacement.id,
+        );
+        HashAggregator::bubble_topic_hash(&mut tx, &rep_key).await?;
+        if hub_enabled {
+            enqueue_topic_create_in_tx(&mut tx, &rep_key, &candidate_replacement.name).await?;
+        }
+        Some(candidate_replacement)
+    } else {
+        None
+    };
+
+    if hub_enabled {
+        enqueue_topic_archive_in_tx(&mut tx, &key).await?;
+    }
+
+    match key.owner_type.as_str() {
+        "agent" => HashAggregator::bubble_agent_hash(&mut tx, &key.owner_id).await?,
+        "group" => HashAggregator::bubble_group_hash(&mut tx, &key.owner_id).await?,
+        _ => {}
+    }
+
+    tx.commit().await.map_err(|e| e.to_string())?;
+    observe_target_deletion(&app_handle, &scope).await;
+    drop(reservation);
+    if hub_enabled {
+        notify_outbox_for_app(&app_handle);
+    }
+
+    Ok(TopicArchiveResultDto {
+        archived_at: now,
+        replacement,
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn unarchive_topic(
+    app_handle: AppHandle,
+    db_state: State<'_, DbState>,
+    owner_id: String,
+    owner_type: String,
+    topic_id: String,
+    title: Option<String>,
+    created_at: Option<i64>,
+) -> Result<Topic, String> {
+    if !matches!(owner_type.as_str(), "agent" | "group") {
+        return Err(format!("不支持恢复该会话类型: {owner_type}"));
+    }
+    let key = TopicKey::new(&owner_type, &owner_id, &topic_id);
+    if !key.is_valid() {
+        return Err("恢复归档话题需要完整的会话与话题标识".to_string());
+    }
+
+    let now = crate::vcp_modules::infra::utils::now_millis();
+    let hub_enabled = is_hub_enabled_for_app(&app_handle);
+    let fallback_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("已恢复话题")
+        .to_string();
+
+    let mut tx = db_state.write_transaction("identity.topic.unarchive").await?;
+    let existing: Option<(String,)> = sqlx::query_as(
+        "SELECT title FROM topics
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+    )
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if existing.is_some() {
+        sqlx::query(
+            "UPDATE topics
+             SET is_archived = 0,
+                 archived_at = NULL,
+                 deleted_at = NULL,
+                 title = CASE WHEN TRIM(title) = '' THEN ? ELSE title END,
+                 updated_at = ?,
+                 remote_msg_count = CASE
+                     WHEN ? = 1 THEN COALESCE(remote_msg_count, 0)
+                     ELSE remote_msg_count
+                 END
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+        )
+        .bind(&fallback_title)
+        .bind(now)
+        .bind(if hub_enabled { 1_i32 } else { 0_i32 })
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    } else {
+        let created = created_at.filter(|&v| v > 0).unwrap_or(now);
+        let remote_msg_count: Option<i64> = hub_enabled.then_some(0);
+        sqlx::query(
+            "INSERT INTO topics (
+                topic_id, owner_id, owner_type, title, created_at, updated_at,
+                msg_count, locked, unread, unread_count, is_archived, archived_at,
+                remote_msg_count, loaded_ranges_json
+             ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, NULL, ?, '[]')",
+        )
+        .bind(&key.topic_id)
+        .bind(&key.owner_id)
+        .bind(&key.owner_type)
+        .bind(&fallback_title)
+        .bind(created)
+        .bind(now)
+        .bind(remote_msg_count)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    HashAggregator::bubble_from_topic(&mut tx, &key).await?;
+    if hub_enabled {
+        enqueue_topic_unarchive_in_tx(&mut tx, &key).await?;
+    }
+
+    let row = sqlx::query(
+        "SELECT topic_id, title, created_at, locked, unread, unread_count, msg_count
+         FROM topics
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+    )
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let topic = Topic {
+        id: row.get("topic_id"),
+        name: row.get("title"),
+        created_at: row.get("created_at"),
+        locked: row.get::<i32, _>("locked") != 0,
+        unread: row.get::<i32, _>("unread") != 0,
+        unread_count: row.get("unread_count"),
+        msg_count: row.get("msg_count"),
+        owner_id,
+        owner_type,
+    };
+
+    tx.commit().await.map_err(|e| e.to_string())?;
+    if hub_enabled {
+        notify_outbox_for_app(&app_handle);
+    }
+
+    Ok(topic)
+}
+
+#[tauri::command]
+pub async fn get_archived_topics(
+    app_handle: AppHandle,
+    db_state: State<'_, DbState>,
+    owner_id: String,
+    owner_type: String,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> Result<ArchivedTopicsResponseDto, String> {
+    if !matches!(owner_type.as_str(), "agent" | "group") || owner_id.trim().is_empty() {
+        return Err("查询归档列表需要有效的会话类型与 ID".to_string());
+    }
+
+    let pool = &db_state.pool;
+    let suppressed =
+        pending_unarchived_or_deleted_topic_ids(pool, &owner_type, &owner_id).await?;
+
+    let local_rows = sqlx::query(
+        "SELECT topic_id, title, created_at, updated_at, archived_at, msg_count, remote_msg_count, locked
+         FROM topics
+         WHERE owner_type = ? AND owner_id = ? AND deleted_at IS NULL AND is_archived = 1
+         ORDER BY COALESCE(archived_at, updated_at, created_at) DESC, created_at DESC",
+    )
+    .bind(&owner_type)
+    .bind(&owner_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut merged: HashMap<String, ArchivedTopicListItemDto> = HashMap::new();
+    for row in local_rows {
+        let id: String = row.get("topic_id");
+        if suppressed.contains(&id) {
+            continue;
+        }
+        let created_at: i64 = row.get("created_at");
+        let updated_at: i64 = row.get("updated_at");
+        let archived_at: i64 = row
+            .try_get::<Option<i64>, _>("archived_at")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| updated_at.max(created_at));
+        let remote_msg_count: Option<i64> = row.try_get("remote_msg_count").ok().flatten();
+        let local_msg_count: i32 = row.get("msg_count");
+        let msg_count = remote_msg_count
+            .and_then(|c| i32::try_from(c).ok())
+            .unwrap_or(local_msg_count);
+        merged.insert(
+            id.clone(),
+            ArchivedTopicListItemDto {
+                id,
+                name: row.get("title"),
+                owner_id: owner_id.clone(),
+                owner_type: owner_type.clone(),
+                created_at,
+                archived_at,
+                updated_at,
+                msg_count,
+                remote_msg_count,
+                locked: row.get::<i32, _>("locked") != 0,
+            },
+        );
+    }
+
+    let mut source = "local".to_string();
+    let mut remote_total: Option<usize> = None;
+    let clamped_limit = limit.unwrap_or(100).clamp(1, 200);
+    let clamped_offset = offset.unwrap_or(0);
+
+    if let Some(hub) = app_handle.try_state::<HubConnectionManager>() {
+        if let Some(client) = hub.online_client().await {
+            match client
+                .archived_topics(
+                    Some(&owner_type),
+                    Some(&owner_id),
+                    Some(clamped_limit),
+                    Some(clamped_offset),
+                )
+                .await
+            {
+                Ok(resp) => {
+                    source = "hub_merged".to_string();
+                    remote_total = Some(resp.total);
+                    for item in resp.items {
+                        if item.deleted_at.is_some() || suppressed.contains(&item.topic_id) {
+                            continue;
+                        }
+                        let created_at = item.created_at.unwrap_or(item.updated_at);
+                        let archived_at = item
+                            .metadata
+                            .get("archivedAt")
+                            .and_then(Value::as_i64)
+                            .unwrap_or_else(|| item.updated_at.max(created_at));
+                        let title = item
+                            .display_name
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                item.metadata
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or_else(|| item.topic_id.clone());
+                        let locked = item
+                            .locked
+                            .or_else(|| {
+                                item.metadata
+                                    .get("marker")
+                                    .and_then(|m| m.get("deleteProtected"))
+                                    .and_then(Value::as_bool)
+                            })
+                            .unwrap_or(false);
+                        merged.insert(
+                            item.topic_id.clone(),
+                            ArchivedTopicListItemDto {
+                                id: item.topic_id,
+                                name: title,
+                                owner_id: item.owner_id,
+                                owner_type: item.owner_type,
+                                created_at,
+                                archived_at,
+                                updated_at: item.updated_at,
+                                msg_count: i32::try_from(item.msg_count).unwrap_or(i32::MAX),
+                                remote_msg_count: Some(item.msg_count),
+                                locked,
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    log::warn!("[TopicService] Fetch remote archived topics failed, falling back to local: {err}");
+                }
+            }
+        }
+    }
+
+    let mut items: Vec<ArchivedTopicListItemDto> = merged.into_values().collect();
+    items.sort_by(|a, b| {
+        b.archived_at
+            .cmp(&a.archived_at)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+
+    let total = remote_total.map(|t| t.max(items.len())).unwrap_or(items.len());
+    if source == "local" {
+        items = items
+            .into_iter()
+            .skip(clamped_offset)
+            .take(clamped_limit)
+            .collect();
+    }
+
+    Ok(ArchivedTopicsResponseDto {
+        items,
+        total,
+        source,
+    })
+}
+
+async fn load_readonly_shell_context(
+    app_handle: &AppHandle,
+    pool: &sqlx::SqlitePool,
+) -> Result<(Vec<AgentConfig>, String, Option<String>), String> {
+    let agent_rows = sqlx::query(
+        "SELECT a.agent_id, a.name, av.dominant_color
+         FROM agents a
+         LEFT JOIN avatars av
+           ON av.owner_id = a.agent_id AND av.owner_type = 'agent' AND av.deleted_at IS NULL
+         WHERE a.owner_type = 'agent' AND a.deleted_at IS NULL",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut agents = Vec::with_capacity(agent_rows.len());
+    for row in agent_rows {
+        let mut cfg = AgentConfig::default();
+        cfg.id = row.try_get("agent_id").map_err(|e| e.to_string())?;
+        cfg.name = row.try_get("name").map_err(|e| e.to_string())?;
+        cfg.avatar_calculated_color = row.try_get("dominant_color").ok().flatten();
+        agents.push(cfg);
+    }
+
+    let settings =
+        crate::vcp_modules::settings_manager::read_config(app_handle.clone(), app_handle.state())
+            .await?;
+    let user_name = settings.identity.user_name.clone();
+    let user_avatar_color: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT dominant_color FROM avatars
+         WHERE owner_type = 'user' AND owner_id = 'user_avatar' AND deleted_at IS NULL",
+    )
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+
+    Ok((agents, user_name, user_avatar_color))
+}
+
+async fn build_readonly_archived_chat_message(
+    key: &TopicKey,
+    dto: HubMessageDto,
+    local_ready_hashes: &HashSet<String>,
+    agents: &[AgentConfig],
+    user_name: &str,
+    user_avatar_color: Option<&str>,
+) -> Result<ChatMessage, String> {
+    let blocks = if dto.content.trim().is_empty() {
+        None
+    } else {
+        let compiled = compile_render_async(dto.content.clone()).await?;
+        serde_json::to_value(&compiled).ok()
+    };
+
+    let attachments = if dto.attachments.is_empty() {
+        None
+    } else {
+        Some(
+            dto.attachments
+                .into_iter()
+                .enumerate()
+                .map(|(idx, att)| {
+                    let normalized = att.hash.trim().to_ascii_lowercase();
+                    let status = if local_ready_hashes.contains(&normalized) {
+                        "ready"
+                    } else {
+                        "desktop_only"
+                    };
+                    Attachment {
+                        r#type: att.mime_type,
+                        src: String::new(),
+                        name: att.name,
+                        size: att.size,
+                        hash: Some(normalized),
+                        status: Some(status.to_string()),
+                        attachment_order: Some(idx as i32),
+                        internal_path: String::new(),
+                        extracted_text: None,
+                        image_frames: None,
+                        thumbnail_path: None,
+                        created_at: att.created_at.and_then(|v| u64::try_from(v).ok()),
+                        hidden_in_context: att.hidden_in_context,
+                    }
+                })
+                .collect(),
+        )
+    };
+
+    let live_references = if dto.live_references.is_empty() {
+        None
+    } else {
+        Some(
+            dto.live_references
+                .into_iter()
+                .enumerate()
+                .map(|(idx, lr)| LiveReferenceMeta {
+                    ref_order: idx as i32,
+                    display_name: lr.name,
+                    source_path: lr.source_path,
+                    live_source: lr.live_source,
+                    hidden_in_context: lr.hidden_in_context,
+                })
+                .collect(),
+        )
+    };
+
+    let mut msg = ChatMessage {
+        id: dto.id,
+        role: dto.role,
+        name: dto.name,
+        content: dto.content,
+        timestamp: u64::try_from(dto.timestamp).unwrap_or(0),
+        updated_at: u64::try_from(dto.updated_at).ok(),
+        is_thinking: Some(false),
+        agent_id: dto.speaker_agent_id.or_else(|| {
+            (key.owner_type == "agent").then(|| key.owner_id.clone())
+        }),
+        group_id: dto
+            .group_id
+            .or_else(|| (key.owner_type == "group").then(|| key.owner_id.clone())),
+        topic_id: Some(key.topic_id.clone()),
+        is_group_message: Some(dto.is_group_message || key.owner_type == "group"),
+        finish_reason: dto.finish_reason,
+        attachments,
+        remote_ordinal: Some(dto.remote_ordinal),
+        live_references,
+        blocks,
+        shell: None,
+        content_hash: (!dto.content_hash.is_empty()).then_some(dto.content_hash),
+    };
+    msg.shell = Some(precompute_shell(&msg, agents, user_name, user_avatar_color));
+    Ok(msg)
+}
+
+/// 严格只读的归档话题预览（不向本地 SQLite 写入任何消息或 render_cache）。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn get_archived_topic_messages(
+    app_handle: AppHandle,
+    db_state: State<'_, DbState>,
+    owner_id: String,
+    owner_type: String,
+    topic_id: String,
+    limit: Option<usize>,
+    before_ordinal: Option<i64>,
+) -> Result<ArchivedTopicMessagesDto, String> {
+    if !matches!(owner_type.as_str(), "agent" | "group") {
+        return Err(format!("不支持预览该会话类型: {owner_type}"));
+    }
+    let key = TopicKey::new(&owner_type, &owner_id, &topic_id);
+    if !key.is_valid() {
+        return Err("归档预览需要完整的会话与话题标识".to_string());
+    }
+
+    let clamped_limit = limit.unwrap_or(50).clamp(1, 100);
+    let pool = &db_state.pool;
+    let (agents, user_name, user_avatar_color) =
+        load_readonly_shell_context(&app_handle, pool).await?;
+
+    // 1. 在线时优先走桌面只读端点 GET /hub/archived-topics/{type}/{owner}/{topic}/messages
+    if let Some(hub) = app_handle.try_state::<HubConnectionManager>() {
+        if let Some(client) = hub.online_client().await {
+            match client
+                .archived_topic_messages(&key, clamped_limit, before_ordinal)
+                .await
+            {
+                Ok(resp) => {
+                    // 只读检查哪些附件哈希已在本地 CAS 就绪，避免误显示下载按钮
+                    let mut all_hashes: HashSet<String> = HashSet::new();
+                    for msg in &resp.messages {
+                        for att in &msg.attachments {
+                            let h = att.hash.trim().to_ascii_lowercase();
+                            if !h.is_empty() {
+                                all_hashes.insert(h);
+                            }
+                        }
+                    }
+                    let mut local_ready_hashes = HashSet::new();
+                    for h in all_hashes {
+                        if let Ok(Some(path)) = sqlx::query_scalar::<_, String>(
+                            "SELECT internal_path FROM attachments WHERE hash = ?",
+                        )
+                        .bind(&h)
+                        .fetch_optional(pool)
+                        .await
+                        {
+                            if !path.trim().is_empty() {
+                                local_ready_hashes.insert(h);
+                            }
+                        }
+                    }
+
+                    let mut messages = Vec::with_capacity(resp.messages.len());
+                    for dto in resp.messages {
+                        messages.push(
+                            build_readonly_archived_chat_message(
+                                &key,
+                                dto,
+                                &local_ready_hashes,
+                                &agents,
+                                &user_name,
+                                user_avatar_color.as_deref(),
+                            )
+                            .await?,
+                        );
+                    }
+                    let has_more_older = resp.range_start.is_some_and(|start| start > 0);
+                    return Ok(ArchivedTopicMessagesDto {
+                        remote_msg_count: resp.remote_msg_count,
+                        range_start: resp.range_start,
+                        range_end: resp.range_end,
+                        has_more_older,
+                        messages,
+                        source: "hub".to_string(),
+                    });
+                }
+                Err(err) => {
+                    log::info!(
+                        "[TopicService] Remote archived preview unavailable for {}/{}/{}, trying local read-only fallback: {err}",
+                        key.owner_type,
+                        key.owner_id,
+                        key.topic_id
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. 离线或本地归档话题：严格只读读取 SQLite 已有缓存消息（零写入）。
+    let total_local: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+    )
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let local_rows = if let Some(before) = before_ordinal {
+        sqlx::query(
+            "SELECT msg_id, role, name, agent_id, content, timestamp, updated_at,
+                    is_group_message, group_id, finish_reason, content_hash, remote_ordinal
+             FROM messages
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL
+               AND COALESCE(remote_ordinal, 0) < ?
+             ORDER BY COALESCE(remote_ordinal, 9223372036854775807) DESC, timestamp DESC, msg_id DESC
+             LIMIT ?",
+        )
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .bind(before)
+        .bind(clamped_limit as i64)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?
+    } else {
+        sqlx::query(
+            "SELECT msg_id, role, name, agent_id, content, timestamp, updated_at,
+                    is_group_message, group_id, finish_reason, content_hash, remote_ordinal
+             FROM messages
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL
+             ORDER BY COALESCE(remote_ordinal, 9223372036854775807) DESC, timestamp DESC, msg_id DESC
+             LIMIT ?",
+        )
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .bind(clamped_limit as i64)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?
+    };
+
+    let mut messages = Vec::with_capacity(local_rows.len());
+    for row in local_rows.into_iter().rev() {
+        let content: String = row.get("content");
+        let blocks = if content.trim().is_empty() {
+            None
+        } else {
+            let compiled = compile_render_async(content.clone()).await?;
+            serde_json::to_value(&compiled).ok()
+        };
+        let content_hash_raw: String = row.get("content_hash");
+        let mut msg = ChatMessage {
+            id: row.get("msg_id"),
+            role: row.get("role"),
+            name: row.get("name"),
+            content,
+            timestamp: u64::try_from(row.get::<i64, _>("timestamp")).unwrap_or(0),
+            updated_at: u64::try_from(row.get::<i64, _>("updated_at")).ok(),
+            is_thinking: Some(false),
+            agent_id: row.get("agent_id"),
+            group_id: row.get("group_id"),
+            topic_id: Some(key.topic_id.clone()),
+            is_group_message: Some(row.get::<i64, _>("is_group_message") != 0),
+            finish_reason: row.get("finish_reason"),
+            attachments: None,
+            remote_ordinal: row.try_get("remote_ordinal").ok().flatten(),
+            live_references: None,
+            blocks,
+            shell: None,
+            content_hash: (!content_hash_raw.is_empty()).then_some(content_hash_raw),
+        };
+        msg.shell = Some(precompute_shell(
+            &msg,
+            &agents,
+            &user_name,
+            user_avatar_color.as_deref(),
+        ));
+        messages.push(msg);
+    }
+
+    let range_start = messages.first().and_then(|m| m.remote_ordinal);
+    let range_end = messages.last().and_then(|m| m.remote_ordinal);
+    let has_more_older = match range_start {
+        Some(start) => start > 0,
+        None => (messages.len() as i64) < total_local,
+    };
+
+    Ok(ArchivedTopicMessagesDto {
+        remote_msg_count: total_local,
+        range_start,
+        range_end,
+        has_more_older,
+        messages,
+        source: "local".to_string(),
+    })
 }

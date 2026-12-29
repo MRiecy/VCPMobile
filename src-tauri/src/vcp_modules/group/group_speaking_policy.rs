@@ -11,6 +11,142 @@ use rand::Rng;
 use regex::Regex;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+static MENTION_NOISE_BLOCKS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?s)<<<\[TOOL_REQUEST\]>>>.*?<<<\[END_TOOL_REQUEST\]>>>|【工具返回批次开始.*?【工具返回批次结束[^】\n]*】|<!--.*?-->|/\*.*?\*/",
+    )
+    .expect("valid mention noise block regex")
+});
+
+static SPEAKER_PREFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\[.*?的发言\]:\s*").expect("valid speaker prefix regex"));
+
+static TAG_SPLIT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[,，]").expect("valid tag split regex"));
+
+#[inline]
+fn is_mention_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || ('\u{4e00}'..='\u{9fa5}').contains(&c)
+}
+
+/// 剥离代码块、行内反引号、VCP 工具调用/返回块、HTML/C 注释，返回小写纯文本。
+/// 与 VCPChat 桌面端 `core/group/schedule.rs::mention_text` (#568) 保持一致。
+fn strip_mention_noise(text: &str) -> String {
+    let mut body = String::new();
+    let mut fence: Option<(Option<u8>, usize)> = None;
+    for line in text.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        let ch = trimmed.as_bytes().first().copied();
+        let width = trimmed.bytes().take_while(|&b| Some(b) == ch).count();
+        let marker = indent <= 3 && matches!(ch, Some(b'`' | b'~')) && width >= 3;
+        if let Some((open, size)) = fence {
+            if marker
+                && ch == open
+                && width >= size
+                && trimmed[width..].trim_matches([' ', '\t']).is_empty()
+            {
+                fence = None;
+            }
+        } else if marker && (ch != Some(b'`') || !trimmed[width..].contains('`')) {
+            fence = Some((ch, width));
+        } else {
+            body.push_str(line);
+        }
+        body.push('\n');
+    }
+
+    let mut plain = String::new();
+    for mut line in MENTION_NOISE_BLOCKS.replace_all(&body, " ").lines() {
+        while let Some(start) = line.find('`') {
+            plain.push_str(&line[..start]);
+            line = &line[start..];
+            let ticks = line.len() - line.trim_start_matches('`').len();
+            let (delimiter, rest) = line.split_at(ticks);
+            if let Some((_, tail)) = rest.split_once(delimiter) {
+                plain.push(' ');
+                line = tail;
+            } else {
+                plain.push_str(delimiter);
+                line = rest;
+            }
+        }
+        plain.push_str(line);
+        plain.push('\n');
+    }
+    plain.to_lowercase()
+}
+
+fn has_clean_mention(clean_text: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    for (at, _) in clean_text.match_indices('@') {
+        if clean_text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(is_mention_word_char)
+        {
+            continue;
+        }
+        let tail = &clean_text[at + 1..];
+        if tail
+            .strip_prefix(needle_lower)
+            .is_some_and(|rest| !rest.chars().next().is_some_and(is_mention_word_char))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_clean_group_mentions_from_clean(
+    clean_text: &str,
+    members: &[(&str, &str)],
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    let aliases: Vec<[String; 2]> = members
+        .iter()
+        .map(|(id, name)| [name.trim().to_lowercase(), id.trim().to_lowercase()])
+        .collect();
+    for (at, _) in clean_text.match_indices('@') {
+        if clean_text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(is_mention_word_char)
+        {
+            continue;
+        }
+        let tail = &clean_text[at + 1..];
+        for ((id, _), member_aliases) in members.iter().zip(&aliases) {
+            if id.trim().is_empty() {
+                continue;
+            }
+            if member_aliases.iter().any(|alias| {
+                !alias.is_empty()
+                    && tail
+                        .strip_prefix(alias.as_str())
+                        .is_some_and(|rest| !rest.chars().next().is_some_and(is_mention_word_char))
+            }) && !ids.iter().any(|existing| existing == id)
+            {
+                ids.push((*id).to_owned());
+            }
+        }
+    }
+    ids
+}
+
+/// 从群消息正文中提取合法 `@提及` 的成员 ID（按出现顺序去重，同时匹配成员 `name` 与 `id`）。
+/// `members` 每项为 `(id, name)`；遵循桌面端 `#568` 代码块/工具块/注释剥离与词边界约束。
+pub(crate) fn extract_clean_group_mentions(content: &str, members: &[(&str, &str)]) -> Vec<String> {
+    if content.is_empty() || members.is_empty() {
+        return Vec::new();
+    }
+    let clean_text = strip_mention_noise(content);
+    extract_clean_group_mentions_from_clean(&clean_text, members)
+}
 
 pub(crate) struct GroupMemberHistoryStats {
     pub speech_count: i64,
@@ -332,6 +468,7 @@ pub fn determine_naturerandom_speakers(
     let mut spoken_this_turn = std::collections::HashSet::new();
 
     let user_text = user_message.content.to_lowercase();
+    let clean_user_text = strip_mention_noise(&user_message.content);
 
     // 基础上下文窗口 (对齐桌面端 CONTEXT_WINDOW = 8)
     const CONTEXT_WINDOW: usize = 8;
@@ -350,30 +487,31 @@ pub fn determine_naturerandom_speakers(
         .iter()
         .map(|m| {
             // 简单去除发言头 [Nova的发言]:
-            let re = Regex::new(r"^\[.*?的发言\]:\s*").unwrap();
-            re.replace(&m.content, "").to_lowercase()
+            SPEAKER_PREFIX_RE.replace(&m.content, "").to_lowercase()
         })
         .collect::<Vec<_>>()
         .join(" \n ");
 
     let tag_match_mode = group_config.tag_match_mode.as_deref().unwrap_or("strict");
 
-    // 1. 优先级: @角色名
-    for member in active_members {
-        if user_text.contains(&format!("@{}", member.name.to_lowercase()))
-            && spoken_this_turn.insert(member.id.clone())
-        {
-            speakers.push(member.clone());
-            log::info!(
-                "[GroupSpeakingPolicy] @{} triggered by direct mention.",
-                member.name
-            );
+    // 1. 优先级: @角色名 / @角色ID（遵循 #568 剥离与词边界约束）
+    let member_pairs: Vec<(&str, &str)> = active_members
+        .iter()
+        .map(|member| (member.id.as_str(), member.name.as_str()))
+        .collect();
+    for mentioned_id in extract_clean_group_mentions_from_clean(&clean_user_text, &member_pairs) {
+        if let Some(member) = active_members.iter().find(|m| m.id == mentioned_id) {
+            if spoken_this_turn.insert(member.id.clone()) {
+                speakers.push(member.clone());
+                log::info!(
+                    "[GroupSpeakingPolicy] @{} triggered by direct mention.",
+                    member.name
+                );
+            }
         }
     }
 
     // 2. 优先级: Tag 匹配
-    let tag_re = Regex::new(r"[,，]").unwrap();
-    let name_prefix_re = Regex::new(r"^\[.*?的发言\]:\s*").unwrap();
     for member in active_members {
         if spoken_this_turn.contains(&member.id) {
             continue;
@@ -389,7 +527,7 @@ pub fn determine_naturerandom_speakers(
         if tags_val.is_empty() {
             continue;
         }
-        let tags: Vec<&str> = tag_re
+        let tags: Vec<&str> = TAG_SPLIT_RE
             .split(tags_val)
             .map(|t| t.trim())
             .filter(|t| !t.is_empty())
@@ -401,7 +539,7 @@ pub fn determine_naturerandom_speakers(
                 .iter()
                 .filter(|m| m.agent_id.as_deref() != Some(&member.id))
                 .any(|m| {
-                    let clean_content = name_prefix_re.replace(&m.content, "").to_lowercase();
+                    let clean_content = SPEAKER_PREFIX_RE.replace(&m.content, "").to_lowercase();
                     tags.iter()
                         .any(|t| clean_content.contains(&t.to_lowercase()))
                 })
@@ -409,7 +547,7 @@ pub fn determine_naturerandom_speakers(
 
             if tags
                 .iter()
-                .any(|t| user_text.contains(&format!("@{}", t.to_lowercase())))
+                .any(|t| has_clean_mention(&clean_user_text, &t.to_lowercase()))
                 || tag_in_others
             {
                 speakers.push(member.clone());
@@ -461,8 +599,8 @@ pub fn determine_naturerandom_speakers(
         }
     }
 
-    // 3. 优先级: @所有人
-    if user_text.contains("@所有人") {
+    // 3. 优先级: @所有人（遵循 #568 剥离与词边界约束）
+    if has_clean_mention(&clean_user_text, "所有人") {
         for member in active_members {
             if spoken_this_turn.insert(member.id.clone()) {
                 speakers.push(member.clone());
@@ -486,7 +624,7 @@ pub fn determine_naturerandom_speakers(
                 .map(String::as_str)
                 .unwrap_or("");
             if !tags_val.is_empty() {
-                let tags: Vec<&str> = tag_re.split(tags_val).map(|t| t.trim()).collect();
+                let tags: Vec<&str> = TAG_SPLIT_RE.split(tags_val).map(|t| t.trim()).collect();
                 if tags
                     .iter()
                     .any(|t| context_text.contains(&t.to_lowercase()))
@@ -516,7 +654,7 @@ pub fn determine_naturerandom_speakers(
                 if tags_val.is_empty() {
                     return false;
                 }
-                let tags: Vec<&str> = tag_re.split(tags_val).map(|t| t.trim()).collect();
+                let tags: Vec<&str> = TAG_SPLIT_RE.split(tags_val).map(|t| t.trim()).collect();
                 tags.iter()
                     .any(|t| context_text.contains(&t.to_lowercase()))
             })
@@ -538,7 +676,7 @@ pub fn determine_naturerandom_speakers(
             .and_then(|t| t.get(&member.id))
             .map(String::as_str)
             .unwrap_or("");
-        let tags: Vec<&str> = tag_re.split(tags_val).map(|t| t.trim()).collect();
+        let tags: Vec<&str> = TAG_SPLIT_RE.split(tags_val).map(|t| t.trim()).collect();
 
         if tags.iter().any(|t| user_text.contains(&t.to_lowercase())) {
             0 // Rank 0 (highest)
@@ -553,4 +691,47 @@ pub fn determine_naturerandom_speakers(
     });
 
     speakers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_mentions_strip_code_tools_and_comments_and_enforce_boundaries() {
+        let members = [
+            ("agent_alice", "Alice"),
+            ("agent_bob", "小红"),
+            ("agent_carol", "Carol"),
+        ];
+        let text = "\
+foo@Alice.com 不应触发\n\
+@Alice_bot 和 @小红帽 不应触发\n\
+行内 `@Alice` 和 ``@Carol`` 不应触发\n\
+```rust\n\
+// @Alice\n\
+```\n\
+~~~\n\
+@小红\n\
+~~~\n\
+<<<[TOOL_REQUEST]>>>\n\
+@Alice\n\
+<<<[END_TOOL_REQUEST]>>>\n\
+【工具返回批次开始】@Carol【工具返回批次结束】\n\
+<!-- @Alice --> /* @小红 */\n\
+正式请 @agent_bob 和 @Alice 来看看，再次 @Alice\n\
+   ```\n\
+@Carol 未闭合围栏内不应触发";
+
+        let ids = extract_clean_group_mentions(text, &members);
+        assert_eq!(ids, vec!["agent_bob".to_string(), "agent_alice".to_string()]);
+    }
+
+    #[test]
+    fn clean_mention_guard_for_everyone_ignores_noise_and_suffixes() {
+        assert!(!has_clean_mention(&strip_mention_noise("`@所有人`"), "所有人"));
+        assert!(!has_clean_mention(&strip_mention_noise("foo@所有人"), "所有人"));
+        assert!(!has_clean_mention(&strip_mention_noise("@所有人好"), "所有人"));
+        assert!(has_clean_mention(&strip_mention_noise("请 @所有人，注意查收"), "所有人"));
+    }
 }

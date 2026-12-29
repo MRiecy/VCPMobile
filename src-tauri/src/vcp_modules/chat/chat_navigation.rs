@@ -93,7 +93,7 @@ async fn live_topic(
     topic_id: &str,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM topics WHERE owner_type=? AND owner_id=? AND topic_id=? AND deleted_at IS NULL)",
+        "SELECT EXISTS (SELECT 1 FROM topics WHERE owner_type=? AND owner_id=? AND topic_id=? AND deleted_at IS NULL AND is_archived = 0)",
     )
     .bind(&owner.owner_type)
     .bind(&owner.owner_id)

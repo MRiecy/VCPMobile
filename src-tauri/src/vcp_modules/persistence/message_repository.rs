@@ -729,8 +729,9 @@ impl MessageRepository {
         });
 
         // 2. 插入或更新消息 (不含 render_content)
+        let mut msg_rowid: Option<i64> = None;
         if core_changed {
-            let changed = sqlx::query(
+            let rowid: Option<i64> = sqlx::query_scalar(
                 "INSERT INTO messages (
                 owner_type, owner_id, topic_id, msg_id, role, name, agent_id, content, timestamp,
                 is_group_message, group_id, finish_reason,
@@ -749,7 +750,8 @@ impl MessageRepository {
                 finish_reason = excluded.finish_reason,
                 content_hash = excluded.content_hash,
                 updated_at = excluded.updated_at
-             WHERE messages.deleted_at IS NULL",
+             WHERE messages.deleted_at IS NULL
+             RETURNING rowid",
             )
             .bind(&key.owner_type)
             .bind(&key.owner_id)
@@ -766,12 +768,13 @@ impl MessageRepository {
             .bind(&content_hash)
             .bind(message_timestamp) // created_at
             .bind(effective_updated_at)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
-            if changed.rows_affected() != 1 {
+            let Some(rowid) = rowid else {
                 return Err(format!("Message {} disappeared during upsert", message.id));
-            }
+            };
+            msg_rowid = Some(rowid);
         }
 
         // 2.1 插入或更新渲染缓存 (独立表)
@@ -804,22 +807,33 @@ impl MessageRepository {
 
         // 2.2 FTS 只消费正文变化；角色、附件或本地状态变化不重写索引。
         if content_changed {
-            sqlx::query(
-                "DELETE FROM messages_fts
-                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?",
-            )
-            .bind(&key.owner_type)
-            .bind(&key.owner_id)
-            .bind(&key.topic_id)
-            .bind(&message.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+            let rowid = match msg_rowid {
+                Some(id) => id,
+                None => sqlx::query_scalar::<_, i64>(
+                    "SELECT rowid FROM messages
+                     WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?",
+                )
+                .bind(&key.owner_type)
+                .bind(&key.owner_id)
+                .bind(&key.topic_id)
+                .bind(&message.id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?,
+            };
+            if existing.is_some() {
+                sqlx::query("DELETE FROM messages_fts WHERE rowid = ?")
+                    .bind(rowid)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
 
             sqlx::query(
-                "INSERT INTO messages_fts (msg_id, topic_id, content, owner_type, owner_id)
-                 VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id)
+                 VALUES (?, ?, ?, ?, ?, ?)",
             )
+            .bind(rowid)
             .bind(&message.id)
             .bind(&key.topic_id)
             .bind(&message.content)

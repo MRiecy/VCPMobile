@@ -5,9 +5,13 @@
 //! Authentication uses `Authorization: Bearer <token>` headers exclusively.
 
 use super::types::{
-    HubAttachmentUploadResponse, HubBootstrapResponse, HubBulkRequest, HubChangesResponse,
-    HubErrorEnvelope, HubHealthResponse, HubInfoResponse, HubSearchRequest, HubSearchResponse,
-    HubTopicMessagesResponse,
+    HubArchivedTopicMessagesResponse, HubArchivedTopicsResponse, HubAttachmentUploadResponse,
+    HubAvatarUploadResponse, HubBootstrapResponse, HubBulkRequest, HubChangesResponse,
+    HubChatResumeRequest, HubChatStopRequest, HubChatStopResponse, HubChatSubmitRequest,
+    HubChatSubmitResponse, HubChatWithdrawRequest, HubErrorEnvelope, HubHealthResponse,
+    HubInfoResponse, HubMutateResponse, HubOkResponse, HubOwnerCreateResponse, HubSearchRequest,
+    HubSearchResponse, HubTopicArchiveResponse, HubTopicBranchResponse, HubTopicCreateResponse,
+    HubTopicDeleteResponse, HubTopicMessagesResponse,
 };
 use crate::vcp_modules::agent::avatar_service::MAX_AVATAR_BYTES;
 use crate::vcp_modules::infra::utils::{calculate_sha256, finalize_sha256_hex, is_valid_cas_hash};
@@ -21,17 +25,18 @@ use reqwest::header::{
 use reqwest::{Body as ReqwestBody, Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fmt;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 use url::Url;
 
 const MAX_JSON_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_HUB_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const WRITE_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
@@ -41,6 +46,14 @@ pub enum HubClientError {
     CdsUnavailable(String),
     NotFound(String),
     BadRequest(String),
+    Conflict {
+        code: Option<String>,
+        message: String,
+    },
+    AttachmentMissing {
+        missing_hashes: Vec<String>,
+        message: String,
+    },
     PayloadTooLarge(String),
     UnsupportedMediaType(String),
     Http {
@@ -55,22 +68,22 @@ pub enum HubClientError {
 }
 
 impl HubClientError {
-    #[allow(dead_code)] // Consumed by M1.4 / Step 2+ retry policies
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::CdsUnavailable(_) | Self::Transport(_) => true,
-            Self::Http { retryable, status, .. } => *retryable || *status >= 500,
+            Self::Http { retryable, status, .. } => *retryable || *status >= 500 || *status == 429,
             Self::InvalidEndpoint(_)
             | Self::Unauthorized(_)
             | Self::NotFound(_)
             | Self::BadRequest(_)
+            | Self::Conflict { .. }
+            | Self::AttachmentMissing { .. }
             | Self::PayloadTooLarge(_)
             | Self::UnsupportedMediaType(_)
             | Self::Decode(_) => false,
         }
     }
 
-    #[allow(dead_code)] // Consumed by M1.4 navigation hydration
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::NotFound(_))
     }
@@ -88,6 +101,16 @@ impl fmt::Display for HubClientError {
             Self::CdsUnavailable(msg) => write!(f, "桌面数据服务暂不可用 (503): {msg}"),
             Self::NotFound(msg) => write!(f, "目标资源不存在 (404): {msg}"),
             Self::BadRequest(msg) => write!(f, "请求参数无效 (400): {msg}"),
+            Self::Conflict { code, message } => {
+                if let Some(code) = code {
+                    write!(f, "桌面操作冲突 (409 {code}): {message}")
+                } else {
+                    write!(f, "桌面操作冲突 (409): {message}")
+                }
+            }
+            Self::AttachmentMissing { message, .. } => {
+                write!(f, "桌面缺少附件文件 (422): {message}")
+            }
             Self::PayloadTooLarge(msg) => write!(f, "附件超过大小上限 (413): {msg}"),
             Self::UnsupportedMediaType(msg) => write!(f, "附件类型校验未通过 (415): {msg}"),
             Self::Http {
@@ -159,6 +182,7 @@ pub struct HubClient {
     http: Client,
     base_url: Url,
     token: String,
+    bearer_header: Result<HeaderValue, HubClientError>,
 }
 
 impl HubClient {
@@ -191,10 +215,20 @@ impl HubClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| HubClientError::Transport(format!("创建 HTTP 客户端失败: {error}")))?;
+        let trimmed_token = token.trim().to_string();
+        let bearer_header = if trimmed_token.is_empty() {
+            Err(HubClientError::Unauthorized(
+                "未配置 VChat 中枢访问令牌".to_string(),
+            ))
+        } else {
+            HeaderValue::from_str(&format!("Bearer {trimmed_token}"))
+                .map_err(|_| HubClientError::Unauthorized("中枢访问令牌包含非法字符".to_string()))
+        };
         Ok(Self {
             http,
             base_url,
-            token: token.trim().to_string(),
+            token: trimmed_token,
+            bearer_header,
         })
     }
 
@@ -239,18 +273,23 @@ impl HubClient {
     }
 
     fn bearer_header(&self) -> Result<HeaderValue, HubClientError> {
-        if self.token.is_empty() {
-            return Err(HubClientError::Unauthorized(
-                "未配置 VChat 中枢访问令牌".to_string(),
-            ));
-        }
-        HeaderValue::from_str(&format!("Bearer {}", self.token))
-            .map_err(|_| HubClientError::Unauthorized("中枢访问令牌包含非法字符".to_string()))
+        self.bearer_header.clone()
     }
 
     fn auth_headers(&self) -> Result<HeaderMap, HubClientError> {
-        let mut headers = HeaderMap::new();
+        let mut headers = HeaderMap::with_capacity(2);
         headers.insert(AUTHORIZATION, self.bearer_header()?);
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("zstd, gzip"));
+        Ok(headers)
+    }
+
+    fn auth_headers_with_op_id(&self, op_id: Option<&str>) -> Result<HeaderMap, HubClientError> {
+        let mut headers = self.auth_headers()?;
+        if let Some(id) = op_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(val) = HeaderValue::from_str(id) {
+                headers.insert("x-hub-op-id", val);
+            }
+        }
         Ok(headers)
     }
 
@@ -260,6 +299,7 @@ impl HubClient {
         let resp = self
             .http
             .get(url)
+            .header(ACCEPT_ENCODING, HeaderValue::from_static("zstd, gzip"))
             .timeout(Duration::from_secs(6))
             .send()
             .await
@@ -521,6 +561,7 @@ impl HubClient {
         expected_hash: &str,
         original_name: &str,
         mime_type: &str,
+        known_size: Option<u64>,
     ) -> Result<HubAttachmentUploadResponse, HubClientError> {
         let normalized_hash = expected_hash.trim().to_ascii_lowercase();
         if !is_valid_cas_hash(&normalized_hash) {
@@ -531,16 +572,20 @@ impl HubClient {
         let file = tokio::fs::File::open(file_path)
             .await
             .map_err(|error| HubClientError::Transport(format!("无法读取本地附件文件: {error}")))?;
-        let meta = file
-            .metadata()
-            .await
-            .map_err(|error| HubClientError::Transport(format!("无法读取本地附件元数据: {error}")))?;
-        if !meta.is_file() {
-            return Err(HubClientError::BadRequest(
-                "本地附件路径不是常规文件".to_string(),
-            ));
-        }
-        let size = meta.len();
+        let size = match known_size {
+            Some(sz) => sz,
+            None => {
+                let meta = file.metadata().await.map_err(|error| {
+                    HubClientError::Transport(format!("无法读取本地附件元数据: {error}"))
+                })?;
+                if !meta.is_file() {
+                    return Err(HubClientError::BadRequest(
+                        "本地附件路径不是常规文件".to_string(),
+                    ));
+                }
+                meta.len()
+            }
+        };
         if size == 0 {
             return Err(HubClientError::BadRequest(
                 "附件内容为空，无法上传".to_string(),
@@ -567,7 +612,7 @@ impl HubClient {
             ("type", normalized_mime),
         ];
 
-        let stream = ReaderStream::with_capacity(file, 64 * 1024);
+        let stream = ReaderStream::with_capacity(file, 256 * 1024);
         let resp = self
             .http
             .post(url)
@@ -649,46 +694,79 @@ impl HubClient {
             .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let write_result: Result<(u64, String), HubClientError> = async {
-            let mut file = tokio::fs::File::create(dest_temp_path)
-                .await
-                .map_err(|error| {
-                    HubClientError::Transport(format!("无法创建附件下载暂存文件: {error}"))
-                })?;
+        let dest_owned = dest_temp_path.to_path_buf();
+        let expected_hash_owned = normalized_hash.clone();
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(8);
+
+        let writer_handle = tokio::task::spawn_blocking(move || -> Result<(u64, String), HubClientError> {
+            let file = std::fs::File::create(&dest_owned).map_err(|error| {
+                HubClientError::Transport(format!("无法创建附件下载暂存文件: {error}"))
+            })?;
+            let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
             let mut hasher = Sha256::new();
+            let mut written: u64 = 0;
+
+            while let Some(chunk) = chunk_rx.blocking_recv() {
+                written = written.saturating_add(chunk.len() as u64);
+                if written > MAX_HUB_ATTACHMENT_BYTES {
+                    return Err(HubClientError::PayloadTooLarge(format!(
+                        "附件流大小超过上限 {MAX_HUB_ATTACHMENT_BYTES} 字节"
+                    )));
+                }
+                hasher.update(&chunk);
+                writer.write_all(&chunk).map_err(|error| {
+                    HubClientError::Transport(format!("写入附件下载暂存文件失败: {error}"))
+                })?;
+            }
+            if written == 0 {
+                return Err(HubClientError::Decode("桌面端返回的附件流为空".to_string()));
+            }
+            writer.flush().map_err(|error| {
+                HubClientError::Transport(format!("刷新附件下载暂存文件失败: {error}"))
+            })?;
+            let computed = finalize_sha256_hex(hasher);
+            if computed != expected_hash_owned {
+                return Err(HubClientError::Decode(format!(
+                    "下载内容校验失败：SHA-256 不匹配 (expected {expected_hash_owned}, got {computed})"
+                )));
+            }
+            Ok((written, computed))
+        });
+
+        let feed_result: Result<(), HubClientError> = async {
             let mut downloaded: u64 = 0;
             let mut stream = resp.bytes_stream();
             while let Some(chunk_res) = stream.next().await {
                 let chunk = chunk_res.map_err(|error| {
                     HubClientError::Transport(format!("附件下载流中断: {error}"))
                 })?;
+                if chunk.is_empty() {
+                    continue;
+                }
                 downloaded = downloaded.saturating_add(chunk.len() as u64);
                 if downloaded > MAX_HUB_ATTACHMENT_BYTES {
                     return Err(HubClientError::PayloadTooLarge(format!(
                         "附件流大小超过上限 {MAX_HUB_ATTACHMENT_BYTES} 字节"
                     )));
                 }
-                hasher.update(&chunk);
-                file.write_all(&chunk).await.map_err(|error| {
-                    HubClientError::Transport(format!("写入附件下载暂存文件失败: {error}"))
-                })?;
+                if chunk_tx.send(chunk).await.is_err() {
+                    break;
+                }
                 on_progress(downloaded, total_bytes);
             }
-            if downloaded == 0 {
-                return Err(HubClientError::Decode("桌面端返回的附件流为空".to_string()));
-            }
-            file.flush().await.map_err(|error| {
-                HubClientError::Transport(format!("刷新附件下载暂存文件失败: {error}"))
-            })?;
-            let computed = finalize_sha256_hex(hasher);
-            if computed != normalized_hash {
-                return Err(HubClientError::Decode(format!(
-                    "下载内容校验失败：SHA-256 不匹配 (expected {normalized_hash}, got {computed})"
-                )));
-            }
-            Ok((downloaded, computed))
+            Ok(())
         }
         .await;
+        drop(chunk_tx);
+
+        let writer_res = writer_handle.await.map_err(|error| {
+            HubClientError::Transport(format!("附件下载写入任务异常: {error}"))
+        });
+        let write_result = match (feed_result, writer_res) {
+            (Err(err), _) => Err(err),
+            (Ok(()), Err(err)) => Err(err),
+            (Ok(()), Ok(inner)) => inner,
+        };
 
         match write_result {
             Ok((size, sha256)) => Ok(DownloadedAttachmentStream {
@@ -701,6 +779,565 @@ impl HubClient {
                 Err(error)
             }
         }
+    }
+
+    // ========================================================================
+    // Step 3 & Step 4: Bucket A Chat Submit / Control
+    // ========================================================================
+
+    pub async fn chat_submit(
+        &self,
+        request: &HubChatSubmitRequest,
+    ) -> Result<HubChatSubmitResponse, HubClientError> {
+        let url = self.endpoint_url(&["hub", "chat", "submit"])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(request)
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn chat_stop(
+        &self,
+        request: &HubChatStopRequest,
+    ) -> Result<HubChatStopResponse, HubClientError> {
+        let url = self.endpoint_url(&["hub", "chat", "stop"])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(request)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn chat_withdraw(
+        &self,
+        request: &HubChatWithdrawRequest,
+    ) -> Result<HubOkResponse, HubClientError> {
+        let url = self.endpoint_url(&["hub", "chat", "withdraw"])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(request)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    #[allow(dead_code)] // Available for paused queue resume
+    pub async fn chat_resume(
+        &self,
+        request: &HubChatResumeRequest,
+    ) -> Result<HubOkResponse, HubClientError> {
+        let url = self.endpoint_url(&["hub", "chat", "resume"])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(request)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    // ========================================================================
+    // Step 3: Bucket B Message Atomic Mutations
+    // ========================================================================
+
+    pub async fn patch_message(
+        &self,
+        op_id: &str,
+        key: &TopicKey,
+        msg_id: &str,
+        content: &str,
+        updated_at: Option<i64>,
+    ) -> Result<HubMutateResponse, HubClientError> {
+        let url = self.endpoint_url(&[
+            "hub",
+            "topics",
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id,
+            "messages",
+            msg_id,
+        ])?;
+        let mut body = serde_json::json!({ "content": content });
+        if let Some(ts) = updated_at {
+            body["updatedAt"] = serde_json::json!(ts);
+        }
+        let resp = self
+            .http
+            .patch(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .json(&body)
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn delete_messages(
+        &self,
+        op_id: &str,
+        key: &TopicKey,
+        msg_ids: &[String],
+    ) -> Result<HubMutateResponse, HubClientError> {
+        let url = self.endpoint_url(&[
+            "hub",
+            "topics",
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id,
+            "messages",
+        ])?;
+        let resp = self
+            .http
+            .delete(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .json(&serde_json::json!({ "msgIds": msg_ids }))
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn truncate_after(
+        &self,
+        op_id: &str,
+        key: &TopicKey,
+        anchor_msg_id: &str,
+    ) -> Result<HubMutateResponse, HubClientError> {
+        let url = self.endpoint_url(&[
+            "hub",
+            "topics",
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id,
+            "truncate-after",
+        ])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .json(&serde_json::json!({ "anchorMsgId": anchor_msg_id }))
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn set_attachment_hidden(
+        &self,
+        op_id: &str,
+        key: &TopicKey,
+        msg_id: &str,
+        hash: &str,
+        hidden: bool,
+        attachment_order: Option<i32>,
+    ) -> Result<HubMutateResponse, HubClientError> {
+        let url = self.endpoint_url(&[
+            "hub",
+            "topics",
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id,
+            "messages",
+            msg_id,
+            "attachments",
+            hash,
+            "visibility",
+        ])?;
+        let mut body = serde_json::json!({ "hidden": hidden });
+        if let Some(order) = attachment_order {
+            body["attachmentOrder"] = serde_json::json!(order);
+        }
+        let resp = self
+            .http
+            .patch(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .json(&body)
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn delete_attachment(
+        &self,
+        op_id: &str,
+        key: &TopicKey,
+        msg_id: &str,
+        hash: &str,
+        attachment_order: Option<i32>,
+    ) -> Result<HubMutateResponse, HubClientError> {
+        let url = self.endpoint_url(&[
+            "hub",
+            "topics",
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id,
+            "messages",
+            msg_id,
+            "attachments",
+            hash,
+        ])?;
+        let mut body = serde_json::json!({});
+        if let Some(order) = attachment_order {
+            body["attachmentOrder"] = serde_json::json!(order);
+        }
+        let resp = self
+            .http
+            .delete(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .json(&body)
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    // ========================================================================
+    // Step 4: Bucket B Owners / Topics / Branch / Archive / Avatars
+    // ========================================================================
+
+    pub async fn create_owner(
+        &self,
+        op_id: &str,
+        owner_type: &str,
+        owner_id: &str,
+        name: &str,
+        config: Option<&serde_json::Value>,
+    ) -> Result<HubOwnerCreateResponse, HubClientError> {
+        let url = self.endpoint_url(&["hub", "owners", owner_type])?;
+        let mut body = serde_json::json!({
+            "ownerId": owner_id,
+            "name": name,
+        });
+        if let Some(cfg) = config {
+            body["config"] = cfg.clone();
+        }
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .json(&body)
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn patch_owner(
+        &self,
+        op_id: &str,
+        owner_type: &str,
+        owner_id: &str,
+        patch: &serde_json::Value,
+    ) -> Result<HubOkResponse, HubClientError> {
+        let url = self.endpoint_url(&["hub", "owners", owner_type, owner_id])?;
+        let resp = self
+            .http
+            .patch(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .json(patch)
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn delete_owner(
+        &self,
+        op_id: &str,
+        owner_type: &str,
+        owner_id: &str,
+    ) -> Result<HubOkResponse, HubClientError> {
+        let url = self.endpoint_url(&["hub", "owners", owner_type, owner_id])?;
+        let resp = self
+            .http
+            .delete(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn upload_avatar(
+        &self,
+        op_id: &str,
+        owner_type: &str,
+        owner_id: &str,
+        mime_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<HubAvatarUploadResponse, HubClientError> {
+        if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
+            return Err(HubClientError::PayloadTooLarge(format!(
+                "头像大小超出范围 ({})",
+                bytes.len()
+            )));
+        }
+        let url = self.endpoint_url(&["hub", "avatars", owner_type, owner_id])?;
+        let mut headers = self.auth_headers_with_op_id(Some(op_id))?;
+        let normalized_mime = normalize_chatcore_mime(mime_type)
+            .unwrap_or_else(|| "image/png".to_string());
+        if let Ok(ct) = HeaderValue::from_str(&normalized_mime) {
+            headers.insert(CONTENT_TYPE, ct);
+        }
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(bytes.len() as u64));
+        let resp = self
+            .http
+            .put(url)
+            .headers(headers)
+            .body(bytes)
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn create_topic(
+        &self,
+        op_id: &str,
+        owner_type: &str,
+        owner_id: &str,
+        topic_id: &str,
+        title: &str,
+    ) -> Result<HubTopicCreateResponse, HubClientError> {
+        let url = self.endpoint_url(&["hub", "topics", owner_type, owner_id])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .json(&serde_json::json!({
+                "topicId": topic_id,
+                "title": title,
+            }))
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn patch_topic(
+        &self,
+        op_id: &str,
+        key: &TopicKey,
+        patch: &serde_json::Value,
+    ) -> Result<HubOkResponse, HubClientError> {
+        let url = self.endpoint_url(&[
+            "hub",
+            "topics",
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id,
+        ])?;
+        let resp = self
+            .http
+            .patch(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .json(patch)
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn delete_topic(
+        &self,
+        op_id: &str,
+        key: &TopicKey,
+    ) -> Result<HubTopicDeleteResponse, HubClientError> {
+        let url = self.endpoint_url(&[
+            "hub",
+            "topics",
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id,
+        ])?;
+        let resp = self
+            .http
+            .delete(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn branch_topic(
+        &self,
+        op_id: &str,
+        owner_type: &str,
+        owner_id: &str,
+        source_topic_id: &str,
+        up_to_msg_id: &str,
+        new_topic_id: &str,
+        title: &str,
+    ) -> Result<HubTopicBranchResponse, HubClientError> {
+        let url = self.endpoint_url(&[
+            "hub",
+            "topics",
+            owner_type,
+            owner_id,
+            source_topic_id,
+            "branch",
+        ])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .json(&serde_json::json!({
+                "upToMsgId": up_to_msg_id,
+                "newTopicId": new_topic_id,
+                "title": title,
+            }))
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn archive_topic(
+        &self,
+        op_id: &str,
+        key: &TopicKey,
+    ) -> Result<HubTopicArchiveResponse, HubClientError> {
+        let url = self.endpoint_url(&[
+            "hub",
+            "topics",
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id,
+            "archive",
+        ])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn unarchive_topic(
+        &self,
+        op_id: &str,
+        key: &TopicKey,
+    ) -> Result<HubOkResponse, HubClientError> {
+        let url = self.endpoint_url(&[
+            "hub",
+            "topics",
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id,
+            "unarchive",
+        ])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .timeout(WRITE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    // ========================================================================
+    // Step 4: Archived Read Endpoints
+    // ========================================================================
+
+    pub async fn archived_topics(
+        &self,
+        owner_type: Option<&str>,
+        owner_id: Option<&str>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<HubArchivedTopicsResponse, HubClientError> {
+        let url = self.endpoint_url(&["hub", "archived-topics"])?;
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(ot) = owner_type.filter(|s| !s.is_empty()) {
+            params.push(("ownerType", ot.to_string()));
+        }
+        if let Some(oid) = owner_id.filter(|s| !s.is_empty()) {
+            params.push(("ownerId", oid.to_string()));
+        }
+        if let Some(l) = limit {
+            params.push(("limit", l.clamp(1, 500).to_string()));
+        }
+        if let Some(o) = offset {
+            params.push(("offset", o.to_string()));
+        }
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .query(&params)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn archived_topic_messages(
+        &self,
+        key: &TopicKey,
+        limit: usize,
+        before_ordinal: Option<i64>,
+    ) -> Result<HubArchivedTopicMessagesResponse, HubClientError> {
+        let url = self.endpoint_url(&[
+            "hub",
+            "archived-topics",
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id,
+            "messages",
+        ])?;
+        let mut params: Vec<(&str, String)> = vec![("limit", limit.clamp(1, 100).to_string())];
+        if let Some(before) = before_ordinal {
+            params.push(("before_ordinal", before.to_string()));
+        }
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .query(&params)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        Self::decode_json_response(resp).await
     }
 
     async fn decode_json_response<T: DeserializeOwned>(
@@ -718,15 +1355,15 @@ impl HubClient {
             .bytes()
             .await
             .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        let payload = if is_zstd {
-            decompress_zstd_bounded(&raw, MAX_JSON_RESPONSE_BYTES)?
+        let payload: Cow<'_, [u8]> = if is_zstd {
+            Cow::Owned(decompress_zstd_bounded(&raw, MAX_JSON_RESPONSE_BYTES)?)
         } else {
             if raw.len() > MAX_JSON_RESPONSE_BYTES {
                 return Err(HubClientError::Decode(
                     "JSON 响应超过最大允许长度".to_string(),
                 ));
             }
-            raw.to_vec()
+            Cow::Borrowed(raw.as_ref())
         };
         serde_json::from_slice(&payload)
             .map_err(|error| HubClientError::Decode(format!("JSON 反序列化失败: {error}")))
@@ -740,14 +1377,19 @@ impl HubClient {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("zstd"));
         let raw = resp.bytes().await.unwrap_or_default();
-        let decoded = if is_zstd {
-            decompress_zstd_bounded(&raw, 1024 * 1024).unwrap_or_default()
+        let decoded: Cow<'_, [u8]> = if is_zstd {
+            Cow::Owned(decompress_zstd_bounded(&raw, 1024 * 1024).unwrap_or_default())
         } else {
-            raw.to_vec()
+            Cow::Borrowed(raw.as_ref())
         };
         let parsed = serde_json::from_slice::<HubErrorEnvelope>(&decoded).ok();
-        let (code, message, retryable) = match parsed {
-            Some(env) => (Some(env.error.code), env.error.message, env.error.retryable),
+        let (code, message, retryable, missing_hashes) = match parsed {
+            Some(env) => (
+                Some(env.error.code),
+                env.error.message,
+                env.error.retryable,
+                env.error.missing_hashes,
+            ),
             None => (
                 None,
                 String::from_utf8_lossy(&decoded)
@@ -755,6 +1397,7 @@ impl HubClient {
                     .take(200)
                     .collect::<String>(),
                 status.is_server_error(),
+                Vec::new(),
             ),
         };
         match status {
@@ -780,6 +1423,26 @@ impl HubClient {
             } else {
                 message
             }),
+            StatusCode::CONFLICT => HubClientError::Conflict {
+                code,
+                message: if message.is_empty() {
+                    "目标状态与桌面冲突".to_string()
+                } else {
+                    message
+                },
+            },
+            StatusCode::UNPROCESSABLE_ENTITY
+                if code.as_deref() == Some("attachment_missing") =>
+            {
+                HubClientError::AttachmentMissing {
+                    missing_hashes,
+                    message: if message.is_empty() {
+                        "桌面缺少所需附件文件".to_string()
+                    } else {
+                        message
+                    },
+                }
+            }
             StatusCode::PAYLOAD_TOO_LARGE => {
                 HubClientError::PayloadTooLarge(if message.is_empty() {
                     "附件超过大小上限".to_string()
@@ -1192,7 +1855,7 @@ mod tests {
 
         let client = HubClient::new(&format!("http://{addr}/vcp"), "secret").unwrap();
         let uploaded = client
-            .upload_attachment(&src_file, &expected_hash, "猫:1.png", "image/png")
+            .upload_attachment(&src_file, &expected_hash, "猫:1.png", "image/png", None)
             .await
             .expect("upload succeeds");
         assert!(uploaded.ok);

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, watch, nextTick, computed, onMounted, onUnmounted, useId } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
 import { useChatHistoryStore } from '../../core/stores/chatHistoryStore';
 import { useChatSessionStore } from '../../core/stores/chatSessionStore';
 import { useShareStore } from '../../core/stores/shareStore';
@@ -401,6 +402,8 @@ const handleSend = () => {
   }
 };
 
+const isCancellingPreparing = ref(false);
+
 const handleAction = () => {
   if (props.disabled || props.suspended) return;
   if (actionIsStop.value) {
@@ -408,9 +411,25 @@ const handleAction = () => {
       void bubbleNarration.stopBubbleNarration();
       return;
     }
-    const activeIds = Array.from(streamStore.activeStreamingIds);
     const key = sessionStore.currentConversationKey;
     if (!key) return;
+    if (isPreparing.value) {
+      if (isCancellingPreparing.value) return;
+      isCancellingPreparing.value = true;
+      void invoke('cancel_preparing_chat_request', {
+        ownerId: key.ownerId,
+        ownerType: key.ownerType,
+        topicId: key.topicId,
+      })
+        .catch((err) => {
+          console.warn('[InputEnhancer] Failed to cancel preparing chat request:', err);
+        })
+        .finally(() => {
+          isCancellingPreparing.value = false;
+        });
+      return;
+    }
+    const activeIds = Array.from(streamStore.activeStreamingIds);
     if (key.ownerType === "group") {
       void streamStore.stopGroupTurn(key.ownerId, key.topicId);
       return;
@@ -446,11 +465,13 @@ const {
 } = useMentionSelector(input);
 
 // JEV 持续会话允许在成员发言/仲裁时追加消息；无草稿时仍可一键中断全部。
+// 准备阶段（附件上传 / Outbox 排干 / 提交前排队）也允许点击中止，避免卡在旋转态。
 const actionIsStop = computed(() => {
   if (isGenerating.value) {
     return !((streamStore.currentGroupTurn?.mode ?? mentionGroupMode.value) === 'jev'
       && hasContent.value && !historyStore.editingMessage);
   }
+  if (isPreparing.value) return true;
   return actionIsStopNarration.value;
 });
 
@@ -870,7 +891,7 @@ onUnmounted(() => {
           <button
             type="button"
             @click="handlePrimaryButtonClick"
-            :aria-label="actionIsVoiceCall ? '开始语音通话' : actionIsStopNarration ? '停止朗读' : actionIsStop ? '停止生成' : isPreparing ? '正在准备消息' : '发送消息'"
+            :aria-label="actionIsVoiceCall ? '开始语音通话' : actionIsStopNarration ? '停止朗读' : isPreparing ? '取消发送' : actionIsStop ? '停止生成' : '发送消息'"
             :disabled="actionIsVoiceCall ? (disabled || suspended) : (!actionIsStop && !canSend)"
             class="primary-action-btn w-8 h-8 flex items-center justify-center rounded-full shadow-sm active:scale-95 relative overflow-hidden shrink-0"
             :class="{

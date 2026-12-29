@@ -10,6 +10,7 @@ import { useSettingsStore } from "./settings";
 import { SETTINGS_DEFAULTS } from "../config/generated/defaults";
 import { useTopicStore } from "./topicListManager";
 import { useNotificationStore } from "./notification";
+import { useOverlayStore } from "./overlay";
 import { clearMessageCache } from "../utils/astRenderer";
 import { extractMentionedMemberIds } from "../utils/mention";
 import { triggerMessageHaptic } from "../utils/nativeHaptics";
@@ -71,7 +72,13 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
   const settingsStore = useSettingsStore();
   const topicStore = useTopicStore();
   const notificationStore = useNotificationStore();
+  const overlayStore = useOverlayStore();
   const chatPreferences = useChatPreferencesStore();
+
+  const isHubOnline = () => {
+    const hub = notificationStore.hubStatus;
+    return hub.enabled && hub.state === "online" && hub.cdsReady;
+  };
 
   const errorMessage = (error: unknown) =>
     error instanceof Error ? error.message : String(error);
@@ -707,16 +714,26 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
     if (targetIndex === -1) return;
     const releaseOperation = streamStore.beginConversationOperation(key.ownerId, key.ownerType, key.topicId);
 
-    // 当前窗口仅负责乐观更新；权威用户锚点由后端从完整历史中寻找。
+    const hubOnline = isHubOnline();
+
+    // 离线直连时当前窗口负责乐观更新；在线中枢模式跳过本地预截断（单聊 removeFrom / 群聊全模式单成员 remove+speakers 均以桌面确认为准）。
     let lastUserMsgIndex = targetIndex - 1;
     while (lastUserMsgIndex >= 0 && currentChatHistory.value[lastUserMsgIndex].role !== "user") {
       lastUserMsgIndex--;
     }
-    const didOptimisticTruncate = lastUserMsgIndex >= 0;
+    const didOptimisticTruncate = !hubOnline && lastUserMsgIndex >= 0;
     const narration = useBubbleNarration();
     const narratedKey = narration.activeMessageKey;
-    if (narratedKey && sameConversation(narratedKey.conversation, key)
-      && currentChatHistory.value.slice(lastUserMsgIndex + 1).some(message => message.id === narratedKey.messageId)) {
+    const affectsNarrated = Boolean(
+      narratedKey
+      && sameConversation(narratedKey.conversation, key)
+      && (hubOnline
+        ? (key.ownerType === "group"
+          ? narratedKey.messageId === targetMessageId
+          : currentChatHistory.value.slice(targetIndex).some((message) => message.id === narratedKey.messageId))
+        : currentChatHistory.value.slice(lastUserMsgIndex + 1).some((message) => message.id === narratedKey.messageId)),
+    );
+    if (narratedKey && affectsNarrated) {
       try {
         await narration.stopMessage(narratedKey);
       } catch (error) {
@@ -818,8 +835,28 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
         topicId,
         messageKey.messageId,
       );
-    } catch {
-      return;
+    } catch (error) {
+      const raw = errorMessage(error);
+      if (!raw.startsWith("PARTIAL_CACHE:")) return;
+      if (!sessionStore.isNavigationCurrent(intent)) return;
+      const detail = raw.slice("PARTIAL_CACHE:".length).trim()
+        || "离线状态下该话题仅缓存了部分历史消息，继续分支将仅包含已缓存消息；或待连接 VChat 中枢后创建完整分支。是否继续？";
+      const proceedPartial = await overlayStore.showConfirm({
+        title: "离线部分历史分支",
+        message: detail,
+      });
+      if (!proceedPartial || !sessionStore.isNavigationCurrent(intent)) return;
+      try {
+        topic = await topicStore.createBranchTopic(
+          ownerId,
+          ownerType,
+          topicId,
+          messageKey.messageId,
+          true,
+        );
+      } catch {
+        return;
+      }
     }
     if (!sessionStore.isNavigationCurrent(intent)) return;
     try {
