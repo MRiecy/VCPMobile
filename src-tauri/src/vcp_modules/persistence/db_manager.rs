@@ -170,47 +170,10 @@ async fn prepare_database(
 ) -> Result<Pool<Sqlite>, DbOpenFailure> {
     let checking = || report_database_optimization(app_handle, "正在核查数据库完整性…");
     let pool = open_and_check_db(options, db_path, checking).await?;
-    let preparation = async {
-        run_migrations(&pool).await?;
-        sqlx::query_scalar::<_, i32>("PRAGMA page_size")
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| format!("读取数据库页大小失败: {e}"))
-    }
-    .await;
-    let page_size = match preparation {
-        Ok(size) => size,
-        Err(error) => {
-            pool.close().await;
-            return Err(check_startup_failure(db_path, checking, error).await);
-        }
-    };
-
-    let pool = if page_size != 16384 {
-        log::info!(
-            "[DBManager] Legacy page_size {} detected. Running page size VACUUM optimization...",
-            page_size
-        );
-
-        report_database_optimization(app_handle, "正在优化数据库存储以提高运行效率...").await;
-
-        // SQLite 在 WAL 模式下不允许变更 page_size。
-        // 我们必须彻底关闭当前 pool 释放所有锁，然后使用单连接临时切换出 WAL 模式并执行 VACUUM。
+    if let Err(error) = run_migrations(&pool).await {
         pool.close().await;
-
-        if let Err(error) = upgrade_page_size(db_path).await {
-            if is_corruption_signal(&error) {
-                super::db_health::persist_marker(&super::db_health::marker_path(db_path))
-                    .map_err(|e| DbOpenFailure::Unavailable(e.to_string()))?;
-            }
-            // The page-size conversion is optional. An ordinary failure can
-            // reopen in WAL; a suspected database must pass the verifier first.
-            log::warn!("[DBManager] Page size upgrade failed: {error}");
-        }
-        open_and_check_db(options, db_path, checking).await?
-    } else {
-        pool
-    };
+        return Err(check_startup_failure(db_path, checking, error).await);
+    }
 
     // 运行系统内置高级规则的多模态无损同步器
     if let Err(error) =
@@ -220,29 +183,6 @@ async fn prepare_database(
         return Err(check_startup_failure(db_path, checking, error).await);
     }
     Ok(pool)
-}
-
-async fn upgrade_page_size(db_path: &Path) -> Result<(), sqlx::Error> {
-    super::db_health::ensure_writable().map_err(sqlx::Error::Protocol)?;
-    let options = super::db_health::pool_options(
-        sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(db_path)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete),
-    );
-    let mut connection = sqlx::SqliteConnection::connect_with(&options).await?;
-    let upgrade: Result<(), sqlx::Error> = async {
-        super::db_health::protect_sqlx(&mut connection).await?;
-        sqlx::query("PRAGMA page_size = 16384")
-            .execute(&mut connection)
-            .await?;
-        super::db_health::ensure_writable().map_err(sqlx::Error::Protocol)?;
-        sqlx::query("VACUUM").execute(&mut connection).await?;
-        Ok(())
-    }
-    .await;
-    let closed = connection.close().await;
-    upgrade?;
-    closed
 }
 
 async fn check_startup_failure<F: std::future::Future<Output = ()>>(
@@ -335,8 +275,7 @@ async fn bootstrap_persistent_pragmas(db_path: &Path) -> Result<(), sqlx::Error>
         .busy_timeout(std::time::Duration::from_secs(30));
     let mut connection = sqlx::sqlite::SqliteConnection::connect_with(&options).await?;
     let result = async {
-        // page_size and auto_vacuum must be requested before a fresh database gains tables or WAL.
-        // Existing legacy databases are converted by the explicit DELETE-mode VACUUM path below.
+        // page_size and auto_vacuum must be configured before a new database gains tables or WAL.
         sqlx::query("PRAGMA page_size = 16384")
             .execute(&mut connection)
             .await?;
@@ -540,94 +479,16 @@ async fn archive_corrupt_db(db_path: &Path) -> Result<PathBuf, String> {
     Ok(archive_path)
 }
 
-/// VCPMobile 2.0 初始 Schema 版本号（从 0001 重新起算，不迁移 1.x 旧库）。
-const V2_INITIAL_SCHEMA_VERSION: i64 = 1;
-const INCOMPATIBLE_DB_ERROR: &str =
-    "数据库版本不兼容：VCPMobile 2.0 不迁移旧版本数据库，请清除应用数据或重装";
-
 #[cfg(test)]
 pub(crate) const V2_INITIAL_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0001_initial_schema.sql");
 
 async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), String> {
-    let migrator = sqlx::migrate!("./migrations");
-    if !is_fresh_install(pool).await? {
-        ensure_v2_schema(pool, &migrator).await?;
-    }
-    // sqlx 内置迁移引擎：底层用 sqlite3_exec()，每份迁移单事务原子提交并校验 SHA-384 checksum
-    migrator
+    // sqlx 内置迁移引擎：底层用 sqlite3_exec()，每份迁移单事务原子提交
+    sqlx::migrate!("./migrations")
         .run(pool)
         .await
-        .map_err(|e| format!("数据库初始化失败: {}", e))
-}
-
-/// 全新安装判定：无 messages 业务表且无任何已应用迁移记录。
-async fn is_fresh_install(pool: &Pool<Sqlite>) -> Result<bool, String> {
-    let has_messages: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages')",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|e| format!("Fresh check: failed to inspect messages table: {e}"))?;
-    if has_messages {
-        return Ok(false);
-    }
-    let has_tracking: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations')",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|e| format!("Fresh check: failed to inspect tracking table: {e}"))?;
-    if !has_tracking {
-        return Ok(true);
-    }
-    let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
-        .fetch_one(pool)
-        .await
-        .map_err(|e| format!("Fresh check: failed to count applied migrations: {e}"))?;
-    Ok(applied == 0)
-}
-
-/// VCPMobile 2.0 为不兼容 Schema 重写：非空数据库必须已成功应用当前 0001 初始迁移且
-/// checksum 完全匹配；否则直接拒绝打开且不改写原数据库文件。
-async fn ensure_v2_schema(
-    pool: &Pool<Sqlite>,
-    migrator: &sqlx::migrate::Migrator,
-) -> Result<(), String> {
-    let has_tracking: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations')",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|e| format!("Schema check: failed to inspect tracking table: {e}"))?;
-    if !has_tracking {
-        return Err(INCOMPATIBLE_DB_ERROR.to_string());
-    }
-
-    let expected_checksum = migrator
-        .migrations
-        .iter()
-        .find(|m| m.version == V2_INITIAL_SCHEMA_VERSION)
-        .map(|m| m.checksum.as_ref())
-        .ok_or_else(|| {
-            format!(
-                "Schema check: initial migration v{} not found in ./migrations",
-                V2_INITIAL_SCHEMA_VERSION
-            )
-        })?;
-
-    let recorded_checksum: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT checksum FROM _sqlx_migrations WHERE version = ? AND success = 1",
-    )
-    .bind(V2_INITIAL_SCHEMA_VERSION)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| format!("Schema check: failed to inspect migration record: {e}"))?;
-
-    if recorded_checksum.as_deref() != Some(expected_checksum) {
-        return Err(INCOMPATIBLE_DB_ERROR.to_string());
-    }
-    Ok(())
+        .map_err(|e| format!("数据库初始化失败: {e}"))
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1459,7 +1320,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .expect("read applied versions");
-        assert_eq!(versions, vec![V2_INITIAL_SCHEMA_VERSION]);
+        assert_eq!(versions, vec![1]);
 
         for (table, column) in [
             ("topics", "remote_msg_count"),
@@ -1613,7 +1474,6 @@ mod tests {
             .await
             .expect("inspect rolled-back records");
         assert_eq!(applied, 0);
-        assert!(is_fresh_install(&pool).await.expect("check fresh retry"));
 
         sqlx::query("DROP TRIGGER fail_v2_initial_record")
             .execute(&pool)
@@ -1624,78 +1484,6 @@ mod tests {
             .await
             .expect("validate committed migration checksums on restart");
         pool.close().await;
-    }
-
-    #[tokio::test]
-    async fn pre_v2_databases_are_rejected_without_mutation() {
-        // 1. 无 _sqlx_migrations 的极早期旧库
-        let untracked = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("open untracked database");
-        sqlx::query("CREATE TABLE messages (topic_id TEXT, msg_id TEXT)")
-            .execute(&untracked)
-            .await
-            .expect("create untracked fixture");
-
-        let error = run_migrations(&untracked)
-            .await
-            .expect_err("untracked pre-v2 database must be rejected");
-        assert!(error.contains("数据库版本不兼容"));
-
-        let has_tracking: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='_sqlx_migrations')",
-        )
-        .fetch_one(&untracked)
-        .await
-        .expect("inspect tracking table");
-        assert!(
-            !has_tracking,
-            "rejection must not mutate the untracked old database"
-        );
-
-        // 2. 带有 1.x _sqlx_migrations (0001..0109) 记录的旧库（checksum 不匹配）
-        let v1_pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("open v1 database");
-        sqlx::raw_sql(
-            "CREATE TABLE messages (topic_id TEXT, msg_id TEXT);
-             CREATE TABLE _sqlx_migrations (
-                version BIGINT PRIMARY KEY,
-                description TEXT NOT NULL,
-                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                success BOOLEAN NOT NULL,
-                checksum BLOB NOT NULL,
-                execution_time BIGINT NOT NULL
-             );
-             INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
-             VALUES
-                (1, 'create initial tables', 1, X'deadbeef', 0),
-                (100, 'baseline v2', 1, X'cafebabe', 0),
-                (109, 'hub foundation', 1, X'01020304', 0);",
-        )
-        .execute(&v1_pool)
-        .await
-        .expect("seed v1 migration records");
-
-        let v1_error = run_migrations(&v1_pool)
-            .await
-            .expect_err("v1.x database must be rejected");
-        assert!(v1_error.contains("数据库版本不兼容"));
-
-        let remaining_versions: Vec<i64> =
-            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-                .fetch_all(&v1_pool)
-                .await
-                .expect("inspect v1 records");
-        assert_eq!(
-            remaining_versions,
-            vec![1, 100, 109],
-            "rejection must leave v1.x _sqlx_migrations untouched"
-        );
     }
 
     /// trigram FTS 端到端验证：保序子串命中、乱序不命中、逻辑删除触发器清索引。

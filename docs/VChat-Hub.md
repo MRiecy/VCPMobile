@@ -72,7 +72,7 @@
 
 ### 数据库 Schema（VCPMobile 2.0 `0001_initial_schema.sql`）
 
-VCPMobile 2.0 为破坏性更新，旧版 `0001..0109` 迁移链已归零重写为单一 `0001_initial_schema.sql`（不迁移 1.x 旧库，启动时按 `version = 1` SHA-384 checksum 拒绝旧库并提示清数据或重装）。其中 Hub 相关表与列直接内建在初始 Schema 中：
+VCPMobile 2.0 视作全新应用从零建库，全部结构收口为单一 `0001_initial_schema.sql`，启动时直接执行标准 `sqlx::migrate!("./migrations")`，不保留任何旧库兼容或版本拦截代码。其中 Hub 相关表与列直接内建在初始 Schema 中：
 
 - **`hub_sync_state(key PRIMARY KEY, value)`**：持久化 `hub_epoch`、`last_applied_seq`、`last_bootstrap_at`、`hub_url_fingerprint`、`protocol_version`。
 - **`topics` 中枢列**：`remote_msg_count`（`NULL` 表示非中枢绑定或已解绑本地话题）、`remote_last_message_at`、`remote_revision`（`<hub_epoch>:<history_reset_seq>`）、`loaded_ranges_json`（默认 `'[]'`）、`remote_change_seq`、`last_synced_seq`。
