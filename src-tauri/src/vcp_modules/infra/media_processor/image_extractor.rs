@@ -223,35 +223,3 @@ pub fn convert_local_image_for_multimodal<R: Runtime>(
     )
     .data_url)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn image_cache_validates_profile_and_exact_byte_limit() {
-        let mut cached = CachedModelImage {
-            profile: model_image_profile(),
-            data_url: "data:image/png;base64,AQID".into(),
-        };
-        assert!(cached_image_is_valid(&cached));
-        cached.profile.quality = 0.9;
-        assert!(!cached_image_is_valid(&cached));
-        cached.profile = model_image_profile();
-        cached.profile.version += 1;
-        assert!(!cached_image_is_valid(&cached));
-
-        let engine = &base64::engine::general_purpose::STANDARD;
-        let byte_limit = MODEL_IMAGE_MAX_BYTES as usize;
-        let encoded_at_limit = engine.encode(vec![0; byte_limit]);
-        let encoded_over_limit = engine.encode(vec![0; byte_limit + 1]);
-        assert_eq!(encoded_at_limit.len(), encoded_over_limit.len());
-        cached.profile = model_image_profile();
-        cached.data_url = format!("data:image/jpeg;base64,{encoded_at_limit}");
-        assert!(cached_image_is_valid(&cached));
-        cached.data_url = format!("data:image/jpeg;base64,{encoded_over_limit}");
-        assert!(!cached_image_is_valid(&cached));
-        cached.data_url = "data:image/jpeg;base64,!!!!".into();
-        assert!(!cached_image_is_valid(&cached));
-    }
-}

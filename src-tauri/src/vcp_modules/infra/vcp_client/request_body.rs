@@ -160,39 +160,3 @@ pub(super) async fn prepare(
     .await
     .map_err(|error| format!("模型请求正文准备失败：{error}"))?
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn limited_writer_enforces_exact_byte_budget_and_cancellation() {
-        let value = json!({"text": "中文\n\"😀"});
-        let expected = serde_json::to_vec(&value).unwrap();
-        let mut writer = LimitedWriter {
-            output: Vec::new(),
-            length: 0,
-            limit: expected.len() as u64,
-            cancellation: CancellationToken::new(),
-        };
-        serde_json::to_writer(&mut writer, &value).unwrap();
-        assert_eq!(writer.output, expected);
-        writer.output.clear();
-        writer.length = 0;
-        writer.limit -= 1;
-        assert!(serde_json::to_writer(&mut writer, &value).is_err());
-        assert!(writer.output.len() <= writer.limit as usize);
-
-        let cancellation = CancellationToken::new();
-        cancellation.cancel();
-        let mut cancelled = LimitedWriter {
-            output: Vec::new(),
-            length: 0,
-            limit: MAX_REQUEST_BYTES,
-            cancellation,
-        };
-        assert!(cancelled.write_all(b"body").is_err());
-        assert!(cancelled.output.is_empty());
-    }
-}

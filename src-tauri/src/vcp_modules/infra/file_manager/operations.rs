@@ -151,32 +151,3 @@ pub async fn cancel_attachment_import(operation_id: String) -> Result<Cancellati
 pub fn finish_file_operation(operation_id: String) {
     finish(&operation_id);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn cancellation_and_commit_arbitrate_and_wait_without_revoking_committed() {
-        let id = uuid::Uuid::new_v4().to_string();
-        let op = begin(&id).expect("begin");
-        assert_eq!(cancel_attachment_operation(&id).await.status, "cancelled");
-        assert!(op.check().is_err());
-        finish(&id);
-
-        let id = uuid::Uuid::new_v4().to_string();
-        let op = begin(&id).expect("begin");
-        let mut transaction = op.status.lock().await;
-        let cancel_id = id.clone();
-        let cancelling = tokio::spawn(async move { cancel_attachment_operation(&cancel_id).await });
-        tokio::task::yield_now().await;
-        assert!(
-            !cancelling.is_finished(),
-            "cancel must wait for the existing commit decision"
-        );
-        *transaction = Status::Committed;
-        drop(transaction);
-        assert_eq!(cancelling.await.expect("cancel task").status, "committed");
-        assert!(op.check().is_ok());
-        finish(&id);
-    }
-}

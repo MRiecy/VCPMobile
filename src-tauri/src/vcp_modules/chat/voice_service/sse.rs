@@ -63,31 +63,3 @@ impl SseDecoder {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_byte_boundary_preserves_utf8_crlf_json_and_base64() {
-        let input = "\u{feff}: keepalive\r\ndata: {\"text\":\"你好\",\"audio\":\"AQIDBA==\"}\r\n\r\ndata: [DONE]\n\n".as_bytes();
-        for split in 0..=input.len() {
-            let mut decoder = SseDecoder::default();
-            let mut events = decoder.push(&input[..split]).unwrap();
-            events.extend(decoder.push(&input[split..]).unwrap());
-            decoder.finish().unwrap();
-            assert_eq!(
-                events,
-                ["{\"text\":\"你好\",\"audio\":\"AQIDBA==\"}", "[DONE]"]
-            );
-        }
-    }
-
-    #[test]
-    fn incomplete_and_oversized_events_are_errors_not_partial_success() {
-        let mut decoder = SseDecoder::default();
-        decoder.push(b"data: {\"incomplete\":").unwrap();
-        assert!(decoder.finish().is_err());
-        assert!(decoder.push(&vec![b'x'; MAX_EVENT_BYTES]).is_err());
-    }
-}

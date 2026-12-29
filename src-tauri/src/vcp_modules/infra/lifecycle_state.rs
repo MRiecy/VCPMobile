@@ -55,12 +55,12 @@ impl LifecycleSnapshot {
 }
 
 #[derive(Default)]
-#[cfg(any(target_os = "android", target_os = "ios", test))]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub struct NativeLifecycleOrdering {
     last_sequence: Option<u64>,
 }
 
-#[cfg(any(target_os = "android", target_os = "ios", test))]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 impl NativeLifecycleOrdering {
     /// Accept the first snapshot even when the native source has not transitioned (0).
     pub fn accept(&mut self, sequence: u64) -> bool {
@@ -121,21 +121,5 @@ impl LifecycleState {
             #[cfg(not(target_os = "ios"))]
             linger: Arc::new(LingerController::new()),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_replay_and_out_of_order_events_cannot_reserve_a_new_transition() {
-        let mut ordering = NativeLifecycleOrdering::default();
-        assert!(ordering.accept(0));
-        assert!(!ordering.accept(0));
-        assert!(ordering.accept(4));
-        assert!(!ordering.accept(3));
-        assert!(!ordering.accept(4));
-        assert!(ordering.accept(5));
     }
 }

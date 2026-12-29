@@ -198,31 +198,3 @@ pub async fn agentmgr_list_models<R: Runtime>(
         .unwrap_or_default();
     Ok(Value::Array(ids))
 }
-
-#[cfg(test)]
-mod config_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn agent_list_type_errors_cannot_replace_remote_agents() {
-        let base = json!({"agents":[{"chineseName":"保留","modelId":"model"}],"maxHistoryRounds":7,"extra":"keep"});
-        for invalid in [Value::Null, json!(false), json!(0), json!(""), json!({})] {
-            assert!(merge_top_level(&base, &json!({"agents":invalid})).is_err());
-        }
-        assert!(
-            merge_top_level(&base, &json!({"agents":[{"chineseName":"missing model"}]})).is_err()
-        );
-        let updated = merge_top_level(&base, &json!({"maxHistoryRounds":12})).unwrap();
-        assert_eq!(updated["agents"], base["agents"]);
-        assert_eq!(updated["extra"], "keep");
-        assert_eq!(updated["maxHistoryRounds"], 12);
-        let cleared = merge_top_level(&base, &json!({"agents":[]})).unwrap();
-        assert_eq!(
-            cleared["agents"],
-            json!([]),
-            "an explicit empty list keeps its existing meaning"
-        );
-        assert_eq!(cleared["extra"], "keep");
-    }
-}

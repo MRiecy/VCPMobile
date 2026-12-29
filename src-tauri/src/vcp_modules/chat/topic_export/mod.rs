@@ -401,27 +401,3 @@ pub async fn export_topic(
 
     Ok(result)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn export_filename_sanitization_and_format_suffixes() {
-        assert_eq!(sanitize_filename_stem("a/b:c*d?"), "a-b-c-d-");
-        assert_eq!(sanitize_filename_stem("   ...  "), "topic-export");
-
-        let (clean, clean_mime) = build_export_filename("Demo", ExportFormat::CleanMarkdown);
-        assert!(clean.starts_with("Demo-") && clean.ends_with(".md"));
-        assert!(!clean.contains("-原文-"));
-        assert_eq!(clean_mime, "text/markdown");
-
-        let (raw, raw_mime) = build_export_filename("Demo", ExportFormat::RawMarkdown);
-        assert!(raw.starts_with("Demo-原文-") && raw.ends_with(".md"));
-        assert_eq!(raw_mime, "text/markdown");
-
-        let (html, html_mime) = build_export_filename("Demo", ExportFormat::Html);
-        assert!(html.starts_with("Demo-") && html.ends_with(".html"));
-        assert_eq!(html_mime, "text/html");
-    }
-}

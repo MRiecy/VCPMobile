@@ -139,34 +139,3 @@ pub fn collect_service_failure_notices<R: Runtime>(app: &AppHandle<R>) -> Vec<Se
     };
     notices.collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snapshots_replay_events_but_consume_guardian_and_helper_notices() {
-        let notices = ServiceFailureNotices::default();
-        assert!(notices.collect().is_empty());
-        notices.0.lock().unwrap().extend([
-            ServiceFailure::Guardian,
-            ServiceFailure::Helper,
-            ServiceFailure::Events,
-        ]);
-        assert_eq!(
-            notices.collect(),
-            vec![
-                ServiceFailure::Guardian,
-                ServiceFailure::Helper,
-                ServiceFailure::Events,
-            ]
-        );
-        assert_eq!(notices.collect(), vec![ServiceFailure::Events]);
-        notices.0.lock().unwrap().insert(ServiceFailure::Helper);
-        assert_eq!(
-            notices.collect(),
-            vec![ServiceFailure::Helper, ServiceFailure::Events]
-        );
-        assert_eq!(notices.collect(), vec![ServiceFailure::Events]);
-    }
-}

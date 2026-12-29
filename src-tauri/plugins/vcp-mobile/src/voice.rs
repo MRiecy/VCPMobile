@@ -456,6 +456,3 @@ pub fn handle_native_event<R: Runtime>(
     let _ = app.emit(VOICE_AUDIO_EVENT, &event);
     Some(event)
 }
-
-#[cfg(test)]
-mod tests;

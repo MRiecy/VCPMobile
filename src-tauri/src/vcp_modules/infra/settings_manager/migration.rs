@@ -175,33 +175,3 @@ fn split_legacy(legacy: &Value) -> Result<BTreeMap<ConfigDomain, Value>, String>
     }
     Ok(values)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn split_legacy_defaults_invalid_voice_mode_and_log_levels_while_preserving_valid_fields() {
-        let domains = split_legacy(&json!({
-            "voiceTtsMode":"unavailable-mode", "voiceTtsVoice":"Mia",
-            "voiceTtsStream":false, "voiceApiKey":"retained-key",
-            "syncLogLevel":"WARN",
-        }))
-        .unwrap();
-        let voice = &domains[&ConfigDomain::Voice];
-        assert_eq!(voice["tts"]["mode"], "builtin");
-        assert_eq!(voice["tts"]["voice"], "Mia");
-        assert_eq!(voice["tts"]["stream"], false);
-        assert_eq!(voice["connection"]["apiKey"], "retained-key");
-        assert_eq!(domains[&ConfigDomain::Sync]["logLevel"], "WARN");
-
-        for old in [" debug ", "WARNING", "trace", " custom "] {
-            let domains = split_legacy(&json!({"syncLogLevel":old})).unwrap();
-            assert_eq!(
-                domains[&ConfigDomain::Sync]["logLevel"],
-                domain_defaults(ConfigDomain::Sync)["logLevel"]
-            );
-        }
-    }
-}

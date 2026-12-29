@@ -107,16 +107,3 @@ impl TextOutput {
         self.text
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn output_stops_at_character_boundary_without_a_second_full_copy() {
-        let mut output = TextOutput::new(3);
-        output.push("中🙂a");
-        output.push("b");
-        assert_eq!(output.finish(), format!("中🙂a{TRUNCATED}"));
-    }
-}

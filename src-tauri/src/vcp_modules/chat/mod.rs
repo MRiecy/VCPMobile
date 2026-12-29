@@ -9,7 +9,7 @@ pub mod context_assembler;
 pub mod context_injection;
 pub mod context_sanitizer;
 pub mod emoticon_manager;
-#[cfg(any(target_os = "ios", test))]
+#[cfg(target_os = "ios")]
 pub(crate) mod ios_reply_task;
 pub mod local_tool_loop;
 pub mod message_service;

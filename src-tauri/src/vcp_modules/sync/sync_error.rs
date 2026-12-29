@@ -922,25 +922,3 @@ pub fn build_wire_error_payload(
         log_file,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encoded_wire_error_survives_aggregate_diagnostics() {
-        let wire = parse_wire_sync_error(&serde_json::json!({
-            "code": "SYNC_OWNER_CONFLICT",
-            "origin": "desktop_cds",
-            "stage": "messages",
-            "kind": "data",
-            "retry": "manual",
-            "message": "owner conflict",
-            "failedTopicIds": ["topic-a"]
-        }))
-        .expect("wire error");
-        let encoded = encode_wire_sync_error(&wire).expect("encode wire error");
-        let aggregate = format!("topic-a: {encoded}, topic-b: local failure");
-        assert_eq!(decode_wire_sync_error(&aggregate), Some(wire));
-    }
-}

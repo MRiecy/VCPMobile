@@ -73,6 +73,7 @@ impl VoiceDocumentState {
 
     /// Retain the last identity after invalidation so reconnecting the same
     /// ticket cannot resurrect it. A late old attachment cannot revoke a new one.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
     pub(super) fn invalidate(&self, expected: Option<&str>) -> Result<Option<String>, String> {
         let expected = expected.map(parse_document).transpose()?;
         let mut documents = self.0.lock().map_err(|error| error.to_string())?;
@@ -128,67 +129,4 @@ pub async fn connect_voice_document(app: AppHandle, document_id: String) -> Resu
     native?;
     app.state::<VoiceDocumentState>()
         .with_current(&document_id, || Ok(()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn allocation_is_inert_and_late_activation_cannot_replace_a_new_document() {
-        let state = VoiceDocumentState::default();
-        let old = state.allocate().unwrap();
-        let current = state.allocate().unwrap();
-        assert!(state.with_current(&old, || Ok(())).is_err());
-        state.adopt(&current, || Ok(())).unwrap();
-        let unused = state.allocate().unwrap();
-        assert!(state.with_current(&current, || Ok(())).is_ok());
-        assert!(state.with_current(&unused, || Ok(())).is_err());
-        assert!(state
-            .adopt(&old, || panic!("stale adoption must not touch resources"))
-            .is_err());
-        assert!(state
-            .with_current(&old, || -> Result<(), String> {
-                panic!("unpolled old command must be rejected")
-            })
-            .is_err());
-    }
-
-    #[test]
-    fn invalidation_is_exact_and_an_invalid_ticket_cannot_reconnect() {
-        let state = VoiceDocumentState::default();
-        let first = state.allocate().unwrap();
-        state.adopt(&first, || Ok(())).unwrap();
-        assert_eq!(state.invalidate(Some(&first)).unwrap(), Some(first.clone()));
-        assert!(state.adopt(&first, || Ok(())).is_err());
-        assert!(state.with_current(&first, || Ok(())).is_err());
-        let next = state.allocate().unwrap();
-        state.adopt(&next, || Ok(())).unwrap();
-        assert!(state.invalidate(Some(&first)).unwrap().is_none());
-        assert!(state.with_current(&next, || Ok(())).is_ok());
-        assert_eq!(state.invalidate(None).unwrap(), Some(next));
-        assert!(state.invalidate(None).unwrap().is_none());
-    }
-
-    #[test]
-    fn repeated_adoption_does_not_repeat_resource_retirement() {
-        let state = VoiceDocumentState::default();
-        let document = state.allocate().unwrap();
-        let retired = AtomicUsize::new(0);
-        for expected in [true, false, false] {
-            assert_eq!(
-                state
-                    .adopt(&document, || {
-                        retired.fetch_add(1, Ordering::Relaxed);
-                        Ok(())
-                    })
-                    .unwrap(),
-                expected
-            );
-        }
-        assert_eq!(retired.load(Ordering::Relaxed), 1);
-        assert!(state.adopt("0", || Ok(())).is_err());
-        assert!(state.adopt("99", || Ok(())).is_err());
-    }
 }

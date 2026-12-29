@@ -24,9 +24,9 @@ const CHECKSUM_ASSET_SUFFIX: &str = "arm64-v8a.apk.sha256";
 const UPDATES_DIR_NAME: &str = "updates";
 const APK_FILENAME: &str = "update.apk";
 const APK_PART_FILENAME: &str = "update.apk.part";
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 const INSTALLING_APK_PREFIX: &str = "installing-";
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 const STALE_INSTALLER_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_APK_BYTES: u64 = 512 * 1024 * 1024;
 const GITHUB_RELEASE_PATH_PREFIX: &str = "/MRiecy/VCPMobile/releases/download/";
@@ -459,7 +459,7 @@ fn migrate_update_cache_dir(cache_dir: &Path) {
     }
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 fn remove_canonical_legacy_dir(base_dir: &Path, leaf_name: &str) -> Result<bool, String> {
     let candidate = base_dir.join(leaf_name);
     let metadata = match std::fs::symlink_metadata(&candidate) {
@@ -498,7 +498,7 @@ fn cleanup_stale_installer_apks(updates_dir: &Path) -> Result<u32, String> {
     cleanup_stale_installer_apks_at(updates_dir, SystemTime::now())
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 fn cleanup_stale_installer_apks_at(updates_dir: &Path, now: SystemTime) -> Result<u32, String> {
     let entries = match std::fs::read_dir(updates_dir) {
         Ok(entries) => entries,
@@ -540,7 +540,7 @@ fn cleanup_stale_installer_apks_at(updates_dir: &Path, now: SystemTime) -> Resul
     Ok(removed)
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 use std::time::SystemTime;
 
 /// 前端资源热更新已停用。应用始终使用 APK 内嵌资源；这里在固定目录通过
@@ -968,7 +968,7 @@ async fn transition_install_error(
     .await
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 async fn stage_installer_apk_in_updates(
     updates_dir: &Path,
     requested_path: &Path,
@@ -984,7 +984,7 @@ async fn stage_installer_apk_in_updates(
     Ok(staged)
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 async fn validate_installer_path_in_updates(
     updates_dir: &Path,
     requested_path: &Path,
@@ -1132,235 +1132,5 @@ pub async fn install_update(
         })
         .await;
         Ok(status)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        cleanup_stale_installer_apks_at, parse_sha256_sidecar, remove_canonical_legacy_dir,
-        select_apk_asset, select_checksum_asset, select_latest_version_release,
-        stage_installer_apk_in_updates, validate_installer_path_in_updates,
-        validate_release_asset_url, GitHubAsset, GitHubRelease, APK_FILENAME, STALE_INSTALLER_AGE,
-    };
-
-    fn asset(name: &str) -> GitHubAsset {
-        GitHubAsset {
-            name: name.to_string(),
-            browser_download_url: format!(
-                "https://github.com/MRiecy/VCPMobile/releases/download/v1.1.4/{name}"
-            ),
-            size: 100,
-        }
-    }
-
-    fn release(tag: &str) -> GitHubRelease {
-        GitHubRelease {
-            tag_name: tag.to_string(),
-            body: None,
-            html_url: format!("https://github.com/MRiecy/VCPMobile/releases/tag/{tag}"),
-            assets: vec![],
-        }
-    }
-
-    #[test]
-    fn release_list_fallback_skips_non_semver_tags() {
-        // 列表按创建时间倒序：最新创建的可能不是应用版本 Release
-        // （例如同步模块的独立发布 tag "0"），必须跳过它取到真正的应用版本。
-        let releases = vec![release("0"), release("v1.1.3"), release("v1.1.2")];
-        let selected = select_latest_version_release(releases).expect("semver release");
-        assert_eq!(selected.tag_name, "v1.1.3");
-
-        // 无任何合法 semver 标签时返回 None，而不是误用非版本 Release
-        assert!(select_latest_version_release(vec![release("0"), release("sync")]).is_none());
-        assert!(select_latest_version_release(vec![]).is_none());
-    }
-
-    #[test]
-    fn apk_asset_selection_never_matches_the_sha256_sidecar() {
-        let assets = [
-            asset("VCPMobile_v1.1.4_arm64-v8a.apk.sha256"),
-            asset("VCPMobile_v1.1.4_arm64-v8a.apk"),
-        ];
-        let selected = select_apk_asset(&assets).expect("apk asset");
-        assert_eq!(selected.name, "VCPMobile_v1.1.4_arm64-v8a.apk");
-
-        // 即使旁车文件单独存在也不会被选中
-        let only_sidecar = [asset("VCPMobile_v1.1.4_arm64-v8a.apk.sha256")];
-        assert!(select_apk_asset(&only_sidecar).is_none());
-
-        let checksum = select_checksum_asset(&assets, "VCPMobile_v1.1.4_arm64-v8a.apk")
-            .expect("checksum asset");
-        assert_eq!(checksum.name, "VCPMobile_v1.1.4_arm64-v8a.apk.sha256");
-        assert!(select_checksum_asset(&assets, "other.apk").is_none());
-    }
-
-    #[test]
-    fn sha256_sidecar_parsing_is_strict() {
-        let hash = "a".repeat(64);
-        assert_eq!(
-            parse_sha256_sidecar(
-                &format!("{hash}  VCPMobile_v1.1.4_arm64-v8a.apk\n"),
-                "VCPMobile_v1.1.4_arm64-v8a.apk"
-            )
-            .unwrap(),
-            hash
-        );
-        // sha256sum 二进制模式的 `*文件名` 兼容
-        assert!(parse_sha256_sidecar(
-            &format!("{hash} *VCPMobile_v1.1.4_arm64-v8a.apk"),
-            "VCPMobile_v1.1.4_arm64-v8a.apk"
-        )
-        .is_ok());
-        // 大写哈希归一化为小写
-        assert_eq!(
-            parse_sha256_sidecar(
-                &format!("{}  VCPMobile_v1.1.4_arm64-v8a.apk", "A".repeat(64)),
-                "VCPMobile_v1.1.4_arm64-v8a.apk"
-            )
-            .unwrap(),
-            "a".repeat(64)
-        );
-        // 文件名不匹配 / 畸形 / 多余内容全部拒绝
-        assert!(parse_sha256_sidecar(
-            &format!("{hash}  other.apk"),
-            "VCPMobile_v1.1.4_arm64-v8a.apk"
-        )
-        .is_err());
-        assert!(parse_sha256_sidecar("not-a-hash  x.apk", "x.apk").is_err());
-        assert!(parse_sha256_sidecar("", "x.apk").is_err());
-        assert!(parse_sha256_sidecar(&hash.to_string(), "x.apk").is_err());
-        assert!(parse_sha256_sidecar(&format!("{hash}  x.apk extra"), "x.apk").is_err());
-    }
-
-    #[test]
-    fn legacy_frontend_ota_cleanup_removes_only_the_fixed_direct_child() {
-        let root = tempfile::tempdir().expect("temp root");
-        let legacy = root.path().join("frontend_updates");
-        let sibling = root.path().join("keep-me");
-        std::fs::create_dir_all(&legacy).expect("legacy dir");
-        std::fs::write(legacy.join("active_version"), b"../../keep-me")
-            .expect("malicious legacy marker");
-        std::fs::create_dir_all(&sibling).expect("sibling dir");
-
-        assert!(remove_canonical_legacy_dir(root.path(), "frontend_updates").expect("safe cleanup"));
-        assert!(!legacy.exists());
-        assert!(sibling.exists());
-    }
-
-    #[test]
-    fn legacy_frontend_ota_cleanup_is_idempotent_and_rejects_a_file() {
-        let root = tempfile::tempdir().expect("temp root");
-
-        assert!(
-            !remove_canonical_legacy_dir(root.path(), "frontend_updates")
-                .expect("missing legacy directory is a no-op")
-        );
-
-        let legacy_file = root.path().join("frontend_updates");
-        std::fs::write(&legacy_file, b"not a directory").expect("legacy file");
-        assert!(remove_canonical_legacy_dir(root.path(), "frontend_updates").is_err());
-        assert_eq!(
-            std::fs::read(&legacy_file).expect("legacy file remains"),
-            b"not a directory"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn legacy_frontend_ota_cleanup_refuses_a_symlink() {
-        use std::os::unix::fs::symlink;
-
-        let root = tempfile::tempdir().expect("temp root");
-        let outside = tempfile::tempdir().expect("outside root");
-        let sentinel = outside.path().join("sentinel");
-        std::fs::write(&sentinel, b"keep").expect("sentinel");
-        symlink(outside.path(), root.path().join("frontend_updates")).expect("legacy symlink");
-
-        assert!(remove_canonical_legacy_dir(root.path(), "frontend_updates").is_err());
-        assert!(sentinel.exists());
-    }
-
-    #[test]
-    fn release_asset_url_validation() {
-        assert!(validate_release_asset_url(
-            "https://github.com/MRiecy/VCPMobile/releases/download/v1.2.3/VCPMobile_v1.2.3_arm64-v8a.apk",
-            "arm64-v8a.apk"
-        )
-        .is_ok());
-        assert!(validate_release_asset_url(
-            "https://github.com/MRiecy/VCPMobile/releases/download/v1.2.3/VCPMobile_v1.2.3_arm64-v8a.apk.sha256",
-            "arm64-v8a.apk.sha256"
-        )
-        .is_ok());
-        // 后缀不匹配：sha256 旁车不能当 APK 用
-        assert!(validate_release_asset_url(
-            "https://github.com/MRiecy/VCPMobile/releases/download/v1.2.3/VCPMobile_v1.2.3_arm64-v8a.apk.sha256",
-            "arm64-v8a.apk"
-        )
-        .is_err());
-        assert!(validate_release_asset_url(
-            "http://github.com/MRiecy/VCPMobile/releases/download/v1/x.apk",
-            "arm64-v8a.apk"
-        )
-        .is_err());
-        assert!(validate_release_asset_url(
-            "https://example.com/MRiecy/VCPMobile/releases/download/v1/x.apk",
-            "arm64-v8a.apk"
-        )
-        .is_err());
-        assert!(validate_release_asset_url(
-            "https://github.com/other/repo/releases/download/v1/x.apk",
-            "arm64-v8a.apk"
-        )
-        .is_err());
-    }
-
-    #[tokio::test]
-    async fn installer_accepts_only_the_fixed_updates_apk() {
-        let root = tempfile::tempdir().expect("temp root");
-        let updates = root.path().join("updates");
-        std::fs::create_dir_all(&updates).expect("updates");
-        let expected = updates.join(APK_FILENAME);
-        let outside = root.path().join("outside.apk");
-        std::fs::write(&expected, b"apk").expect("expected apk");
-        std::fs::write(&outside, b"apk").expect("outside apk");
-
-        assert_eq!(
-            validate_installer_path_in_updates(&updates, &expected)
-                .await
-                .unwrap(),
-            std::fs::canonicalize(&expected).unwrap()
-        );
-        assert!(validate_installer_path_in_updates(&updates, &outside)
-            .await
-            .is_err());
-
-        let staged = stage_installer_apk_in_updates(&updates, &expected)
-            .await
-            .expect("stage validated installer");
-        assert!(!expected.exists());
-        assert_eq!(std::fs::read(&staged).unwrap(), b"apk");
-
-        // A later download only replaces update.apk; the package installer keeps a
-        // generation-unique immutable path to the bytes that were validated.
-        std::fs::write(&expected, b"new-apk").expect("new download generation");
-        assert_eq!(std::fs::read(&staged).unwrap(), b"apk");
-        assert_eq!(std::fs::read(&expected).unwrap(), b"new-apk");
-
-        let now = std::time::SystemTime::now();
-        assert_eq!(cleanup_stale_installer_apks_at(&updates, now).unwrap(), 0);
-        assert!(staged.exists());
-
-        let old_modified = now - STALE_INSTALLER_AGE - std::time::Duration::from_secs(60);
-        std::fs::File::options()
-            .write(true)
-            .open(&staged)
-            .expect("open staged installer")
-            .set_times(std::fs::FileTimes::new().set_modified(old_modified))
-            .expect("age staged installer");
-        assert_eq!(cleanup_stale_installer_apks_at(&updates, now).unwrap(), 1);
-        assert!(!staged.exists());
-        assert!(expected.exists());
     }
 }

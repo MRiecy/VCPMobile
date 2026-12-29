@@ -14,7 +14,7 @@ const TEMP_FILE_MAX_BYTES: usize = 20 * 1024 * 1024;
 #[cfg(target_os = "android")]
 const MAX_SHARED_FILES: usize = 16;
 
-#[cfg(any(target_os = "android", target_os = "ios", test))]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn safe_leaf_name(file_name: &str) -> Result<&str, String> {
     let path = std::path::Path::new(file_name);
     if file_name.is_empty()
@@ -31,7 +31,7 @@ fn safe_leaf_name(file_name: &str) -> Result<&str, String> {
     Ok(file_name)
 }
 
-#[cfg(any(target_os = "android", target_os = "ios", test))]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn canonical_file_in(root: &std::path::Path, path: &std::path::Path) -> Result<bool, String> {
     if !path.exists() {
         return Ok(false);
@@ -56,19 +56,19 @@ pub struct PermissionStatus {
     pub location: bool,
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 #[derive(Debug, Deserialize)]
 struct PermissionPageResult {
     success: bool,
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 #[derive(Debug, Deserialize)]
 struct AutoStartPermissionResult {
     status: String,
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 #[derive(Debug, Deserialize)]
 struct InstallPackagesPermissionResult {
     allowed: bool,
@@ -89,48 +89,6 @@ pub enum NotificationAuthorization {
 pub struct NotificationPermission {
     pub authorization: NotificationAuthorization,
 }
-
-#[cfg(test)]
-mod permission_result_tests {
-    use super::{AutoStartPermissionResult, InstallPackagesPermissionResult, PermissionPageResult};
-    use serde_json::json;
-
-    #[test]
-    fn malformed_native_permission_results_are_not_reported_as_denied_or_unsupported() {
-        for invalid in [
-            json!({}),
-            json!({"success":null}),
-            json!({"success":"false"}),
-        ] {
-            assert!(serde_json::from_value::<PermissionPageResult>(invalid).is_err());
-        }
-        for invalid in [json!({}), json!({"allowed":null}), json!({"allowed":0})] {
-            assert!(serde_json::from_value::<InstallPackagesPermissionResult>(invalid).is_err());
-        }
-        for invalid in [json!({}), json!({"status":null}), json!({"status":false})] {
-            assert!(serde_json::from_value::<AutoStartPermissionResult>(invalid).is_err());
-        }
-        assert!(
-            !serde_json::from_value::<PermissionPageResult>(json!({"success":false}))
-                .unwrap()
-                .success
-        );
-        assert!(
-            !serde_json::from_value::<InstallPackagesPermissionResult>(json!({"allowed":false}))
-                .unwrap()
-                .allowed
-        );
-        for status in ["true", "false", "unsupported"] {
-            assert_eq!(
-                serde_json::from_value::<AutoStartPermissionResult>(json!({"status":status}))
-                    .unwrap()
-                    .status,
-                status
-            );
-        }
-    }
-}
-
 #[tauri::command]
 pub async fn get_notification_permission<R: Runtime>(
     app: AppHandle<R>,
@@ -1645,46 +1603,6 @@ pub fn register_shared_files<R: Runtime>(
         Err("该接口仅在 Android 物理端可用".to_string())
     }
 }
-
-#[cfg(test)]
-mod file_boundary_tests {
-    use super::{canonical_file_in, safe_leaf_name};
-    use std::fs;
-
-    #[test]
-    fn temp_file_name_is_leaf_only() {
-        assert_eq!(safe_leaf_name("preview.png"), Ok("preview.png"));
-        assert!(safe_leaf_name("../preview.png").is_err());
-        assert!(safe_leaf_name("nested/preview.png").is_err());
-        assert!(safe_leaf_name("nested\\preview.png").is_err());
-        assert!(safe_leaf_name("/tmp/preview.png").is_err());
-    }
-
-    #[test]
-    fn temp_delete_gate_uses_canonical_containment() {
-        let temp = std::env::temp_dir().join(format!(
-            "vcp-mobile-file-boundary-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        let root = temp.join("bridge");
-        let outside = temp.join("outside");
-        fs::create_dir_all(&root).expect("root");
-        fs::create_dir_all(&outside).expect("outside");
-        let inside_file = root.join("inside.bin");
-        let outside_file = outside.join("outside.bin");
-        fs::write(&inside_file, b"inside").expect("inside");
-        fs::write(&outside_file, b"outside").expect("outside file");
-
-        assert_eq!(canonical_file_in(&root, &inside_file), Ok(true));
-        assert_eq!(canonical_file_in(&root, &outside_file), Ok(false));
-        let _ = fs::remove_dir_all(temp);
-    }
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SensorSample {

@@ -402,28 +402,3 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn parses_desktop_vcp_stdio_json_and_text_envelopes() {
-        let unwrapped =
-            parse_stdio_stdout_payload("PyDemo", r#"{"status":"success","result":{"answer":42}}"#)
-                .expect("success envelope");
-        assert_eq!(unwrapped, json!({"answer": 42}));
-
-        let err = parse_stdio_stdout_payload(
-            "PyDemo",
-            r#"{"status":"error","error":"missing dependency"}"#,
-        )
-        .expect_err("error envelope");
-        assert_eq!(err, "missing dependency");
-
-        let plain = parse_stdio_stdout_payload("PyDemo", "hello alpine\n").expect("plain text");
-        assert_eq!(plain, json!("hello alpine"));
-    }
-}

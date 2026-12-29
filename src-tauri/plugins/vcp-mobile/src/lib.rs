@@ -5,7 +5,7 @@ use tauri::{
 
 pub mod cli;
 pub mod events;
-#[cfg(any(target_os = "ios", test))]
+#[cfg(target_os = "ios")]
 mod ios;
 mod screen;
 pub mod stream;

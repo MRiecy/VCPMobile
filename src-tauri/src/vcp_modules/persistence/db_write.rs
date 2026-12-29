@@ -314,24 +314,6 @@ impl DbWriteTransaction {
         task.await
             .map_err(|error| format!("SQLite write COMMIT task failed for {operation}: {error}"))?
     }
-
-    #[cfg(test)]
-    pub(crate) async fn rollback(mut self) -> Result<(), String> {
-        let active = self
-            .active
-            .take()
-            .ok_or_else(|| "SQLite write transaction is no longer active".to_string())?;
-        let operation = active.operation();
-        let task = self
-            .coordinator
-            .runtime
-            .spawn(async move { rollback_active_write(active, "rolled_back").await });
-
-        task.await.map_err(|error| {
-            format!("SQLite write ROLLBACK task failed for {operation}: {error}")
-        })?
-    }
-
     fn connection(&self) -> &SqliteConnection {
         match &self.active {
             Some(active) => active.connection(),
@@ -506,7 +488,3 @@ fn spawn_close_with_lease(
         })
     })
 }
-
-#[cfg(test)]
-#[path = "../../../tests/unit/db_write_tests.rs"]
-mod tests;

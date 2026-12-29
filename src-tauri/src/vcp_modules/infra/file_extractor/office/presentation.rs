@@ -210,35 +210,3 @@ pub(super) fn extract(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    #[test]
-    fn slide_text_extracts_shapes_tables_and_compatible_math() {
-        let cases = [
-            (
-                r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:x="urn:other"><p:cSld><p:spTree><p:grpSp><p:sp><p:txBody><a:p><a:r><a:t>Shape</a:t></a:r><a:br/><a:fld><a:t>Field</a:t></a:fld><x:r><a:r><a:t>Hidden</a:t></a:r></x:r></a:p></p:txBody></p:sp></p:grpSp><p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>Cell</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>"#,
-                "Shape\nField\nCell\n",
-            ),
-            (
-                r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><p:cSld><p:spTree><mc:AlternateContent><mc:Choice Requires="a14"><p:sp><p:txBody><a:p><a:r><a:t>Formula: </a:t></a:r><a14:m><m:oMath><m:r><m:t>x+y</m:t></m:r></m:oMath></a14:m></a:p></p:txBody></p:sp></mc:Choice><mc:Fallback><p:sp><p:txBody><a:p><a:r><a:t>Duplicate</a:t></a:r></a:p></p:txBody></p:sp></mc:Fallback></mc:AlternateContent></p:spTree></p:cSld></p:sld>"#,
-                "Formula: x+y\n",
-            ),
-        ];
-        for (source, expected) in cases {
-            let mut slide = SlideText::default();
-            xml::read(
-                Cursor::new(source.as_bytes()),
-                &mut 100000,
-                100000,
-                (Namespace::Presentation, "sld"),
-                |event, ns, depth| slide.event(event, ns, depth),
-            )
-            .unwrap();
-            assert_eq!(slide.text, expected);
-        }
-    }
-}

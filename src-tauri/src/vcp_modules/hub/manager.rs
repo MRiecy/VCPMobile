@@ -359,23 +359,6 @@ impl HubConnectionManager {
             .upload_message_attachments(app, db.inner(), client, hub_epoch, targets, force)
             .await)
     }
-
-    #[cfg(test)]
-    pub(crate) async fn configure_test_online(
-        &self,
-        client: HubClient,
-        hub_epoch: &str,
-        attachments_dir: PathBuf,
-    ) {
-        *self.inner.active_client.write().await = Some(client);
-        *self.inner.test_attachments_dir.write().await = Some(attachments_dir);
-        let mut st = self.inner.status.write().await;
-        st.enabled = true;
-        st.state = HubConnectionState::HubOnline;
-        st.cds_ready = true;
-        st.hub_epoch = Some(hub_epoch.to_string());
-    }
-
     /// Step 2 best-effort post-send hook: only invoked AFTER a user message with ready
     /// local CAS attachments has committed to SQLite. No-ops cleanly when Hub is offline
     /// (durable offline-retry upload queuing arrives in Step 3's Unified Outbox).

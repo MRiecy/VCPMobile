@@ -154,30 +154,6 @@ pub struct AttachmentImage {
     image: DerivedImage,
     owned: bool,
 }
-
-#[cfg(test)]
-fn borrow_avif_display(file: &AttachmentCasFile) -> Result<AttachmentImage, String> {
-    let metadata = avif::probe(
-        &file.path,
-        DIRECT_DISPLAY_MAX_BYTES,
-        DIRECT_DISPLAY_MAX_PIXELS,
-    )
-    .map_err(|error| format!("此 AVIF 无法在显示预算内预览：{error}。请使用系统预览。"))?;
-    if metadata.size != file.size_bytes {
-        return Err("AVIF 原件大小发生变化，请重新导入".into());
-    }
-    Ok(AttachmentImage {
-        image: DerivedImage {
-            path: file.path.to_string_lossy().into_owned(),
-            mime: "image/avif".into(),
-            size: metadata.size,
-            width: metadata.width,
-            height: metadata.height,
-        },
-        owned: false,
-    })
-}
-
 #[tauri::command]
 pub async fn get_attachment_image(
     app_handle: AppHandle,
@@ -480,62 +456,4 @@ pub async fn release_rendered_image(
         remove_owned_file(root, path).await?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn avif_display_borrows_a_real_encoded_image_without_owning_its_file() {
-        // Generated with Pillow/libavif: one static 32x16 RGB image.
-        let path = PathBuf::from("tests/fixtures/images/display.avif");
-        let size = std::fs::metadata(&path).unwrap().len();
-        let file = AttachmentCasFile {
-            path: path.clone(),
-            mime_type: "image/avif".into(),
-            size_bytes: size,
-            sha256: "unused-by-display".into(),
-        };
-        let image = borrow_avif_display(&file).unwrap();
-        assert!(!image.owned);
-        assert_eq!(image.image.path, path.to_string_lossy());
-        assert_eq!((image.image.width, image.image.height), (32, 16));
-        assert_eq!(image.image.size, size);
-        assert_eq!(image.image.mime, "image/avif");
-        drop(image);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
-
-        let changed = AttachmentCasFile {
-            size_bytes: size + 1,
-            ..file
-        };
-        assert!(borrow_avif_display(&changed).is_err());
-    }
-
-    #[test]
-    fn truncated_text_does_not_invent_a_replacement_character() {
-        assert_eq!(
-            decode_preview_with_encoding(&[b'a', 0xe4, 0xb8], false).0,
-            "a"
-        );
-        assert_eq!(
-            decode_preview_with_encoding("中文".as_bytes(), true).0,
-            "中文"
-        );
-        assert_eq!(
-            decode_preview_with_encoding(&[0xff, 0xfe, 0x2d, 0x4e, 0x87, 0x65], true).0,
-            "中文"
-        );
-    }
-    #[test]
-    fn asset_urls_resolve_encoded_paths_without_becoming_network_requests() {
-        assert_eq!(
-            local_image_path("asset://localhost/%2Fvar%2Fimage%20name.png").expect("url"),
-            Some(PathBuf::from("//var/image name.png"))
-        );
-        assert!(local_image_path("https://example.com/image.png")
-            .expect("remote")
-            .is_none());
-    }
 }

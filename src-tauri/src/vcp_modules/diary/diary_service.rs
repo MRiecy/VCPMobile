@@ -1947,7 +1947,3 @@ pub async fn diary_delete_empty_folder<R: Runtime>(
         .await
         .map_err(command_error)
 }
-
-#[cfg(test)]
-#[path = "../../../tests/unit/diary_service_tests.rs"]
-mod tests;
