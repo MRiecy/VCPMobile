@@ -105,20 +105,19 @@
 
 | 契约面 | 实际消费的 VChat 现有接口（无需上游新增） | 解决的问题 |
 | --- | --- | --- |
-| **1. 单一索引水位、目录级增量与线速全量流** | 复用 CDS 唯一 `chat_data.sqlite3`（Schema v4：实体表内置 `change_seq` 水位列 + `topics` 预聚合与 `is_sidechat`/`is_archived` 标记 + `owners.owner_mode` 白名单过滤 + WAL 独立只读连接池 + `src/hub_feed.rs`），提供回环 `/v1/hub/{info,bootstrap,changes,topics/.../messages,bulk/messages,events}`；`rust_mobile_hub` 保持无状态，负责对外鉴权、JSON `zstd`/`gzip` 压缩、单连接 `zstd` 连续全量流、`/ws-hub` 推送与出口黑箱投影 | 零重复库/日志表/监听器，读写 0 阻塞；目录全量实时同步，正文支持按需分页、自动后台全量纯文本镜像（`hub.autoCacheHistory`）与手动一键线速缓存三合一，彻底替代老 Wire 1.6 |
+| **1. 单一索引双水位、目录级增量与线速全量流** | 复用 CDS 唯一 `chat_data.sqlite3`（Hub-Native Schema v5：实体表内置 `change_seq` 目录水位列 + `topics.msg_change_seq` 正文独立水位列 + `topics` 预聚合与 `is_sidechat`/`is_archived` 标记 + `owners.owner_mode` 白名单过滤 + WAL 独立只读连接池 + `src/hub_feed.rs`，零旧同步哈希/排序列），提供回环 `/v1/hub/{info,bootstrap,changes,topics/.../messages,bulk/messages,events}`；`rust_mobile_hub` 保持无状态，负责对外鉴权、JSON `zstd`/`gzip` 压缩、单连接 `zstd` 连续全量流、`/ws-hub` 推送与出口黑箱投影 | 零重复库/日志表/监听器，读写 0 阻塞；话题改名与顶部新建零正文误脏；目录全量实时同步，正文支持按需分页、自动后台全量纯文本镜像（`hub.autoCacheHistory`）与手动一键线速缓存三合一，彻底替代老 Wire 1.6 |
 | **2. 统一对话意图与历史写入** | 经 `modules/services/mobileHub/` 托管层调用 `chatCoreHost.command(...)` → `ChatCore` `POST /v1/chat/{submit,stop,withdraw,resume,history}`（带 `receipt` 幂等回执与 `expect` SHA-256 乐观锁）；实体/话题 CRUD、分支与归档由 `modules/services/mobileHub/` 复调 `pluginAgentOperationService`、主进程 `{agentHandlers, groupChatHandlers, topicLibraryHandlers}` 及 `topicArchiveHost.js` | 桌面原生执行单聊与白名单群聊（`sequential`/`naturerandom`/`invite_only`/`jev`）；完整保留原生 JSON；离线回灌经 `history` 串行合入且不擦除 `isLiveReference` |
 | **3. 实时流式订阅** | `rust_mobile_hub` 经 `viewToken` 直连 `ChatCore` `POST /v1/chat/view`（Step 1 以 `{ topics: [], intervalMs: 250 }` 订阅全局 `activity`，避开 `/v1/chat/host` 的 `sent_given` 副作用与冗余大包；Step 3 按手机活跃话题订阅流式增量，自带游标合并与 `intervalMs` 控频）并经 `/ws-hub` 转发 | 桌面与手机共享同一实时流源，手机 Rust 层喂入现有 `AuroraBuffer` |
 | **4. 附件 CAS 与双通道全文检索** | 直接流式反代 `ChatCore` `POST /v1/chat/attachments`、`GET /v1/chat/attachments/{id}?thumb=...`（含 `Range`/`ETag`），并扩展 CDS 现有 Tantivy 搜索支持跨 owner 多维筛选；移动端按 D3 自动分流（在线中枢全库 + 本机未同步增量归并，离线/超时自动秒回本机 FTS5，零开关） | 闭环跨端多模态附件，兼顾在线全库检索与离线毫秒级本机检索，不建第二套桌面索引 |
 
 ---
 
-## 5. 旧 `VCPMobileSync` 插件的演进定位
+## 5. 旧同步体系清扫状态（零兼容退场）
 
-| 时期 | `VCPMobileSync` 角色定位 | 与新中枢 `rust_mobile_hub` 的关系 |
+| 侧端 | 当前状态 | 剩余清扫项 |
 | --- | --- | --- |
-| **现行（Step 0）** | 纯 CDS Wire 1.6 同步网关（`fc6ccca8` 冻结） | — |
-| **Step 1–4（渐进建设期）** | **原地彻底冻结、一行不改**，仅保留作过渡期老手动同步通道 | **100% 物理脱钩**；新中枢在 VChat 根目录 `rust_mobile_hub/` + `modules/services/mobileHub/` 独立演进，不共享 `index.js`、`config.env` 或端口 |
-| **Step 5（终局收口）** | **彻底清扫退场**：解耦 `storage.rs`/`ingest.rs` 中对 `sync_wire.rs` 的依赖并清理 `rust_chat_data_service` 内 `sync.rs`/`sync_wire.rs`/`/v3/sync/*`、将 `archiveFence.js`（`main.js:1377`）迁入 `modules/services/archiveFence.js` 后移除旧 `VCPMobileSync`（含 `package.json:235`）与 Mobile 旧 `vcp_modules/{sync,sync_executor}/`（`DeleteExecutor` 迁入 `maintenance_manager.rs`） | `rust_mobile_hub` 与 `modules/services/mobileHub/` 纹丝不动，双仓彻底清干净旧 Wire 1.6 垃圾 |
+| **VChat 桌面侧（已完成 ✅）** | `VCPMobileSync` 插件已于 Step 1.5（`25e159ab`）彻底卸载删除（`archiveFence.js` 已迁入 `modules/services/archiveFence.js`）；CDS 中 `sync.rs`、`sync_wire.rs`、`/v3/sync/*` 与旧同步字段（`topic_ordinal`/`config_hash`/`content_hash`/`message_hash`/`last_revision`/`indexed_at`）已于 `ec8fa6dd` 彻底清除，重塑为 Hub-Native Schema v5 | **零剩余**：VChat 侧不再存在任何 Wire 1.6 旧同步代码或过渡兼容负担 |
+| **VCPMobile 移动侧（Step 5 收口）** | 已切至 VCPMobile 2.0 单一起始库 `0001_initial_schema.sql`；旧 `vcp_modules/{sync,sync_executor}/`、`syncSession.ts` 与表上 `config_hash`/`content_hash` 列当前仅因 15+ 业务模块引用暂留 | Step 5 统一拆除 `vcp_modules/{sync,sync_executor}/`、`syncSession.ts` 与旧哈希列（将 `DeleteExecutor` 迁入 `maintenance_manager.rs`），过渡期**严禁为其新增或保留任何兼容代码** |
 
 ---
 
