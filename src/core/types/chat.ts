@@ -204,6 +204,14 @@ export interface AttachmentRegisterProgressDto {
   stableId: string;
 }
 
+export interface LiveReferenceMeta {
+  refOrder?: number;
+  displayName: string;
+  sourcePath: string;
+  liveSource: "workspace" | "external" | "note" | string;
+  hiddenInContext?: boolean;
+}
+
 /**
  * ChatMessage 接口定义，严格对齐 Rust 端的 MessageSyncDTO / ChatMessage
  */
@@ -223,6 +231,8 @@ export interface ChatMessage {
   isGroupMessage?: boolean;
   finishReason?: string;
   attachments?: Attachment[];
+  remoteOrdinal?: number | null;
+  liveReferences?: LiveReferenceMeta[];
   topicId?: string;
   content_hash?: string;
 

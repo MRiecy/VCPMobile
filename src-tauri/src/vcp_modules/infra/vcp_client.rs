@@ -4431,6 +4431,12 @@ mod offline_completed_tests {
         .execute(&pool)
         .await
         .expect("stop intent schema");
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0109_hub_foundation.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("hub foundation schema");
         sqlx::raw_sql(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'offline-agent', 'Agent', 'test', 1);

@@ -123,6 +123,7 @@ export function normalizeParsedConfigBackup(backup: RawParsedConfigBackup): Pars
 
 const DOMAIN_LABELS: Record<keyof AppSettings, string> = {
   identity: '用户身份', server: '主服务器连接', log: '日志连接', sync: '数据同步',
+  hub: 'VChat 中枢',
   distributed: '分布式系统', conversation: '对话辅助', voice: '语音服务', navigation: '侧栏排序',
   jev: 'JEV 设置',
 };

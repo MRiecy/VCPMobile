@@ -1,6 +1,8 @@
 import { computed, onScopeDispose, ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { ChatMessage } from '../types/chat';
+import { clearHtmlCache, clearMessageCache } from '../utils/astRenderer';
 import { useChatSessionStore, type ConversationKey } from './chatSessionStore';
 import { useChatStreamStore } from './chatStreamStore';
 import { useNotificationStore } from './notification';
@@ -19,6 +21,7 @@ interface WindowPage {
   messages: ChatMessage[];
   hasMoreOlder: boolean;
   hasMoreNewer: boolean;
+  offlineGapBefore?: boolean;
   pinned: boolean;
   anchorId?: string | null;
   anchorRemoved: boolean;
@@ -29,8 +32,16 @@ interface WindowPage {
 type TopicKey = Omit<ConversationKey, 'epoch'>;
 const matchesTopic = (left: TopicKey, right: TopicKey) =>
   left.ownerId === right.ownerId && left.ownerType === right.ownerType && left.topicId === right.topicId;
+
+const remoteOrdinalSortKey = (message: ChatMessage): number =>
+  typeof message.remoteOrdinal === 'number' && Number.isFinite(message.remoteOrdinal)
+    ? message.remoteOrdinal
+    : Number.MAX_SAFE_INTEGER;
+
 export const compareMessages = (a: ChatMessage, b: ChatMessage) =>
-  a.timestamp - b.timestamp || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  remoteOrdinalSortKey(a) - remoteOrdinalSortKey(b)
+  || a.timestamp - b.timestamp
+  || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 /** One projection of the Rust-accepted observation window. Scroll physics stay in ChatView. */
 export function useChatWindow() {
@@ -43,6 +54,7 @@ export function useChatWindow() {
   const loadedWindowRevision = ref<number | null>(null);
   const hasMoreHistory = ref(false);
   const hasEvictedNewer = ref(false);
+  const offlineGapBefore = ref(false);
   const anchorRemoved = ref(false);
   const replacementAnchorId = ref<string | null>(null);
   const pinned = ref(false);
@@ -70,6 +82,7 @@ export function useChatWindow() {
   }
   let reading: Read | null = null;
   let disposed = false;
+  let unlistenHubTopic: UnlistenFn | null = null;
   const resetHistoryForConversation = () => {
     reading = null;
     currentChatHistory.value = [];
@@ -77,13 +90,19 @@ export function useChatWindow() {
     loadedWindowRevision.value = null;
     hasMoreHistory.value = false;
     hasEvictedNewer.value = false;
+    offlineGapBefore.value = false;
     anchorRemoved.value = false;
     replacementAnchorId.value = null;
     pinned.value = false;
     isLoadingHistory.value = false;
     activeAnchorId.value = null;
   };
-  onScopeDispose(() => { disposed = true; reading = null; });
+  onScopeDispose(() => {
+    disposed = true;
+    reading = null;
+    unlistenHubTopic?.();
+    unlistenHubTopic = null;
+  });
 
   // Capture committed changes across the SQLite/IPC await. A burst larger
   // than a whole window requests one fresh baseline instead of growing a log.
@@ -152,7 +171,11 @@ export function useChatWindow() {
         const known = force || !changes || mode === 'around' || mode === 'latest'
           ? []
           : existing.filter(row => !changes.has(row.id)).map(row => ({
-            id: row.id, contentHash: row.content_hash, finishReason: row.finishReason, updatedAt: row.updatedAt,
+            id: row.id,
+            contentHash: row.content_hash,
+            finishReason: row.finishReason,
+            updatedAt: row.updatedAt,
+            remoteOrdinal: row.remoteOrdinal ?? null,
           }));
         task.changed = new Set();
         const page = mode === 'reconcile'
@@ -181,7 +204,8 @@ export function useChatWindow() {
         const byId = new Map(existing.map(row => [row.id, row]));
         let addedCount = 0;
         for (const row of page.messages) {
-          if (!byId.has(row.id)) addedCount++;
+          if (byId.has(row.id)) clearMessageCache(row.id);
+          else addedCount++;
           byId.set(row.id, streams.acceptPersistedMessage(key, row));
         }
         const rows = page.memberIds.map(id => {
@@ -195,6 +219,7 @@ export function useChatWindow() {
         currentChatHistory.value = rows;
         hasMoreHistory.value = page.hasMoreOlder;
         hasEvictedNewer.value = page.hasMoreNewer;
+        offlineGapBefore.value = Boolean(page.offlineGapBefore);
         anchorRemoved.value = page.anchorRemoved;
         replacementAnchorId.value = page.replacementAnchorId;
         pinned.value = page.pinned;
@@ -235,6 +260,23 @@ export function useChatWindow() {
     const result = await read(ready.value ? 'reconcile' : 'open', force);
     if (result.error) throw result.error;
   };
+  void listen<{
+    ownerType: string;
+    ownerId: string;
+    topicId: string;
+    historyReset?: boolean;
+  }>('vcp-hub-topic-updated', ({ payload }) => {
+    if (disposed || !payload) return;
+    const key = session.currentConversationKey;
+    if (!key || !matchesTopic(key, payload as TopicKey)) return;
+    if (payload.historyReset) clearHtmlCache();
+    void reconcileWindow(Boolean(payload.historyReset)).catch((error) => {
+      console.warn('[ChatWindow] Hub active topic reconcile failed:', error);
+    });
+  }).then((unlisten) => {
+    if (disposed) unlisten();
+    else unlistenHubTopic = unlisten;
+  }).catch(() => {});
   const loadMoreHistory = (pinOlder = true) => ready.value && hasMoreHistory.value
     ? read('older', false, pinOlder) : Promise.resolve<HistoryPageResult>({ addedCount: 0, aborted: true });
   const loadNewerHistory = () => ready.value && hasEvictedNewer.value
@@ -251,7 +293,7 @@ export function useChatWindow() {
     return ensureWindow();
   };
   return { currentChatHistory, loadedConversationKey, loadedWindowRevision, isLoadingHistory, hasMoreHistory,
-    hasEvictedNewer, followingLatest, pinned, anchored, isDetachedFromLatest, anchorRemoved, replacementAnchorId, ready, canCommitConversation,
+    hasEvictedNewer, offlineGapBefore, followingLatest, pinned, anchored, isDetachedFromLatest, anchorRemoved, replacementAnchorId, ready, canCommitConversation,
     noteMessageChange, projectLiveMessage, ensureWindow, loadMoreHistory, loadNewerHistory, jumpToMessage, returnToLatest,
     reconcileWindow, resetHistoryForConversation };
 }

@@ -1341,8 +1341,9 @@ onUnmounted(() => {
           </div>
 
           <AttachmentPreview 
-            v-if="bubbleIndex === 0 && message.attachments && message.attachments.length > 0" 
-            :attachments="message.attachments"
+            v-if="bubbleIndex === 0 && ((message.attachments && message.attachments.length > 0) || (message.liveReferences && message.liveReferences.length > 0))" 
+            :attachments="message.attachments || []"
+            :live-references="message.liveReferences"
             :message-id="message.id"
             :topic-id="message.topicId || sessionStore.currentTopicId || undefined"
             class="pt-3 border-t border-black/5 dark:border-white/5" 

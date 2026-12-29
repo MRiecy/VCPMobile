@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { useGlobalSearchStore } from "@/features/globalsearch/globalSearchStore";
-import type { FtsSearchResultItem } from "@/features/globalsearch/types";
+import type { FtsSearchResultItem, GlobalSearchResponse, SearchSource } from "@/features/globalsearch/types";
 import { clearInvokeMocks, invokeMock, mockInvoke } from "@/tests/mocks/tauri";
 
 function deferred<T>() {
@@ -32,6 +32,13 @@ function makePage(start: number, count: number): FtsSearchResultItem[] {
   return Array.from({ length: count }, (_, i) => item(`m${start + i}`, start + i));
 }
 
+function makeResponse(
+  items: FtsSearchResultItem[],
+  source: SearchSource = "local",
+): GlobalSearchResponse {
+  return { items, source };
+}
+
 describe("globalSearchStore", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
@@ -39,8 +46,8 @@ describe("globalSearchStore", () => {
   });
 
   it("drops stale search responses via generation guard", async () => {
-    const first = deferred<FtsSearchResultItem[]>();
-    const second = deferred<FtsSearchResultItem[]>();
+    const first = deferred<GlobalSearchResponse>();
+    const second = deferred<GlobalSearchResponse>();
     const requests = [first, second];
     let index = 0;
     mockInvoke("search_messages_fts", () => requests[index++].promise);
@@ -52,20 +59,25 @@ describe("globalSearchStore", () => {
     const p2 = store.search();
 
     // 后发起的先返回
-    second.resolve([item("new", 200)]);
+    second.resolve(makeResponse([item("new", 200)], "hub"));
     await p2;
     expect(store.results.map((r) => r.msgId)).toEqual(["new"]);
+    expect(store.searchSource).toBe("hub");
     expect(store.searching).toBe(false);
 
     // 先发起的迟到响应必须被丢弃
-    first.resolve([item("stale", 100)]);
+    first.resolve(makeResponse([item("stale", 100)], "local"));
     await p1;
     expect(store.results.map((r) => r.msgId)).toEqual(["new"]);
+    expect(store.searchSource).toBe("hub");
   });
 
 
   it("paginates with keyset cursor from the last result", async () => {
-    const pages = [makePage(1000, 50), makePage(900, 20)];
+    const pages = [
+      makeResponse(makePage(1000, 50), "hub"),
+      makeResponse(makePage(900, 20), "local_fallback"),
+    ];
     let index = 0;
     mockInvoke("search_messages_fts", () => pages[index++]);
 
@@ -73,6 +85,7 @@ describe("globalSearchStore", () => {
     store.query = "关键词";
     await store.search();
     expect(store.results).toHaveLength(50);
+    expect(store.searchSource).toBe("hub");
     expect(store.limited).toBe(true);
 
     await store.loadMore();
@@ -80,13 +93,21 @@ describe("globalSearchStore", () => {
     expect(secondCall.filter.beforeTimestamp).toBe(1049);
     expect(secondCall.filter.beforeMessageId).toBe("m1049");
     expect(store.results).toHaveLength(70);
+    expect(store.searchSource).toBe("local_fallback");
     expect(store.limited).toBe(false);
+
+    store.reset();
+    expect(store.searchSource).toBeNull();
   });
 
   it("releases a stale load-more request when a new search starts", async () => {
-    const stalePage = deferred<FtsSearchResultItem[]>();
-    const freshSearch = deferred<FtsSearchResultItem[]>();
-    const responses = [Promise.resolve(makePage(1000, 50)), stalePage.promise, freshSearch.promise];
+    const stalePage = deferred<GlobalSearchResponse>();
+    const freshSearch = deferred<GlobalSearchResponse>();
+    const responses = [
+      Promise.resolve(makeResponse(makePage(1000, 50), "local")),
+      stalePage.promise,
+      freshSearch.promise,
+    ];
     let index = 0;
     mockInvoke("search_messages_fts", () => responses[index++]);
 
@@ -101,12 +122,13 @@ describe("globalSearchStore", () => {
     const freshRequest = store.search();
     expect(store.loadingMore).toBe(false);
 
-    freshSearch.resolve([item("fresh", 2000)]);
+    freshSearch.resolve(makeResponse([item("fresh", 2000)], "hub"));
     await freshRequest;
-    stalePage.resolve([]);
+    stalePage.resolve(makeResponse([], "local"));
     await staleRequest;
 
     expect(store.results.map((result) => result.msgId)).toEqual(["fresh"]);
+    expect(store.searchSource).toBe("hub");
     expect(store.loadingMore).toBe(false);
   });
 

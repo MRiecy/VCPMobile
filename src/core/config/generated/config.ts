@@ -23,6 +23,8 @@ export type LogConfig = { url: string, key: string, };
 
 export type SyncConfig = { serverUrl: string, httpUrl: string, token: string, logLevel: string, prerenderEnabled: boolean, };
 
+export type HubConfig = { enabled: boolean, url: string, token: string, autoCacheHistory: boolean, };
+
 export type DistributedConfig = { enabled: boolean, wsUrl: string, vcpKey: string, deviceName: string, };
 
 export type ConversationConfig = { topicSummaryModel: string, pdfProcessingMode: PdfProcessingMode, };
@@ -45,9 +47,9 @@ export type JevConfig = { enabled: boolean, provider: JevProvider, typesafe: Jev
 
 export type NavigationConfig = { agentOrder: Array<string>, groupOrder: Array<string>, };
 
-export type Settings = { identity: IdentityConfig, server: ServerConfig, log: LogConfig, sync: SyncConfig, distributed: DistributedConfig, conversation: ConversationConfig, voice: VoiceConfig, jev: JevConfig, navigation: NavigationConfig, };
+export type Settings = { identity: IdentityConfig, server: ServerConfig, log: LogConfig, sync: SyncConfig, hub: HubConfig, distributed: DistributedConfig, conversation: ConversationConfig, voice: VoiceConfig, jev: JevConfig, navigation: NavigationConfig, };
 
-export type ConfigDomain = "identity" | "server" | "log" | "sync" | "distributed" | "conversation" | "voice" | "jev" | "navigation";
+export type ConfigDomain = "identity" | "server" | "log" | "sync" | "hub" | "distributed" | "conversation" | "voice" | "jev" | "navigation";
 
 export type FieldIssue = { domain: ConfigDomain, field: string, code: string, message: string, };
 

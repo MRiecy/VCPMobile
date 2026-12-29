@@ -239,6 +239,13 @@ const activeFilterCount = computed(
     (store.timeRange !== 'all' ? 1 : 0),
 );
 
+const searchSourceLabel = computed(() => {
+  if (!store.hasSearched || !store.searchSource) return '';
+  if (store.searchSource === 'hub') return '中枢全库';
+  if (notificationStore.hubStatus.enabled) return '仅本机缓存';
+  return '';
+});
+
 // ---------- 结果渲染 ----------
 interface SnippetSegment {
   text: string;
@@ -357,6 +364,7 @@ const jumpToResult = async (item: FtsSearchResultItem) => {
         >
           <SlidersHorizontal :size="13" class="gs-filter-icon" />
           <span class="gs-filter-summary">{{ filterSummary }}</span>
+          <span v-if="searchSourceLabel" data-testid="gs-source-tag" class="gs-source-tag">{{ searchSourceLabel }}</span>
           <span v-if="activeFilterCount" class="gs-filter-badge">{{ activeFilterCount }}</span>
           <ChevronDown :size="14" class="gs-filter-chevron" :class="{ open: filterOpen }" />
         </button>
@@ -667,6 +675,17 @@ const jumpToResult = async (item: FtsSearchResultItem) => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.gs-source-tag {
+  flex-shrink: 0;
+  font-family: ui-monospace, monospace;
+  font-size: 10px;
+  color: var(--secondary-text);
+  opacity: 0.65;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(128, 128, 128, 0.2);
 }
 
 .gs-filter-badge {

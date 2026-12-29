@@ -4,10 +4,12 @@ use super::chat_focus::{
 use super::topic_service::{TopicSortMode, TOPIC_LIST_QUERY};
 use super::voice_service::{self, VoiceCallState};
 use crate::vcp_modules::db_manager::DbState;
-use crate::vcp_modules::topic_types::OwnerKey;
+use crate::vcp_modules::hub::{ActiveTopicView, HubConnectionManager};
+use crate::vcp_modules::infra::file_manager;
+use crate::vcp_modules::topic_types::{OwnerKey, TopicKey};
 use serde::Serialize;
 use sqlx::{SqliteConnection, SqlitePool};
-use tauri::{AppHandle, Runtime, State};
+use tauri::{AppHandle, Manager, Runtime, State};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,7 +104,8 @@ async fn live_topic(
 
 /// Selection uses one SQLite read snapshot. Its result is only a candidate until
 /// the call owner rechecks the document, intent and deletion scope at commit.
-async fn resolve_target(
+async fn resolve_target<R: Runtime>(
+    app: Option<&AppHandle<R>>,
     pool: &SqlitePool,
     scope: Option<&DeleteScope>,
     selection: &Selection<'_>,
@@ -120,6 +123,36 @@ async fn resolve_target(
             Some(topic.topic_id.as_str()),
         ),
     };
+    // Hydrate an uncached remote anchor via Hub `around_msg_id` BEFORE opening
+    // the SQLite read snapshot so search-to-message jumps never falsely return Missing.
+    if let (Some(app), Some(anchor), DeleteScope::Topic(topic)) = (app, selection.anchor_id, scope)
+    {
+        if let (Some(hub), Some(db)) = (
+            app.try_state::<HubConnectionManager>(),
+            app.try_state::<DbState>(),
+        ) {
+            if let Some(client) = hub.online_client().await {
+                let attachments_root = file_manager::get_attachments_root_dir(app).ok();
+                if let Err(err) = hub
+                    .paginator()
+                    .ensure_anchor_hydrated(
+                        db.inner(),
+                        &client,
+                        attachments_root.as_deref(),
+                        topic,
+                        anchor,
+                    )
+                    .await
+                {
+                    log::warn!(
+                        "[ChatNavigation] Hub anchor hydration failed for {}/{}: {err}",
+                        topic.topic_id,
+                        anchor
+                    );
+                }
+            }
+        }
+    }
     let mut tx = pool.begin().await?;
     let owner_query = match owner.owner_type.as_str() {
         "agent" => "SELECT EXISTS (SELECT 1 FROM agents WHERE owner_type='agent' AND agent_id=? AND deleted_at IS NULL)",
@@ -187,7 +220,30 @@ async fn resolve_target(
     }))
 }
 
-async fn navigate(
+async fn sync_hub_active_topic_view<R: Runtime>(app: &AppHandle<R>, result: &NavigationResult) {
+    let NavigationResult::Accepted { focus } = result else {
+        return;
+    };
+    let Some(hub) = app.try_state::<HubConnectionManager>() else {
+        return;
+    };
+    let view = match &focus.target {
+        FocusTarget::Topic {
+            owner_type,
+            owner_id,
+            topic_id,
+        } => Some(ActiveTopicView {
+            key: TopicKey::new(owner_type, owner_id, topic_id),
+            pinned: focus.anchor_id.is_some(),
+            anchor_id: focus.anchor_id.clone(),
+        }),
+        FocusTarget::Welcome | FocusTarget::Owner { .. } => None,
+    };
+    hub.set_active_topic_view(view).await;
+}
+
+async fn navigate<R: Runtime>(
+    app: Option<&AppHandle<R>>,
     pool: &SqlitePool,
     calls: &VoiceCallState,
     document_id: u64,
@@ -199,7 +255,7 @@ async fn navigate(
     if let Err(error) = calls.validate_navigation(document_id, sequence, scope.clone()) {
         return NavigationResult::from_admission(error);
     }
-    let candidate = resolve_target(pool, scope.as_ref(), &selection).await;
+    let candidate = resolve_target(app, pool, scope.as_ref(), &selection).await;
     let target = match candidate {
         Ok(Some(target)) => target,
         other => {
@@ -221,16 +277,27 @@ async fn navigate(
 }
 
 #[tauri::command]
-pub async fn restore_chat_view(
+pub async fn restore_chat_view<R: Runtime>(
+    app: AppHandle<R>,
     db: State<'_, DbState>,
     calls: State<'_, VoiceCallState>,
     document_id: u64,
     hint: Option<FocusTarget>,
 ) -> Result<NavigationResult, String> {
-    restore(&db.pool, &calls, document_id, hint.unwrap_or_default()).await
+    let result = restore(
+        Some(&app),
+        &db.pool,
+        &calls,
+        document_id,
+        hint.unwrap_or_default(),
+    )
+    .await?;
+    sync_hub_active_topic_view(&app, &result).await;
+    Ok(result)
 }
 
-async fn restore(
+async fn restore<R: Runtime>(
+    app: Option<&AppHandle<R>>,
     pool: &SqlitePool,
     calls: &VoiceCallState,
     document_id: u64,
@@ -244,6 +311,7 @@ async fn restore(
         _ => {}
     }
     let candidate = resolve_target(
+        app,
         pool,
         scope.as_ref(),
         &Selection {
@@ -285,7 +353,8 @@ fn restore_welcome(calls: &VoiceCallState, document_id: u64) -> Result<Navigatio
     clippy::too_many_arguments,
     reason = "Tauri IPC exposes named arguments"
 )]
-pub async fn request_chat_navigation(
+pub async fn request_chat_navigation<R: Runtime>(
+    app: AppHandle<R>,
     db: State<'_, DbState>,
     calls: State<'_, VoiceCallState>,
     document_id: u64,
@@ -299,7 +368,8 @@ pub async fn request_chat_navigation(
     if sequence == 0 {
         return Ok(NavigationResult::Stale);
     }
-    navigate(
+    let result = navigate(
+        Some(&app),
         &db.pool,
         &calls,
         document_id,
@@ -313,7 +383,9 @@ pub async fn request_chat_navigation(
             restoring: false,
         },
     )
-    .await
+    .await?;
+    sync_hub_active_topic_view(&app, &result).await;
+    Ok(result)
 }
 
 /// The tombstone is already committed. Report cleanup errors separately, so a
@@ -372,6 +444,10 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::raw_sql(include_str!("../../../migrations/0109_hub_foundation.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::raw_sql(
             "INSERT INTO agents(owner_type,agent_id,name,model,updated_at) VALUES('agent','a','A','m',1);
              INSERT INTO groups(owner_type,group_id,name,updated_at) VALUES('group','a','G',1);
@@ -400,7 +476,7 @@ mod tests {
         let (doc, _) = calls.attach_chat_document().unwrap();
         calls.begin_navigation(doc, 1).unwrap();
         let NavigationResult::Accepted { focus } =
-            navigate(&db, &calls, doc, 1, topic("second"), Selection::default())
+            navigate::<tauri::test::MockRuntime>(None, &db, &calls, doc, 1, topic("second"), Selection::default())
                 .await
                 .unwrap()
         else {
@@ -413,13 +489,13 @@ mod tests {
             ..Selection::default()
         };
         assert!(matches!(
-            navigate(&db, &calls, doc, 3, topic("first"), anchor)
+            navigate::<tauri::test::MockRuntime>(None, &db, &calls, doc, 3, topic("first"), anchor)
                 .await
                 .unwrap(),
             NavigationResult::Missing
         ));
         assert!(matches!(
-            navigate(&db, &calls, doc, 2, topic("first"), Selection::default())
+            navigate::<tauri::test::MockRuntime>(None, &db, &calls, doc, 2, topic("first"), Selection::default())
                 .await
                 .unwrap(),
             NavigationResult::Stale
@@ -437,17 +513,23 @@ mod tests {
             ..Selection::default()
         };
         assert_eq!(
-            resolve_target(&db, Some(&owner), &selected).await.unwrap(),
+            resolve_target::<tauri::test::MockRuntime>(None, &db, Some(&owner), &selected)
+                .await
+                .unwrap(),
             Some(topic("second"))
         );
         selected.sort_mode = TopicSortMode::Updated;
         assert_eq!(
-            resolve_target(&db, Some(&owner), &selected).await.unwrap(),
+            resolve_target::<tauri::test::MockRuntime>(None, &db, Some(&owner), &selected)
+                .await
+                .unwrap(),
             Some(topic("first"))
         );
         selected.remembered_topic_id = Some("second");
         assert_eq!(
-            resolve_target(&db, Some(&owner), &selected).await.unwrap(),
+            resolve_target::<tauri::test::MockRuntime>(None, &db, Some(&owner), &selected)
+                .await
+                .unwrap(),
             Some(topic("second"))
         );
 
@@ -462,7 +544,9 @@ mod tests {
             owner_id: "a".into(),
         };
         assert_eq!(
-            resolve_target(&db, Some(&scope), &cold).await.unwrap(),
+            resolve_target::<tauri::test::MockRuntime>(None, &db, Some(&scope), &cold)
+                .await
+                .unwrap(),
             Some(owner_target)
         );
         sqlx::query("UPDATE agents SET deleted_at=7")
@@ -470,7 +554,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            resolve_target(&db, Some(&scope), &cold).await.unwrap(),
+            resolve_target::<tauri::test::MockRuntime>(None, &db, Some(&scope), &cold)
+                .await
+                .unwrap(),
             Some(FocusTarget::Welcome)
         );
     }
@@ -481,15 +567,17 @@ mod tests {
         let calls = VoiceCallState::default();
         let (document, _) = calls.attach_chat_document().unwrap();
         calls.begin_navigation(document, 1).unwrap();
-        let NavigationResult::Accepted { focus } = restore(&db, &calls, document, topic("first"))
-            .await
-            .unwrap()
+        let NavigationResult::Accepted { focus } =
+            restore::<tauri::test::MockRuntime>(None, &db, &calls, document, topic("first"))
+                .await
+                .unwrap()
         else {
             panic!("a pending user choice must still have a baseline");
         };
         assert_eq!(focus.target, topic("first"));
         assert!(matches!(
-            navigate(
+            navigate::<tauri::test::MockRuntime>(
+                None,
                 &db,
                 &calls,
                 document,
@@ -509,7 +597,8 @@ mod tests {
         let calls = VoiceCallState::default();
         let (document, _) = calls.attach_chat_document().unwrap();
         let db_in_use = db.acquire().await.unwrap();
-        let restore_hint = restore(&db, &calls, document, topic("first"));
+        let restore_hint =
+            restore::<tauri::test::MockRuntime>(None, &db, &calls, document, topic("first"));
         tokio::pin!(restore_hint);
         assert!(futures_util::poll!(&mut restore_hint).is_pending());
         calls.begin_navigation(document, 1).unwrap();
@@ -530,7 +619,7 @@ mod tests {
         let (doc, _) = calls.attach_chat_document().unwrap();
         calls.begin_navigation(doc, 1).unwrap();
         let NavigationResult::Accepted { focus: initial } =
-            navigate(&db, &calls, doc, 1, topic("second"), Selection::default())
+            navigate::<tauri::test::MockRuntime>(None, &db, &calls, doc, 1, topic("second"), Selection::default())
                 .await
                 .unwrap()
         else {
@@ -551,7 +640,7 @@ mod tests {
             ..Selection::default()
         };
         let NavigationResult::Accepted { focus: repeated } =
-            navigate(&db, &calls, doc, 3, owner.clone(), reselect)
+            navigate::<tauri::test::MockRuntime>(None, &db, &calls, doc, 3, owner.clone(), reselect)
                 .await
                 .unwrap()
         else {
@@ -559,7 +648,7 @@ mod tests {
         };
         assert_eq!(repeated, initial);
         assert!(matches!(
-            navigate(&db, &calls, doc, 2, topic("first"), Selection::default())
+            navigate::<tauri::test::MockRuntime>(None, &db, &calls, doc, 2, topic("first"), Selection::default())
                 .await
                 .unwrap(),
             NavigationResult::Stale
@@ -568,7 +657,8 @@ mod tests {
         // Anchored navigation to the same topic still advances window_revision,
         // while a later unanchored re-selection preserves it.
         calls.begin_navigation(doc, 4).unwrap();
-        let NavigationResult::Accepted { focus: anchored } = navigate(
+        let NavigationResult::Accepted { focus: anchored } = navigate::<tauri::test::MockRuntime>(
+            None,
             &db,
             &calls,
             doc,
@@ -589,7 +679,8 @@ mod tests {
         assert_eq!(anchored.anchor_id.as_deref(), Some("newer-anchor"));
 
         calls.begin_navigation(doc, 5).unwrap();
-        let NavigationResult::Accepted { focus: kept } = navigate(
+        let NavigationResult::Accepted { focus: kept } = navigate::<tauri::test::MockRuntime>(
+            None,
             &db,
             &calls,
             doc,

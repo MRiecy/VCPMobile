@@ -101,6 +101,10 @@ macro_rules! app_command_handler {
             call_host_api, get_android_takeover_status, get_host_api_catalog,
             open_android_takeover_settings,
         };
+        use crate::vcp_modules::hub::{
+            hub_cancel_bulk_cache, hub_get_bulk_progress, hub_get_status, hub_start_bulk_cache,
+            hub_test_connection,
+        };
         use crate::vcp_modules::plugin_host::{
             delete_user_plugin, import_user_plugin_zip, list_installed_plugins,
             read_user_plugin_sources, update_plugin_config, upsert_user_plugin,
@@ -433,6 +437,12 @@ macro_rules! app_command_handler {
                 release_sync_log_share_file,
                 start_manual_sync,
                 stop_sync,
+                // ── VChat Hub（hub）──
+                hub_cancel_bulk_cache,
+                hub_get_bulk_progress,
+                hub_get_status,
+                hub_start_bulk_cache,
+                hub_test_connection,
                 // ── 分布式（distributed；reconcile 寄居 lifecycle_manager）──
                 distributed::execute_distributed_tool,
                 distributed::get_distributed_status,

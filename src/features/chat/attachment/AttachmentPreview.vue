@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
+import { Link2 } from '@lucide/vue';
 import { shareFileNative, type NativeFileActionResult } from 'tauri-plugin-vcp-mobile';
 import AttachmentCard from './AttachmentCard.vue';
 import AttachmentViewer from './AttachmentViewer.vue';
@@ -9,11 +10,12 @@ import { useChatHistoryStore } from '../../../core/stores/chatHistoryStore';
 import { useOverlayStore } from '../../../core/stores/overlay';
 import { useNotificationStore } from '../../../core/stores/notification';
 import { isAndroid, isIOS } from '../../../core/utils/platform';
-import type { Attachment } from '../../../core/types/chat';
+import type { Attachment, LiveReferenceMeta } from '../../../core/types/chat';
 
 const props = withDefaults(
   defineProps<{
     attachments: Attachment[];
+    liveReferences?: LiveReferenceMeta[];
     variant?: 'message' | 'staged';
     messageId?: string;
     topicId?: string;
@@ -26,6 +28,18 @@ const props = withDefaults(
     hideable: undefined,
   },
 );
+
+const liveSourceLabel = (source: string): string => {
+  switch (source) {
+    case 'workspace':
+      return '工作区 · 实时引用';
+    case 'external':
+      return '外部 · 实时引用';
+    case 'note':
+    default:
+      return '笔记 · 实时引用';
+  }
+};
 
 const emit = defineEmits<{
   (e: 'remove', index: number): void;
@@ -222,6 +236,42 @@ const handleToggleHidden = async (index: number) => {
       @remove="handleRemove(index)"
       @toggle-hidden="handleToggleHidden(index)"
     />
+
+    <div
+      v-for="(liveRef, idx) in (liveReferences || [])"
+      :key="`live-ref:${liveRef.refOrder ?? idx}:${liveRef.sourcePath}:${liveRef.displayName}`"
+      data-testid="live-reference-chip"
+      data-longpress-native
+      class="vcp-live-ref-chip flex items-center gap-2 min-h-[44px] min-w-[160px] max-w-[260px] px-2.5 py-1.5 rounded-lg border border-black/10 dark:border-white/10 border-l-2 bg-black/5 dark:bg-white/5 select-none cursor-default"
+      :class="liveRef.hiddenInContext
+        ? 'border-l-amber-500/80 opacity-55'
+        : 'border-l-gray-400/80'"
+      :title="liveRef.sourcePath || liveRef.displayName"
+    >
+      <Link2 :size="14" class="shrink-0 opacity-60" />
+      <div class="flex flex-col min-w-0 flex-1">
+        <div class="flex items-center gap-1.5 min-w-0">
+          <span class="text-xs font-medium truncate text-[var(--primary-text)] leading-tight">
+            {{ liveRef.displayName || '实时引用' }}
+          </span>
+          <span
+            v-if="liveRef.hiddenInContext"
+            class="shrink-0 text-[9px] font-mono px-1 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 leading-none"
+          >
+            已隐藏
+          </span>
+        </div>
+        <span
+          v-if="liveRef.sourcePath"
+          class="text-[10px] font-mono opacity-60 truncate leading-tight mt-0.5"
+        >
+          {{ liveRef.sourcePath }}
+        </span>
+        <span class="text-[9px] font-mono opacity-45 truncate leading-tight mt-0.5">
+          {{ liveSourceLabel(liveRef.liveSource) }}
+        </span>
+      </div>
+    </div>
 
     <Teleport to="#vcp-feature-overlays">
       <AttachmentViewer

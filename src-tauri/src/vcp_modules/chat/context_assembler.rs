@@ -747,6 +747,26 @@ pub fn assemble_history_for_vcp(
             }
         }
 
+        if let Some(live_refs) = &msg.live_references {
+            for live_ref in live_refs {
+                has_any_attachment = true;
+                if live_ref.hidden_in_context {
+                    continue;
+                }
+                has_visible_attachment = true;
+                let display_name = bounded_attachment_name(&live_ref.display_name);
+                let source_path = live_ref.source_path.trim();
+                if source_path.is_empty() {
+                    combined_text.push_str(&format!("\n\n[桌面实时引用: {}]", display_name));
+                } else {
+                    combined_text.push_str(&format!(
+                        "\n\n[桌面实时引用: {} ({})]",
+                        display_name, source_path
+                    ));
+                }
+            }
+        }
+
         if msg.role == "user"
             && has_any_attachment
             && !has_visible_attachment
@@ -1152,5 +1172,40 @@ mod desktop_only_tests {
         assert!(out.contains("后半段"));
         assert!(!out.contains("SecretTool"));
         assert!(!out.contains("MetaHidden"));
+    }
+
+    #[test]
+    fn live_references_append_honest_note_only_when_visible_without_mutating_content() {
+        use crate::vcp_modules::chat_manager::LiveReferenceMeta;
+
+        let msg = ChatMessage {
+            id: "m-live-ref".into(),
+            role: "user".into(),
+            content: "请看一下这份资料".into(),
+            timestamp: 10,
+            live_references: Some(vec![
+                LiveReferenceMeta {
+                    ref_order: 0,
+                    display_name: "spec.md".into(),
+                    source_path: "proj:docs/spec.md".into(),
+                    live_source: "workspace".into(),
+                    hidden_in_context: false,
+                },
+                LiveReferenceMeta {
+                    ref_order: 1,
+                    display_name: "secret.md".into(),
+                    source_path: "notes/secret.md".into(),
+                    live_source: "note".into(),
+                    hidden_in_context: true,
+                },
+            ]),
+            ..Default::default()
+        };
+        let assembled = assemble_history_for_vcp(&[msg.clone()], false, false);
+        let out = assembled[0]["content"].as_str().expect("string content");
+        assert!(out.contains("[桌面实时引用: spec.md (proj:docs/spec.md)]"));
+        assert!(!out.contains("secret.md"));
+        assert!(!out.contains("notes/secret.md"));
+        assert_eq!(msg.content, "请看一下这份资料");
     }
 }

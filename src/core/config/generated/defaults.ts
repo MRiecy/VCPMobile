@@ -29,6 +29,12 @@ export const SETTINGS_DEFAULTS: Settings = {
     "logLevel": "INFO",
     "prerenderEnabled": false
   },
+  "hub": {
+    "enabled": false,
+    "url": "",
+    "token": "",
+    "autoCacheHistory": false
+  },
   "distributed": {
     "enabled": false,
     "wsUrl": "",

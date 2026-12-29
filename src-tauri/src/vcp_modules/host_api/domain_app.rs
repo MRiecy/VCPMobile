@@ -360,7 +360,8 @@ async fn handle_topic_search_messages(
         sort,
     };
 
-    let hits = db_manager::search_messages_fts(app.state::<DbState>(), filter)
+    let db = app.state::<DbState>();
+    let hits = db_manager::search_messages_fts_local(&db.pool, &filter, false)
         .await
         .map_err(HostApiError::execution_failed)?;
     Ok(json!({

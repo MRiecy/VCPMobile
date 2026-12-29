@@ -26,6 +26,51 @@ export interface VcpStatus {
   source: string;
 }
 
+export type HubConnectionState = 'disabled' | 'online' | 'reconciling' | 'fallback';
+export type HubBulkStatus = 'idle' | 'running' | 'completed' | 'cancelled' | 'error';
+
+export interface HubBulkProgress {
+  status: HubBulkStatus;
+  completedTopics: number;
+  totalTopics: number;
+  syncedMessages: number;
+  currentTopicId: string | null;
+  lastError: string | null;
+}
+
+export interface HubStatusSnapshot {
+  enabled: boolean;
+  state: HubConnectionState;
+  cdsReady: boolean;
+  hubEpoch: string | null;
+  lastAppliedSeq: number;
+  lastError: string | null;
+  urlConfigured: boolean;
+  autoCacheHistory: boolean;
+  bulk: HubBulkProgress;
+}
+
+const createDefaultHubBulkProgress = (): HubBulkProgress => ({
+  status: 'idle',
+  completedTopics: 0,
+  totalTopics: 0,
+  syncedMessages: 0,
+  currentTopicId: null,
+  lastError: null,
+});
+
+const createDefaultHubStatus = (): HubStatusSnapshot => ({
+  enabled: false,
+  state: 'disabled',
+  cdsReady: false,
+  hubEpoch: null,
+  lastAppliedSeq: 0,
+  lastError: null,
+  urlConfigured: false,
+  autoCacheHistory: false,
+  bulk: createDefaultHubBulkProgress(),
+});
+
 export const useNotificationStore = defineStore('notification', () => {
   const historyList = ref<VcpNotification[]>([]);
   const activeToasts = ref<VcpNotification[]>([]);
@@ -44,6 +89,8 @@ export const useNotificationStore = defineStore('notification', () => {
     source: 'Core'
   });
 
+  const hubStatus = ref<HubStatusSnapshot>(createDefaultHubStatus());
+
   const updateStatus = (payload: VcpStatus) => {
     vcpStatus.value = payload;
   };
@@ -54,6 +101,20 @@ export const useNotificationStore = defineStore('notification', () => {
     if ((current === 'ready' || current === 'error') &&
         (payload.status === 'initializing' || payload.status === 'optimizing')) return;
     vcpCoreStatus.value = payload;
+  };
+
+  const updateHubStatus = (payload: HubStatusSnapshot) => {
+    hubStatus.value = {
+      ...payload,
+      bulk: payload.bulk ? { ...payload.bulk } : hubStatus.value.bulk,
+    };
+  };
+
+  const updateHubBulkProgress = (progress: HubBulkProgress) => {
+    hubStatus.value = {
+      ...hubStatus.value,
+      bulk: { ...progress },
+    };
   };
 
   const toastTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -229,8 +290,11 @@ export const useNotificationStore = defineStore('notification', () => {
     isDrawerOpen,
     vcpStatus,
     vcpCoreStatus,
+    hubStatus,
     updateStatus,
     updateCoreStatus,
+    updateHubStatus,
+    updateHubBulkProgress,
     addNotification,
     clearHistory,
     removeHistoryItem,

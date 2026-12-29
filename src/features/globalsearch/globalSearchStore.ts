@@ -15,8 +15,10 @@ import {
   SEARCH_PAGE_SIZE,
   SEARCH_MIN_CHARS,
   type FtsSearchResultItem,
+  type GlobalSearchResponse,
   type RoleFilter,
   type SearchScope,
+  type SearchSource,
   type SortMode,
   type TimeFilter,
 } from './types';
@@ -42,6 +44,7 @@ export const useGlobalSearchStore = defineStore('globalSearch', () => {
 
   // ---------- 结果与状态 ----------
   const results = ref<FtsSearchResultItem[]>([]);
+  const searchSource = ref<SearchSource | null>(null);
   const searching = ref(false);
   const loadingMore = ref(false);
   const error = ref<string | null>(null);
@@ -127,6 +130,7 @@ export const useGlobalSearchStore = defineStore('globalSearch', () => {
     loadingMore.value = false;
     if (!canSearch.value) {
       results.value = [];
+      searchSource.value = null;
       limited.value = false;
       searching.value = false;
       hasSearched.value = false;
@@ -134,6 +138,7 @@ export const useGlobalSearchStore = defineStore('globalSearch', () => {
     }
     if (customRangeInvalid.value) {
       results.value = [];
+      searchSource.value = null;
       limited.value = false;
       searching.value = false;
       hasSearched.value = true;
@@ -142,17 +147,19 @@ export const useGlobalSearchStore = defineStore('globalSearch', () => {
     }
     searching.value = true;
     try {
-      const items = await invoke<FtsSearchResultItem[]>('search_messages_fts', {
+      const response = await invoke<GlobalSearchResponse>('search_messages_fts', {
         filter: buildFilter(),
       });
       if (g !== generation) return;
-      results.value = items;
-      limited.value = items.length >= SEARCH_PAGE_SIZE;
+      results.value = response.items;
+      searchSource.value = response.source;
+      limited.value = response.items.length >= SEARCH_PAGE_SIZE;
       hasSearched.value = true;
     } catch (e) {
       if (g !== generation) return;
       error.value = String(e);
       results.value = [];
+      searchSource.value = null;
     } finally {
       if (g === generation) searching.value = false;
     }
@@ -167,10 +174,11 @@ export const useGlobalSearchStore = defineStore('globalSearch', () => {
     const g = generation;
     loadingMore.value = true;
     try {
-      const items = await invoke<FtsSearchResultItem[]>('search_messages_fts', {
+      const response = await invoke<GlobalSearchResponse>('search_messages_fts', {
         filter: buildFilter(last),
       });
       if (g !== generation) return;
+      const items = response.items;
       const additions = items.filter(
         (item) =>
           !results.value.some(
@@ -182,6 +190,7 @@ export const useGlobalSearchStore = defineStore('globalSearch', () => {
           ),
       );
       results.value = [...results.value, ...additions];
+      searchSource.value = response.source;
       limited.value = items.length >= SEARCH_PAGE_SIZE;
     } catch (e) {
       if (g !== generation) return;
@@ -208,6 +217,7 @@ export const useGlobalSearchStore = defineStore('globalSearch', () => {
     customEndDate.value = '';
     sort.value = 'time';
     results.value = [];
+    searchSource.value = null;
     searching.value = false;
     loadingMore.value = false;
     error.value = null;
@@ -220,7 +230,7 @@ export const useGlobalSearchStore = defineStore('globalSearch', () => {
     query, scope, scopeTopicId, scopeTopicTitle,
     scopeOwnerId, scopeOwnerType, scopeOwnerLabel,
     speakerAgentId, role, timeRange, customStartDate, customEndDate, sort,
-    results, searching, loadingMore, error, limited, hasSearched,
+    results, searchSource, searching, loadingMore, error, limited, hasSearched,
     canSearch,
     // actions
     search, loadMore, reset,

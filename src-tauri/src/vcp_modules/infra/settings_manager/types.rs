@@ -168,6 +168,12 @@ config_struct!(SyncConfig {
     log_level: String = "INFO".into(),
     prerender_enabled: bool = false,
 });
+config_struct!(HubConfig {
+    enabled: bool = false,
+    url: String = String::new(),
+    token: String = String::new(),
+    auto_cache_history: bool = false,
+});
 config_struct!(DistributedConfig {
     enabled: bool = false,
     ws_url: String = String::new(),
@@ -248,6 +254,7 @@ config_struct!(Settings {
     server: ServerConfig = ServerConfig::default(),
     log: LogConfig = LogConfig::default(),
     sync: SyncConfig = SyncConfig::default(),
+    hub: HubConfig = HubConfig::default(),
     distributed: DistributedConfig = DistributedConfig::default(),
     conversation: ConversationConfig = ConversationConfig::default(),
     voice: VoiceConfig = VoiceConfig::default(),
@@ -269,6 +276,7 @@ pub enum ConfigDomain {
     Server,
     Log,
     Sync,
+    Hub,
     Distributed,
     Conversation,
     Voice,
@@ -277,11 +285,12 @@ pub enum ConfigDomain {
 }
 
 impl ConfigDomain {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Identity,
         Self::Server,
         Self::Log,
         Self::Sync,
+        Self::Hub,
         Self::Distributed,
         Self::Conversation,
         Self::Voice,
@@ -295,6 +304,7 @@ impl ConfigDomain {
             Self::Server => "server",
             Self::Log => "log",
             Self::Sync => "sync",
+            Self::Hub => "hub",
             Self::Distributed => "distributed",
             Self::Conversation => "conversation",
             Self::Voice => "voice",

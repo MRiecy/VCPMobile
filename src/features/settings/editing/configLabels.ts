@@ -3,6 +3,7 @@ import type { SettingsFieldPath } from '../../../core/config/fields';
 
 export const CONFIG_DOMAIN_LABELS: Record<ConfigDomain, string> = {
   identity: '用户身份', server: '主服务器', log: '日志连接', sync: '数据同步',
+  hub: 'VChat 中枢',
   distributed: '分布式', conversation: '对话辅助', voice: '语音', navigation: '侧栏排序',
   jev: 'JEV',
 };
@@ -13,6 +14,7 @@ const FIELD_LABELS: Record<SettingsFieldPath, string> = {
   'server.humanToolToken': 'HumanTool 独立令牌', 'server.humanToolUrl': 'HumanTool 独立地址', 'server.humanToolLegacyCompat': '兼容旧版 HumanTool',
   'server.adminUsername': '管理员账号', 'server.adminPassword': '管理员密码', 'server.fileKey': '图床密钥',
   'log.url': '日志服务器地址', 'log.key': '日志鉴权 Key',
+  'hub.enabled': '启用 VChat 中枢', 'hub.url': '中枢地址', 'hub.token': '中枢访问令牌', 'hub.autoCacheHistory': '自动缓存全部文本历史',
   'sync.httpUrl': '同步 HTTP 地址', 'sync.serverUrl': '同步 WebSocket 地址', 'sync.token': '同步 Token',
   'sync.logLevel': '同步日志级别', 'sync.prerenderEnabled': '同步预渲染',
   'distributed.enabled': '分布式连接开关', 'distributed.wsUrl': '分布式服务器地址',

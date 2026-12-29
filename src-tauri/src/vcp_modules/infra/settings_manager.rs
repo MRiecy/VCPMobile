@@ -128,8 +128,9 @@ fn settings_committed<R: Runtime>(
 ) {
     let _ = app.emit("vcp-config-changed", snapshot.as_ref());
     let changes = classify_runtime_settings_changes(Some(&old), &snapshot.data);
-    let flags =
-        u8::from(changes.vcp_log_changed) | (u8::from(changes.distributed_reconcile_required) << 1);
+    let flags = u8::from(changes.vcp_log_changed)
+        | (u8::from(changes.distributed_reconcile_required) << 1)
+        | (u8::from(changes.hub_reconcile_required) << 2);
     if flags != 0 {
         // The mock/host exporter need not install the concrete mobile handle.
         if let Some(concrete) = app.try_state::<tauri::AppHandle>() {
@@ -148,6 +149,7 @@ fn settings_committed<R: Runtime>(
 struct RuntimeSettingsChanges {
     vcp_log_changed: bool,
     distributed_reconcile_required: bool,
+    hub_reconcile_required: bool,
 }
 
 fn classify_runtime_settings_changes(
@@ -167,9 +169,11 @@ fn classify_runtime_settings_changes(
             || old.log.key != settings.log.key;
         enabled_changed || (params_changed && settings.distributed.enabled)
     });
+    let hub_reconcile_required = old.map_or(settings.hub.enabled, |old| old.hub != settings.hub);
     RuntimeSettingsChanges {
         vcp_log_changed,
         distributed_reconcile_required,
+        hub_reconcile_required,
     }
 }
 
@@ -204,5 +208,8 @@ async fn reconcile_current_runtime_settings(app_handle: AppHandle, generation: u
     if changes & 2 != 0 {
         crate::vcp_modules::infra::lifecycle_manager::reconcile_distributed_node(&app_handle, true)
             .await;
+    }
+    if changes & 4 != 0 {
+        crate::vcp_modules::hub::reconcile_hub_settings(&app_handle, settings.hub.clone()).await;
     }
 }

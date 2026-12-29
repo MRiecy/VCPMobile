@@ -550,6 +550,8 @@ struct ConnectionEdits {
     log: bool,
     distributed: bool,
     distributed_enabled: bool,
+    hub: bool,
+    hub_enabled: bool,
 }
 
 fn connection_issues(settings: &Settings, edits: &ConnectionEdits) -> Vec<FieldIssue> {
@@ -596,6 +598,47 @@ fn connection_issues(settings: &Settings, edits: &ConnectionEdits) -> Vec<FieldI
             if !issues.contains(&issue) {
                 issues.push(issue);
             }
+        }
+    }
+    if edits.hub || (settings.hub.enabled && edits.hub_enabled) {
+        let url = settings.hub.url.trim();
+        let token = settings.hub.token.trim();
+        if !url.is_empty() {
+            match crate::vcp_modules::infra::vcp_http_endpoint::validate_http_url(url) {
+                Ok(parsed) => {
+                    if parsed.query().is_some() {
+                        issues.push(issue(
+                            ConfigDomain::Hub,
+                            "url",
+                            "invalidUrl",
+                            "中枢地址不能包含查询参数，访问令牌请填写在下方令牌栏。",
+                        ));
+                    }
+                }
+                Err(error) => {
+                    issues.push(issue(
+                        ConfigDomain::Hub,
+                        "url",
+                        "invalidUrl",
+                        &error.to_string(),
+                    ));
+                }
+            }
+        } else if settings.hub.enabled {
+            issues.push(issue(
+                ConfigDomain::Hub,
+                "url",
+                "required",
+                "启用 VChat 中枢时请填写中枢地址。",
+            ));
+        }
+        if settings.hub.enabled && token.is_empty() {
+            issues.push(issue(
+                ConfigDomain::Hub,
+                "token",
+                "required",
+                "启用 VChat 中枢时请填写访问令牌。",
+            ));
         }
     }
     issues
@@ -648,6 +691,11 @@ fn prepare_update(
                     patch.changes.contains_key("wsUrl") || patch.changes.contains_key("vcpKey");
                 connection_edits.distributed_enabled = patch.changes.contains_key("enabled");
             }
+            ConfigDomain::Hub => {
+                connection_edits.hub =
+                    patch.changes.contains_key("url") || patch.changes.contains_key("token");
+                connection_edits.hub_enabled = patch.changes.contains_key("enabled");
+            }
             _ => {}
         }
         patch.changes = normalize_changes(domain, &patch.changes);
@@ -693,7 +741,11 @@ fn prepare_update(
 
     // Resolve cross-domain consumers only after every patch has contributed to
     // the candidate. Import order must not select a stale URL or credential.
-    if connection_edits.log || connection_edits.distributed || connection_edits.distributed_enabled
+    if connection_edits.log
+        || connection_edits.distributed
+        || connection_edits.distributed_enabled
+        || connection_edits.hub
+        || connection_edits.hub_enabled
     {
         let mut values: BTreeMap<_, _> = records
             .iter()
@@ -2055,5 +2107,68 @@ mod tests {
         let stored2: Value =
             serde_json::from_str(&raw_domain(&db2, ConfigDomain::Voice).await).unwrap();
         assert_eq!(stored2, domain_defaults(ConfigDomain::Voice));
+    }
+
+    #[tokio::test]
+    async fn hub_domain_validation_enforces_url_token_and_rejects_query_params() {
+        let db = database(None).await;
+        let state = SettingsState::new();
+        let base = state.read_snapshot(&db).await.unwrap();
+        assert!(!base.data.hub.enabled);
+        assert!(!base.data.hub.auto_cache_history);
+
+        // Enabling hub without url/token is rejected
+        let missing = save(
+            &state,
+            &db,
+            vec![patch(&base, ConfigDomain::Hub, json!({"enabled": true}))],
+        )
+        .await;
+        assert_eq!(
+            rejected_fields(missing),
+            vec![
+                (ConfigDomain::Hub, "url".into()),
+                (ConfigDomain::Hub, "token".into()),
+            ]
+        );
+
+        // Query parameters in hub URL (e.g. ?token=...) are rejected
+        let bad_query = save(
+            &state,
+            &db,
+            vec![patch(
+                &base,
+                ConfigDomain::Hub,
+                json!({"url": "http://192.168.1.5:5976?token=abc", "token": "secret", "enabled": true}),
+            )],
+        )
+        .await;
+        assert_eq!(
+            rejected_fields(bad_query),
+            vec![(ConfigDomain::Hub, "url".into())]
+        );
+
+        // Valid subpath URL + token + autoCacheHistory succeeds
+        let ok = saved(
+            save(
+                &state,
+                &db,
+                vec![patch(
+                    &base,
+                    ConfigDomain::Hub,
+                    json!({
+                        "enabled": true,
+                        "url": "https://example.com/vcp",
+                        "token": "secret-token",
+                        "autoCacheHistory": true
+                    }),
+                )],
+            )
+            .await,
+        );
+        assert!(ok.data.hub.enabled);
+        assert_eq!(ok.data.hub.url, "https://example.com/vcp");
+        assert_eq!(ok.data.hub.token, "secret-token");
+        assert!(ok.data.hub.auto_cache_history);
     }
 }

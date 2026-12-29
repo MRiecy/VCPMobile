@@ -7,6 +7,7 @@ pub mod diary;
 pub mod forum;
 pub mod group;
 pub mod host_api;
+pub mod hub;
 pub mod infra;
 pub mod logcenter;
 pub mod mail;

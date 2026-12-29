@@ -304,6 +304,8 @@ async fn run_group_speaker_turn<R: Runtime>(
                 is_group_message: Some(true),
                 finish_reason: Some(finalized.finish_reason),
                 attachments: None,
+                remote_ordinal: None,
+                live_references: None,
                 blocks: None,
                 shell: None,
                 content_hash: None,
@@ -1241,6 +1243,12 @@ mod group_turn_tests {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0109_hub_foundation.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::raw_sql(
             "INSERT INTO agents (owner_type,agent_id,name,model,updated_at) VALUES ('agent','member','Member','test',1);
              INSERT INTO groups (owner_type,group_id,name,mode,updated_at) VALUES ('group','group','Group','sequential',1);
@@ -1387,6 +1395,12 @@ mod group_turn_tests {
         .execute(&pool)
         .await
         .expect("stream stop schema");
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0109_hub_foundation.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("hub foundation schema");
         sqlx::raw_sql(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'first', 'First', 'test', 1),

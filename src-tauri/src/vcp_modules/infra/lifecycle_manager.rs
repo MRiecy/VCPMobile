@@ -163,6 +163,18 @@ pub async fn bootstrap(app: &AppHandle) -> Result<(), String> {
     handle.manage(sync_state);
     crate::vcp_modules::boot_trace::boot_mark(&handle, "rs:sync_init_done");
 
+    // 启动 VChat Hub 连接管理器（非阻塞，读取最新 settings 防止覆盖并发配置变更）
+    {
+        let h = handle.clone();
+        tokio::spawn(async move {
+            let settings_state = h.state::<SettingsState>();
+            let _runtime_guard = settings_state.lock_runtime_reconcile().await;
+            if let Ok(latest) = read_config(h.clone(), h.state()).await {
+                crate::vcp_modules::hub::start_hub_manager(&h, latest.hub.clone()).await;
+            }
+        });
+    }
+
     // 4. 服务级后台初始化 (P2 - 非阻塞)
     {
         let h = handle.clone();
@@ -372,6 +384,7 @@ pub struct SystemSnapshot {
     #[serde(rename = "logConfigurationError")]
     pub log_configuration_error: Option<String>,
     pub sync: String,
+    pub hub: crate::vcp_modules::hub::HubStatusSnapshot,
     pub lifecycle: Option<crate::vcp_modules::infra::lifecycle_state::LifecycleSnapshot>,
     #[serde(rename = "databaseRecovery")]
     pub database_recovery:
@@ -414,6 +427,7 @@ pub async fn get_system_snapshot(
         Some(s) => s.connection_status.read().await.clone(),
         None => "closed".to_string(),
     };
+    let hub = crate::vcp_modules::hub::get_hub_status_snapshot(&app).await;
 
     Ok(SystemSnapshot {
         core,
@@ -421,6 +435,7 @@ pub async fn get_system_snapshot(
         log,
         log_configuration_error,
         sync,
+        hub,
         lifecycle: state
             .lifecycle_snapshot
             .read()

@@ -7,6 +7,7 @@ import { useOverlayStore } from "../../../core/stores/overlay";
 import SettingsTextField from "../../../components/settings/SettingsTextField.vue";
 import SettingsActionButton from "../../../components/settings/SettingsActionButton.vue";
 import SettingsActionWithStatus from "../../../components/settings/SettingsActionWithStatus.vue";
+import SettingsDisclosure from "../../../components/settings/SettingsDisclosure.vue";
 import SettingsRow from "../../../components/settings/SettingsRow.vue";
 
 const props = defineProps<{
@@ -82,34 +83,60 @@ const rebuildEmoticonLibrary = async () => {
 
 <template>
   <div class="space-y-5 px-1">
-    <SettingsTextField
-      :model-value="settings['sync.httpUrl']"
+    <SettingsDisclosure
+      title="旧版神经同步 (Wire 1.6)"
+      description="手动同步服务地址、令牌与旧版同步面板"
+      :default-open="!settings['hub.enabled']"
       :disabled="disabled"
-      @update:model-value="emit('edit', { 'sync.httpUrl': $event })"
-      @blur="emit('blur')"
-      label="HTTP 服务 URL"
-      placeholder="http://192.168.x.x:5974"
-      mono
-    />
-    <SettingsTextField
-      :model-value="settings['sync.serverUrl']"
-      :disabled="disabled"
-      @update:model-value="emit('edit', { 'sync.serverUrl': $event })"
-      @blur="emit('blur')"
-      label="WebSocket 服务 URL"
-      placeholder="ws://192.168.x.x:5975"
-      mono
-    />
-    <SettingsTextField
-      :model-value="settings['sync.token']"
-      :disabled="disabled"
-      @update:model-value="emit('edit', { 'sync.token': $event })"
-      @blur="emit('blur')"
-      is-secure
-      label="Mobile Sync Token"
-      placeholder="输入桌面端 config.env 中的 Token"
-      mono
-    />
+    >
+      <div class="space-y-5 pt-2">
+        <SettingsTextField
+          :model-value="settings['sync.httpUrl']"
+          :disabled="disabled"
+          @update:model-value="emit('edit', { 'sync.httpUrl': $event })"
+          @blur="emit('blur')"
+          label="HTTP 服务 URL"
+          placeholder="http://192.168.x.x:5974"
+          mono
+        />
+        <SettingsTextField
+          :model-value="settings['sync.serverUrl']"
+          :disabled="disabled"
+          @update:model-value="emit('edit', { 'sync.serverUrl': $event })"
+          @blur="emit('blur')"
+          label="WebSocket 服务 URL"
+          placeholder="ws://192.168.x.x:5975"
+          mono
+        />
+        <SettingsTextField
+          :model-value="settings['sync.token']"
+          :disabled="disabled"
+          @update:model-value="emit('edit', { 'sync.token': $event })"
+          @blur="emit('blur')"
+          is-secure
+          label="Mobile Sync Token"
+          placeholder="输入桌面端 config.env 中的 Token"
+          mono
+        />
+
+        <SettingsRow
+          title="全量神经同步"
+          description="打开全量神经同步面板，查看历史日志或开始同步"
+        >
+          <template #action>
+            <SettingsActionButton
+              variant="secondary"
+              size="sm"
+              :disabled="disabled"
+              :loading="openingSync"
+              @click="startManualSync"
+            >
+              OPEN PANEL
+            </SettingsActionButton>
+          </template>
+        </SettingsRow>
+      </div>
+    </SettingsDisclosure>
 
     <div class="border-t border-black/5 dark:border-white/5 pt-2 space-y-4">
       <SettingsTextField
@@ -135,23 +162,6 @@ const rebuildEmoticonLibrary = async () => {
         :status-message="emoticonStatus.message"
         @action-click="rebuildEmoticonLibrary"
       />
-
-      <SettingsRow
-        title="全量神经同步"
-        description="打开全量神经同步面板，查看历史日志或开始同步"
-      >
-        <template #action>
-          <SettingsActionButton
-            variant="secondary"
-            size="sm"
-            :disabled="disabled"
-            :loading="openingSync"
-            @click="startManualSync"
-          >
-            OPEN PANEL
-          </SettingsActionButton>
-        </template>
-      </SettingsRow>
     </div>
   </div>
 </template>

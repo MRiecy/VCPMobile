@@ -11,14 +11,14 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
-pub(super) struct WsActivity {
+pub(crate) struct WsActivity {
     foreground: bool,
     chats: usize,
-    pub(super) probe_epoch: u64,
+    pub(crate) probe_epoch: u64,
 }
 
 impl WsActivity {
-    pub(super) fn maintain(self) -> bool {
+    pub(crate) fn maintain(self) -> bool {
         self.foreground || self.chats != 0
     }
 
@@ -81,7 +81,7 @@ impl WsActivityPolicy {
     }
 }
 
-pub(super) fn subscribe<R: Runtime>(app: &AppHandle<R>) -> watch::Receiver<WsActivity> {
+pub(crate) fn subscribe<R: Runtime>(app: &AppHandle<R>) -> watch::Receiver<WsActivity> {
     app.state::<LifecycleState>().ws_activity.0.subscribe()
 }
 
@@ -100,11 +100,11 @@ impl Drop for ChatActivityGuard {
     }
 }
 
-pub(super) async fn until_idle(activity: &mut watch::Receiver<WsActivity>) {
+pub(crate) async fn until_idle(activity: &mut watch::Receiver<WsActivity>) {
     let _ = activity.wait_for(|state| !state.maintain()).await;
 }
 
-pub(super) struct Retry {
+pub(crate) struct Retry {
     delay: Duration,
     immediate: bool,
 }
@@ -121,14 +121,14 @@ impl Default for Retry {
 impl Retry {
     /// One immediate replacement per outage. A new handshake alone must
     /// not rearm it when a peer repeatedly accepts and immediately closes.
-    pub(super) fn disconnected(&mut self, healthy: bool) -> bool {
+    pub(crate) fn disconnected(&mut self, healthy: bool) -> bool {
         if healthy {
             *self = Self::default();
         }
         std::mem::take(&mut self.immediate)
     }
 
-    pub(super) async fn wait<T>(
+    pub(crate) async fn wait<T>(
         &mut self,
         endpoint: &mut watch::Receiver<T>,
         activity: &mut watch::Receiver<WsActivity>,
@@ -148,7 +148,7 @@ impl Retry {
     }
 }
 
-pub(super) enum HeartbeatAction {
+pub(crate) enum HeartbeatAction {
     Ping(Vec<u8>),
     ProbeExpired,
 }
@@ -161,7 +161,7 @@ enum Timer {
     AwaitPong(Instant),
 }
 
-pub(super) struct Heartbeat {
+pub(crate) struct Heartbeat {
     probe_epoch: u64,
     nonce: u64,
     timer: Timer,
@@ -172,13 +172,13 @@ pub(super) struct Heartbeat {
     drain_until: Option<Instant>,
 }
 
-pub(super) enum SocketEvent<T> {
+pub(crate) enum SocketEvent<T> {
     Timer(HeartbeatAction),
     Message(Option<T>),
 }
 
 impl Heartbeat {
-    pub(super) fn new(activity: WsActivity) -> Self {
+    pub(crate) fn new(activity: WsActivity) -> Self {
         let mut heartbeat = Self {
             probe_epoch: activity.probe_epoch,
             nonce: 0,
@@ -190,7 +190,7 @@ impl Heartbeat {
         heartbeat
     }
 
-    pub(super) fn update(&mut self, activity: WsActivity) -> bool {
+    pub(crate) fn update(&mut self, activity: WsActivity) -> bool {
         let probe = activity.maintain() && activity.probe_epoch != self.probe_epoch;
         if !activity.maintain() {
             self.timer = Timer::Idle;
@@ -203,11 +203,11 @@ impl Heartbeat {
         probe
     }
 
-    pub(super) fn confirmed(&self) -> bool {
+    pub(crate) fn confirmed(&self) -> bool {
         self.confirmed
     }
 
-    pub(super) async fn send_ping(
+    pub(crate) async fn send_ping(
         &mut self,
         writer: &mut (impl Sink<Message, Error = WebSocketError> + Unpin),
         payload: Vec<u8>,
@@ -222,14 +222,14 @@ impl Heartbeat {
         Ok(())
     }
 
-    pub(super) fn pong(&mut self, payload: &[u8]) {
+    pub(crate) fn pong(&mut self, payload: &[u8]) {
         if matches!(self.timer, Timer::AwaitPong(_)) && payload == self.nonce.to_be_bytes() {
             self.timer = Timer::PingAt(Instant::now() + HEARTBEAT);
             self.confirmed = true;
         }
     }
 
-    pub(super) async fn next<S: Stream + Unpin>(&mut self, socket: &mut S) -> SocketEvent<S::Item> {
+    pub(crate) async fn next<S: Stream + Unpin>(&mut self, socket: &mut S) -> SocketEvent<S::Item> {
         let action = tokio::select! {
             biased;
             action = self.tick() => action,
@@ -251,7 +251,7 @@ impl Heartbeat {
 
     // Only mutate deadlines after the await: the socket reader can win select!
     // repeatedly without delaying periodic pings or extending a resume probe.
-    pub(super) async fn tick(&mut self) -> HeartbeatAction {
+    pub(crate) async fn tick(&mut self) -> HeartbeatAction {
         match self.timer {
             Timer::Idle => pending().await,
             Timer::PingAt(at) => {

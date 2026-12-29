@@ -202,6 +202,52 @@ export const SETTINGS_FIELDS: FieldDescriptor[] = [
     "required": false
   },
   {
+    "domain": "hub",
+    "path": "autoCacheHistory",
+    "kind": "boolean",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "autoCacheHistory",
+    "effect": "immediate",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "hub",
+    "path": "enabled",
+    "kind": "boolean",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "connection",
+    "effect": "reconnect",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "hub",
+    "path": "token",
+    "kind": "string",
+    "backup": true,
+    "secret": true,
+    "validationGroup": "connection",
+    "effect": "reconnect",
+    "options": [],
+    "required": false,
+    "maxChars": 32768
+  },
+  {
+    "domain": "hub",
+    "path": "url",
+    "kind": "string",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "connection",
+    "effect": "reconnect",
+    "options": [],
+    "required": false,
+    "maxChars": 2048
+  },
+  {
     "domain": "distributed",
     "path": "deviceName",
     "kind": "string",

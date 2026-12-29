@@ -20,7 +20,7 @@
 
 1. **反向同步永久擦除桌面实时引用**：移动端若编辑带桌面 `isLiveReference: true`（`hash: null`）附件的消息并回推，`E:\VCPChat\rust_chat_data_service\src\sync.rs:1697-1755` 的 `merge_mobile_attachments` + `merged.remove("attachments")` 会永久删除桌面原消息的实时引用附件。*(处置：D10 已将 `sync.rs` 标为 `0%` 置信度，过渡期新中枢不依赖它并在 Step 1 出口独立投影实时引用，Step 5 彻底清扫删除 `sync.rs`/`sync_wire.rs`/`/v3/sync/*`。)*
 2. **旧同步写入直接绕过 `ChatCore` 事务锁**：`/v3/sync/messages/push`（`sync.rs:1933`）直接 `write_history_atomic` 写盘，绕过 Rust Chat Core 话题单所有者，不遵守 `hold` 租约与流式锁，也不发视图 `changes` 通知桌面窗口刷新。*(处置：Step 3–5 全部写操作改走 `chatCoreHost` / `ChatCore /v1/chat/history` 乐观锁。)*
-3. **上下文压缩检查点断层**：桌面写入 `history.json` 的 `contextCompaction` 检查点在旧同步下会被剥离元数据，若原样灌入手机离线直连会炸穿上下文。*(处置：按 D12 桌面黑箱原则，移动端不存储压缩状态，由 `rust_mobile_hub` 在 Step 1 出口过滤损坏检查点并做精简只读投影。)*
+3. **上下文压缩检查点断层**：桌面写入 `history.json` 的 `contextCompaction` 检查点在旧同步下会被剥离元数据，若原样灌入手机离线直连会炸穿上下文。*(处置：按 D12 桌面黑箱原则，移动端不存储压缩状态，由 `rust_mobile_hub` 在 Step 1 出口过滤全部桌面压缩检查点。)*
 4. **托管原生 FC（`assistantSegments`）与附件/工具隐藏**：开启 `hostedNativeFc: "vcptools-v1"` 后的结构化 `tool_calls` 仅存于 `assistantSegments`（按 D12 由 `rust_mobile_hub` 出口轻量投影，移动端不存储）；桌面隐藏的附件（`hiddenInContext: true`）与 `[HIDDEN]` 工具结果块已在 **Step 0** 补齐持久化、小眼睛开关与出站过滤。
 
 ---
@@ -32,7 +32,7 @@
 - **与聊天/数据面的真实耦合**：
   1. `vcpchatExtensions.projectHome`（`core/context/body.rs:298-300`）——**硬注意点**：仅在经 `chatCoreHost.command()` 触发 `runtime.watchTopic(topicId)` 后才会推给 Rust Core（`chatCoreHost.js:160-162`）；裸调 `/v1/chat/submit` 会静默丢失；
   2. 工作区实时引用附件（`isLiveReference: true, liveSource: "workspace"`）与 `{{VCPChatWorkSpace}}`。
-- **归类**：**P2 永久隔离**。在线由桌面经 `chatCoreHost` 透明执行；移动端只需正常渲染工具卡 + 将实时引用显示为只读路径徽章。
+- **归类**：**P2 桌面隔离**。在线由桌面经 `chatCoreHost` 透明执行；移动端正常渲染工具卡，并将实时引用以独立只读路径芯片展示在附件区（Q4）。
 
 ### 2.2 V桌面（`VCPDesktop`）
 - **VChat 现状**：`Desktopmodules/` 透明画布 + `DesktopRemote` 7 条远控命令 + 9 类监控挂件 + `styleAutomation` + `rust_visibility/`（`VDesktop-V2-residency.md` 明示运行区未部署、待多窗/高刷验收）。
@@ -52,7 +52,7 @@
 
 | 层级 | 归属 | 机制与关键约束 | 移动端与中枢要求 |
 | --- | --- | --- | --- |
-| **Layer 1：客户端智能压缩（单聊）** | VCPChat `contextCompactionService.js` + `ChatCore` `select.rs` | 85% 预算或工具返回安全点触发；在 `history.json`（可中段插入）写 `role: "user"` + `contextCompaction` 检查点，assistant 写 `contextUsage`。 | 按 **D12** 桌面黑箱原则：在线态由桌面透明执行压缩；`rust_mobile_hub` 出口过滤损坏检查点并做精简只读投影；移动端不存储压缩状态、离线沿用原有组装逻辑。 |
+| Layer 1：客户端智能压缩（单聊） | VCPChat `contextCompactionService.js` + `ChatCore` `select.rs` | 85% 预算或工具返回安全点触发；在 `history.json`（可中段插入）写 `role: "user"` + `contextCompaction` 检查点，assistant 写 `contextUsage`。 | 按 **D12** 桌面黑箱原则：在线态由桌面透明执行压缩；`rust_mobile_hub` 出口过滤桌面压缩检查点；移动端不存储压缩状态、离线沿用原有组装逻辑。 |
 | **Layer 2：服务端工具循环断点压缩** | VCPToolBox `LOOP_CONTEXT_COMPACTION.md`（`breakpointCompaction.js`） | 不改客户端历史；首条 `system` 行 `{{VCP_LOOP_COMPACTION:...}}` 优先控制；7 天接续存档；SSE 附 `vcp_input_audit` 与 `vcp_checkpoint`。 | 移动端离线必须原样保留 `VCP_TOOL_BATCH_END:<ts>` 与 `tool_call_id` 顺序。 |
 | **Layer 3：服务端语义折叠 V1/V2** | VCPToolBox `CONTEXT_FOLDING_V2_DEVPLAN.md` | 动态折叠旧工具清单与低相关远距离回复，不改历史。 | 客户端零侵入，仅作压力估算偏差的已知背景。 |
 
@@ -77,4 +77,4 @@
 | --- | --- | --- |
 | **P0 · 数据与协议底线** | `Rust VCP Chat Core`（`#576`）边界、`contextCompaction` 检查点、`assistantSegments`（托管原生 FC）、`isLiveReference` 防反向擦除与 `hiddenInContext`、`archived-topics` 只读防线、`[HIDDEN]` 工具块剥离、`#539` `vcpchatExtensions` 4 项增量缺口、`sync.rs:2649/2739` & `sync_wire.rs:400` 3 处失效 fixture 测试引用 | 纳入 **Step 0–5** 主线彻底收口 |
 | **P1 · 低成本折叠与单点吸收** | 解析层折叠 `DESKTOP_PUSH` / `Flowlock` / `vcp-chart` / `<!--emo/persona-->` / `[VCP_TOPIC_RIVER_V2]`；**VCPMobile 当前尚无话题归档/取消归档表列、IPC 与 UI（Step 1 由 CDS `topics.is_archived` 过滤与 `hub_apply` 隐藏/恢复清理闭环且不在 `0109` 提前建死列，Step 4 补齐 `0110+`、`GET /hub/archived-topics`、归档 UI 与 Unified Outbox，与桌面 `archived-topics/` 对齐）**；`#568` JEV 点名过滤（剥离代码块/工具块 + 词边界）；VCPMobile **5 处 `marked` 入口**（`safeMarkdown.ts`、`diaryMarkdown.ts`、`ToolResultDetails.vue`、`RagPayloadDetail.vue`、`UpdatePrompt.vue`）单 `~` 与中文裸链策略 + `pulldown-cmark 0.13.4` 空白/标点包夹单 `~` 评估；工具卡 `[HIDDEN]` 切换与 PowerShell 审批摘要；可选 `peleRepair` | 折叠项随 **Step 0** 完成；归档功能按 Step 1 过滤契约 + **Step 4** 补齐；其余与主线解耦，按需单点吸收 |
-| **P2 · 永久隔离区（不追适配）** | `#577/#580` `VCPHumanToolBox V2`（本机 `VCPToolBox` 尚未合入 V2 后端，Mobile 已有 `human_tool.rs` 对接生产 `/v1/human/tool`）；`#573/#574/#579/#585/#587` 书签与 `#seq` 簇（独立 `bookmarks.json` + 运行时投影，零污染历史）；`#533/#536/#554/#555/#556` Tavern 双库 UI（`conversationOverrides` 经核实不会被同步擦除）；`#569` 跨容器拖拽；`#553/#570/#571` 侧栏插件卡；`#560` 双曲场图；`#552` 长图导出；`#545` 默认头像；V工程、V桌面、共笔文坊、VCP Loom、V学术、工作区副屏、`rust_assistant_engine`/`rust_voice_input_engine`/V画布/桌宠/VMusic、NextUI/`VCPUI`、桌面 `marked`/`hljs` 专属补丁 | **正式锁定 D8 永久隔离**：在线态由桌面透明运行，移动端不移植、不陷入上游兼容循环 |
+| **P2 · 桌面隔离区（不追适配）** | `#577/#580` `VCPHumanToolBox V2`（本机 `VCPToolBox` 尚未合入 V2 后端，Mobile 已有 `human_tool.rs` 对接生产 `/v1/human/tool`）；`#573/#574/#579/#585/#587` 书签与 `#seq` 簇（独立 `bookmarks.json` + 运行时投影，零污染历史）；`#533/#536/#554/#555/#556` Tavern 双库 UI（`conversationOverrides` 经核实不会被同步擦除）；`#569` 跨容器拖拽；`#553/#570/#571` 侧栏插件卡；`#560` 双曲场图；`#552` 长图导出；`#545` 默认头像；V工程、V桌面、共笔文坊、VCP Loom、V学术、工作区副屏、`rust_assistant_engine`/`rust_voice_input_engine`/V画布/桌宠/VMusic、NextUI/`VCPUI`、桌面 `marked`/`hljs` 专属补丁 | **归入 D8 桌面隔离边界**：在线态由桌面透明运行，移动端不移植、不陷入上游兼容循环 |

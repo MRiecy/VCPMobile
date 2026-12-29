@@ -925,8 +925,9 @@ impl MessageRepository {
                 owner_type, owner_id, topic_id, msg_id, role, name, agent_id, content, timestamp,
                 is_group_message, group_id, finish_reason,
                 content_hash,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at, updated_at,
+                sync_origin, remote_ordinal
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', NULL)
              ON CONFLICT(owner_type, owner_id, topic_id, msg_id) DO UPDATE SET
                 content = excluded.content,
                 role = excluded.role,
@@ -1181,6 +1182,12 @@ mod tombstone_tests {
             .unwrap();
         sqlx::raw_sql(include_str!(
             "../../../migrations/0108_attachment_hidden_in_context.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0109_hub_foundation.sql"
         ))
         .execute(&pool)
         .await

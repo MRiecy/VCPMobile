@@ -57,8 +57,9 @@ impl HashAggregator {
         key: &TopicKey,
     ) -> Result<(String, i32, i64), String> {
         let rows = sqlx::query(
-            "SELECT msg_id, content_hash, updated_at FROM messages
-             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+            "SELECT msg_id, content_hash, updated_at, sync_origin, remote_ordinal, deleted_at
+             FROM messages
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
         )
         .bind(&key.owner_type)
         .bind(&key.owner_id)
@@ -67,30 +68,80 @@ impl HashAggregator {
         .await
         .map_err(|e| e.to_string())?;
 
-        let msg_count = i32::try_from(rows.len())
-            .map_err(|_| format!("Topic {} message count exceeds i32", key.topic_id))?;
+        let topic_remote: Option<(Option<i64>, i64)> = sqlx::query_as(
+            "SELECT remote_msg_count, remote_last_message_at
+             FROM topics
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+        )
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
         let mut hashes = Vec::with_capacity(rows.len());
+        let mut local_live_count: i64 = 0;
+        let mut unsynced_local_live: i64 = 0;
+        let mut deleted_remote_rows: i64 = 0;
         let mut last_message_updated_at = 0_i64;
         for row in rows {
-            let message_id: String = row.try_get("msg_id").map_err(|error| {
-                format!("Topic {} message id decode failed: {error}", key.topic_id)
-            })?;
-            let message_hash: String = row.try_get("content_hash").map_err(|error| {
-                format!("Topic {} message hash decode failed: {error}", key.topic_id)
-            })?;
-            let message_updated_at: i64 = row.try_get("updated_at").map_err(|error| {
+            let deleted_at: Option<i64> = row.try_get("deleted_at").map_err(|error| {
                 format!(
-                    "Topic {} message updated_at decode failed: {error}",
+                    "Topic {} message deleted_at decode failed: {error}",
                     key.topic_id
                 )
             })?;
-            last_message_updated_at = last_message_updated_at.max(message_updated_at);
-            hashes.push(Self::compute_message_leaf_hash(&message_id, &message_hash));
+            let sync_origin: String = row.try_get("sync_origin").map_err(|error| {
+                format!(
+                    "Topic {} message sync_origin decode failed: {error}",
+                    key.topic_id
+                )
+            })?;
+            let remote_ordinal: Option<i64> = row.try_get("remote_ordinal").map_err(|error| {
+                format!(
+                    "Topic {} message remote_ordinal decode failed: {error}",
+                    key.topic_id
+                )
+            })?;
+
+            if deleted_at.is_none() {
+                local_live_count += 1;
+                if sync_origin == "local" && remote_ordinal.is_none() {
+                    unsynced_local_live += 1;
+                }
+                let message_id: String = row.try_get("msg_id").map_err(|error| {
+                    format!("Topic {} message id decode failed: {error}", key.topic_id)
+                })?;
+                let message_hash: String = row.try_get("content_hash").map_err(|error| {
+                    format!("Topic {} message hash decode failed: {error}", key.topic_id)
+                })?;
+                let message_updated_at: i64 = row.try_get("updated_at").map_err(|error| {
+                    format!(
+                        "Topic {} message updated_at decode failed: {error}",
+                        key.topic_id
+                    )
+                })?;
+                last_message_updated_at = last_message_updated_at.max(message_updated_at);
+                hashes.push(Self::compute_message_leaf_hash(&message_id, &message_hash));
+            } else if remote_ordinal.is_some() {
+                deleted_remote_rows += 1;
+            }
         }
+
+        let (msg_count_i64, effective_last_message_updated_at) = match topic_remote {
+            Some((Some(remote_msg_count), remote_last_message_at)) => {
+                let count = (remote_msg_count + unsynced_local_live - deleted_remote_rows).max(0);
+                (count, last_message_updated_at.max(remote_last_message_at))
+            }
+            _ => (local_live_count, last_message_updated_at),
+        };
+        let msg_count = i32::try_from(msg_count_i64)
+            .map_err(|_| format!("Topic {} message count exceeds i32", key.topic_id))?;
         Ok((
             compute_merkle_root(hashes),
             msg_count,
-            last_message_updated_at,
+            effective_last_message_updated_at,
         ))
     }
 
@@ -906,5 +957,65 @@ mod tests {
     #[tokio::test]
     async fn owner_root_hashes_include_default_topics() {
         assert_owner_root_includes_default("agent").await;
+    }
+
+    #[tokio::test]
+    async fn hub_topic_aggregate_preserves_remote_count_and_activity_with_local_deltas() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("open test database");
+        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../../../migrations/0109_hub_foundation.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
+             VALUES ('agent', 'a1', 'Bot', 'm', 1);
+             INSERT INTO topics (
+                owner_type, owner_id, topic_id, title, created_at, updated_at,
+                remote_msg_count, remote_last_message_at
+             ) VALUES ('agent', 'a1', 't1', 'HubTopic', 100, 100, 500, 9000);
+             INSERT INTO messages (
+                owner_type, owner_id, topic_id, msg_id, role, content, timestamp,
+                content_hash, created_at, updated_at, deleted_at, sync_origin, remote_ordinal
+             ) VALUES
+                ('agent', 'a1', 't1', 'h498', 'assistant', 'remote live', 8000, 'ha', 8000, 8000, NULL, 'hub', 498),
+                ('agent', 'a1', 't1', 'h499', 'assistant', 'remote deleted', 8100, 'hb', 8100, 8100, 9100, 'hub', 499),
+                ('agent', 'a1', 't1', 'l1', 'user', 'local draft 1', 9200, 'lc', 9200, 9200, NULL, 'local', NULL),
+                ('agent', 'a1', 't1', 'l2', 'user', 'local draft 2', 9300, 'ld', 9300, 9300, NULL, 'local', NULL);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let key = TopicKey::new("agent", "a1", "t1");
+        let mut tx = pool.begin().await.unwrap();
+        let activity = HashAggregator::bubble_topic_hash(&mut tx, &key)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        // 500 remote + 2 unsynced local - 1 deleted remote = 501 (never clobbered to 3!)
+        assert_eq!(activity.msg_count, 501);
+        assert_eq!(activity.updated_at, 9300);
+
+        // If local drafts are deleted, remote_last_message_at (9000) still anchors activity
+        sqlx::query("UPDATE messages SET deleted_at = 9400 WHERE msg_id IN ('l1', 'l2')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut tx2 = pool.begin().await.unwrap();
+        let activity2 = HashAggregator::refresh_topic_content_hash(&mut tx2, &key)
+            .await
+            .unwrap();
+        tx2.commit().await.unwrap();
+        assert_eq!(activity2.msg_count, 499);
+        assert_eq!(activity2.updated_at, 9000);
     }
 }

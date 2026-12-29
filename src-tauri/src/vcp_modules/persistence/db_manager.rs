@@ -715,7 +715,7 @@ async fn bootstrap_fresh_install(
     Ok(())
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FtsSearchResult {
     pub msg_id: String,
@@ -728,6 +728,21 @@ pub struct FtsSearchResult {
     pub owner_type: String,
     /// FTS5 snippet() 生成的命中摘要（含 <mark> 高亮标记），非完整正文
     pub snippet: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchSource {
+    Hub,
+    Local,
+    LocalFallback,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalSearchResponse {
+    pub items: Vec<FtsSearchResult>,
+    pub source: SearchSource,
 }
 
 /// 构造 FTS5 MATCH 查询串：每个词转义后包成双引号短语，AND 连接。
@@ -850,14 +865,10 @@ pub struct FtsSearchFilter {
     pub sort: Option<String>,
 }
 
-#[tauri::command]
-pub async fn search_messages_fts(
-    db_state: tauri::State<'_, DbState>,
-    filter: FtsSearchFilter,
-) -> Result<Vec<FtsSearchResult>, String> {
+fn validate_search_filter(filter: &FtsSearchFilter) -> Result<(bool, Vec<String>, Vec<String>, bool, i64), String> {
     let trimmed = filter.query.trim();
     if trimmed.chars().count() < 2 {
-        return Ok(Vec::new());
+        return Ok((false, Vec::new(), Vec::new(), false, 0));
     }
     if filter.owner_id.is_some() != filter.owner_type.is_some() {
         return Err("search owner filter requires both ownerId and ownerType".to_string());
@@ -881,17 +892,28 @@ pub async fn search_messages_fts(
         );
     }
     let limit_val = filter.limit.unwrap_or(50).clamp(1, 200);
-
-    // 按词长分流：≥3 字走 trigram FTS，<3 字（中文双字高频词）走 instr() 子串匹配。
-    // trigram 对 <3 字 MATCH 静默返回零结果（无扫描兜底），这是硬性分流而非优化。
     let (long_terms, short_terms) = split_trigram_terms(trimmed);
     let use_fts = !long_terms.is_empty();
-    let fts_query = build_fts_match_query(&long_terms);
-    // bm25 仅在 FTS 路径有意义；纯短词路径强制时间倒序
     let sort_by_rank = use_fts && filter.sort.as_deref() == Some("rank");
     if sort_by_rank && filter.before_timestamp.is_some() {
         return Err("cursor pagination is only supported in time sort mode".to_string());
     }
+    Ok((true, long_terms, short_terms, sort_by_rank, limit_val))
+}
+
+/// 本机 SQLite FTS5 / 短词子串检索核心（供 host_api、离线检索与 Hub 并发归并共用）。
+pub async fn search_messages_fts_local(
+    pool: &Pool<Sqlite>,
+    filter: &FtsSearchFilter,
+    local_only: bool,
+) -> Result<Vec<FtsSearchResult>, String> {
+    let (non_empty, long_terms, short_terms, sort_by_rank, limit_val) =
+        validate_search_filter(filter)?;
+    if !non_empty {
+        return Ok(Vec::new());
+    }
+    let use_fts = !long_terms.is_empty();
+    let fts_query = build_fts_match_query(&long_terms);
 
     let mut sql = if use_fts {
         String::from(
@@ -936,6 +958,10 @@ pub async fn search_messages_fts(
              WHERE m.deleted_at IS NULL AND t.deleted_at IS NULL",
         )
     };
+
+    if local_only {
+        sql.push_str(" AND m.sync_origin = 'local' AND m.remote_ordinal IS NULL");
+    }
 
     // 短词子串条件（两条路径通用，全部参数化绑定）
     for _ in &short_terms {
@@ -1028,7 +1054,7 @@ pub async fn search_messages_fts(
     final_query = final_query.bind(limit_val);
 
     let rows = final_query
-        .fetch_all(&db_state.pool)
+        .fetch_all(pool)
         .await
         .map_err(|e| format!("全文检索执行失败: {}", e))?;
 
@@ -1055,6 +1081,179 @@ pub async fn search_messages_fts(
     }
 
     Ok(results)
+}
+
+fn merge_hub_and_local_search_results(
+    hub_items: Vec<FtsSearchResult>,
+    local_delta: Vec<FtsSearchResult>,
+    sort_by_rank: bool,
+    limit: usize,
+) -> Vec<FtsSearchResult> {
+    let mut seen = std::collections::HashSet::with_capacity(hub_items.len() + local_delta.len());
+    if sort_by_rank {
+        let mut merged = Vec::with_capacity(limit.min(hub_items.len() + local_delta.len()));
+        for item in hub_items.into_iter().chain(local_delta) {
+            let key = (
+                item.owner_type.clone(),
+                item.owner_id.clone(),
+                item.topic_id.clone(),
+                item.msg_id.clone(),
+            );
+            if seen.insert(key) {
+                merged.push(item);
+                if merged.len() >= limit {
+                    break;
+                }
+            }
+        }
+        return merged;
+    }
+
+    let mut combined: Vec<FtsSearchResult> = Vec::with_capacity(hub_items.len() + local_delta.len());
+    for item in hub_items.into_iter().chain(local_delta) {
+        let key = (
+            item.owner_type.clone(),
+            item.owner_id.clone(),
+            item.topic_id.clone(),
+            item.msg_id.clone(),
+        );
+        if seen.insert(key) {
+            combined.push(item);
+        }
+    }
+    combined.sort_by(|a, b| {
+        (
+            b.timestamp,
+            b.owner_type.as_str(),
+            b.owner_id.as_str(),
+            b.topic_id.as_str(),
+            b.msg_id.as_str(),
+        )
+            .cmp(&(
+                a.timestamp,
+                a.owner_type.as_str(),
+                a.owner_id.as_str(),
+                a.topic_id.as_str(),
+                a.msg_id.as_str(),
+            ))
+    });
+    combined.truncate(limit);
+    combined
+}
+
+/// 零开关 D3 全局搜索路由：
+/// - `!HubOnline`: 零网络等待，直接本机 FTS5（`source: "local"`）
+/// - `HubOnline`: 并发执行桌面 `POST /hub/search/messages`（2.5s 超时）+ 本机未同步 `'local'` 增量，
+///   按 5 元组去重归并截断（`source: "hub"`）；超时/503/断网静默回退全量本机 FTS5（`source: "local_fallback"`）。
+#[tauri::command]
+pub async fn search_messages_fts(
+    db_state: tauri::State<'_, DbState>,
+    hub_state: tauri::State<'_, crate::vcp_modules::hub::HubConnectionManager>,
+    filter: FtsSearchFilter,
+) -> Result<GlobalSearchResponse, String> {
+    let (non_empty, _long_terms, _short_terms, sort_by_rank, limit_val) =
+        validate_search_filter(&filter)?;
+    if !non_empty {
+        return Ok(GlobalSearchResponse {
+            items: Vec::new(),
+            source: SearchSource::Local,
+        });
+    }
+
+    if !hub_state.is_online().await {
+        let items = search_messages_fts_local(&db_state.pool, &filter, false).await?;
+        return Ok(GlobalSearchResponse {
+            items,
+            source: SearchSource::Local,
+        });
+    }
+
+    let limit_usize = limit_val as usize;
+    let cursor = match (
+        filter.before_timestamp,
+        &filter.before_owner_type,
+        &filter.before_owner_id,
+        &filter.before_topic_id,
+        &filter.before_message_id,
+    ) {
+        (Some(ts), Some(ot), Some(oid), Some(tid), Some(mid)) => {
+            Some(crate::vcp_modules::hub::HubSearchCursor {
+                before_timestamp: ts,
+                before_owner_type: ot.clone(),
+                before_owner_id: oid.clone(),
+                before_topic_id: tid.clone(),
+                before_message_id: mid.clone(),
+            })
+        }
+        _ => None,
+    };
+    let hub_req = crate::vcp_modules::hub::HubSearchRequest {
+        query: filter.query.trim().to_string(),
+        owner_type: filter.owner_type.clone(),
+        owner_id: filter.owner_id.clone(),
+        topic_id: filter.topic_id.clone(),
+        role: filter.role.clone(),
+        speaker_agent_id: filter.agent_id.clone(),
+        start_time: filter.start_time,
+        end_time: filter.end_time,
+        sort: filter.sort.clone(),
+        limit: Some(limit_usize),
+        offset: None,
+        cursor,
+    };
+
+    let (hub_res, local_delta_res) = tokio::join!(
+        hub_state.search_messages_remote(&hub_req, std::time::Duration::from_millis(2500)),
+        search_messages_fts_local(&db_state.pool, &filter, true),
+    );
+
+    match hub_res {
+        Ok(Some(hub_resp)) => {
+            let hub_items: Vec<FtsSearchResult> = hub_resp
+                .items
+                .into_iter()
+                .map(|item| FtsSearchResult {
+                    msg_id: item.msg_id,
+                    topic_id: item.topic_id,
+                    role: item.role,
+                    speaker_name: item.speaker_name,
+                    timestamp: item.timestamp,
+                    topic_title: item.topic_title,
+                    owner_id: item.owner_id,
+                    owner_type: item.owner_type,
+                    snippet: item.snippet,
+                })
+                .collect();
+            let local_delta = match local_delta_res {
+                Ok(delta) => delta,
+                Err(err) => {
+                    log::warn!("[GlobalSearch] Local delta FTS query failed during Hub merge: {err}");
+                    Vec::new()
+                }
+            };
+            let items =
+                merge_hub_and_local_search_results(hub_items, local_delta, sort_by_rank, limit_usize);
+            Ok(GlobalSearchResponse {
+                items,
+                source: SearchSource::Hub,
+            })
+        }
+        Ok(None) => {
+            let items = search_messages_fts_local(&db_state.pool, &filter, false).await?;
+            Ok(GlobalSearchResponse {
+                items,
+                source: SearchSource::Local,
+            })
+        }
+        Err(err) => {
+            log::warn!("[GlobalSearch] Hub search failed, falling back to local FTS5: {err}");
+            let items = search_messages_fts_local(&db_state.pool, &filter, false).await?;
+            Ok(GlobalSearchResponse {
+                items,
+                source: SearchSource::LocalFallback,
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1356,7 +1555,38 @@ mod tests {
         expected.push(106);
         expected.push(107);
         expected.push(108);
+        expected.push(109);
         assert_eq!(versions, expected);
+        let hub_remote_msg_count_col: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('topics') WHERE name = 'remote_msg_count')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("inspect topics remote_msg_count column");
+        assert!(
+            hub_remote_msg_count_col,
+            "fresh install must apply the hub foundation topics columns"
+        );
+        let hub_sync_origin_col: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'sync_origin')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("inspect messages sync_origin column");
+        assert!(
+            hub_sync_origin_col,
+            "fresh install must apply the hub foundation messages columns"
+        );
+        let hub_ordinal_idx: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_topic_remote_ordinal')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("inspect hub remote_ordinal index");
+        assert!(
+            hub_ordinal_idx,
+            "fresh install must create idx_messages_topic_remote_ordinal"
+        );
         let hidden_column: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('message_attachments') WHERE name = 'hidden_in_context')",
         )
@@ -1398,6 +1628,8 @@ mod tests {
             "config_recovery",
             "config_metadata",
             "group_local_settings",
+            "hub_sync_state",
+            "message_live_references",
         ] {
             let exists: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?)")
@@ -1646,6 +1878,114 @@ mod tests {
                 .await
                 .expect("read archived shm"),
             b"shared-memory"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_local_only_and_five_tuple_merge_dedup_correctly() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+            .execute(&pool)
+            .await
+            .expect("baseline schema");
+        sqlx::raw_sql(include_str!("../../../migrations/0109_hub_foundation.sql"))
+            .execute(&pool)
+            .await
+            .expect("hub schema");
+
+        sqlx::query(
+            "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
+             VALUES ('agent', 'a1', 'Agent', 'm', 1);
+             INSERT INTO topics (owner_type, owner_id, topic_id, title, created_at, updated_at)
+             VALUES ('agent', 'a1', 't1', '话题一', 1, 1);
+             INSERT INTO messages (owner_type, owner_id, topic_id, msg_id, role, content, timestamp, created_at, updated_at, sync_origin, remote_ordinal)
+             VALUES
+               ('agent', 'a1', 't1', 'm-hub', 'assistant', '中枢搜索关键词测试', 1000, 1000, 1000, 'hub', 0),
+               ('agent', 'a1', 't1', 'm-local', 'user', '本地未同步关键词测试', 2000, 2000, 2000, 'local', NULL);
+             INSERT INTO messages_fts (msg_id, topic_id, content, owner_type, owner_id)
+             SELECT msg_id, topic_id, content, owner_type, owner_id FROM messages;",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed messages");
+
+        let filter = FtsSearchFilter {
+            query: "关键词".into(),
+            topic_id: None,
+            owner_id: None,
+            owner_type: None,
+            agent_id: None,
+            role: None,
+            start_time: None,
+            end_time: None,
+            limit: Some(10),
+            before_timestamp: None,
+            before_owner_type: None,
+            before_owner_id: None,
+            before_topic_id: None,
+            before_message_id: None,
+            sort: Some("time".into()),
+        };
+
+        let all_local = search_messages_fts_local(&pool, &filter, false)
+            .await
+            .expect("full local search");
+        assert_eq!(
+            all_local.iter().map(|r| r.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["m-local", "m-hub"]
+        );
+
+        let delta_only = search_messages_fts_local(&pool, &filter, true)
+            .await
+            .expect("local_only search");
+        assert_eq!(
+            delta_only.iter().map(|r| r.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["m-local"]
+        );
+
+        let hub_items = vec![
+            FtsSearchResult {
+                msg_id: "m-hub-new".into(),
+                topic_id: "t1".into(),
+                role: "assistant".into(),
+                speaker_name: None,
+                timestamp: 3000,
+                topic_title: "话题一".into(),
+                owner_id: "a1".into(),
+                owner_type: "agent".into(),
+                snippet: "hub new".into(),
+            },
+            FtsSearchResult {
+                msg_id: "m-local".into(), // duplicate identity must be deduplicated
+                topic_id: "t1".into(),
+                role: "user".into(),
+                speaker_name: None,
+                timestamp: 2000,
+                topic_title: "话题一".into(),
+                owner_id: "a1".into(),
+                owner_type: "agent".into(),
+                snippet: "dup from hub".into(),
+            },
+            FtsSearchResult {
+                msg_id: "m-hub-old".into(),
+                topic_id: "t1".into(),
+                role: "assistant".into(),
+                speaker_name: None,
+                timestamp: 1000,
+                topic_title: "话题一".into(),
+                owner_id: "a1".into(),
+                owner_type: "agent".into(),
+                snippet: "hub old".into(),
+            },
+        ];
+        let merged = merge_hub_and_local_search_results(hub_items, delta_only, false, 2);
+        assert_eq!(
+            merged.iter().map(|r| r.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["m-hub-new", "m-local"]
         );
     }
 }

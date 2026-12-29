@@ -347,7 +347,7 @@ onUnmounted(() => {
     <!-- 2. 消息展示区 (确保 flex-1 撑开) -->
     <div ref="messageListRef" class="flex-1 min-h-0 overflow-y-auto relative no-rubber-band">
       <!-- 零数据引导状态 -->
-      <div v-if="historyStore.currentChatHistory.length === 0"
+      <div v-if="historyStore.currentChatHistory.length === 0 && !historyStore.offlineGapBefore"
         class="absolute inset-0 flex flex-col items-center justify-center text-center px-10">
         <div
           class="w-24 h-24 rounded-[2.5rem] bg-gradient-to-br from-primary/20 to-blue-500/20 flex-center mb-8 border border-white/10 shadow-2xl rotate-3">
@@ -373,6 +373,15 @@ onUnmounted(() => {
       </div>
 
       <div class="messages-inner-container py-4 space-y-2 flex flex-col min-h-full">
+        <div
+          v-if="historyStore.offlineGapBefore && !historyStore.hasMoreHistory"
+          data-testid="offline-segment-gap-hint"
+          class="px-4 pt-1 pb-2 text-center select-none"
+        >
+          <span class="text-[10px] font-mono tracking-tight text-[var(--secondary-text)] opacity-55">
+            更早消息需连接 VChat 中枢
+          </span>
+        </div>
         <MessageRenderer
           v-for="msg in historyStore.currentChatHistory"
           :key="msg.id"

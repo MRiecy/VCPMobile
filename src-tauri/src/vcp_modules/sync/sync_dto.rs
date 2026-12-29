@@ -225,6 +225,8 @@ impl From<MessageSyncDTO> for crate::vcp_modules::chat_manager::ChatMessage {
             topic_id: dto.topic_id,
             is_group_message: dto.is_group_message,
             finish_reason: dto.finish_reason,
+            remote_ordinal: None,
+            live_references: None,
             attachments: dto.attachments.map(|atts| {
                 atts.into_iter()
                     .map(|a| crate::vcp_modules::chat_manager::Attachment {

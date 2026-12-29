@@ -1,7 +1,8 @@
-use crate::vcp_modules::chat_manager::{Attachment, ChatMessage};
+use crate::vcp_modules::chat_manager::{Attachment, ChatMessage, LiveReferenceMeta};
 use crate::vcp_modules::content_parser::ContentBlock;
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::file_manager::resolve_attachment_cas_file;
+use crate::vcp_modules::hub::types::{parse_loaded_ranges, tail_range};
 use crate::vcp_modules::message_repository::{
     compile_and_serialize_render_async, deserialize_render_async, resolve_message_updated_at,
     serialize_render_async, write_render_cache_cas, MessageRepository, RENDERER_SCHEMA_VERSION,
@@ -14,8 +15,10 @@ use sqlx::Row;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
 
+pub(super) const NULL_REMOTE_ORDINAL_SORT_KEY: i64 = i64::MAX;
+
 pub(super) const ROW_SELECT: &str =
-    "SELECT m.msg_id, m.role, COALESCE(m.name, a.name) as name, m.agent_id, m.content, m.timestamp, m.updated_at, m.is_group_message, m.group_id, m.finish_reason, r.render_content, r.content_hash AS cache_content_hash, r.renderer_schema_version, m.content_hash
+    "SELECT m.msg_id, m.role, COALESCE(m.name, a.name) as name, m.agent_id, m.content, m.timestamp, m.updated_at, m.is_group_message, m.group_id, m.finish_reason, m.remote_ordinal, r.render_content, r.content_hash AS cache_content_hash, r.renderer_schema_version, m.content_hash
      FROM messages m
      LEFT JOIN render_cache r
        ON m.owner_type = r.owner_type AND m.owner_id = r.owner_id
@@ -153,13 +156,39 @@ pub async fn load_chat_history_internal(
         );
     }
 
+    let before_ord = if limit.is_some() {
+        if let Some(before_id) = before_message_id {
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT remote_ordinal FROM messages
+                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?",
+            )
+            .bind(&key.owner_type)
+            .bind(&key.owner_id)
+            .bind(&key.topic_id)
+            .bind(before_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY)
+        } else {
+            NULL_REMOTE_ORDINAL_SORT_KEY
+        }
+    } else {
+        NULL_REMOTE_ORDINAL_SORT_KEY
+    };
+
     let mut query = format!(
         "{ROW_SELECT} WHERE m.owner_type = ? AND m.owner_id = ? AND m.topic_id = ? AND m.deleted_at IS NULL"
     );
     if limit.is_some() && before_timestamp.is_some() {
-        query.push_str(" AND (m.timestamp < ? OR (m.timestamp = ? AND m.msg_id < ?))");
+        query.push_str(
+            " AND (COALESCE(m.remote_ordinal, 9223372036854775807), m.timestamp, m.msg_id) < (?, ?, ?)",
+        );
     }
-    query.push_str(" ORDER BY m.timestamp DESC, m.msg_id DESC");
+    query.push_str(
+        " ORDER BY COALESCE(m.remote_ordinal, 9223372036854775807) DESC, m.timestamp DESC, m.msg_id DESC",
+    );
     if limit.is_some() {
         query.push_str(" LIMIT ?");
     }
@@ -170,7 +199,7 @@ pub async fn load_chat_history_internal(
     if let Some(l) = limit {
         if let (Some(before_ts), Some(before_id)) = (before_timestamp, before_message_id) {
             q = q
-                .bind(before_ts)
+                .bind(before_ord)
                 .bind(before_ts)
                 .bind(before_id)
                 .bind(l as i64);
@@ -206,16 +235,54 @@ async fn convert_history_rows(
 ) -> Result<Vec<ChatMessage>, String> {
     let ids: Vec<&str> = rows.iter().map(|row| row.get("msg_id")).collect();
     let attachments = history_attachment_rows(pool, key, &ids, include_extracted_text).await?;
+    let live_refs = history_live_reference_rows(pool, key, &ids).await?;
     project_history_rows(
         app_handle,
         pool,
         key,
         rows,
         attachments,
+        live_refs,
         include_content,
         include_extracted_text,
     )
     .await
+}
+
+pub(super) async fn history_live_reference_rows<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+    key: &TopicKey,
+    msg_ids: &[&str],
+) -> Result<Vec<sqlx::sqlite::SqliteRow>, String> {
+    if msg_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = msg_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let query = format!(
+        "SELECT msg_id, ref_order, display_name, source_path, live_source, hidden_in_context
+         FROM message_live_references
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
+           AND msg_id IN ({placeholders})
+         ORDER BY msg_id, ref_order ASC"
+    );
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id);
+    for &id in msg_ids {
+        q = q.bind(id.to_owned());
+    }
+    q.fetch_all(executor).await.map_err(|e| e.to_string())
+}
+
+fn project_live_reference_row(row: &sqlx::sqlite::SqliteRow) -> LiveReferenceMeta {
+    LiveReferenceMeta {
+        ref_order: row.get::<i64, _>("ref_order") as i32,
+        display_name: row.get("display_name"),
+        source_path: row.get("source_path"),
+        live_source: row.get("live_source"),
+        hidden_in_context: row.try_get::<i64, _>("hidden_in_context").unwrap_or(0) != 0,
+    }
 }
 
 pub(super) async fn history_attachment_rows<'e>(
@@ -253,12 +320,14 @@ pub(super) async fn history_attachment_rows<'e>(
     q.fetch_all(executor).await.map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn project_history_rows(
     app_handle: &AppHandle<impl tauri::Runtime>,
     pool: &sqlx::SqlitePool,
     key: &TopicKey,
     rows: Vec<sqlx::sqlite::SqliteRow>,
     attachment_rows: Vec<sqlx::sqlite::SqliteRow>,
+    live_ref_rows: Vec<sqlx::sqlite::SqliteRow>,
     include_content: bool,
     include_extracted_text: bool,
 ) -> Result<Vec<ChatMessage>, String> {
@@ -273,6 +342,15 @@ pub(super) async fn project_history_rows(
         let attachment =
             project_history_attachment(app_handle, &db_state, &ar, include_extracted_text).await;
         att_map.entry(msg_id).or_default().push(attachment);
+    }
+    let mut live_ref_map: std::collections::HashMap<String, Vec<LiveReferenceMeta>> =
+        std::collections::HashMap::new();
+    for lr in live_ref_rows {
+        let msg_id: String = lr.get("msg_id");
+        live_ref_map
+            .entry(msg_id)
+            .or_default()
+            .push(project_live_reference_row(&lr));
     }
 
     // 预计算外壳属性所需的全局数据（避免调用 get_agents 触发昂贵的多余 topics 联表查询）
@@ -363,9 +441,11 @@ pub(super) async fn project_history_rows(
         };
 
         let timestamp: i64 = row.get("timestamp");
+        let remote_ordinal: Option<i64> = row.try_get("remote_ordinal").ok().flatten();
         let is_thinking: Option<bool> = Some(false);
 
         let attachments = att_map.remove(&msg_id);
+        let live_references = live_ref_map.remove(&msg_id);
 
         let mut message = ChatMessage {
             id: msg_id,
@@ -381,6 +461,8 @@ pub(super) async fn project_history_rows(
             is_group_message: Some(row.get::<i64, _>("is_group_message") != 0),
             finish_reason: row.get("finish_reason"),
             attachments,
+            remote_ordinal,
+            live_references,
             blocks,
             shell: None,
             content_hash,
@@ -429,8 +511,8 @@ pub async fn load_chat_history_around_internal(
         return Err("topic does not belong to the selected owner".to_string());
     }
 
-    let anchor_ts: Option<i64> = sqlx::query_scalar(
-        "SELECT timestamp FROM messages
+    let anchor_row: Option<(Option<i64>, i64)> = sqlx::query_as(
+        "SELECT remote_ordinal, timestamp FROM messages
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
            AND deleted_at IS NULL",
     )
@@ -441,23 +523,24 @@ pub async fn load_chat_history_around_internal(
     .fetch_optional(pool)
     .await
     .map_err(|e| e.to_string())?;
-    let Some(anchor_ts) = anchor_ts else {
+    let Some((anchor_ord_opt, anchor_ts)) = anchor_row else {
         return Ok(Vec::new());
     };
+    let anchor_ord = anchor_ord_opt.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY);
 
     let mut rows: Vec<sqlx::sqlite::SqliteRow> = Vec::new();
 
     // 前向窗口（早于锚点，含锚点本身）
     let before_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{} WHERE m.owner_type = ? AND m.owner_id = ? AND m.topic_id = ? AND m.deleted_at IS NULL
-           AND (m.timestamp < ? OR (m.timestamp = ? AND m.msg_id <= ?))
-         ORDER BY m.timestamp DESC, m.msg_id DESC LIMIT ?",
+           AND (COALESCE(m.remote_ordinal, 9223372036854775807), m.timestamp, m.msg_id) <= (?, ?, ?)
+         ORDER BY COALESCE(m.remote_ordinal, 9223372036854775807) DESC, m.timestamp DESC, m.msg_id DESC LIMIT ?",
         ROW_SELECT
     )))
     .bind(&key.owner_type)
     .bind(&key.owner_id)
     .bind(&key.topic_id)
-    .bind(anchor_ts)
+    .bind(anchor_ord)
     .bind(anchor_ts)
     .bind(anchor_msg_id)
     .bind(before_n as i64 + 1)
@@ -470,14 +553,14 @@ pub async fn load_chat_history_around_internal(
     if after_n > 0 {
         let after_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{} WHERE m.owner_type = ? AND m.owner_id = ? AND m.topic_id = ? AND m.deleted_at IS NULL
-               AND (m.timestamp > ? OR (m.timestamp = ? AND m.msg_id > ?))
-             ORDER BY m.timestamp ASC, m.msg_id ASC LIMIT ?",
+               AND (COALESCE(m.remote_ordinal, 9223372036854775807), m.timestamp, m.msg_id) > (?, ?, ?)
+             ORDER BY COALESCE(m.remote_ordinal, 9223372036854775807) ASC, m.timestamp ASC, m.msg_id ASC LIMIT ?",
             ROW_SELECT
         )))
         .bind(&key.owner_type)
         .bind(&key.owner_id)
         .bind(&key.topic_id)
-        .bind(anchor_ts)
+        .bind(anchor_ord)
         .bind(anchor_ts)
         .bind(anchor_msg_id)
         .bind(after_n as i64)
@@ -487,17 +570,67 @@ pub async fn load_chat_history_around_internal(
         rows.extend(after_rows);
     }
 
-    // 统一按 (timestamp, msg_id) 升序排序后转换
+    // 统一按 (COALESCE(remote_ordinal, i64::MAX), timestamp, msg_id) 升序排序后转换
     rows.sort_by(|a, b| {
         use sqlx::Row;
+        let oa = a
+            .try_get::<Option<i64>, _>("remote_ordinal")
+            .ok()
+            .flatten()
+            .unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY);
+        let ob = b
+            .try_get::<Option<i64>, _>("remote_ordinal")
+            .ok()
+            .flatten()
+            .unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY);
         let ta: i64 = a.get("timestamp");
         let tb: i64 = b.get("timestamp");
         let ia: std::string::String = a.get("msg_id");
         let ib: std::string::String = b.get("msg_id");
-        (ta, ia).cmp(&(tb, ib))
+        (oa, ta, ia).cmp(&(ob, tb, ib))
     });
 
     convert_history_rows(app_handle, pool, &key, rows, false, false).await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextSegmentClamp {
+    None,
+    TailRange(i64, i64),
+    LocalOnly,
+}
+
+async fn resolve_context_segment_clamp(
+    pool: &sqlx::SqlitePool,
+    key: &TopicKey,
+) -> Result<ContextSegmentClamp, String> {
+    let topic_meta: Option<(Option<i64>, String, i64)> = sqlx::query_as(
+        "SELECT remote_msg_count, loaded_ranges_json, last_synced_seq
+         FROM topics
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+    )
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(match topic_meta {
+        Some((Some(remote_count), ranges_json, last_synced_seq)) if remote_count > 0 => {
+            let ranges = parse_loaded_ranges(&ranges_json);
+            if let Some(tail) = tail_range(&ranges) {
+                if tail.hi() + 1 >= remote_count || last_synced_seq > 0 {
+                    ContextSegmentClamp::TailRange(tail.lo(), tail.hi())
+                } else {
+                    ContextSegmentClamp::LocalOnly
+                }
+            } else {
+                ContextSegmentClamp::None
+            }
+        }
+        _ => ContextSegmentClamp::None,
+    })
 }
 
 /// Plain committed text for decision requests. The SQL byte preflight excludes
@@ -512,9 +645,21 @@ pub(crate) async fn load_chat_plain_text_history_for_context(
 ) -> Result<Vec<ChatMessage>, String> {
     let limit = i64::try_from(limit).map_err(|error| error.to_string())?;
     let byte_budget = i64::try_from(byte_budget).map_err(|error| error.to_string())?;
-    let rows = sqlx::query(
+    let clamp = resolve_context_segment_clamp(pool, key).await?;
+    let clamp_clause = match clamp {
+        ContextSegmentClamp::None => "",
+        ContextSegmentClamp::TailRange(_, _) => {
+            " AND ((m.remote_ordinal BETWEEN ? AND ?) OR (m.sync_origin = 'local' AND m.remote_ordinal IS NULL))"
+        }
+        ContextSegmentClamp::LocalOnly => {
+            " AND (m.sync_origin = 'local' AND m.remote_ordinal IS NULL)"
+        }
+    };
+    let sql = format!(
         "WITH candidates AS MATERIALIZED (
-            SELECT m.rowid AS message_rowid, m.timestamp, m.msg_id,
+            SELECT m.rowid AS message_rowid,
+                   COALESCE(m.remote_ordinal, 9223372036854775807) AS sort_ord,
+                   m.timestamp, m.msg_id,
                    length(CAST(m.msg_id AS BLOB)) + length(CAST(m.role AS BLOB))
                    + length(CAST(COALESCE(m.name, a.name, CASE WHEN m.role = 'user' THEN '用户' ELSE 'AI' END) AS BLOB))
                    + COALESCE(length(CAST(m.agent_id AS BLOB)), 0)
@@ -526,31 +671,36 @@ pub(crate) async fn load_chat_plain_text_history_for_context(
                 SELECT 1 FROM active_generations ag
                 WHERE ag.owner_type = m.owner_type AND ag.owner_id = m.owner_id
                   AND ag.topic_id = m.topic_id AND ag.msg_id = m.msg_id
-              )
-            ORDER BY m.timestamp DESC, m.msg_id DESC LIMIT ?
+              ){clamp_clause}
+            ORDER BY COALESCE(m.remote_ordinal, 9223372036854775807) DESC, m.timestamp DESC, m.msg_id DESC LIMIT ?
          ), budgeted AS (
             SELECT message_rowid,
                    SUM(raw_bytes) OVER (
-                     ORDER BY timestamp DESC, msg_id DESC ROWS UNBOUNDED PRECEDING
+                     ORDER BY sort_ord DESC, timestamp DESC, msg_id DESC ROWS UNBOUNDED PRECEDING
                    ) AS used_bytes
             FROM candidates
          )
          SELECT m.msg_id, m.role, COALESCE(m.name, a.name) AS name,
-                m.agent_id, m.content, m.timestamp
+                m.agent_id, m.content, m.timestamp, m.remote_ordinal
          FROM budgeted b
          JOIN messages m ON m.rowid = b.message_rowid
          LEFT JOIN agents a ON a.owner_type = 'agent' AND m.agent_id = a.agent_id
          WHERE b.used_bytes <= ?
-         ORDER BY m.timestamp ASC, m.msg_id ASC",
-    )
-    .bind(&key.owner_type)
-    .bind(&key.owner_id)
-    .bind(&key.topic_id)
-    .bind(limit)
-    .bind(byte_budget)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| error.to_string())?;
+         ORDER BY COALESCE(m.remote_ordinal, 9223372036854775807) ASC, m.timestamp ASC, m.msg_id ASC"
+    );
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id);
+    if let ContextSegmentClamp::TailRange(lo, hi) = clamp {
+        query = query.bind(lo).bind(hi);
+    }
+    let rows = query
+        .bind(limit)
+        .bind(byte_budget)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| error.to_string())?;
     rows.into_iter()
         .map(|row| {
             Ok(ChatMessage {
@@ -564,6 +714,7 @@ pub(crate) async fn load_chat_plain_text_history_for_context(
                         .map_err(|error| error.to_string())?,
                 )
                 .map_err(|error| error.to_string())?,
+                remote_ordinal: row.try_get("remote_ordinal").ok().flatten(),
                 ..Default::default()
             })
         })
@@ -584,12 +735,19 @@ mod plain_text_history_tests {
         // Intentionally no attachments or render_cache tables: this projection
         // must depend only on committed message text and speaker identity.
         sqlx::raw_sql(
-            "CREATE TABLE messages (
+            "CREATE TABLE topics (
+                owner_type TEXT, owner_id TEXT, topic_id TEXT,
+                remote_msg_count INTEGER, loaded_ranges_json TEXT NOT NULL DEFAULT '[]',
+                last_synced_seq INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER
+             );
+             CREATE TABLE messages (
                 owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT,
-                role TEXT, name TEXT, agent_id TEXT, content TEXT, timestamp INTEGER, deleted_at INTEGER
+                role TEXT, name TEXT, agent_id TEXT, content TEXT, timestamp INTEGER,
+                sync_origin TEXT NOT NULL DEFAULT 'legacy', remote_ordinal INTEGER, deleted_at INTEGER
              );
              CREATE TABLE agents (owner_type TEXT, agent_id TEXT, name TEXT);
              CREATE TABLE active_generations (owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT);
+             INSERT INTO topics VALUES ('group', 'g', 't', NULL, '[]', 0, NULL);
              INSERT INTO agents VALUES ('agent', 'a', '成员');
              INSERT INTO active_generations VALUES ('group','g','t','active');",
         ).execute(&pool).await.unwrap();
@@ -602,7 +760,7 @@ mod plain_text_history_tests {
             ("deleted", "deleted".into(), 5, Some(9)),
         ] {
             sqlx::query(
-                "INSERT INTO messages VALUES ('group','g','t',?,'assistant',NULL,'a',?,?,?)",
+                "INSERT INTO messages VALUES ('group','g','t',?,'assistant',NULL,'a',?,?,'legacy',NULL,?)",
             )
             .bind(id)
             .bind(text)
@@ -640,6 +798,59 @@ mod plain_text_history_tests {
                 .is_empty()
         );
     }
+
+    #[tokio::test]
+    async fn plain_text_context_clamps_to_tail_segment_and_excludes_mid_history_islands() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE topics (
+                owner_type TEXT, owner_id TEXT, topic_id TEXT,
+                remote_msg_count INTEGER, loaded_ranges_json TEXT NOT NULL DEFAULT '[]',
+                last_synced_seq INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER
+             );
+             CREATE TABLE messages (
+                owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT,
+                role TEXT, name TEXT, agent_id TEXT, content TEXT, timestamp INTEGER,
+                sync_origin TEXT NOT NULL DEFAULT 'legacy', remote_ordinal INTEGER, deleted_at INTEGER
+             );
+             CREATE TABLE agents (owner_type TEXT, agent_id TEXT, name TEXT);
+             CREATE TABLE active_generations (owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT);
+             INSERT INTO topics VALUES ('group', 'g', 't', 500, '[[10,50],[495,499]]', 12, NULL);
+             INSERT INTO agents VALUES ('agent', 'a', '成员');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (id, origin, ord, ts) in [
+            ("island-50", "hub", Some(50_i64), 100),
+            ("tail-495", "hub", Some(495_i64), 200),
+            ("tail-499", "hub", Some(499_i64), 210),
+            ("local-1", "local", None, 220),
+        ] {
+            sqlx::query(
+                "INSERT INTO messages VALUES ('group','g','t',?,'assistant',NULL,'a','hi',?,?,?,NULL)",
+            )
+            .bind(id)
+            .bind(ts)
+            .bind(origin)
+            .bind(ord)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let key = TopicKey::new("group", "g", "t");
+        let history = load_chat_plain_text_history_for_context(&pool, &key, 20, 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            history.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["tail-495", "tail-499", "local-1"]
+        );
+    }
 }
 
 /// 为 Agent 和 Group 组装大模型上下文提供专用的轻量历史查询。
@@ -656,43 +867,54 @@ pub async fn load_chat_text_history_for_context(
 
     let offset = offset.unwrap_or(0);
 
-    // 彻底剥离了对 render_cache 联表查询，仅拉取核心文本和配置字段
-    let query_str = if limit.is_some() {
-        "SELECT m.msg_id, m.role, COALESCE(m.name, a.name) as name, m.agent_id, m.content, m.timestamp, m.is_group_message, m.group_id, m.finish_reason, m.content_hash 
-         FROM messages m
-         LEFT JOIN agents a ON a.owner_type = 'agent' AND m.agent_id = a.agent_id
-         WHERE m.owner_type = ? AND m.owner_id = ? AND m.topic_id = ? AND m.deleted_at IS NULL
-           AND NOT EXISTS (
-             SELECT 1 FROM active_generations ag
-             WHERE ag.owner_type = m.owner_type AND ag.owner_id = m.owner_id
-               AND ag.topic_id = m.topic_id AND ag.msg_id = m.msg_id
-           )
-         ORDER BY m.timestamp DESC, m.msg_id DESC
-         LIMIT ? OFFSET ?"
-    } else {
-        "SELECT m.msg_id, m.role, COALESCE(m.name, a.name) as name, m.agent_id, m.content, m.timestamp, m.is_group_message, m.group_id, m.finish_reason, m.content_hash 
-         FROM messages m
-         LEFT JOIN agents a ON a.owner_type = 'agent' AND m.agent_id = a.agent_id
-         WHERE m.owner_type = ? AND m.owner_id = ? AND m.topic_id = ? AND m.deleted_at IS NULL
-           AND NOT EXISTS (
-             SELECT 1 FROM active_generations ag
-             WHERE ag.owner_type = m.owner_type AND ag.owner_id = m.owner_id
-               AND ag.topic_id = m.topic_id AND ag.msg_id = m.msg_id
-           )
-         ORDER BY m.timestamp DESC, m.msg_id DESC"
-    };
+    // Clamp offline context to the tail segment + local writes so mid-history search islands
+    // never leak into outbound LLM prompts.
+    let clamp = resolve_context_segment_clamp(pool, key).await?;
 
-    let mut q = sqlx::query(query_str)
+    // 彻底剥离了对 render_cache 联表查询，仅拉取核心文本和配置字段
+    let mut query_str = String::from(
+        "SELECT m.msg_id, m.role, COALESCE(m.name, a.name) as name, m.agent_id, m.content, m.timestamp, m.is_group_message, m.group_id, m.finish_reason, m.remote_ordinal, m.content_hash
+         FROM messages m
+         LEFT JOIN agents a ON a.owner_type = 'agent' AND m.agent_id = a.agent_id
+         WHERE m.owner_type = ? AND m.owner_id = ? AND m.topic_id = ? AND m.deleted_at IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM active_generations ag
+             WHERE ag.owner_type = m.owner_type AND ag.owner_id = m.owner_id
+               AND ag.topic_id = m.topic_id AND ag.msg_id = m.msg_id
+           )",
+    );
+    match clamp {
+        ContextSegmentClamp::None => {}
+        ContextSegmentClamp::TailRange(_, _) => {
+            query_str.push_str(
+                " AND ((m.remote_ordinal BETWEEN ? AND ?) OR (m.sync_origin = 'local' AND m.remote_ordinal IS NULL))",
+            );
+        }
+        ContextSegmentClamp::LocalOnly => {
+            query_str.push_str(" AND (m.sync_origin = 'local' AND m.remote_ordinal IS NULL)");
+        }
+    }
+    query_str.push_str(
+        " ORDER BY COALESCE(m.remote_ordinal, 9223372036854775807) DESC, m.timestamp DESC, m.msg_id DESC",
+    );
+    if limit.is_some() {
+        query_str.push_str(" LIMIT ? OFFSET ?");
+    }
+
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(query_str))
         .bind(&key.owner_type)
         .bind(&key.owner_id)
         .bind(&key.topic_id);
+    if let ContextSegmentClamp::TailRange(lo, hi) = clamp {
+        q = q.bind(lo).bind(hi);
+    }
     if let Some(l) = limit {
         q = q.bind(l as i64);
         q = q.bind(offset as i64);
     }
     let rows = q.fetch_all(pool).await.map_err(|e| e.to_string())?;
 
-    // 收集所有 msg_id，用于查询附件
+    // 收集所有 msg_id，用于查询附件和桌面实时引用
     let mut msg_ids = Vec::new();
     for row in &rows {
         let msg_id: String = row.get("msg_id");
@@ -701,38 +923,26 @@ pub async fn load_chat_text_history_for_context(
 
     let mut att_map: std::collections::HashMap<String, Vec<Attachment>> =
         std::collections::HashMap::new();
+    let mut live_ref_map: std::collections::HashMap<String, Vec<LiveReferenceMeta>> =
+        std::collections::HashMap::new();
     if !msg_ids.is_empty() {
-        let placeholders = msg_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let extracted_text_column = if include_extracted_text {
-            "a.extracted_text"
-        } else {
-            "NULL"
-        };
-        let att_query = format!(
-            "SELECT a.hash, a.mime_type, a.size, a.internal_path, {} as extracted_text, a.image_frames, a.thumbnail_path, a.created_at,
-                    ma.msg_id, ma.attachment_order, ma.display_name, ma.src, ma.status, ma.hidden_in_context
-             FROM message_attachments ma
-             JOIN attachments a ON ma.hash = a.hash
-             WHERE ma.owner_type = ? AND ma.owner_id = ? AND ma.topic_id = ?
-               AND ma.msg_id IN ({})
-             ORDER BY ma.msg_id, ma.attachment_order ASC",
-            extracted_text_column, placeholders
-        );
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(att_query))
-            .bind(&key.owner_type)
-            .bind(&key.owner_id)
-            .bind(&key.topic_id);
-        for id in &msg_ids {
-            q = q.bind(id);
-        }
-        let att_rows = q.fetch_all(pool).await.map_err(|e| e.to_string())?;
-
+        let id_refs: Vec<&str> = msg_ids.iter().map(String::as_str).collect();
+        let att_rows =
+            history_attachment_rows(pool, key, &id_refs, include_extracted_text).await?;
         for ar in att_rows {
             let msg_id: String = ar.get("msg_id");
             let attachment =
                 project_history_attachment(app_handle, &db_state, &ar, include_extracted_text)
                     .await;
             att_map.entry(msg_id).or_default().push(attachment);
+        }
+        let live_ref_rows = history_live_reference_rows(pool, key, &id_refs).await?;
+        for lr in live_ref_rows {
+            let msg_id: String = lr.get("msg_id");
+            live_ref_map
+                .entry(msg_id)
+                .or_default()
+                .push(project_live_reference_row(&lr));
         }
     }
 
@@ -752,7 +962,9 @@ pub async fn load_chat_text_history_for_context(
         };
 
         let timestamp: i64 = row.get("timestamp");
+        let remote_ordinal: Option<i64> = row.try_get("remote_ordinal").ok().flatten();
         let attachments = att_map.remove(&msg_id);
+        let live_references = live_ref_map.remove(&msg_id);
 
         let message = ChatMessage {
             id: msg_id,
@@ -768,6 +980,8 @@ pub async fn load_chat_text_history_for_context(
             is_group_message: Some(row.get::<i64, _>("is_group_message") != 0),
             finish_reason: row.get("finish_reason"),
             attachments,
+            remote_ordinal,
+            live_references,
             blocks: None, // 彻底不加载和反序列化渲染 cache 块
             shell: None,  // 彻底不预计算 UI 头像、边框背景等外壳属性
             content_hash,
@@ -850,8 +1064,9 @@ pub async fn begin_stream_message(
     let inserted = sqlx::query(
         "INSERT INTO messages (
             owner_type, owner_id, topic_id, msg_id, role, name, agent_id, content, timestamp,
-            is_group_message, group_id, finish_reason, content_hash, created_at, updated_at
-         ) SELECT ?, ?, ?, ?, 'assistant', ?, ?, '', ?, ?, ?, NULL, ?, ?, ?
+            is_group_message, group_id, finish_reason, content_hash, sync_origin, remote_ordinal,
+            created_at, updated_at
+         ) SELECT ?, ?, ?, ?, 'assistant', ?, ?, '', ?, ?, ?, NULL, ?, 'local', NULL, ?, ?
            WHERE EXISTS (
              SELECT 1 FROM topics
              WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL
@@ -1223,7 +1438,7 @@ pub async fn delete_messages(
     }
     q_cache.execute(&mut *tx).await.map_err(|e| e.to_string())?;
 
-    // 物理强清除 message_attachments 关联，防止孤立关联残留
+    // 物理强清除 message_attachments 与 message_live_references 关联，防止孤立关联残留
     let delete_attachments_query = format!(
         "DELETE FROM message_attachments
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id IN ({})",
@@ -1237,6 +1452,23 @@ pub async fn delete_messages(
         q_attachments = q_attachments.bind(id);
     }
     q_attachments
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let delete_live_refs_query = format!(
+        "DELETE FROM message_live_references
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id IN ({})",
+        msg_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ")
+    );
+    let mut q_live_refs = sqlx::query(sqlx::AssertSqlSafe(delete_live_refs_query))
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id);
+    for id in &msg_ids {
+        q_live_refs = q_live_refs.bind(id);
+    }
+    q_live_refs
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
@@ -1378,7 +1610,12 @@ pub(crate) async fn apply_sync_message_tombstones(
             .await
             .map_err(|error| error.to_string())?;
 
-        for table in ["render_cache", "message_attachments", "active_generations"] {
+        for table in [
+            "render_cache",
+            "message_attachments",
+            "message_live_references",
+            "active_generations",
+        ] {
             let delete_sql = format!(
                 "DELETE FROM {table}
                  WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
@@ -1419,8 +1656,8 @@ async fn truncate_history_after_message_in_tx(
     key: &TopicKey,
     anchor_message_id: &str,
 ) -> Result<MessageDeletionResult, String> {
-    let anchor_timestamp: i64 = sqlx::query_scalar(
-        "SELECT timestamp FROM messages
+    let (anchor_ord_opt, anchor_timestamp): (Option<i64>, i64) = sqlx::query_as(
+        "SELECT remote_ordinal, timestamp FROM messages
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
            AND deleted_at IS NULL",
     )
@@ -1432,6 +1669,7 @@ async fn truncate_history_after_message_in_tx(
     .await
     .map_err(|e| e.to_string())?
     .ok_or_else(|| format!("Anchor message {anchor_message_id} is missing or deleted"))?;
+    let anchor_ord = anchor_ord_opt.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY);
 
     let active_ids: Vec<String> = sqlx::query_scalar(
         "SELECT ag.msg_id FROM active_generations ag
@@ -1439,12 +1677,12 @@ async fn truncate_history_after_message_in_tx(
            ON m.owner_type = ag.owner_type AND m.owner_id = ag.owner_id
           AND m.topic_id = ag.topic_id AND m.msg_id = ag.msg_id
          WHERE ag.owner_type = ? AND ag.owner_id = ? AND ag.topic_id = ?
-           AND (m.timestamp > ? OR (m.timestamp = ? AND m.msg_id > ?))",
+           AND (COALESCE(m.remote_ordinal, 9223372036854775807), m.timestamp, m.msg_id) > (?, ?, ?)",
     )
     .bind(&key.owner_type)
     .bind(&key.owner_id)
     .bind(&key.topic_id)
-    .bind(anchor_timestamp)
+    .bind(anchor_ord)
     .bind(anchor_timestamp)
     .bind(anchor_message_id)
     .fetch_all(&mut *tx)
@@ -1453,98 +1691,62 @@ async fn truncate_history_after_message_in_tx(
     let deleted_ids: Vec<String> = sqlx::query_scalar(
         "SELECT msg_id FROM messages
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
-           AND (timestamp > ? OR (timestamp = ? AND msg_id > ?))
+           AND (COALESCE(remote_ordinal, 9223372036854775807), timestamp, msg_id) > (?, ?, ?)
            AND deleted_at IS NULL",
     )
     .bind(&key.owner_type)
     .bind(&key.owner_id)
     .bind(&key.topic_id)
-    .bind(anchor_timestamp)
+    .bind(anchor_ord)
     .bind(anchor_timestamp)
     .bind(anchor_message_id)
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
 
-    // 物理强清除 render_cache，消灭幽灵缓存
-    sqlx::query(
-        "DELETE FROM render_cache
-         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
-           AND msg_id IN (
-             SELECT msg_id FROM messages
+    // 物理强清除 render_cache / message_attachments / message_live_references / active_generations
+    for table in [
+        "render_cache",
+        "message_attachments",
+        "message_live_references",
+        "active_generations",
+    ] {
+        let sql = format!(
+            "DELETE FROM {table}
              WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
-               AND (timestamp > ? OR (timestamp = ? AND msg_id > ?))
-           )",
-    )
-    .bind(&key.owner_type)
-    .bind(&key.owner_id)
-    .bind(&key.topic_id)
-    .bind(&key.owner_type)
-    .bind(&key.owner_id)
-    .bind(&key.topic_id)
-    .bind(anchor_timestamp)
-    .bind(anchor_timestamp)
-    .bind(anchor_message_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    sqlx::query(
-        "DELETE FROM message_attachments
-         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
-           AND msg_id IN (
-             SELECT msg_id FROM messages
-             WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
-               AND (timestamp > ? OR (timestamp = ? AND msg_id > ?))
-           )",
-    )
-    .bind(&key.owner_type)
-    .bind(&key.owner_id)
-    .bind(&key.topic_id)
-    .bind(&key.owner_type)
-    .bind(&key.owner_id)
-    .bind(&key.topic_id)
-    .bind(anchor_timestamp)
-    .bind(anchor_timestamp)
-    .bind(anchor_message_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    sqlx::query(
-        "DELETE FROM active_generations
-         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
-           AND msg_id IN (
-             SELECT msg_id FROM messages
-             WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
-               AND (timestamp > ? OR (timestamp = ? AND msg_id > ?))
-           )",
-    )
-    .bind(&key.owner_type)
-    .bind(&key.owner_id)
-    .bind(&key.topic_id)
-    .bind(&key.owner_type)
-    .bind(&key.owner_id)
-    .bind(&key.topic_id)
-    .bind(anchor_timestamp)
-    .bind(anchor_timestamp)
-    .bind(anchor_message_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
+               AND msg_id IN (
+                 SELECT msg_id FROM messages
+                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
+                   AND (COALESCE(remote_ordinal, 9223372036854775807), timestamp, msg_id) > (?, ?, ?)
+               )"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&key.owner_type)
+            .bind(&key.owner_id)
+            .bind(&key.topic_id)
+            .bind(&key.owner_type)
+            .bind(&key.owner_id)
+            .bind(&key.topic_id)
+            .bind(anchor_ord)
+            .bind(anchor_timestamp)
+            .bind(anchor_message_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
 
     let now = chrono::Utc::now().timestamp_millis();
     let deleted = sqlx::query(
         "UPDATE messages SET deleted_at = ?
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
-           AND (timestamp > ? OR (timestamp = ? AND msg_id > ?))
+           AND (COALESCE(remote_ordinal, 9223372036854775807), timestamp, msg_id) > (?, ?, ?)
            AND deleted_at IS NULL",
     )
     .bind(now)
     .bind(&key.owner_type)
     .bind(&key.owner_id)
     .bind(&key.topic_id)
-    .bind(anchor_timestamp)
+    .bind(anchor_ord)
     .bind(anchor_timestamp)
     .bind(anchor_message_id)
     .execute(&mut *tx)
@@ -2299,6 +2501,12 @@ mod stream_lifecycle_tests {
         .execute(&pool)
         .await
         .expect("attachment hidden schema");
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0109_hub_foundation.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("hub foundation schema");
         sqlx::query(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'agent-1', 'Agent', 'test', 1)",

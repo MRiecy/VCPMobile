@@ -101,6 +101,7 @@ fn collect_fields(
             )
                 | (ConfigDomain::Log, "key")
                 | (ConfigDomain::Sync, "token")
+                | (ConfigDomain::Hub, "token")
                 | (ConfigDomain::Distributed, "vcpKey")
                 | (ConfigDomain::Voice, "connection.apiKey")
                 | (
@@ -111,6 +112,8 @@ fn collect_fields(
         validation_group: prefix.into(),
         effect: match domain {
             ConfigDomain::Log | ConfigDomain::Distributed => ConfigEffect::Reconnect,
+            ConfigDomain::Hub if prefix == "autoCacheHistory" => ConfigEffect::Immediate,
+            ConfigDomain::Hub => ConfigEffect::Reconnect,
             ConfigDomain::Sync => ConfigEffect::NextSync,
             ConfigDomain::Identity
             | ConfigDomain::Server
@@ -199,6 +202,12 @@ fn collect_fields(
         (ConfigDomain::Voice, "guidance.rules") => {
             field.max_chars = Some(VOICE_RULE_MAX_CHARS);
         }
+        (ConfigDomain::Hub, "url") => {
+            field.max_chars = Some(2_048);
+        }
+        (ConfigDomain::Hub, "token") => {
+            field.max_chars = Some(32_768);
+        }
         _ => {}
     }
     match (domain, prefix) {
@@ -211,6 +220,7 @@ fn collect_fields(
         (ConfigDomain::Server, "url" | "apiKey")
         | (ConfigDomain::Log, "url" | "key")
         | (ConfigDomain::Sync, "serverUrl" | "httpUrl" | "token")
+        | (ConfigDomain::Hub, "enabled" | "url" | "token")
         | (ConfigDomain::Distributed, "enabled" | "wsUrl" | "vcpKey" | "deviceName")
         | (ConfigDomain::Voice, "connection.apiBaseUrl" | "connection.apiKey") => {
             field.validation_group = "connection".into();

@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import SettingsSection from '../../../components/settings/SettingsSection.vue';
 import VcpCoreSettingsSection from '../components/VcpCoreSettingsSection.vue';
+import HubSettingsSection from '../components/HubSettingsSection.vue';
 import SyncSettingsSection from '../components/SyncSettingsSection.vue';
 import ConfigBackupSection from '../components/ConfigBackupSection.vue';
 import { CONNECTION_FIELDS, type ConnectionFields } from '../editing/fieldSets';
@@ -96,6 +97,9 @@ defineExpose({
     <template v-if="draft">
       <SettingsSection title="核心连接">
         <VcpCoreSettingsSection :settings="draft" :active="active" :disabled="disabled" :commit="commitForAction" @edit="edit" @blur="saveOnBlur" />
+      </SettingsSection>
+      <SettingsSection title="VChat 中枢">
+        <HubSettingsSection :settings="draft" :active="active" :disabled="disabled" :commit="commitForAction" @edit="edit" @blur="saveOnBlur" />
       </SettingsSection>
       <SettingsSection title="数据同步">
         <SyncSettingsSection :settings="draft" :active="active" :disabled="disabled" :commit="commitForAction" @edit="edit" @blur="saveOnBlur" />

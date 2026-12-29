@@ -242,18 +242,20 @@ mod tests {
                 created_at INTEGER, locked INTEGER, unread INTEGER, msg_count INTEGER,
                 updated_at INTEGER, last_message_updated_at INTEGER,
                 config_hash TEXT, content_hash TEXT, deleted_at INTEGER,
+                remote_msg_count INTEGER, remote_last_message_at INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(owner_type, owner_id, topic_id)
              );
              CREATE TABLE messages (
                 owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT,
-                timestamp INTEGER, updated_at INTEGER, content_hash TEXT, deleted_at INTEGER
+                timestamp INTEGER, updated_at INTEGER, content_hash TEXT, deleted_at INTEGER,
+                sync_origin TEXT NOT NULL DEFAULT 'legacy', remote_ordinal INTEGER
              );
              INSERT INTO agents VALUES ('agent', 'agent', 'owner-before', NULL);
              INSERT INTO topics VALUES
                 ('agent', 'agent', 'topic', 'Topic', 1, 1, 0, 0, 77, 0,
-                 'config-before', 'content-before', NULL);
+                 'config-before', 'content-before', NULL, NULL, 0);
              INSERT INTO messages VALUES
-                ('agent', 'agent', 'topic', 'message', 1, 9, 'message-hash', NULL);",
+                ('agent', 'agent', 'topic', 'message', 1, 9, 'message-hash', NULL, 'legacy', NULL);",
         )
         .execute(&pool)
         .await
@@ -300,18 +302,20 @@ mod tests {
                 created_at INTEGER, locked INTEGER, unread INTEGER, msg_count INTEGER,
                 updated_at INTEGER, last_message_updated_at INTEGER,
                 config_hash TEXT, content_hash TEXT, deleted_at INTEGER,
+                remote_msg_count INTEGER, remote_last_message_at INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(owner_type, owner_id, topic_id)
              );
              CREATE TABLE messages (
                 owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT,
-                timestamp INTEGER, updated_at INTEGER, content_hash TEXT, deleted_at INTEGER
+                timestamp INTEGER, updated_at INTEGER, content_hash TEXT, deleted_at INTEGER,
+                sync_origin TEXT NOT NULL DEFAULT 'legacy', remote_ordinal INTEGER
              );
              INSERT INTO agents VALUES ('agent', 'agent', 'owner-before', NULL);
              INSERT INTO topics VALUES
                 ('agent', 'agent', 'topic', 'Topic', 1, 1, 0, 0, 1, 0,
-                 'config-before', 'content-before', NULL);
+                 'config-before', 'content-before', NULL, NULL, 0);
              INSERT INTO messages VALUES
-                ('agent', 'agent', 'topic', 'message', 1, 9, 'message-hash', NULL);
+                ('agent', 'agent', 'topic', 'message', 1, 9, 'message-hash', NULL, 'legacy', NULL);
              CREATE TRIGGER fail_owner_hash
              BEFORE UPDATE OF content_hash ON agents
              BEGIN SELECT RAISE(ABORT, 'owner hash failure'); END;",
@@ -351,15 +355,17 @@ mod tests {
                 created_at INTEGER, locked INTEGER, unread INTEGER, msg_count INTEGER,
                 updated_at INTEGER, last_message_updated_at INTEGER,
                 config_hash TEXT, content_hash TEXT, deleted_at INTEGER,
+                remote_msg_count INTEGER, remote_last_message_at INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(owner_type, owner_id, topic_id)
              );
              CREATE TABLE messages (
                 owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT,
-                timestamp INTEGER, updated_at INTEGER, content_hash TEXT, deleted_at INTEGER
+                timestamp INTEGER, updated_at INTEGER, content_hash TEXT, deleted_at INTEGER,
+                sync_origin TEXT NOT NULL DEFAULT 'legacy', remote_ordinal INTEGER
              );
              INSERT INTO topics VALUES
-                ('agent', 'agent', 'live', 'Live', 1, 1, 0, 7, 1, 0, '', '', NULL),
-                ('agent', 'agent', 'deleted', 'Deleted', 1, 1, 0, 9, 1, 0, '', '', 8);",
+                ('agent', 'agent', 'live', 'Live', 1, 1, 0, 7, 1, 0, '', '', NULL, NULL, 0),
+                ('agent', 'agent', 'deleted', 'Deleted', 1, 1, 0, 9, 1, 0, '', '', 8, NULL, 0);",
         )
         .execute(&pool)
         .await

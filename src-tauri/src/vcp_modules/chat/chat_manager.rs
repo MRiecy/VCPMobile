@@ -50,6 +50,20 @@ pub struct Attachment {
     pub hidden_in_context: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveReferenceMeta {
+    #[serde(default)]
+    pub ref_order: i32,
+    pub display_name: String,
+    #[serde(default)]
+    pub source_path: String,
+    #[serde(default)]
+    pub live_source: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden_in_context: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct ChatMessage {
     #[serde(default)]
@@ -84,6 +98,20 @@ pub struct ChatMessage {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<Attachment>>,
+
+    #[serde(
+        rename = "remoteOrdinal",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub remote_ordinal: Option<i64>,
+
+    #[serde(
+        rename = "liveReferences",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub live_references: Option<Vec<LiveReferenceMeta>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<serde_json::Value>,

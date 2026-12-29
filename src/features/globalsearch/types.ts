@@ -18,6 +18,15 @@ export interface FtsSearchResultItem {
   snippet: string;
 }
 
+/** D3 自动分流检索来源（只读标识，非用户切换开关） */
+export type SearchSource = 'hub' | 'local' | 'local_fallback';
+
+/** Rust search_messages_fts 统一返回结构 */
+export interface GlobalSearchResponse {
+  items: FtsSearchResultItem[];
+  source: SearchSource;
+}
+
 /** 搜索范围：全部 / 当前话题 / 指定助手或群组 */
 export type SearchScope = 'all' | 'topic' | 'owner';
 

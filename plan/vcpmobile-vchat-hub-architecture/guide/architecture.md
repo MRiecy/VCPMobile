@@ -1,9 +1,9 @@
-# 目标架构、核心不变量与独立 Rust 中枢边界
+# 目标架构、核心设计原则与独立 Rust 中枢边界
 
-> 维护属性：**活态指导文档**（随架构演进持续更新，不编流水号） · 最近核对：2026-12-28
+> 维护属性：**活态指导文档**（随架构演进持续更新，不编流水号） · 最近核对：2026-12-29
 >
-> 本文回答三个核心问题：**基于已落地的 `Rust VCP Chat Core`（PR `#576`）要建成什么系统、哪些不变量绝对不能破坏、以及 VChat 根目录独立 Rust 中枢（`rust_mobile_hub`）如何以最小耦合与 VChat 协作。**
-> 现行代码实证见 [codebase-facts.md](./codebase-facts.md)，三仓全量差异与隔离红线见 [vchat-gap-inventory.md](./vchat-gap-inventory.md)，决策账本见 [decisions.md](./decisions.md)，逐步演进路线见 [roadmap.md](./roadmap.md)。
+> 本文回答三个核心问题：**基于已落地的 `Rust VCP Chat Core`（PR `#576`）要建成什么系统、核心设计原则是什么、以及 VChat 根目录独立 Rust 中枢（`rust_mobile_hub`）如何以最小耦合与 VChat 协作。**
+> 现行代码实证见 [codebase-facts.md](./codebase-facts.md)，三仓全量差异与隔离摸底见 [vchat-gap-inventory.md](./vchat-gap-inventory.md)，决策账本见 [decisions.md](./decisions.md)，逐步演进路线见 [roadmap.md](./roadmap.md)。
 
 ---
 
@@ -78,11 +78,11 @@
 
 ---
 
-## 3. 双模状态机与 6 条不可违背不变量
+## 3. 双模状态机与核心设计原则
 
 ### 3.1 运行状态机（Mode FSM）
 
-手机同时独立持有 **VChat 中枢连接** 与 **VCPToolBox 直连通道**（D3），系统仅维护三个显式状态，严禁隐式混写：
+手机同时独立持有 **VChat 中枢连接** 与 **VCPToolBox 直连通道**（D3），系统通过三个显式状态清晰区分执行路径：
 
 | 状态 | 触发条件 | 对话执行后端（桶 A） | 常规增删改去向（桶 B：Unified Outbox） | UI 指示（6px 语义圆点） |
 | --- | --- | --- | --- | --- |
@@ -90,7 +90,7 @@
 | **`HubReconciling`** | WS 刚建连或断网重连，正在回流与追平 | 沿用回合级冻结规则；同话题待该 `scope_key` Outbox 冲刷完即放行在线提交 | 继续入 `outbox`，按 `seq` 严格 FIFO 冲刷后追平 `change_seq` 转 `HubOnline` | 黄点（同步中） |
 | **`ToolBoxFallback`** | VChat WS 未连接或未启动 | **`LocalDirectBackend`**：自然回退本地直连 `VCPToolBox`，聊完一轮将 `turn.append` 入 `outbox` | 统一本地落库 + 入 `outbox`，重连后自动冲刷收敛 | 灰点（ToolBox 独立） |
 
-### 3.2 六条架构不变量
+### 3.2 六条核心设计原则
 
 1. **Turn-Level Freeze（回合级模式冻结）**：任意单聊 Turn 或群聊 Session 在发起瞬间冻结执行后端。离线发到一半 VChat 恢复，当回合继续在本地跑完并写入 Outbox，绝不在半句流中间切换后端；在线发到一半断网，不自动改走本地重生成，保留 `requestId`/`streamId` 待重连续流或拉取终态（或由用户显式取消/本地重试）。
 2. **Intent-over-DTO（以语义意图替代整对象覆写）**：在线态下手机从不把裁剪后的 DTO 反向覆盖桌面数据；所有修改发送语义指令（`send` / `edit(content)` / `delete` / `regenerate`），离线编辑在 `offline_outbox` 中同样记录语义补丁，从根源终结桌面原生 JSON 丢失。
@@ -105,10 +105,10 @@
 
 | 契约面 | 实际消费的 VChat 现有接口（无需上游新增） | 解决的问题 |
 | --- | --- | --- |
-| **1. 单一索引水位与目录级增量** | 复用 CDS 唯一 `chat_data.sqlite3`（保持 `PROTOCOL_VERSION = 3` / `SCHEMA_VERSION = 3`，实体表内置 `change_seq` 水位列 + `topics` 预聚合与 `is_sidechat`/`is_archived` 标记 + `owners.owner_mode` + WAL 独立只读连接池 + `src/hub_feed.rs`），提供回环 `/v1/hub/{info,bootstrap,changes,topics/.../messages,events}`；`rust_mobile_hub` 彻底无状态，仅负责对外鉴权、`/ws-hub` 推送与出口黑箱投影 | 零重复库/日志表/监听器，读写 0 阻塞，未打开话题 0 正文流量，消灭三阶段全量 Diff 与手动同步 |
-| **2. 统一对话意图与历史写入** | 经 `modules/services/mobileHub/` 托管层调用 `chatCoreHost.command(...)` → `ChatCore` `POST /v1/chat/{submit,stop,withdraw,resume,history}`（带 `receipt` 幂等回执与 `expect` SHA-256 乐观锁）；实体/话题 CRUD、分支与归档由 `modules/services/mobileHub/` 复调 `pluginAgentOperationService`、主进程 `{agentHandlers, groupChatHandlers, topicLibraryHandlers}` 及 `topicArchiveHost.js` | 桌面原生执行单聊与群聊（含 JEV，排除 `game` 群）；完整保留原生 JSON；离线回灌经 `history` 串行合入且绝不擦除 `isLiveReference` |
+| **1. 单一索引水位、目录级增量与线速全量流** | 复用 CDS 唯一 `chat_data.sqlite3`（Schema v4：实体表内置 `change_seq` 水位列 + `topics` 预聚合与 `is_sidechat`/`is_archived` 标记 + `owners.owner_mode` 白名单过滤 + WAL 独立只读连接池 + `src/hub_feed.rs`），提供回环 `/v1/hub/{info,bootstrap,changes,topics/.../messages,bulk/messages,events}`；`rust_mobile_hub` 保持无状态，负责对外鉴权、JSON `zstd`/`gzip` 压缩、单连接 `zstd` 连续全量流、`/ws-hub` 推送与出口黑箱投影 | 零重复库/日志表/监听器，读写 0 阻塞；目录全量实时同步，正文支持按需分页、自动后台全量纯文本镜像（`hub.autoCacheHistory`）与手动一键线速缓存三合一，彻底替代老 Wire 1.6 |
+| **2. 统一对话意图与历史写入** | 经 `modules/services/mobileHub/` 托管层调用 `chatCoreHost.command(...)` → `ChatCore` `POST /v1/chat/{submit,stop,withdraw,resume,history}`（带 `receipt` 幂等回执与 `expect` SHA-256 乐观锁）；实体/话题 CRUD、分支与归档由 `modules/services/mobileHub/` 复调 `pluginAgentOperationService`、主进程 `{agentHandlers, groupChatHandlers, topicLibraryHandlers}` 及 `topicArchiveHost.js` | 桌面原生执行单聊与白名单群聊（`sequential`/`naturerandom`/`invite_only`/`jev`）；完整保留原生 JSON；离线回灌经 `history` 串行合入且不擦除 `isLiveReference` |
 | **3. 实时流式订阅** | `rust_mobile_hub` 经 `viewToken` 直连 `ChatCore` `POST /v1/chat/view`（Step 1 以 `{ topics: [], intervalMs: 250 }` 订阅全局 `activity`，避开 `/v1/chat/host` 的 `sent_given` 副作用与冗余大包；Step 3 按手机活跃话题订阅流式增量，自带游标合并与 `intervalMs` 控频）并经 `/ws-hub` 转发 | 桌面与手机共享同一实时流源，手机 Rust 层喂入现有 `AuroraBuffer` |
-| **4. 附件 CAS 与全文检索** | 直接流式反代 `ChatCore` `POST /v1/chat/attachments`、`GET /v1/chat/attachments/{id}?thumb=...`（含 `Range`/`ETag`），及扩展 CDS 现有 Tantivy 搜索支持跨 owner 多维筛选 | 闭环跨端多模态图片/附件与免全量同步的全局搜索，不建第二套检索索引 |
+| **4. 附件 CAS 与双通道全文检索** | 直接流式反代 `ChatCore` `POST /v1/chat/attachments`、`GET /v1/chat/attachments/{id}?thumb=...`（含 `Range`/`ETag`），并扩展 CDS 现有 Tantivy 搜索支持跨 owner 多维筛选；移动端按 D3 自动分流（在线中枢全库 + 本机未同步增量归并，离线/超时自动秒回本机 FTS5，零开关） | 闭环跨端多模态附件，兼顾在线全库检索与离线毫秒级本机检索，不建第二套桌面索引 |
 
 ---
 
@@ -122,7 +122,7 @@
 
 ---
 
-## 6. Unified Outbox（Local-First 统一写模型）与四条防竞态铁律
+## 6. Unified Outbox（Local-First 统一写模型）与核心防竞态机制
 
 ### 6.1 两类操作边界（写路径减半，彻底不分在线/离线双实现）
 - **桶 A · 必须直走中枢（仅活体对话流）**：在线发消息、重生成、群聊发言/JEV 邀请、停止回复（`submit` / `stop`）。因历史真源、多模态附件、原生 FC 与防断流执行通道在桌面，在线直走 `chatCoreHost.command` + `/v1/chat/view` 实时流；仅断网回退本地 ToolBox，回合结束后将 `turn.append` 入 `outbox`。
@@ -135,8 +135,8 @@
 - 核心列：`seq`（单调入队序）、`op_id`（全局 UUID 幂等键）、`scope_key`（同话题/实体串行域）、`op_type`（`attachment.upload` / `owner.*` / `topic.create|patch|delete|archive|unarchive|branch` / `turn.append` / `message.patch` / `message.delete` / `attachment.set_hidden`）、`owner_type`/`owner_id`/`topic_id`/`target_id`、`base_revision`、`payload_json`（只放精简语义补丁与 ID，绝不传整份裁剪 DTO；`turn.append` 派发时按 `msg_id` 现读本地最新正文与附件）、`depends_on_json`（如 `turn.append` 依赖 `topic.create` 与 `attachment.upload`）、`status`（`pending`/`inflight`/`retry_wait`/`done`/`rejected`/`dead_letter`/`cancelled`）、退避重试列；支持入队折叠（同 `msg_id` 多次编辑合并、离线新建后删除直接 `cancelled`）。
 - 桌面业务明确拒收（`409 CONFLICT`，如误删桌面正在流式回复的消息）时标记 `rejected`，触发当前话题一次 `reconcile` 回弹至桌面真源并给轻提示。
 
-### 6.3 收拢后的四条防竞态铁律
-1. **统一 `outbox` 同 `scope_key` 串行 + 全链路幂等**：同一话题/实体下所有非流式写（在线/离线同队列）按 `seq` 严格 FIFO、入队折叠；重试靠 `submit.receipt`、`history upsert(msg_id)`、`attachments(sha256)`、UUID `topic_id` 及网关短时 `op_id` LRU 幂等兜底，彻底消灭 HTTP 连点乱序与在线/离线抢跑。
-2. **桶 A `submit` 前 `flush_scope(topic)` 屏障 + Turn-Level Freeze**：在线发起 `submit` 前必须先 `await outbox.flush_scope(topic_scope)`（通常 `<20ms`），确保刚建的话题、刚做的分支、刚改的字、刚点的小眼睛 100% 先于 LLM 请求落地桌面（flush 断网失败则当场转离线 ToolBox）；回合发起后锁死执行后端不跨通道切。
-3. **`hub_apply` 单串行器 + 避让在途 `outbox` + `historyRevision` / `ticket` 核对**：目标 `msg_id`/`topic_id` 在本地 `outbox` 有未完成项时 `hub_apply` 跳过覆盖；翻页响应 `historyRevision` 不一致则清旧区间重拉；复用 `chat_window.rs` 既有 `ticket` 与翻页 Single-Flight 去重防切话题串台；过渡期旧 Wire 1.6 手动同步与 `hub_apply` 会话互斥。
+### 6.3 核心防竞态机制
+1. **统一 `outbox` 同 `scope_key` 串行 + 全链路幂等**：同一话题/实体下所有非流式写（在线/离线同队列）按 `seq` 严格 FIFO、入队折叠；重试靠 `submit.receipt`、`history upsert(msg_id)`、`attachments(sha256)`、UUID `topic_id` 及网关短时 `op_id` LRU 幂等兜底，消灭 HTTP 连点乱序与在线/离线抢跑。
+2. **桶 A `submit` 前 `flush_scope(topic)` 屏障 + Turn-Level Freeze**：在线发起 `submit` 前先 `await outbox.flush_scope(topic_scope)`（通常 `<20ms`），确保刚建的话题、分支、编辑与小眼睛先于 LLM 请求落地桌面（flush 断网失败则当场转离线 ToolBox）；回合发起后保持执行后端不跨通道切换。
+3. **`hub_apply` 单串行器 + 避让在途 `outbox` + `historyRevision` / `ticket` 核对**：目标 `msg_id`/`topic_id` 在本地 `outbox` 有未完成项时 `hub_apply` 跳过覆盖；翻页响应 `historyRevision` 不一致则清旧区间重拉；复用 `chat_window.rs` 既有 `ticket` 与翻页 Single-Flight 去重防切话题串台。
 4. **桌面 `ChatCore` 单话题 Actor + `hold` 租约 + `expect` CAS + CDS WAL 只读快照**：桌面所有历史写入在 `ChatCore` 单话题任务内串行；归档持 30s `hold` 租约期间写命令自动排队；单字段补丁走“读 `metadata_json` → 原地改字段 → 带 `expect` SHA-256 调 `/v1/chat/history`（`409` 有限重试）”；CDS `hub_feed` 用 WAL 独立只读连接 + 单只读事务拍齐 `latest_seq` 与实体快照。

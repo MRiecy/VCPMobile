@@ -19,13 +19,11 @@ use tauri::{ipc::Channel, AppHandle, Manager, State};
 
 pub(super) const TOPIC_LIST_QUERY: &str = "WITH topic_list AS (
          SELECT t.topic_id, t.title, t.created_at, t.locked, t.unread, t.unread_count, t.msg_count,
-            CASE
-                WHEN MAX(m.updated_at) IS NULL
-                    THEN COALESCE(NULLIF(t.updated_at, 0), t.created_at)
-                WHEN COALESCE(NULLIF(t.updated_at, 0), t.created_at) >= MAX(m.updated_at)
-                    THEN COALESCE(NULLIF(t.updated_at, 0), t.created_at)
-                ELSE MAX(m.updated_at)
-            END AS list_updated_at
+            MAX(
+                COALESCE(NULLIF(t.updated_at, 0), t.created_at),
+                t.last_message_updated_at,
+                COALESCE(MAX(m.updated_at), 0)
+            ) AS list_updated_at
          FROM topics t
          LEFT JOIN messages m
            ON m.owner_type = t.owner_type AND m.owner_id = t.owner_id
@@ -411,11 +409,13 @@ async fn create_topic_branch_in_db(
     let copied_messages = sqlx::query(
         "INSERT INTO messages (
             owner_type, owner_id, topic_id, msg_id, role, name, agent_id, content, timestamp,
-            is_group_message, group_id, finish_reason, content_hash, created_at, updated_at, deleted_at
+            is_group_message, group_id, finish_reason, content_hash, created_at, updated_at,
+            deleted_at, sync_origin, remote_ordinal
          )
          SELECT
             owner_type, owner_id, ?, msg_id, role, name, agent_id, content, timestamp,
-            is_group_message, group_id, finish_reason, content_hash, created_at, updated_at, NULL
+            is_group_message, group_id, finish_reason, content_hash, created_at, updated_at,
+            NULL, 'local', NULL
          FROM messages
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL
            AND (timestamp < ? OR (timestamp = ? AND msg_id <= ?))",
@@ -473,6 +473,30 @@ async fn create_topic_branch_in_db(
           AND m.msg_id = ma.msg_id
           AND m.deleted_at IS NULL
          WHERE ma.owner_type = ? AND ma.owner_id = ? AND ma.topic_id = ?",
+    )
+    .bind(&new_topic_id)
+    .bind(&new_topic_id)
+    .bind(&source_key.owner_type)
+    .bind(&source_key.owner_id)
+    .bind(&source_key.topic_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    sqlx::query(
+        "INSERT INTO message_live_references (
+            owner_type, owner_id, topic_id, msg_id, ref_order, display_name, source_path, live_source, hidden_in_context
+         )
+         SELECT
+            lr.owner_type, lr.owner_id, ?, lr.msg_id, lr.ref_order, lr.display_name, lr.source_path, lr.live_source, lr.hidden_in_context
+         FROM message_live_references lr
+         JOIN messages m
+           ON m.owner_type = lr.owner_type
+          AND m.owner_id = lr.owner_id
+          AND m.topic_id = ?
+          AND m.msg_id = lr.msg_id
+          AND m.deleted_at IS NULL
+         WHERE lr.owner_type = ? AND lr.owner_id = ? AND lr.topic_id = ?",
     )
     .bind(&new_topic_id)
     .bind(&new_topic_id)
@@ -1117,6 +1141,8 @@ pub async fn regenerate_topic_response(
         is_group_message: Some(row.get::<i64, _>("is_group_message") != 0),
         finish_reason: None,
         attachments: None, // 重新生成时，上下文组装会自动从数据库重新拉取附件
+        remote_ordinal: None,
+        live_references: None,
         blocks: None,
         shell: None,
         content_hash: None,
@@ -1281,6 +1307,12 @@ mod tests {
             .execute(&pool)
             .await
             .expect("create current baseline schema");
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0109_hub_foundation.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("apply hub foundation schema");
         sqlx::raw_sql(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'agent', 'Agent', 'model', 1);
@@ -1409,6 +1441,12 @@ mod tests {
             .execute(&pool)
             .await
             .expect("create current baseline schema");
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0109_hub_foundation.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("apply hub foundation schema");
         sqlx::query(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'agent', 'Agent', 'model', 1);
@@ -1477,6 +1515,12 @@ mod tests {
             .execute(&pool)
             .await
             .expect("create current baseline schema");
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0109_hub_foundation.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("apply hub foundation schema");
         sqlx::query(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'agent', 'Agent', 'model', 1);
@@ -1579,6 +1623,12 @@ mod tests {
         .execute(&pool)
         .await
         .expect("apply attachment hidden schema");
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0109_hub_foundation.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("apply hub foundation schema");
         sqlx::query(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'agent', 'Agent', 'model', 1);
@@ -1597,7 +1647,12 @@ mod tests {
              ) VALUES
                 ('agent', 'agent', 'src_topic', 'm1', X'01', 100, 'h1', 1),
                 ('agent', 'agent', 'src_topic', 'm2', X'02', 200, 'h2', 1),
-                ('agent', 'agent', 'src_topic', 'm3', X'03', 300, 'h3', 1);",
+                ('agent', 'agent', 'src_topic', 'm3', X'03', 300, 'h3', 1);
+             INSERT INTO message_live_references (
+                owner_type, owner_id, topic_id, msg_id, ref_order, display_name, source_path, live_source, hidden_in_context
+             ) VALUES
+                ('agent', 'agent', 'src_topic', 'm2', 0, 'spec.md', 'ws:spec.md', 'workspace', 0),
+                ('agent', 'agent', 'src_topic', 'm3', 0, 'skip.md', 'ws:skip.md', 'workspace', 0);",
         )
         .execute(&pool)
         .await
@@ -1648,6 +1703,17 @@ mod tests {
         .await
         .expect("count copied fts rows");
         assert_eq!(fts_count, 2);
+
+        let copied_live_refs: Vec<String> = sqlx::query_scalar(
+            "SELECT display_name FROM message_live_references
+             WHERE owner_type = 'agent' AND owner_id = 'agent' AND topic_id = ?
+             ORDER BY msg_id, ref_order",
+        )
+        .bind(&branch.id)
+        .fetch_all(&pool)
+        .await
+        .expect("read copied live references");
+        assert_eq!(copied_live_refs, vec!["spec.md".to_string()]);
 
         let stored_msg_count: i32 = sqlx::query_scalar(
             "SELECT msg_count FROM topics

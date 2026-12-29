@@ -1,10 +1,16 @@
 import { defineStore } from 'pinia';
 import { computed, onScopeDispose, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useAssistantStore } from './assistant';
 import { useSettingsStore } from './settings';
 import { useThemeStore } from './theme';
-import { useNotificationStore, type VcpStatus } from './notification';
+import {
+  useNotificationStore,
+  type HubBulkProgress,
+  type HubStatusSnapshot,
+  type VcpStatus,
+} from './notification';
 import { useChatSessionStore } from './chatSessionStore';
 import { useTopicStore } from './topicListManager';
 import { useAvatarStore } from './avatar';
@@ -36,8 +42,14 @@ interface SystemSnapshotDto {
   log: Extract<VcpStatus['status'], 'closed' | 'connecting' | 'connected' | 'error'>;
   logConfigurationError: string | null;
   sync: string;
+  hub?: HubStatusSnapshot;
   databaseRecovery: DatabaseRecoveryNotice | null;
   backgroundServiceFailures: Array<'guardian' | 'helper' | 'events'>;
+}
+
+interface HubDirectoryUpdatedEvent {
+  kind?: 'bootstrap' | 'changes';
+  ownersChanged?: boolean;
 }
 
 const LOG_STATUS_MESSAGES: Record<SystemSnapshotDto['log'], string> = {
@@ -131,6 +143,49 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
 
 
 
+  let disposed = false;
+  const hubUnlisteners: UnlistenFn[] = [];
+  const registerHubListener = <T>(eventName: string, handler: (payload: T) => void) => {
+    void listen<T>(eventName, ({ payload }) => {
+      if (!disposed) handler(payload);
+    }).then((unlisten) => {
+      if (disposed) unlisten();
+      else hubUnlisteners.push(unlisten);
+    }).catch(() => {});
+  };
+
+  registerHubListener<HubStatusSnapshot>('vcp-hub-status-changed', (payload) => {
+    notificationStore.updateHubStatus(payload);
+  });
+
+  registerHubListener<HubBulkProgress>('vcp-hub-bulk-progress', (payload) => {
+    notificationStore.updateHubBulkProgress(payload);
+  });
+
+  registerHubListener<HubDirectoryUpdatedEvent>('vcp-hub-directory-updated', (payload) => {
+    if (state.value !== 'READY') return;
+    const sessionStore = useChatSessionStore();
+    const topicStore = useTopicStore();
+    if (payload?.kind === 'bootstrap' || payload?.ownersChanged) {
+      void assistantStore
+        .fetchAgentsAndGroups()
+        .then(() => sessionStore.reconcileCurrentConversation())
+        .catch((err) => console.warn('[Lifecycle] Hub directory owner refresh failed:', err));
+    }
+    const selected = sessionStore.currentSelectedItem;
+    if (selected?.id && (selected.type === 'agent' || selected.type === 'group')) {
+      void topicStore
+        .loadTopicList(selected.id, selected.type)
+        .catch((err) => console.warn('[Lifecycle] Hub directory topic refresh failed:', err));
+    }
+  });
+
+  registerHubListener<unknown>('vcp-hub-avatars-updated', () => {
+    void avatarStore
+      .preloadMetadata()
+      .catch((err) => console.warn('[Lifecycle] Hub avatar metadata refresh failed:', err));
+  });
+
   // 全局监听同步状态变化 (移除自动触发神经同步逻辑)
   const unwatchVcpStatus = watch(
     () => notificationStore.vcpStatus.status,
@@ -143,7 +198,12 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
   );
 
   onScopeDispose(() => {
+    disposed = true;
     unwatchVcpStatus();
+    for (const unlisten of hubUnlisteners) {
+      unlisten();
+    }
+    hubUnlisteners.length = 0;
   });
 
   const startPreloading = async () => {
@@ -331,6 +391,10 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
             : LOG_STATUS_MESSAGES[snapshot.log],
           source: 'VCPLog'
         });
+      }
+
+      if (snapshot.hub) {
+        notificationStore.updateHubStatus(snapshot.hub);
       }
 
       console.log('[Lifecycle] Snapshot hydrated:', JSON.stringify(snapshot));
