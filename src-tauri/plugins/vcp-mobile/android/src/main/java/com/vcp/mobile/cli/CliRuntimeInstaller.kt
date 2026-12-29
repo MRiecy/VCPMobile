@@ -23,11 +23,6 @@ private const val MAX_ROOTFS_ARCHIVE_BYTES = 512L * 1024L * 1024L
 private const val MAX_PROOT_BYTES = 64L * 1024L * 1024L
 private const val MAX_PROOT_LOADER_BYTES = 4L * 1024L * 1024L
 
-private val LEGACY_SEMANTIC_ASSET_NAMES = listOf(
-    "vcp-semantic-model-r2.safetensors",
-    "vcp-semantic-tokenizer-r2.vcpbpe",
-)
-
 internal data class PreparedRuntime(
     val profileId: String,
     val runtimeGeneration: Long,
@@ -163,7 +158,6 @@ internal class CliRuntimeInstaller(private val context: Context) {
 
         val privateRoot = File(context.noBackupFilesDir, "vcp-cli").ensureDirectory()
         val archiveDirectory = File(privateRoot, "assets").ensureDirectory()
-        cleanupLegacySemanticAssets(archiveDirectory)
         val archive = File(archiveDirectory, ROOTFS_ASSET_NAME)
         val currentArchive = if (archive.exists()) {
             runCatching { sha256File(archive, args.rootfsArchiveBytes) }.getOrNull()
@@ -242,13 +236,4 @@ internal fun File.ensureDirectory(mode: Int? = null): File {
         "private runtime directory is not a real directory: $name"
     }
     return this
-}
-
-private fun cleanupLegacySemanticAssets(assets: File) {
-    runCatching {
-        if (!assets.isDirectory || java.nio.file.Files.isSymbolicLink(assets.toPath())) return
-        LEGACY_SEMANTIC_ASSET_NAMES.forEach { name ->
-            java.nio.file.Files.deleteIfExists(File(assets, name).toPath())
-        }
-    }
 }

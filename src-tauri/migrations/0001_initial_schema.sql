@@ -247,23 +247,6 @@ CREATE TABLE IF NOT EXISTS config_domains (
     updated_at BIGINT NOT NULL
 );
 
--- 配置异常恢复归档表
-CREATE TABLE IF NOT EXISTS config_recovery (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    domain TEXT NOT NULL,
-    schema_version INTEGER NOT NULL,
-    revision INTEGER NOT NULL,
-    value TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    created_at BIGINT NOT NULL
-);
-
--- 配置子系统元信息表
-CREATE TABLE IF NOT EXISTS config_metadata (
-    key TEXT PRIMARY KEY NOT NULL,
-    value TEXT NOT NULL
-);
-
 -- 通用本机状态/缓存 KV 表（模型列表缓存、表情包同步时间、自动维护时间等）
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,

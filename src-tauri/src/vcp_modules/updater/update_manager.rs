@@ -30,10 +30,6 @@ const INSTALLING_APK_PREFIX: &str = "installing-";
 const STALE_INSTALLER_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_APK_BYTES: u64 = 512 * 1024 * 1024;
 const GITHUB_RELEASE_PATH_PREFIX: &str = "/MRiecy/VCPMobile/releases/download/";
-#[cfg(target_os = "android")]
-const LEGACY_FRONTEND_UPDATES_DIR: &str = "frontend_updates";
-#[cfg(target_os = "android")]
-const LEGACY_FRONTEND_DOWNLOADS_DIR: &str = "frontend_update_downloads";
 const MAX_DOWNLOAD_ATTEMPTS: u32 = 3;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
 static DOWNLOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -387,7 +383,7 @@ async fn fetch_apk_checksum(
 }
 
 // ==========================================================================
-// 更新目录与遗留文件管理
+// 更新目录与安装暂存清理
 // ==========================================================================
 
 fn updates_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -412,85 +408,6 @@ async fn remove_file_if_exists(path: &Path) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("删除文件 {} 失败: {error}", path.display())),
     }
-}
-
-/// 把旧版本留在 cache 根目录的 OTA 文件迁入 `updates/` 子目录。
-/// 只处理固定文件名与 `installing-*.apk` 前缀，best-effort。
-#[cfg(target_os = "android")]
-fn migrate_update_cache_dir(cache_dir: &Path) {
-    let updates_dir = cache_dir.join(UPDATES_DIR_NAME);
-    let mut candidates: Vec<PathBuf> = [APK_FILENAME, APK_PART_FILENAME]
-        .iter()
-        .map(|name| cache_dir.join(name))
-        .filter(|path| path.is_file())
-        .collect();
-
-    if let Ok(entries) = std::fs::read_dir(cache_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(INSTALLING_APK_PREFIX)
-                && name.ends_with(".apk")
-                && entry.path().is_file()
-            {
-                candidates.push(entry.path());
-            }
-        }
-    }
-
-    if candidates.is_empty() {
-        return;
-    }
-    if let Err(error) = std::fs::create_dir_all(&updates_dir) {
-        log::warn!("[Updater] 创建 updates 目录失败，跳过迁移: {error}");
-        return;
-    }
-    for source in candidates {
-        let Some(file_name) = source.file_name() else {
-            continue;
-        };
-        let target = updates_dir.join(file_name);
-        match std::fs::rename(&source, &target) {
-            Ok(()) => log::info!("[Updater] 迁移遗留更新文件: {}", source.display()),
-            Err(error) => {
-                log::warn!("[Updater] 迁移 {} 失败: {error}", source.display())
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "android")]
-fn remove_canonical_legacy_dir(base_dir: &Path, leaf_name: &str) -> Result<bool, String> {
-    let candidate = base_dir.join(leaf_name);
-    let metadata = match std::fs::symlink_metadata(&candidate) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(format!("读取遗留目录失败: {error}")),
-    };
-
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(format!(
-            "拒绝清理非普通目录的前端 OTA 遗留路径: {}",
-            candidate.display()
-        ));
-    }
-
-    let canonical_base =
-        std::fs::canonicalize(base_dir).map_err(|error| format!("规范化应用目录失败: {error}"))?;
-    let canonical_candidate = std::fs::canonicalize(&candidate)
-        .map_err(|error| format!("规范化遗留目录失败: {error}"))?;
-    if canonical_candidate.parent() != Some(canonical_base.as_path())
-        || canonical_candidate.file_name() != Some(std::ffi::OsStr::new(leaf_name))
-    {
-        return Err(format!(
-            "拒绝清理越出应用目录的前端 OTA 遗留路径: {}",
-            canonical_candidate.display()
-        ));
-    }
-
-    std::fs::remove_dir_all(&canonical_candidate)
-        .map_err(|error| format!("清理前端 OTA 遗留目录失败: {error}"))?;
-    Ok(true)
 }
 
 #[cfg(target_os = "android")]
@@ -543,30 +460,10 @@ fn cleanup_stale_installer_apks_at(updates_dir: &Path, now: SystemTime) -> Resul
 #[cfg(target_os = "android")]
 use std::time::SystemTime;
 
-/// 前端资源热更新已停用。应用始终使用 APK 内嵌资源；这里在固定目录通过
-/// canonical 校验后尽力清理旧版本遗留，同时把旧位置的更新包迁入 `updates/`。
+/// 清理更新缓存目录下因安装中断残留的过期 `installing-*.apk`。
 #[cfg(target_os = "android")]
-pub fn cleanup_legacy_frontend_ota(app: &AppHandle) {
-    let legacy_dirs = [
-        (app.path().app_config_dir(), LEGACY_FRONTEND_UPDATES_DIR),
-        (app.path().app_cache_dir(), LEGACY_FRONTEND_DOWNLOADS_DIR),
-    ];
-
-    for (base_dir, leaf_name) in legacy_dirs {
-        let result = base_dir
-            .map_err(|error| format!("获取应用目录失败: {error}"))
-            .and_then(|base_dir| remove_canonical_legacy_dir(&base_dir, leaf_name));
-        match result {
-            Ok(true) => log::info!("[Updater] Removed legacy frontend OTA directory: {leaf_name}"),
-            Ok(false) => {}
-            Err(error) => log::warn!(
-                "[Updater] Legacy frontend OTA directory was not removed and will not be read: {error}"
-            ),
-        }
-    }
-
+pub fn cleanup_stale_update_cache(app: &AppHandle) {
     if let Ok(cache_dir) = app.path().app_cache_dir() {
-        migrate_update_cache_dir(&cache_dir);
         match cleanup_stale_installer_apks(&cache_dir.join(UPDATES_DIR_NAME)) {
             Ok(removed) if removed > 0 => {
                 log::info!("[Updater] Removed {removed} stale installer APK(s)")

@@ -1089,8 +1089,6 @@ mod tests {
             "active_generations",
             "render_cache",
             "config_domains",
-            "config_recovery",
-            "config_metadata",
             "group_local_settings",
             "hub_sync_state",
             "message_live_references",

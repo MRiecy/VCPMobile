@@ -122,8 +122,6 @@ export interface InstalledPluginSummary {
   editable: boolean;
   vcpPrompt?: string;
   manifestJson?: string;
-  /** Legacy compatibility hint if backend/test fixture passes requiresRoot */
-  requiresRoot?: boolean;
 }
 
 export interface PluginSourceFiles {
@@ -159,13 +157,6 @@ export interface ConfigSchemaFieldMeta {
   secret?: boolean;
 }
 
-interface RawToolCandidate extends Partial<InstalledPluginSummary> {
-  display_name?: string;
-  category?: 'oneshot' | 'interactive' | 'streaming' | string;
-  placeholder?: string;
-  requires_root?: boolean;
-}
-
 function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
 }
@@ -180,15 +171,13 @@ export function normalizePluginCatalog(raw: unknown): InstalledPluginSummary[] {
       throw new Error('工具目录包含无效条目');
     }
     const pluginName = entry.name.trim();
-    const candidate = entry as RawToolCandidate;
+    const candidate = entry as Partial<InstalledPluginSummary>;
     const rawPlaceholders = Array.isArray(candidate.placeholders)
       ? candidate.placeholders.filter(
           (item): item is PluginPlaceholderSpec =>
             isPlainRecord(item) && typeof item.placeholder === 'string' && item.placeholder.trim().length > 0,
         )
-      : candidate.placeholder
-        ? [{ placeholder: candidate.placeholder, description: candidate.description || '' }]
-        : [];
+      : [];
 
     const rawCommands = Array.isArray(candidate.commands)
       ? candidate.commands
@@ -204,28 +193,18 @@ export function normalizePluginCatalog(raw: unknown): InstalledPluginSummary[] {
           }))
       : [];
 
-    const legacyCategory = candidate.category;
     const pluginType =
       typeof candidate.pluginType === 'string' && candidate.pluginType.trim()
         ? candidate.pluginType
-        : legacyCategory === 'streaming'
-          ? 'static'
-          : legacyCategory === 'interactive'
-            ? 'asynchronous'
-            : 'synchronous';
+        : 'synchronous';
 
     const source: 'builtin' | 'user' = candidate.source === 'user' ? 'user' : 'builtin';
     const permissions = Array.isArray(candidate.permissions)
       ? candidate.permissions.filter((p): p is string => typeof p === 'string')
       : [];
-    const requiresRoot =
-      candidate.requiresRoot === true ||
-      candidate.requires_root === true ||
-      permissions.some((p) => p.startsWith('android.root'));
 
     const displayName =
       (typeof candidate.displayName === 'string' && candidate.displayName.trim()) ||
-      (typeof candidate.display_name === 'string' && candidate.display_name.trim()) ||
       pluginName;
     const description = typeof candidate.description === 'string' ? candidate.description : '';
 
@@ -289,7 +268,6 @@ export function normalizePluginCatalog(raw: unknown): InstalledPluginSummary[] {
       editable: candidate.editable === true || source === 'user',
       vcpPrompt,
       manifestJson,
-      requiresRoot,
     };
   });
 

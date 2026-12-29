@@ -179,7 +179,7 @@ export const useOverlayStore = defineStore('overlay', () => {
     }
   };
 
-  // --- Legacy API wrappers (backward compatible) ---
+  // --- Named Page Navigation API ---
   const openSettings = (subPageId?: string) => {
     if (subPageId) requestedSettingsSubPage.value = subPageId;
     if (isSettingsOpen.value) return;
@@ -433,7 +433,7 @@ export const useOverlayStore = defineStore('overlay', () => {
     pushPage,
     popPage,
     popToRoot,
-    // Legacy visibility flags (computed)
+    // Page visibility flags (computed)
     isSettingsOpen,
     isAgentSettingsOpen,
     agentSettingsId,
@@ -456,7 +456,7 @@ export const useOverlayStore = defineStore('overlay', () => {
     isMailOpen,
     isGlobalSearchOpen,
     diaryOpenTarget,
-    // Legacy open/close (now backed by page stack)
+    // Page open/close actions (backed by page stack)
     openSettings,
     requestedSettingsSubPage,
     consumeRequestedSettingsSubPage,

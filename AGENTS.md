@@ -26,6 +26,7 @@
 
 ### 1.1 平台基线与强约束
 
+- **VCPMobile 2.0 全新安装基线（零 1.x 兼容）**：VCPMobile 2.0 永远视作全新安装，不存在任何 1.x 旧数据库、旧配置、旧备份格式、旧 CLI 账本或已下线能力（如前端热更新）的升级迁移与向后兼容需求；禁止以“平滑升级 / 防旧版残留”为由保留迁移分支、历史兼容表或旧字段解析（对接外部老服务端协议如旧版 VCPToolBox 除外）。
 - **桌面与异构平台禁令**：不支持 Windows/macOS/Linux 桌面端、Android TV 或其他 Android ABI；桌面用户使用 VCPChat。Vite 预览、host Rust 编译与 Tauri desktop scaffold 仅用于开发/测试，不是产品入口；现有非 Android fallback 不代表 iOS 已实现。不得为“桌面兼容”增加业务分支，也不得删除移动端子命令仍依赖的通用 `pnpm tauri` 脚本。完整 UI 契约见 `docs/MOBILE_UI_COMPATIBILITY.md`。
 - **Android WebView 基线**：内核须为 117 或更新版本，与 Android minSdk 26 分别管理；共享前端 JS/CSS 目标为 `chrome117` / `safari26.0`。启动后的兼容说明复用“帮助与指引”，不承担旧内核启动失败前的检测或兜底。
 - **iOS 运行与构建基线**：
@@ -198,20 +199,32 @@ pnpm android:debug:dev
 
 ## 5. 验证与测试边界
 
-**让信心的增长，受知识增长的约束。** 验证的意义，在于让一个判断接触到能够推翻它的事实。把同一份认识复制成两套彼此吻合的说法，盲点仍可能原样保留。
+**先完整实施，再集中验证；测试宁缺毋滥，严禁堆积垃圾用例。**
 
-方法的价值存在于它回应的问题之中。围绕当前任务的真实不确定性，发挥 Agent 的知识与判断，选择有价值的验证。已知结论不因被写成脚本就增加分量，也不必因此成为门禁。
+### 5.1 执行铁律
 
-生产代码说明当前行为，用户请求决定目标。测试失败是重新理解真实调用链的线索，不应反过来支配产品；不为迁就断言改写业务接口、复制状态、保留失效路径或增加无消费方的兼容层。源码审查、静态检查、编译与运行观察各有证据范围，交付时不互相替代。
+1. **禁止“写一行测一次”**：开发期间必须先完成当前逻辑切片的全部代码实施，过程纠错以源码审阅和轻量静态检查（`cargo check --locked` / `pnpm check`）为主；严禁每改几行就反复触发 `cargo test`、Vitest 或全量测试套件拖慢节奏。所有改动落位后，在收口阶段**集中做一次**定向系统验证。
+2. **默认不新增测试，严控测试膨胀**：
+   - 只有涉及**核心状态机、跨端协议契约、持久化/并发一致性、安全边界或真实 Bug 回归**时才允许新增测试；普通业务改动、UI 调整、简单胶水逻辑**不得**顺手补写新单测。
+   - 测试必须精悍且极快（纯逻辑毫秒级，整套核心测试秒级完成）。严禁编写重型 mock 脚手架、`sleep` 等待、子进程自启、逐字段复读实现的镜像断言，或为凑覆盖率而写的重复用例。
+   - **随改随清**：重构、替换或下线模块时，必须同步删除对应的旧测试、测试辅助函数和无用 fixture，禁止遗留死代码拖慢编译。
+3. **测试服从产品**：生产代码是实现事实的唯一来源，用户请求决定目标。测试失败是重新审视调用链的线索，严禁为迁就旧断言而改写业务接口、复制状态、保留失效路径或增加兼容层。
+4. **证据边界**：测试与 fixture 必须使用仓库内相对路径；只输出日志不构成回归验证；静态检查、单元测试与真机运行各有证据范围，交付时不互相替代。
 
-测试与 fixture 使用仓库内相对路径；只输出日志不构成回归验证。
+### 5.2 分级验证入口
 
-### 5.1 常用入口
-
-具体命令以当前 `package.json`、Cargo workspace 与 Gradle 工程为准。常用入口如下：
+按变更范围精准选用，**禁止动辄无脑跑全量**：
 
 ```powershell
+# 1. 静态检查（实施完成后必跑）
 pnpm check
+
+# 2. 定向验证（收口阶段只跑受影响模块）
+pnpm vitest run src/tests/unit/<目标文件>.test.ts
+# 在 src-tauri/：
+cargo test --locked --lib <模块前缀>
+
+# 3. 全量核心回归（仅跨模块大改或发布前）
 pnpm test:run
 pnpm test:integration
 # 在 src-tauri/：
@@ -220,13 +233,13 @@ cargo test --locked --lib
 ./gradlew :tauri-plugin-vcp-mobile:testDebugUnitTest
 ```
 
-### 5.2 测试资产目录
+### 5.3 测试资产目录
 
 ```
 VCPMobile/
-├── src/tests/                                      # Vue 测试、setup、mock 与工具
-├── src-tauri/src/**                                # 与生产模块共置的 Rust 内联测试
-├── src-tauri/tests/                                # Rust 仓库级测试与 fixture
+├── src/tests/                                      # 核心前端单测、setup、mock 与工具
+├── src-tauri/src/**                                # 与核心生产模块共置的极简 Rust 内联测试
+├── src-tauri/tests/                                # 仓库级集成冒烟测试与 fixture
 ├── src-tauri/benches/                              # Rust benchmark
 ├── src-tauri/plugins/vcp-mobile/android/src/test/ # Android 插件 JVM 测试
 └── tests/
@@ -235,7 +248,7 @@ VCPMobile/
     └── perf/                                       # 本地性能采集
 ```
 
-### 5.3 Android Debug 与设备证据
+### 5.4 Android Debug 与设备证据
 
 用户说“编译 debug”时，默认包含构建 Android Debug 包并安装到真机供用户体验测试；除非用户明确说“不安装”，或设备连接、授权等实际条件阻止安装，不得仅交付 APK 就结束任务。
 
@@ -291,7 +304,7 @@ CI 与双端发布的行为由 `.github/workflows/ci.yml`、`.github/workflows/r
 | ----------- | ---- |
 | `package.json` | 前端依赖、pnpm 脚本 |
 | `src-tauri/Cargo.toml` | Rust 依赖、Android 构建目标、Release 优化 |
-| `src-tauri/src/vcp_modules/infra/settings_manager/` | SQLite 配置领域类型、规则、存储、一次搬运与备份边界 |
+| `src-tauri/src/vcp_modules/infra/settings_manager/` | SQLite 配置领域类型、规则、存储与备份边界 |
 | `src/core/config/generated/` | Rust 显式生成的配置类型、默认值和字段元数据，勿手动编辑 |
 | `src-tauri/tauri.conf.json` | Tauri 窗口、安全、Bundle、beforeDevCommand / beforeBuildCommand |
 | `vite.config.ts` | Vite 插件与 Tauri 开发、构建配置 |

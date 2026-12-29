@@ -1,7 +1,6 @@
 //! Typed configuration domains, one durable owner, and post-commit runtime effects.
 
 mod backup;
-mod migration;
 mod repository;
 pub mod schema;
 pub mod types;

@@ -60,13 +60,13 @@ pub fn run() {
 
             let handle = app.handle().clone();
 
-            // Android 前端使用 APK 内嵌资源；旧 OTA 清理仅属于 Android 更新链。
+            // 清理上次中断的安装器暂存 APK（仅 Android 更新链）。
             #[cfg(target_os = "android")]
             {
-                let legacy_cleanup_handle = handle.clone();
+                let stale_update_cleanup_handle = handle.clone();
                 tauri::async_runtime::spawn_blocking(move || {
-                    vcp_modules::update_manager::cleanup_legacy_frontend_ota(
-                        &legacy_cleanup_handle,
+                    vcp_modules::update_manager::cleanup_stale_update_cache(
+                        &stale_update_cleanup_handle,
                     );
                 });
             }

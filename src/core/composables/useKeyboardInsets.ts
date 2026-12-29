@@ -11,13 +11,7 @@ export interface NativeInsetsSnapshot {
   imeVisible: boolean;
 }
 
-interface LegacyKeyboardInsetDetail {
-  height?: number;
-  visible?: boolean;
-  safeAreaBottom?: number;
-}
-
-type KeyboardInsetDetail = Partial<NativeInsetsSnapshot> & LegacyKeyboardInsetDetail;
+type KeyboardInsetDetail = Partial<NativeInsetsSnapshot>;
 
 interface CssInsetsSnapshot {
   safeTop: number;
@@ -56,10 +50,10 @@ export function normalizeNativeInsets(detail: KeyboardInsetDetail): NativeInsets
   return {
     safeTopPx: nonNegativePx(detail.safeTopPx),
     safeRightPx: nonNegativePx(detail.safeRightPx),
-    safeBottomPx: nonNegativePx(detail.safeBottomPx ?? detail.safeAreaBottom),
+    safeBottomPx: nonNegativePx(detail.safeBottomPx),
     safeLeftPx: nonNegativePx(detail.safeLeftPx),
-    imeBottomPx: nonNegativePx(detail.imeBottomPx ?? detail.height),
-    imeVisible: detail.imeVisible ?? detail.visible ?? false,
+    imeBottomPx: nonNegativePx(detail.imeBottomPx),
+    imeVisible: detail.imeVisible ?? false,
   };
 }
 

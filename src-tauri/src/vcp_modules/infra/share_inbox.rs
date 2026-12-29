@@ -561,7 +561,7 @@ async fn read_slot(root: &Path) -> Result<Option<Slot>, String> {
 async fn locked_slot(
     root: &Path,
     android_owner: Option<&AndroidOwnerSnapshot>,
-) -> Result<(File, Option<Slot>, bool, bool), String> {
+) -> Result<(File, Option<Slot>, bool), String> {
     let guard = lock(root).await?;
     let root = root.to_owned();
     let android_owner = android_owner.cloned();
@@ -570,14 +570,7 @@ async fn locked_slot(
         let interrupted = source
             .as_ref()
             .is_some_and(|source| acquisition_interrupted(&root, source, android_owner.as_ref()));
-        let manifest_exists = source.as_ref().is_some_and(|source| {
-            source.state == "ready"
-                && root
-                    .join(&source.delivery_id)
-                    .join("manifest.json")
-                    .is_file()
-        });
-        Ok((guard, source, interrupted, manifest_exists))
+        Ok((guard, source, interrupted))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -588,7 +581,7 @@ async fn reconcile_share(
     state: &ShareInboxState,
     android_owner: Option<&AndroidOwnerSnapshot>,
 ) -> Result<(Option<CurrentShare>, Vec<String>, bool), String> {
-    let (guard, source, interrupted, manifest_exists) = locked_slot(root, android_owner).await?;
+    let (guard, source, interrupted) = locked_slot(root, android_owner).await?;
     let previous = state.read_current();
     let Some(mut source) = source else {
         state.write_current(None);
@@ -600,30 +593,6 @@ async fn reconcile_share(
         return Ok((None, old_operations, false));
     };
     if slot_consumed(&source) {
-        state.write_current(None);
-        drop(guard);
-        let old_operations = previous
-            .as_ref()
-            .map(share_operation_ids)
-            .unwrap_or_default();
-        return Ok((None, old_operations, false));
-    }
-    let already_prepared = previous.as_ref().is_some_and(|share| {
-        matches(share, source.generation, &source.delivery_id) && share.state == "prepared"
-    });
-    if source.state == "ready" && !already_prepared && !manifest_exists {
-        // Legacy versions left `current.json` in `ready` after deleting the
-        // delivery folder on bind/discard. Seal orphaned ready slots cleanly.
-        source.state = "consumed".into();
-        source.error = None;
-        let root_owned = root.to_owned();
-        let consumed = source.clone();
-        let guard = tokio::task::spawn_blocking(move || {
-            write_slot(&root_owned, &consumed)?;
-            Ok::<_, String>(guard)
-        })
-        .await
-        .map_err(|error| error.to_string())??;
         state.write_current(None);
         drop(guard);
         let old_operations = previous

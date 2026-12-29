@@ -117,44 +117,6 @@ fn parse_domain_fields(domain: ConfigDomain, raw: &Value) -> Result<Value, Strin
     Ok(parsed)
 }
 
-/// One-way v1 import keeps only explicitly provided portable fields. Unlike
-/// database migration, absent old fields never acquire defaults here.
-fn parse_v1_backup(raw: &Value) -> Result<ParsedConfigBackup, String> {
-    let source = raw["settings"]
-        .as_object()
-        .ok_or_else(|| "备份文件缺少 settings 配置内容".to_string())?;
-    let mut domains = Map::new();
-    for (domain, old_name, path) in super::migration::legacy_fields() {
-        let Some(value) = source.get(*old_name) else {
-            continue;
-        };
-        if !schema::domain_fields(*domain)
-            .iter()
-            .any(|field| field.path == *path && field.backup)
-        {
-            continue;
-        }
-        let target = domains
-            .entry(domain.as_str().to_owned())
-            .or_insert_with(|| Value::Object(Map::new()));
-        schema::set_value_at_path(target, path, value.clone())?;
-    }
-    for domain in ConfigDomain::ALL {
-        if let Some(value) = domains.get_mut(domain.as_str()) {
-            *value = parse_domain_fields(domain, value)?;
-        }
-    }
-    Ok(ParsedConfigBackup {
-        domains,
-        // v1 never owned UI preferences; even unexpected preferences are ignored.
-        preferences: Map::new(),
-        agent_preferences: BTreeMap::new(),
-        group_preferences: BTreeMap::new(),
-        standalone_data: StandaloneBackupData::default(),
-        exported_at: raw["exportedAt"].as_str().unwrap_or_default().to_string(),
-    })
-}
-
 fn parse_backup_bytes(bytes: &[u8]) -> Result<ParsedConfigBackup, String> {
     if bytes.len() as u64 > MAX_CONFIG_BACKUP_BYTES {
         return Err("备份文件过大（超过 1 MiB），已拒绝导入".into());
@@ -175,7 +137,6 @@ fn parse_backup_bytes(bytes: &[u8]) -> Result<ParsedConfigBackup, String> {
     }
     for (key, shape) in [
         ("domains", serde_json::json!(super::Settings::default())),
-        ("settings", serde_json::json!({})),
         // Only the shape belongs here; defaults remain with the frontend owner.
         (
             "preferences",
@@ -231,10 +192,8 @@ fn parse_backup_bytes(bytes: &[u8]) -> Result<ParsedConfigBackup, String> {
     if raw["app"] != "vcp-mobile" || raw["kind"] != "vcp-mobile-settings-backup" {
         return Err("这不是 VCP Mobile 的配置备份文件".into());
     }
-    match raw["version"].as_u64() {
-        Some(1) => return parse_v1_backup(&raw),
-        Some(2) => {}
-        _ => return Err("不支持的备份版本".into()),
+    if raw["version"].as_u64() != Some(2) {
+        return Err("不支持的备份版本".into());
     }
     if raw
         .get("exportedAt")

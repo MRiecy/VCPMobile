@@ -10,9 +10,6 @@ use uuid::Uuid;
 
 use super::result::VcpCliJobState;
 
-const LEGACY_LEDGER_SCHEMA_VERSION: u32 = 1;
-const PRE_PROJECTION_LEDGER_SCHEMA_VERSION: u32 = 2;
-const PRE_SESSION_LEDGER_SCHEMA_VERSION: u32 = 3;
 const LEDGER_SCHEMA_VERSION: u32 = 4;
 const MAX_LEDGER_BYTES: u64 = 40 * 1024 * 1024;
 const MAX_RETAINED_JOBS: usize = 256;
@@ -176,20 +173,8 @@ impl JobLedger {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Self::empty(0),
             Err(error) => return Err(format!("cannot inspect CLI ledger: {error}")),
         };
-        match ledger.schema_version {
-            LEGACY_LEDGER_SCHEMA_VERSION => {
-                // v1 had no terminal_intent field. serde(default) supplies None and the next
-                // atomic save upgrades the document without quarantining valid user history.
-                ledger.schema_version = LEDGER_SCHEMA_VERSION;
-            }
-            PRE_PROJECTION_LEDGER_SCHEMA_VERSION => {
-                ledger.schema_version = LEDGER_SCHEMA_VERSION;
-            }
-            PRE_SESSION_LEDGER_SCHEMA_VERSION => {
-                ledger.schema_version = LEDGER_SCHEMA_VERSION;
-            }
-            LEDGER_SCHEMA_VERSION => {}
-            _ => return Err("unsupported CLI ledger schema".to_string()),
+        if ledger.schema_version != LEDGER_SCHEMA_VERSION {
+            return Err("unsupported CLI ledger schema".to_string());
         }
         ledger.runtime_generation = ledger
             .runtime_generation

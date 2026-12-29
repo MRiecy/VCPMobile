@@ -5,7 +5,6 @@
 //! edits. Database and cache publication have
 //! one durable owner even when the caller disappears while COMMIT is pending.
 
-use super::migration::ensure_migrated;
 use super::schema::{
     domain_defaults, domain_fields, normalize_changes, normalize_domain, parse_config_json,
     set_value_at_path, settings_from_domains, value_at_path,
@@ -142,11 +141,10 @@ impl SettingsState {
         }
         let state = self.clone();
         let db = db.clone();
-        // Migration can commit too, so initial publication uses the same durable
-        // ownership as ordinary saves. Only waiting for admission is cancellable.
+        // Initial normalization can commit too, so initial publication uses the
+        // same durable ownership as ordinary saves. Only waiting for admission is cancellable.
         tokio::spawn(async move {
             let _guard = guard;
-            ensure_migrated(&db).await?;
             let mut transaction = db.write_transaction("settings.normalize").await?;
             let mut records = read_records(&mut transaction).await?;
             normalize_records(&mut transaction, &mut records).await?;
@@ -219,7 +217,6 @@ impl SettingsState {
     where
         F: FnOnce(Arc<Settings>, Arc<ConfigSnapshot>),
     {
-        ensure_migrated(db).await?;
         let mut transaction = db.write_transaction("settings.save-domains").await?;
         // Read under the same physical transaction as writes. Revision conflict
         // detection cannot rely only on an earlier in-memory snapshot.
@@ -798,7 +795,7 @@ mod tests {
     use super::*;
     use serde_json::{json, Map};
 
-    async fn database(legacy: Option<&str>) -> DbState {
+    async fn database() -> DbState {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -808,13 +805,6 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        if let Some(legacy) = legacy {
-            sqlx::query("INSERT INTO settings (key,value,updated_at) VALUES ('global',?,1)")
-                .bind(legacy)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
         DbState::new(pool, std::path::PathBuf::new())
     }
 
@@ -868,7 +858,7 @@ mod tests {
     #[tokio::test]
     async fn patch_validation_field_merge_and_stale_writer_conflicts() {
         {
-            let db = database(None).await;
+            let db = database().await;
         let state = SettingsState::new();
         let base = state.read_snapshot(&db).await.unwrap();
         let after = saved(
@@ -923,7 +913,7 @@ mod tests {
         }
 
         {
-            let db = database(None).await;
+            let db = database().await;
         let state = SettingsState::new();
         let base = state.read_snapshot(&db).await.unwrap();
         let first = saved(
@@ -1047,7 +1037,7 @@ mod tests {
     }
     #[tokio::test]
     async fn hub_domain_validation_enforces_url_token_and_rejects_query_params() {
-        let db = database(None).await;
+        let db = database().await;
         let state = SettingsState::new();
         let base = state.read_snapshot(&db).await.unwrap();
         assert!(!base.data.hub.enabled);

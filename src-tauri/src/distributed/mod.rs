@@ -63,7 +63,7 @@ pub async fn get_distributed_status(
 pub async fn get_registered_tools_metadata(
     app: tauri::AppHandle,
     state: State<'_, DistributedState>,
-) -> Result<Vec<serde_json::Value>, String> {
+) -> Result<Vec<crate::vcp_modules::plugin_host::InstalledPluginSummary>, String> {
     state.registry.get_tools_metadata(&app).await
 }
 

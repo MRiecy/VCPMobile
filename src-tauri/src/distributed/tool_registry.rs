@@ -8,11 +8,11 @@
 use std::sync::Arc;
 
 use serde_json::value::RawValue;
-use serde_json::{json, Value};
+use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
 use crate::vcp_modules::plugin_host::storage::{AllowlistLoadState, AllowlistStatus};
-use crate::vcp_modules::plugin_host::types::PluginExecutionContext;
+use crate::vcp_modules::plugin_host::types::{InstalledPluginSummary, PluginExecutionContext};
 use crate::vcp_modules::plugin_host::PluginHostState;
 
 use super::streaming_scheduler::{StreamingPlan, StreamingPluginSpec};
@@ -91,30 +91,12 @@ impl ToolRegistry {
         host.reset_distributed_enabled_plugins(app).await
     }
 
-    pub async fn get_tools_metadata(&self, app: &AppHandle) -> Result<Vec<Value>, String> {
+    pub async fn get_tools_metadata(
+        &self,
+        app: &AppHandle,
+    ) -> Result<Vec<InstalledPluginSummary>, String> {
         let host = self.resolve_host(app);
-        let summaries = host.list_plugins(app).await?;
-        let mut items = Vec::with_capacity(summaries.len());
-        for summary in summaries {
-            let category = if summary.plugin_type == "static" {
-                "streaming"
-            } else {
-                "oneshot"
-            };
-            let first_placeholder = summary.placeholders.first().map(|p| p.placeholder.clone());
-            let display_name = summary.display_name.clone();
-
-            let mut val = serde_json::to_value(&summary).unwrap_or(Value::Null);
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("category".to_string(), json!(category));
-                obj.insert("display_name".to_string(), json!(display_name));
-                if let Some(ph) = first_placeholder {
-                    obj.insert("placeholder".to_string(), json!(ph));
-                }
-            }
-            items.push(val);
-        }
-        Ok(items)
+        host.list_plugins(app).await
     }
 
     pub async fn build_session_plan(&self, app: &AppHandle) -> SessionToolPlan {
