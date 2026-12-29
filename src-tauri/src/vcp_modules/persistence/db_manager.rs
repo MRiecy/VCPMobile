@@ -540,22 +540,21 @@ async fn archive_corrupt_db(db_path: &Path) -> Result<PathBuf, String> {
     Ok(archive_path)
 }
 
-/// Baseline 版本号：全新安装快速路径只执行该版本文件（终态 schema 存档点）。
-const BASELINE_VERSION: i64 = 100;
-/// baseline 创建时增量链的最大版本号。区间 (BASELINE_INCREMENTAL_MAX, BASELINE_VERSION)
-/// 内严禁出现新迁移（会被全新安装快速路径 seed 跳过），由单元测试钉死。
-const BASELINE_INCREMENTAL_MAX: i64 = 8;
+/// VCPMobile 2.0 初始 Schema 版本号（从 0001 重新起算，不迁移 1.x 旧库）。
+const V2_INITIAL_SCHEMA_VERSION: i64 = 1;
+const INCOMPATIBLE_DB_ERROR: &str =
+    "数据库版本不兼容：VCPMobile 2.0 不迁移旧版本数据库，请清除应用数据或重装";
+
+#[cfg(test)]
+pub(crate) const V2_INITIAL_SCHEMA_SQL: &str =
+    include_str!("../../../migrations/0001_initial_schema.sql");
 
 async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), String> {
     let migrator = sqlx::migrate!("./migrations");
-    if is_fresh_install(pool).await? {
-        // 全新安装：直接执行 baseline 终态 schema，seed 全部既有迁移记录，
-        // 跳过 0001→0008 增量链（永不经过 unicode61 FTS 中间态）
-        bootstrap_fresh_install(pool, &migrator).await?;
-    } else {
-        ensure_current_baseline(pool).await?;
+    if !is_fresh_install(pool).await? {
+        ensure_v2_schema(pool, &migrator).await?;
     }
-    // sqlx 内置迁移引擎：底层用 sqlite3_exec()，原生支持触发器等多语句 DDL
+    // sqlx 内置迁移引擎：底层用 sqlite3_exec()，每份迁移单事务原子提交并校验 SHA-384 checksum
     migrator
         .run(pool)
         .await
@@ -563,8 +562,6 @@ async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), String> {
 }
 
 /// 全新安装判定：无 messages 业务表且无任何已应用迁移记录。
-/// 若 _sqlx_migrations 有记录但 messages 缺失（极端半迁移状态），
-/// 交给 migrator 正常续跑，不走快速路径。
 async fn is_fresh_install(pool: &Pool<Sqlite>) -> Result<bool, String> {
     let has_messages: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages')",
@@ -591,127 +588,45 @@ async fn is_fresh_install(pool: &Pool<Sqlite>) -> Result<bool, String> {
     Ok(applied == 0)
 }
 
-/// 0100 已进行不兼容改写。非空数据库必须已经记录 baseline，随后由 sqlx
-/// checksum 判断其是否属于当前 schema；不再为无追踪记录的旧库伪造迁移状态。
-async fn ensure_current_baseline(pool: &Pool<Sqlite>) -> Result<(), String> {
+/// VCPMobile 2.0 为不兼容 Schema 重写：非空数据库必须已成功应用当前 0001 初始迁移且
+/// checksum 完全匹配；否则直接拒绝打开且不改写原数据库文件。
+async fn ensure_v2_schema(
+    pool: &Pool<Sqlite>,
+    migrator: &sqlx::migrate::Migrator,
+) -> Result<(), String> {
     let has_tracking: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations')",
     )
     .fetch_one(pool)
     .await
-    .map_err(|e| format!("Baseline check: failed to inspect tracking table: {e}"))?;
+    .map_err(|e| format!("Schema check: failed to inspect tracking table: {e}"))?;
     if !has_tracking {
-        return Err("数据库版本不兼容：本版本不迁移旧数据库，请清除应用数据或重装".to_string());
+        return Err(INCOMPATIBLE_DB_ERROR.to_string());
     }
 
-    let has_baseline: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ? AND success = 1)",
-    )
-    .bind(BASELINE_VERSION)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| format!("Baseline check: failed to inspect migration record: {e}"))?;
-    if !has_baseline {
-        return Err("数据库版本不兼容：本版本不迁移旧数据库，请清除应用数据或重装".to_string());
-    }
-    Ok(())
-}
-
-/// 全新安装快速路径：直接执行 baseline 文件，并将「baseline 创建时已存在」的
-/// 全部迁移 seed 为已应用。
-///
-/// Seed 规则（铁律）：只覆盖 version <= BASELINE_INCREMENTAL_MAX 的增量迁移
-/// 和 baseline 自身；baseline 之后新增的迁移（版本号均 > BASELINE_VERSION）
-/// 不在 seed 范围内，由 migrator 正常排队执行。
-async fn bootstrap_fresh_install(
-    pool: &Pool<Sqlite>,
-    migrator: &sqlx::migrate::Migrator,
-) -> Result<(), String> {
-    let baseline = migrator
+    let expected_checksum = migrator
         .migrations
         .iter()
-        .find(|m| m.version == BASELINE_VERSION)
+        .find(|m| m.version == V2_INITIAL_SCHEMA_VERSION)
+        .map(|m| m.checksum.as_ref())
         .ok_or_else(|| {
             format!(
-                "Fresh bootstrap: baseline migration v{} not found in ./migrations",
-                BASELINE_VERSION
+                "Schema check: initial migration v{} not found in ./migrations",
+                V2_INITIAL_SCHEMA_VERSION
             )
         })?;
 
-    log::info!(
-        "[DBManager] Fresh install detected. Running baseline v{} (full schema snapshot)...",
-        BASELINE_VERSION
-    );
-
-    // Baseline DDL 与覆盖它的迁移记录必须一起提交；否则中断后会留下
-    // messages 已存在但没有 baseline 记录、无法再次识别为新安装的半库。
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|e| format!("Fresh bootstrap: failed to begin transaction: {e}"))?;
-
-    // 整份执行 baseline（sqlx::raw_sql 支持多语句 DDL）
-    sqlx::raw_sql(baseline.sql.clone())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            format!(
-                "Fresh bootstrap: baseline v{} execution failed: {e}",
-                BASELINE_VERSION
-            )
-        })?;
-
-    // 在同一事务内 seed 迁移记录，checksum 与 sqlx 运行期校验同源。
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
-            version        BIGINT PRIMARY KEY,
-            description    TEXT NOT NULL,
-            installed_on   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            success        BOOLEAN NOT NULL,
-            checksum       BLOB NOT NULL,
-            execution_time BIGINT NOT NULL
-        )",
+    let recorded_checksum: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT checksum FROM _sqlx_migrations WHERE version = ? AND success = 1",
     )
-    .execute(&mut *tx)
+    .bind(V2_INITIAL_SCHEMA_VERSION)
+    .fetch_optional(pool)
     .await
-    .map_err(|e| format!("Fresh bootstrap: failed to create _sqlx_migrations: {e}"))?;
+    .map_err(|e| format!("Schema check: failed to inspect migration record: {e}"))?;
 
-    for migration in migrator.migrations.iter() {
-        let covered =
-            migration.version <= BASELINE_INCREMENTAL_MAX || migration.version == BASELINE_VERSION;
-        if !covered {
-            continue;
-        }
-        sqlx::query(
-            "INSERT OR IGNORE INTO _sqlx_migrations
-             (version, description, installed_on, success, checksum, execution_time)
-             VALUES (?, ?, datetime('now'), 1, ?, 0)",
-        )
-        .bind(migration.version)
-        .bind(migration.description.as_ref())
-        .bind(migration.checksum.as_ref())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            format!(
-                "Fresh bootstrap: failed to seed migration v{}: {}",
-                migration.version, e
-            )
-        })?;
+    if recorded_checksum.as_deref() != Some(expected_checksum) {
+        return Err(INCOMPATIBLE_DB_ERROR.to_string());
     }
-    tx.commit()
-        .await
-        .map_err(|e| format!("Fresh bootstrap: failed to commit baseline and seed records: {e}"))?;
-
-    log::info!(
-        "[DBManager] Fresh bootstrap complete: baseline v{} applied, {} migrations seeded.",
-        BASELINE_VERSION,
-        migrator
-            .migrations
-            .iter()
-            .filter(|m| m.version <= BASELINE_INCREMENTAL_MAX || m.version == BASELINE_VERSION)
-            .count()
-    );
     Ok(())
 }
 
@@ -1528,9 +1443,9 @@ mod tests {
         assert_eq!(overlap, "<mark>aba</mark>ba");
     }
 
-    /// 全新安装先执行 baseline 并登记它覆盖的历史迁移，再实际执行后续迁移。
+    /// VCPMobile 2.0 全新安装直接执行 0001_initial_schema.sql，一次性建齐全部表、列、约束与索引。
     #[tokio::test]
-    async fn fresh_install_uses_baseline_and_applies_subsequent_migrations() {
+    async fn fresh_install_applies_v2_initial_schema() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -1539,44 +1454,31 @@ mod tests {
 
         run_migrations(&pool).await.expect("run migrations");
 
-        // 1..=8 与 baseline 已 seed，后续迁移必须实际执行而不能被 seed 跳过。
         let versions: Vec<i64> =
             sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
                 .fetch_all(&pool)
                 .await
-                .expect("read seeded versions");
-        let mut expected: Vec<i64> = (1..=BASELINE_INCREMENTAL_MAX).collect();
-        expected.push(BASELINE_VERSION);
-        expected.push(101);
-        expected.push(102);
-        expected.push(103);
-        expected.push(104);
-        expected.push(105);
-        expected.push(106);
-        expected.push(107);
-        expected.push(108);
-        expected.push(109);
-        assert_eq!(versions, expected);
-        let hub_remote_msg_count_col: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('topics') WHERE name = 'remote_msg_count')",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("inspect topics remote_msg_count column");
-        assert!(
-            hub_remote_msg_count_col,
-            "fresh install must apply the hub foundation topics columns"
-        );
-        let hub_sync_origin_col: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'sync_origin')",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("inspect messages sync_origin column");
-        assert!(
-            hub_sync_origin_col,
-            "fresh install must apply the hub foundation messages columns"
-        );
+                .expect("read applied versions");
+        assert_eq!(versions, vec![V2_INITIAL_SCHEMA_VERSION]);
+
+        for (table, column) in [
+            ("topics", "remote_msg_count"),
+            ("messages", "sync_origin"),
+            ("messages", "remote_ordinal"),
+            ("message_attachments", "hidden_in_context"),
+            ("agents", "voice_config"),
+            ("attachments", "extraction_version"),
+            ("active_generations", "stop_requested"),
+        ] {
+            let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{column}')"
+            )))
+            .fetch_one(&pool)
+            .await
+            .expect("inspect column");
+            assert!(exists, "fresh install must define {table}.{column}");
+        }
+
         let hub_ordinal_idx: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_topic_remote_ordinal')",
         )
@@ -1587,38 +1489,7 @@ mod tests {
             hub_ordinal_idx,
             "fresh install must create idx_messages_topic_remote_ordinal"
         );
-        let hidden_column: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('message_attachments') WHERE name = 'hidden_in_context')",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("inspect message_attachments hidden_in_context column");
-        assert!(
-            hidden_column,
-            "fresh install must apply the attachment hidden_in_context migration"
-        );
-        let voice_column: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agents') WHERE name = 'voice_config')",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("inspect Agent voice column");
-        assert!(
-            voice_column,
-            "fresh install must apply the Agent voice migration"
-        );
-        let extraction_version_column: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attachments') WHERE name = 'extraction_version')",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("inspect attachments extraction_version column");
-        assert!(
-            extraction_version_column,
-            "fresh install must apply the attachment extraction_version migration"
-        );
 
-        // 迁移记录齐全仍可能来自误 seed；检查实际建表以确认迁移确已执行。
         for name in [
             "messages",
             "topics",
@@ -1630,6 +1501,7 @@ mod tests {
             "group_local_settings",
             "hub_sync_state",
             "message_live_references",
+            "messages_fts",
         ] {
             let exists: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?)")
@@ -1639,32 +1511,65 @@ mod tests {
                     .expect("inspect table");
             assert!(exists, "fresh install must create {}", name);
         }
+
         let has_current_share: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'current_share')",
         )
         .fetch_one(&pool)
         .await
-        .expect("inspect dropped current_share table");
+        .expect("inspect absent current_share table");
+        assert!(!has_current_share, "v2 schema must not contain current_share");
+
+        // sync_origin 默认值为 'local'，且 CHECK 约束在数据库层直接拒绝 'legacy'
+        sqlx::query(
+            "INSERT INTO messages
+             (owner_type, owner_id, topic_id, msg_id, role, content, timestamp, created_at, updated_at)
+             VALUES ('agent', 'a1', 't1', 'm-default', 'user', 'hi', 1, 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert message with default sync_origin");
+        let default_origin: String = sqlx::query_scalar(
+            "SELECT sync_origin FROM messages WHERE msg_id = 'm-default'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read default sync_origin");
+        assert_eq!(default_origin, "local");
+
+        let legacy_err = sqlx::query(
+            "INSERT INTO messages
+             (owner_type, owner_id, topic_id, msg_id, role, content, timestamp, created_at, updated_at, sync_origin)
+             VALUES ('agent', 'a1', 't1', 'm-legacy', 'user', 'hi', 2, 2, 2, 'legacy')",
+        )
+        .execute(&pool)
+        .await
+        .expect_err("v2 schema must reject sync_origin = 'legacy'");
         assert!(
-            !has_current_share,
-            "migration 0107 must drop legacy current_share table"
+            legacy_err.to_string().contains("CHECK constraint"),
+            "unexpected error: {legacy_err}"
         );
+
+        // 重启二次运行应无副作用且通过 checksum 校验
+        run_migrations(&pool)
+            .await
+            .expect("validate committed v2 schema on restart");
     }
 
     #[tokio::test]
-    async fn fresh_bootstrap_seed_failure_rolls_back_schema_and_records() {
-        let temp_dir = tempfile::tempdir().expect("create bootstrap failure directory");
+    async fn fresh_migration_failure_rolls_back_schema_and_records() {
+        let temp_dir = tempfile::tempdir().expect("create migration failure directory");
         let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(temp_dir.path().join("bootstrap-failure.sqlite"))
+            .filename(temp_dir.path().join("migration-failure.sqlite"))
             .create_if_missing(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options.clone())
             .await
-            .expect("open bootstrap failure database");
+            .expect("open migration failure database");
 
-        // An empty SQLx tracking table is still a fresh install. Fail its final
-        // covered record, after the baseline DDL and earlier seed inserts ran.
+        // An empty SQLx tracking table is still a fresh install. Fail the v1 record insert
+        // inside sqlx's migration transaction to verify DDL + tracking roll back atomically.
         sqlx::raw_sql(
             "CREATE TABLE _sqlx_migrations (
                 version BIGINT PRIMARY KEY,
@@ -1674,47 +1579,47 @@ mod tests {
                 checksum BLOB NOT NULL,
                 execution_time BIGINT NOT NULL
              );
-             CREATE TRIGGER fail_baseline_seed BEFORE INSERT ON _sqlx_migrations
-             WHEN NEW.version = 100
-             BEGIN SELECT RAISE(ABORT, 'bootstrap seed failure'); END;",
+             CREATE TRIGGER fail_v2_initial_record BEFORE INSERT ON _sqlx_migrations
+             WHEN NEW.version = 1
+             BEGIN SELECT RAISE(ABORT, 'initial migration record failure'); END;",
         )
         .execute(&pool)
         .await
-        .expect("install seed failure trigger");
+        .expect("install migration failure trigger");
 
         let error = run_migrations(&pool)
             .await
-            .expect_err("the baseline seed must fail");
-        assert!(error.contains("failed to seed migration v100"), "{error}");
-        assert!(error.contains("bootstrap seed failure"), "{error}");
+            .expect_err("initial migration must fail");
+        assert!(
+            error.contains("initial migration record failure"),
+            "{error}"
+        );
         pool.close().await;
 
-        // Reopen the file so the assertions observe durable state, including
-        // FTS shadow tables and triggers created by the multi-statement DDL.
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
             .await
-            .expect("reopen failed bootstrap database");
+            .expect("reopen failed migration database");
         let objects: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
         )
         .fetch_all(&pool)
         .await
         .expect("inspect rolled-back schema");
-        assert_eq!(objects, ["_sqlx_migrations", "fail_baseline_seed"]);
+        assert_eq!(objects, ["_sqlx_migrations", "fail_v2_initial_record"]);
         let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
-            .expect("inspect rolled-back seed records");
+            .expect("inspect rolled-back records");
         assert_eq!(applied, 0);
         assert!(is_fresh_install(&pool).await.expect("check fresh retry"));
 
-        sqlx::query("DROP TRIGGER fail_baseline_seed")
+        sqlx::query("DROP TRIGGER fail_v2_initial_record")
             .execute(&pool)
             .await
             .expect("remove injected failure");
-        run_migrations(&pool).await.expect("retry fresh bootstrap");
+        run_migrations(&pool).await.expect("retry fresh migration");
         run_migrations(&pool)
             .await
             .expect("validate committed migration checksums on restart");
@@ -1722,31 +1627,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_database_is_rejected_without_mutation() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+    async fn pre_v2_databases_are_rejected_without_mutation() {
+        // 1. 无 _sqlx_migrations 的极早期旧库
+        let untracked = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
-            .expect("open test database");
+            .expect("open untracked database");
         sqlx::query("CREATE TABLE messages (topic_id TEXT, msg_id TEXT)")
-            .execute(&pool)
+            .execute(&untracked)
             .await
-            .expect("create legacy fixture");
+            .expect("create untracked fixture");
 
-        let error = run_migrations(&pool)
+        let error = run_migrations(&untracked)
             .await
-            .expect_err("legacy database must be rejected");
+            .expect_err("untracked pre-v2 database must be rejected");
         assert!(error.contains("数据库版本不兼容"));
 
         let has_tracking: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='_sqlx_migrations')",
         )
-        .fetch_one(&pool)
+        .fetch_one(&untracked)
         .await
         .expect("inspect tracking table");
         assert!(
             !has_tracking,
-            "rejection must not mutate the legacy database"
+            "rejection must not mutate the untracked old database"
+        );
+
+        // 2. 带有 1.x _sqlx_migrations (0001..0109) 记录的旧库（checksum 不匹配）
+        let v1_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("open v1 database");
+        sqlx::raw_sql(
+            "CREATE TABLE messages (topic_id TEXT, msg_id TEXT);
+             CREATE TABLE _sqlx_migrations (
+                version BIGINT PRIMARY KEY,
+                description TEXT NOT NULL,
+                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                success BOOLEAN NOT NULL,
+                checksum BLOB NOT NULL,
+                execution_time BIGINT NOT NULL
+             );
+             INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+             VALUES
+                (1, 'create initial tables', 1, X'deadbeef', 0),
+                (100, 'baseline v2', 1, X'cafebabe', 0),
+                (109, 'hub foundation', 1, X'01020304', 0);",
+        )
+        .execute(&v1_pool)
+        .await
+        .expect("seed v1 migration records");
+
+        let v1_error = run_migrations(&v1_pool)
+            .await
+            .expect_err("v1.x database must be rejected");
+        assert!(v1_error.contains("数据库版本不兼容"));
+
+        let remaining_versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&v1_pool)
+                .await
+                .expect("inspect v1 records");
+        assert_eq!(
+            remaining_versions,
+            vec![1, 100, 109],
+            "rejection must leave v1.x _sqlx_migrations untouched"
         );
     }
 
@@ -1888,14 +1836,10 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("in-memory sqlite");
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
-            .expect("baseline schema");
-        sqlx::raw_sql(include_str!("../../../migrations/0109_hub_foundation.sql"))
-            .execute(&pool)
-            .await
-            .expect("hub schema");
+            .expect("v2 initial schema");
 
         sqlx::query(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)

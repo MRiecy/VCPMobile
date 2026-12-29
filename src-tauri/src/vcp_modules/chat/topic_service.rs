@@ -1303,16 +1303,10 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("open test database");
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
-            .expect("create current baseline schema");
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0109_hub_foundation.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("apply hub foundation schema");
+            .expect("apply v2 initial schema");
         sqlx::raw_sql(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'agent', 'Agent', 'model', 1);
@@ -1437,16 +1431,10 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("open test database");
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
-            .expect("create current baseline schema");
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0109_hub_foundation.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("apply hub foundation schema");
+            .expect("apply v2 initial schema");
         sqlx::query(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'agent', 'Agent', 'model', 1);
@@ -1511,16 +1499,10 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("open test database");
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
-            .expect("create current baseline schema");
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0109_hub_foundation.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("apply hub foundation schema");
+            .expect("apply v2 initial schema");
         sqlx::query(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'agent', 'Agent', 'model', 1);
@@ -1613,22 +1595,10 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("open test database");
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
-            .expect("create current baseline schema");
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0108_attachment_hidden_in_context.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("apply attachment hidden schema");
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0109_hub_foundation.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("apply hub foundation schema");
+            .expect("apply v2 initial schema");
         sqlx::query(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'agent', 'Agent', 'model', 1);

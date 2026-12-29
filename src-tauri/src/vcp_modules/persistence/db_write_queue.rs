@@ -99,10 +99,10 @@ mod tests {
             .connect_with(options)
             .await
             .expect("open queue SQLx pool");
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
-            .expect("create queue baseline");
+            .expect("create queue schema");
         sqlx::query(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'owner', 'Owner', '', 1);
@@ -631,8 +631,8 @@ mod tests {
         assert_eq!(overlapping.len(), 2);
 
         let mut conn = rusqlite::Connection::open_in_memory().expect("open test database");
-        conn.execute_batch(include_str!("../../../migrations/0100_baseline_v2.sql"))
-            .expect("create baseline schema");
+        conn.execute_batch(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
+            .expect("create v2 initial schema");
         conn.execute_batch(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
                  VALUES ('agent', 'owner', 'Owner', '', 1);
@@ -681,7 +681,7 @@ mod tests {
     #[test]
     fn sync_message_batch_rejects_overflow_before_writing_any_rows() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        conn.execute_batch(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .unwrap();
         conn.execute_batch("INSERT INTO agents(owner_type,agent_id,name,model,updated_at) VALUES ('agent','owner','Owner','',1); INSERT INTO topics(owner_type,owner_id,topic_id,title,created_at,updated_at) VALUES ('agent','owner','topic','Topic',1,1);").unwrap();
         for bad_timestamp in [false, true] {
@@ -804,18 +804,8 @@ mod tests {
 
         let mut connection = rusqlite::Connection::open_in_memory().expect("open sync database");
         connection
-            .execute_batch(include_str!("../../../migrations/0100_baseline_v2.sql"))
-            .expect("create shared schema");
-        connection
-            .execute_batch(include_str!(
-                "../../../migrations/0104_group_local_settings.sql"
-            ))
-            .expect("create local settings schema");
-        connection
-            .execute_batch(include_str!(
-                "../../../migrations/0105_agent_voice_config.sql"
-            ))
-            .expect("create local voice schema");
+            .execute_batch(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
+            .expect("create v2 initial schema");
 
         // Group local settings survive remote group upsert
         let mut local = crate::vcp_modules::group_types::GroupLocalSettings {
@@ -895,8 +885,8 @@ mod tests {
     fn sync_upserts_enforce_tombstones_and_live_parent_identities() {
         {
             let mut conn = rusqlite::Connection::open_in_memory().expect("open test database");
-        conn.execute_batch(include_str!("../../../migrations/0100_baseline_v2.sql"))
-            .expect("create baseline schema");
+        conn.execute_batch(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
+            .expect("create v2 initial schema");
         conn.execute_batch(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at, deleted_at) VALUES
                 ('agent', 'agent-live', 'live', '', 1, NULL),
@@ -1047,8 +1037,8 @@ mod tests {
 
         {
             let mut conn = rusqlite::Connection::open_in_memory().expect("open test database");
-        conn.execute_batch(include_str!("../../../migrations/0100_baseline_v2.sql"))
-            .expect("create baseline schema");
+        conn.execute_batch(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
+            .expect("create v2 initial schema");
         conn.execute_batch(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at) VALUES
                 ('agent', 'agent', 'Agent', '', 1),

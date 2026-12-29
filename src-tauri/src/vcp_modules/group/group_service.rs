@@ -1229,16 +1229,10 @@ mod local_settings_tests {
         let mut connection = SqliteConnection::connect("sqlite::memory:")
             .await
             .expect("open group settings database");
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&mut connection)
             .await
-            .expect("create shared group schema");
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0104_group_local_settings.sql"
-        ))
-        .execute(&mut connection)
-        .await
-        .expect("migrate local group settings");
+            .expect("create v2 initial schema");
         connection
     }
 
@@ -1473,16 +1467,10 @@ mod local_settings_tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0104_group_local_settings.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
         sqlx::query("INSERT INTO groups(owner_type,group_id,name,group_prompt,invite_prompt,use_unified_model,tag_match_mode,member_tags,created_at,updated_at,content_hash) VALUES ('group','g',x'ff','keep',NULL,4294967297,'invalid',?,123,42,'untouched-content')")
             .bind(r#"{"a":"keep","b":1e400}"#).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO group_members VALUES ('g','a',0,42)")
@@ -1541,16 +1529,10 @@ mod local_settings_tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0104_group_local_settings.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
         sqlx::raw_sql(
             "INSERT INTO groups(owner_type,group_id,name,group_prompt,config_hash,updated_at) VALUES
                 ('group','target',x'ff','keep target prompt','before',42),
@@ -1623,16 +1605,10 @@ mod local_settings_tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0104_group_local_settings.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
         sqlx::query("INSERT INTO groups(owner_type,group_id,name,mode,config_hash,updated_at) VALUES ('group','group','Group','jev','shared-hash',41)")
             .execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO group_local_settings VALUES ('group', '{\"contextMessageWindowSize\":222}', 42)")
@@ -1657,16 +1633,10 @@ mod local_settings_tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0104_group_local_settings.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
         sqlx::query("INSERT INTO groups(owner_type,group_id,name,mode,updated_at) VALUES ('group','group','Original','invite_only',1)")
             .execute(&pool).await.unwrap();
         let mut earlier: GroupConfig = serde_json::from_value(serde_json::json!({

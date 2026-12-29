@@ -66,7 +66,7 @@
 | `WindowEnsureMode` | 触发条件与请求策略 |
 |---|---|
 | `Open { anchor_id, limit }` | 带 `anchor_id` 且本地缺失时走 `Around(12, 8)`；无锚点走尾段检查（`ensure_tail_ready`） |
-| `Latest { limit }` | 走 `ensure_tail_ready`：若尾段已覆盖 `remote_msg_count - 1` 且 `last_synced_seq >= remote_change_seq` 直接命中本地；若已缓存尾段且缺口 `<= 30`（`SINCE_SEQ_MAX_GAP`）走 `since_seq` 轻量增量；否则走 `mode=latest`（同事务顺手清理残留 `'legacy'` 行） |
+| `Latest { limit }` | 走 `ensure_tail_ready`：若尾段已覆盖 `remote_msg_count - 1` 且 `last_synced_seq >= remote_change_seq` 直接命中本地；若已缓存尾段且缺口 `<= 30`（`SINCE_SEQ_MAX_GAP`）走 `since_seq` 轻量增量；否则走 `mode=latest` |
 | `Older { before_ordinal, limit }` | 定位当前所在连续区间 `seg`：若 `seg.lo == 0` 已到顶直接满足；否则请求 `before_ordinal = seg.lo`（按 `DEFAULT_PAGE_LIMIT = 30` 摊销前端微滚） |
 | `Newer { after_ordinal, limit }` | 定位当前所在连续区间 `seg`：若 `seg.hi + 1 >= remote_msg_count` 已到底直接满足；否则请求 `after_ordinal = seg.hi` |
 | `Around { anchor_id, before, after }` | 本地已存在则满足；否则请求 `around_msg_id`（`404` 返回 `AnchorNotFound`） |

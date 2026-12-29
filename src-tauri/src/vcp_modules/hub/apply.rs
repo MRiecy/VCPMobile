@@ -5,7 +5,7 @@
 //! Database locks are NEVER held across network/filesystem awaits.
 //! Every upsert uses `ON CONFLICT(...) DO UPDATE` (never `INSERT OR REPLACE`)
 //! so `PRAGMA foreign_keys = 1` cascades (`render_cache`, `message_attachments`,
-//! `message_live_references`) and `0104` `group_local_settings` triggers stay safe.
+//! `message_live_references`) and `group_local_settings` cleanup triggers stay safe.
 
 use super::types::{
     clamp_loaded_ranges, merge_loaded_ranges, parse_loaded_ranges, ranges_contain,
@@ -205,20 +205,14 @@ pub(crate) async fn recompute_topic_activity(
     Ok(())
 }
 
-/// Physically delete `'hub'`/`'legacy'` cached messages in a topic while strictly
+/// Physically delete `'hub'` cached messages in a topic while strictly
 /// preserving unsynced local messages (`sync_origin = 'local' AND remote_ordinal IS NULL`)
 /// and any message currently tracked in `active_generations`.
 pub(crate) async fn purge_remote_messages_in_topic(
     tx: &mut SqliteConnection,
     key: &TopicKey,
-    only_legacy: bool,
     only_soft_deleted: bool,
 ) -> Result<u64, String> {
-    let origin_clause = if only_legacy {
-        "sync_origin = 'legacy'"
-    } else {
-        "NOT (sync_origin = 'local' AND remote_ordinal IS NULL)"
-    };
     let deleted_clause = if only_soft_deleted {
         " AND deleted_at IS NOT NULL"
     } else {
@@ -226,7 +220,7 @@ pub(crate) async fn purge_remote_messages_in_topic(
     };
     let where_clause = format!(
         "owner_type = ? AND owner_id = ? AND topic_id = ?
-         AND {origin_clause}{deleted_clause}
+         AND NOT (sync_origin = 'local' AND remote_ordinal IS NULL){deleted_clause}
          AND NOT EXISTS (
              SELECT 1 FROM active_generations ag
              WHERE ag.owner_type = messages.owner_type
@@ -315,7 +309,7 @@ async fn remove_or_unbind_topic(
         return Ok(TopicRemovalResult::IgnoredMissing);
     }
 
-    purge_remote_messages_in_topic(tx, key, false, false).await?;
+    purge_remote_messages_in_topic(tx, key, false).await?;
 
     if topic_has_unsynced_local_messages(tx, key).await? {
         // Unbind instead of deleting so local unsynced messages stay accessible.
@@ -505,19 +499,15 @@ async fn upsert_owner_in_tx(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
 
-            let config_hash = if !owner.config_hash.is_empty() {
-                owner.config_hash.clone()
-            } else {
-                HashAggregator::compute_agent_config_hash(&AgentSyncDTO {
-                    name: name.clone(),
-                    system_prompt: system_prompt.clone(),
-                    model: model.clone(),
-                    temperature,
-                    context_token_limit,
-                    max_output_tokens,
-                    stream_output,
-                })
-            };
+            let config_hash = HashAggregator::compute_agent_config_hash(&AgentSyncDTO {
+                name: name.clone(),
+                system_prompt: system_prompt.clone(),
+                model: model.clone(),
+                temperature,
+                context_token_limit,
+                max_output_tokens,
+                stream_output,
+            });
 
             // Strictly preserve mobile_system_prompt, use_temperature, voice_config.
             // Explicitly set deleted_at = NULL to support entity recovery.
@@ -623,7 +613,7 @@ async fn upsert_owner_in_tx(
             });
             let member_tags_json = serialize_member_tags(Some(&member_tags))?;
 
-            // ON CONFLICT DO UPDATE (NEVER INSERT OR REPLACE) so 0104 trigger does not wipe group_local_settings.
+            // ON CONFLICT DO UPDATE (NEVER INSERT OR REPLACE) so group_local_settings cleanup trigger is not fired.
             sqlx::query(
                 "INSERT INTO groups (
                     owner_type, group_id, name, mode, group_prompt, invite_prompt,
@@ -833,9 +823,7 @@ fn normalize_topic_dto(topic: &HubTopicDto) -> NormalizedTopicMeta {
         (locked, unread)
     };
 
-    let config_hash = if !topic.config_hash.is_empty() {
-        topic.config_hash.clone()
-    } else if topic.owner_type == "group" {
+    let config_hash = if topic.owner_type == "group" {
         HashAggregator::compute_group_topic_metadata_hash(&GroupTopicSyncDTO {
             id: topic.topic_id.clone(),
             name: title.clone(),
@@ -868,7 +856,7 @@ fn normalize_topic_dto(topic: &HubTopicDto) -> NormalizedTopicMeta {
         remote_msg_count: topic.msg_count.max(0),
         remote_last_message_at: topic.last_message_at.max(0),
         remote_revision: topic.history_revision.clone(),
-        remote_change_seq: topic.change_seq.max(0),
+        remote_change_seq: topic.message_change_seq.max(0),
     }
 }
 
@@ -883,7 +871,7 @@ async fn upsert_topic_bootstrap_in_tx(
     let meta = normalize_topic_dto(topic);
 
     // Bootstrap resets loaded_ranges_json and last_synced_seq and clears stale remote cache rows.
-    purge_remote_messages_in_topic(tx, &key, false, false).await?;
+    purge_remote_messages_in_topic(tx, &key, false).await?;
 
     sqlx::query(
         "INSERT INTO topics (
@@ -1324,12 +1312,12 @@ pub async fn apply_changes(
                 is_recovery = true;
                 reset_ranges = true;
                 // Clear stale soft-deleted remote tombstones (preserve 'local' & active_generations).
-                purge_remote_messages_in_topic(&mut tx, &key, false, true).await?;
+                purge_remote_messages_in_topic(&mut tx, &key, true).await?;
             } else if reset_by_seq || reset_by_rev {
                 // historyResetSeq / historyRevision guard: covers both synced tail and Around-loaded mid-history ranges.
                 is_history_reset = true;
                 reset_ranges = true;
-                purge_remote_messages_in_topic(&mut tx, &key, false, false).await?;
+                purge_remote_messages_in_topic(&mut tx, &key, false).await?;
             } else {
                 next_last_synced_seq = prev_synced_seq;
                 next_loaded_ranges_json = prev_ranges_json;
@@ -2073,7 +2061,7 @@ pub async fn apply_topic_messages_page(
         local_synced_seq > 0 && response.history_reset_seq > local_synced_seq;
 
     if response.history_reset || revision_mismatch || reset_seq_advanced {
-        purge_remote_messages_in_topic(&mut tx, key, false, false).await?;
+        purge_remote_messages_in_topic(&mut tx, key, false).await?;
         sqlx::query(
             "UPDATE topics
              SET loaded_ranges_json = '[]',
@@ -2103,7 +2091,7 @@ pub async fn apply_topic_messages_page(
     // 2. Check SinceSeq fallback triggers (tooManyChanges or tailContiguous == false).
     if let HubPageApplyMode::SinceSeq { .. } = mode {
         if response.too_many_changes || response.tail_contiguous == Some(false) {
-            purge_remote_messages_in_topic(&mut tx, key, false, false).await?;
+            purge_remote_messages_in_topic(&mut tx, key, false).await?;
             sqlx::query(
                 "UPDATE topics
                  SET loaded_ranges_json = '[]',
@@ -2128,12 +2116,7 @@ pub async fn apply_topic_messages_page(
         }
     }
 
-    // 3. On `mode=latest`, purge residual `'legacy'` rows in the same tx.
-    if matches!(mode, HubPageApplyMode::Latest) {
-        purge_remote_messages_in_topic(&mut tx, key, true, false).await?;
-    }
-
-    // 4. Filter incoming messages for SinceSeq (avoid creating islands outside loaded ranges).
+    // 3. Filter incoming messages for SinceSeq (avoid creating islands outside loaded ranges).
     let messages_to_write: Vec<HubMessageDto> = match mode {
         HubPageApplyMode::SinceSeq { cur_tail_hi } => {
             let allow_tail_extension = response.tail_contiguous == Some(true);
@@ -2221,7 +2204,7 @@ pub async fn apply_topic_messages_page(
     let remote_count = response.remote_msg_count.max(0);
     let next_ranges = if remote_count == 0 {
         // Guard against 0 - 1 underflow; purge any stale remote cache rows.
-        purge_remote_messages_in_topic(&mut tx, key, false, false).await?;
+        purge_remote_messages_in_topic(&mut tx, key, false).await?;
         Vec::new()
     } else {
         let mut updated = local_ranges;
@@ -2371,16 +2354,10 @@ mod tests {
             )
             .await
             .expect("open memory sqlite");
-        for sql in [
-            include_str!("../../../migrations/0100_baseline_v2.sql"),
-            include_str!("../../../migrations/0104_group_local_settings.sql"),
-            include_str!("../../../migrations/0105_agent_voice_config.sql"),
-            include_str!("../../../migrations/0106_attachment_extraction_version.sql"),
-            include_str!("../../../migrations/0108_attachment_hidden_in_context.sql"),
-            include_str!("../../../migrations/0109_hub_foundation.sql"),
-        ] {
-            sqlx::raw_sql(sql).execute(&pool).await.expect("apply migration");
-        }
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
+            .execute(&pool)
+            .await
+            .expect("apply v2 initial schema");
         DbState::new(pool, PathBuf::new())
     }
 
@@ -2390,7 +2367,6 @@ mod tests {
             owner_id: id.into(),
             display_name: name.into(),
             owner_mode: String::new(),
-            config_hash: "cfg-hash".into(),
             metadata: json!({
                 "name": name,
                 "systemPrompt": "desktop prompt",
@@ -2412,7 +2388,6 @@ mod tests {
             owner_id: id.into(),
             display_name: name.into(),
             owner_mode: "sequential".into(),
-            config_hash: String::new(),
             metadata: json!({
                 "name": name,
                 "mode": "sequential",
@@ -2434,8 +2409,6 @@ mod tests {
             topic_id: topic_id.into(),
             display_name: Some(format!("Title {topic_id}")),
             created_at: Some(1000),
-            topic_ordinal: Some(0),
-            config_hash: "tcfg".into(),
             content_revision: 1,
             metadata: json!({}),
             locked: Some(true),
@@ -2443,6 +2416,7 @@ mod tests {
             msg_count: count,
             last_message_at: 5000,
             change_seq: seq,
+            message_change_seq: seq,
             history_reset_seq: 0,
             history_revision: "ep1:0".into(),
             is_archived: false,
@@ -2513,7 +2487,7 @@ mod tests {
         assert_eq!(use_temp, 1);
         assert_eq!(voice_cfg, r#"{"enabled":true}"#);
 
-        // group_local_settings MUST survive ON CONFLICT DO UPDATE (0104 trigger not fired)
+        // group_local_settings MUST survive ON CONFLICT DO UPDATE (cleanup trigger not fired)
         let local_settings: String = sqlx::query_scalar(
             "SELECT settings_json FROM group_local_settings WHERE group_id = 'g1'",
         )
@@ -3009,5 +2983,81 @@ mod tests {
         .await
         .unwrap();
         assert!(!stale_exists, "stale mid-history row must be purged on historyRevision shift");
+    }
+
+    #[tokio::test]
+    async fn topic_rename_updates_metadata_without_marking_messages_dirty() {
+        let db = create_hub_test_db().await;
+        let key = TopicKey::new("agent", "a1", "t1");
+        apply_bootstrap(
+            &db,
+            "fp-1",
+            &HubBootstrapResponse {
+                hub_epoch: "ep1".into(),
+                latest_seq: 10,
+                owners: vec![sample_agent("a1", "Bot")],
+                topics: vec![sample_topic("agent", "a1", "t1", 1, 10)],
+                avatars: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        apply_topic_messages_page(
+            &db,
+            None,
+            &key,
+            HubPageApplyMode::Latest,
+            &HubTopicMessagesResponse {
+                history_reset_seq: 0,
+                history_revision: "ep1:0".into(),
+                remote_msg_count: 1,
+                topic_seq: 10,
+                range_start: Some(0),
+                range_end: Some(0),
+                messages: vec![sample_msg("m0", 0, "hello", 'a')],
+                deleted_ids: Vec::new(),
+                history_reset: false,
+                too_many_changes: false,
+                tail_contiguous: None,
+                tail_end_ordinal: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Topic renamed on desktop: directory change_seq advances to 25,
+        // while message_change_seq stays 10.
+        let mut renamed = sample_topic("agent", "a1", "t1", 1, 10);
+        renamed.display_name = Some("Renamed Topic".into());
+        renamed.change_seq = 25;
+        renamed.message_change_seq = 10;
+        let outcome = apply_changes(
+            &db,
+            &HubChangesResponse {
+                hub_epoch: "ep1".into(),
+                latest_seq: 25,
+                truncated: false,
+                owners: Vec::new(),
+                topics: vec![renamed],
+                avatars: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            outcome.dirty_topics.is_empty(),
+            "metadata-only topic change must not mark topic messages dirty"
+        );
+        let (title, remote_change_seq, last_synced_seq): (String, i64, i64) = sqlx::query_as(
+            "SELECT title, remote_change_seq, last_synced_seq FROM topics WHERE topic_id = 't1'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(title, "Renamed Topic");
+        assert_eq!(remote_change_seq, 10);
+        assert_eq!(last_synced_seq, 10);
     }
 }

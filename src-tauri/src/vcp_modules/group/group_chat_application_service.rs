@@ -1169,7 +1169,7 @@ mod group_turn_tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
             .unwrap();
@@ -1233,22 +1233,10 @@ mod group_turn_tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0102_stream_stop_intent.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0109_hub_foundation.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
         sqlx::raw_sql(
             "INSERT INTO agents (owner_type,agent_id,name,model,updated_at) VALUES ('agent','member','Member','test',1);
              INSERT INTO groups (owner_type,group_id,name,mode,updated_at) VALUES ('group','group','Group','sequential',1);
@@ -1385,22 +1373,10 @@ mod group_turn_tests {
             .connect("sqlite::memory:")
             .await
             .expect("test database");
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
-            .expect("baseline");
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0102_stream_stop_intent.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("stream stop schema");
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0109_hub_foundation.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("hub foundation schema");
+            .expect("v2 initial schema");
         sqlx::raw_sql(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'first', 'First', 'test', 1),

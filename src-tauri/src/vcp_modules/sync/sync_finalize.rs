@@ -248,14 +248,14 @@ mod tests {
              CREATE TABLE messages (
                 owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT,
                 timestamp INTEGER, updated_at INTEGER, content_hash TEXT, deleted_at INTEGER,
-                sync_origin TEXT NOT NULL DEFAULT 'legacy', remote_ordinal INTEGER
+                sync_origin TEXT NOT NULL DEFAULT 'local', remote_ordinal INTEGER
              );
              INSERT INTO agents VALUES ('agent', 'agent', 'owner-before', NULL);
              INSERT INTO topics VALUES
                 ('agent', 'agent', 'topic', 'Topic', 1, 1, 0, 0, 77, 0,
                  'config-before', 'content-before', NULL, NULL, 0);
              INSERT INTO messages VALUES
-                ('agent', 'agent', 'topic', 'message', 1, 9, 'message-hash', NULL, 'legacy', NULL);",
+                ('agent', 'agent', 'topic', 'message', 1, 9, 'message-hash', NULL, 'local', NULL);",
         )
         .execute(&pool)
         .await
@@ -308,14 +308,14 @@ mod tests {
              CREATE TABLE messages (
                 owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT,
                 timestamp INTEGER, updated_at INTEGER, content_hash TEXT, deleted_at INTEGER,
-                sync_origin TEXT NOT NULL DEFAULT 'legacy', remote_ordinal INTEGER
+                sync_origin TEXT NOT NULL DEFAULT 'local', remote_ordinal INTEGER
              );
              INSERT INTO agents VALUES ('agent', 'agent', 'owner-before', NULL);
              INSERT INTO topics VALUES
                 ('agent', 'agent', 'topic', 'Topic', 1, 1, 0, 0, 1, 0,
                  'config-before', 'content-before', NULL, NULL, 0);
              INSERT INTO messages VALUES
-                ('agent', 'agent', 'topic', 'message', 1, 9, 'message-hash', NULL, 'legacy', NULL);
+                ('agent', 'agent', 'topic', 'message', 1, 9, 'message-hash', NULL, 'local', NULL);
              CREATE TRIGGER fail_owner_hash
              BEFORE UPDATE OF content_hash ON agents
              BEGIN SELECT RAISE(ABORT, 'owner hash failure'); END;",
@@ -361,7 +361,7 @@ mod tests {
              CREATE TABLE messages (
                 owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT,
                 timestamp INTEGER, updated_at INTEGER, content_hash TEXT, deleted_at INTEGER,
-                sync_origin TEXT NOT NULL DEFAULT 'legacy', remote_ordinal INTEGER
+                sync_origin TEXT NOT NULL DEFAULT 'local', remote_ordinal INTEGER
              );
              INSERT INTO topics VALUES
                 ('agent', 'agent', 'live', 'Live', 1, 1, 0, 7, 1, 0, '', '', NULL, NULL, 0),

@@ -619,7 +619,7 @@ where
                 if topic_live {
                     // Purge stale remote messages before re-streaming full topic (preserves 'local' & active_generations).
                     // Resetting loaded_ranges_json & last_synced_seq also guarantees clean resumability on cancellation.
-                    purge_remote_messages_in_topic(&mut tx, &key, false, false).await?;
+                    purge_remote_messages_in_topic(&mut tx, &key, false).await?;
                     sqlx::query(
                         "UPDATE topics
                          SET loaded_ranges_json = '[]',
@@ -707,11 +707,9 @@ where
 
                     let remote_count = remote_msg_count.max(0);
                     let next_ranges = if remote_count == 0 {
-                        purge_remote_messages_in_topic(&mut tx, &key, false, false).await?;
+                        purge_remote_messages_in_topic(&mut tx, &key, false).await?;
                         Vec::new()
                     } else {
-                        // Purge any residual `'legacy'` rows once full bulk mirror completes.
-                        purge_remote_messages_in_topic(&mut tx, &key, true, false).await?;
                         let added = match (range_start, range_end) {
                             (Some(lo), Some(hi)) => Some(LoadedRange(lo, hi)),
                             _ => Some(LoadedRange(0, remote_count - 1)),
@@ -780,16 +778,10 @@ mod tests {
             )
             .await
             .unwrap();
-        for sql in [
-            include_str!("../../../migrations/0100_baseline_v2.sql"),
-            include_str!("../../../migrations/0104_group_local_settings.sql"),
-            include_str!("../../../migrations/0105_agent_voice_config.sql"),
-            include_str!("../../../migrations/0106_attachment_extraction_version.sql"),
-            include_str!("../../../migrations/0108_attachment_hidden_in_context.sql"),
-            include_str!("../../../migrations/0109_hub_foundation.sql"),
-        ] {
-            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
-        }
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
+            .execute(&pool)
+            .await
+            .unwrap();
         DbState::new(pool, PathBuf::new())
     }
 
@@ -848,7 +840,6 @@ mod tests {
                     owner_id: "a1".into(),
                     display_name: "Bot".into(),
                     owner_mode: String::new(),
-                    config_hash: "h".into(),
                     metadata: json!({"model": "gpt-4o"}),
                     updated_at: 1000,
                     deleted_at: None,
@@ -861,8 +852,6 @@ mod tests {
                         topic_id: "t1".into(),
                         display_name: Some("T1".into()),
                         created_at: Some(1000),
-                        topic_ordinal: Some(0),
-                        config_hash: "c1".into(),
                         content_revision: 1,
                         metadata: json!({}),
                         locked: Some(true),
@@ -870,6 +859,7 @@ mod tests {
                         msg_count: 3,
                         last_message_at: 2000,
                         change_seq: 40,
+                        message_change_seq: 40,
                         history_reset_seq: 0,
                         history_revision: "ep1:0".into(),
                         is_archived: false,
@@ -882,8 +872,6 @@ mod tests {
                         topic_id: "t2".into(),
                         display_name: Some("T2".into()),
                         created_at: Some(1001),
-                        topic_ordinal: Some(1),
-                        config_hash: "c2".into(),
                         content_revision: 2,
                         metadata: json!({}),
                         locked: Some(true),
@@ -891,6 +879,7 @@ mod tests {
                         msg_count: 2,
                         last_message_at: 1900,
                         change_seq: 50,
+                        message_change_seq: 50,
                         history_reset_seq: 0,
                         history_revision: "ep1:0".into(),
                         is_archived: false,

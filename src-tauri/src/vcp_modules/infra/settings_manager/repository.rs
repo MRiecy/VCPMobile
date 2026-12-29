@@ -805,14 +805,10 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::query("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at BIGINT NOT NULL)")
-            .execute(&pool).await.unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../../migrations/0103_config_domains.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
+            .execute(&pool)
+            .await
+            .unwrap();
         if let Some(legacy) = legacy {
             sqlx::query("INSERT INTO settings (key,value,updated_at) VALUES ('global',?,1)")
                 .bind(legacy)
@@ -1678,15 +1674,7 @@ mod tests {
         {
             use crate::vcp_modules::group::{group_service, group_types::GroupLocalSettings};
         let db = database(None).await;
-        sqlx::query("CREATE TABLE groups (owner_type TEXT NOT NULL, group_id TEXT NOT NULL, deleted_at BIGINT, PRIMARY KEY(owner_type,group_id))")
-            .execute(&db.pool).await.unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../../migrations/0104_group_local_settings.sql"
-        ))
-        .execute(&db.pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO groups(owner_type,group_id) VALUES('group','synced-group')")
+        sqlx::query("INSERT INTO groups(owner_type,group_id,name,updated_at) VALUES('group','synced-group','Synced Group',1)")
             .execute(&db.pool)
             .await
             .unwrap();
@@ -1783,15 +1771,7 @@ mod tests {
         {
             use crate::vcp_modules::group::{group_service, group_types::GroupLocalSettings};
         let db = database(None).await;
-        sqlx::query("CREATE TABLE groups (owner_type TEXT NOT NULL, group_id TEXT NOT NULL, deleted_at BIGINT, PRIMARY KEY(owner_type,group_id))")
-            .execute(&db.pool).await.unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../../migrations/0104_group_local_settings.sql"
-        ))
-        .execute(&db.pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO groups(owner_type,group_id,deleted_at) VALUES ('group','existing',NULL), ('group','new-device',NULL), ('group','deleted',1)")
+        sqlx::query("INSERT INTO groups(owner_type,group_id,name,updated_at,deleted_at) VALUES ('group','existing','Existing',1,NULL), ('group','new-device','New Device',1,NULL), ('group','deleted','Deleted',1,1)")
             .execute(&db.pool).await.unwrap();
         let state = SettingsState::new();
         let mut original = GroupLocalSettings {

@@ -1176,22 +1176,10 @@ mod tombstone_tests {
     async fn overflowing_message_metadata_rolls_back_the_sqlx_write() {
         use crate::vcp_modules::chat_manager::{Attachment, ChatMessage};
         let pool = test_pool().await;
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0108_attachment_hidden_in_context.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0109_hub_foundation.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
         sqlx::query("INSERT INTO agents(owner_type,agent_id,name,model,updated_at) VALUES ('agent','owner','Owner','',1); INSERT INTO topics(owner_type,owner_id,topic_id,title,created_at,updated_at) VALUES ('agent','owner','topic','Topic',1,1)")
             .execute(&pool).await.unwrap();
         let key = TopicKey::new("agent", "owner", "topic");

@@ -2273,12 +2273,10 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        for migration in [
-            include_str!("../../../../migrations/0100_baseline_v2.sql"),
-            include_str!("../../../../migrations/0103_config_domains.sql"),
-        ] {
-            sqlx::raw_sql(migration).execute(&pool).await.unwrap();
-        }
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
+            .execute(&pool)
+            .await
+            .unwrap();
         let db = DbState::new(pool, "voice-global-test.sqlite".into());
         let settings = SettingsState::new();
         let app = tauri::test::mock_app();
@@ -2599,22 +2597,10 @@ mod tests {
                 .connect("sqlite::memory:")
                 .await
                 .unwrap();
-            sqlx::raw_sql(include_str!("../../../../migrations/0100_baseline_v2.sql"))
+            sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
                 .execute(&pool)
                 .await
                 .unwrap();
-            sqlx::raw_sql(include_str!(
-                "../../../../migrations/0102_stream_stop_intent.sql"
-            ))
-            .execute(&pool)
-            .await
-            .unwrap();
-            sqlx::raw_sql(include_str!(
-                "../../../../migrations/0109_hub_foundation.sql"
-            ))
-            .execute(&pool)
-            .await
-            .unwrap();
             sqlx::raw_sql("INSERT INTO agents (owner_type,agent_id,name,model,updated_at) VALUES ('agent','a','A','test',1),('agent','b','B','test',1);
                 INSERT INTO groups (owner_type,group_id,name,updated_at) VALUES ('group','g','Group',1);
                 INSERT INTO topics (owner_type,owner_id,topic_id,title,created_at,updated_at) VALUES ('agent','a','t','Topic',1,1),('group','g','t','Topic',1,1);")

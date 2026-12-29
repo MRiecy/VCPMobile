@@ -4421,22 +4421,10 @@ mod offline_completed_tests {
             .connect("sqlite::memory:")
             .await
             .expect("test database");
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
-            .expect("schema");
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0102_stream_stop_intent.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("stop intent schema");
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0109_hub_foundation.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("hub foundation schema");
+            .expect("v2 initial schema");
         sqlx::raw_sql(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'offline-agent', 'Agent', 'test', 1);

@@ -158,8 +158,6 @@ pub struct HubOwnerDto {
     #[serde(default)]
     pub owner_mode: String,
     #[serde(default)]
-    pub config_hash: String,
-    #[serde(default)]
     pub metadata: serde_json::Value,
     #[serde(default)]
     pub updated_at: i64,
@@ -180,10 +178,6 @@ pub struct HubTopicDto {
     #[serde(default)]
     pub created_at: Option<i64>,
     #[serde(default)]
-    pub topic_ordinal: Option<i64>,
-    #[serde(default)]
-    pub config_hash: String,
-    #[serde(default)]
     pub content_revision: i64,
     #[serde(default)]
     pub metadata: serde_json::Value,
@@ -197,6 +191,8 @@ pub struct HubTopicDto {
     pub last_message_at: i64,
     #[serde(default)]
     pub change_seq: i64,
+    #[serde(default)]
+    pub message_change_seq: i64,
     #[serde(default)]
     pub history_reset_seq: i64,
     #[serde(default)]

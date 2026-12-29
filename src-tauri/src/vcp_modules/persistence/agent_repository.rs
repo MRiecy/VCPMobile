@@ -497,16 +497,10 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("database");
-        for migration in [
-            include_str!("../../../migrations/0100_baseline_v2.sql"),
-            include_str!("../../../migrations/0103_config_domains.sql"),
-            include_str!("../../../migrations/0105_agent_voice_config.sql"),
-        ] {
-            sqlx::raw_sql(migration)
-                .execute(&pool)
-                .await
-                .expect("migration");
-        }
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
+            .execute(&pool)
+            .await
+            .expect("v2 initial schema");
         DbState::new(pool, std::path::PathBuf::from("agent-voice-test.sqlite"))
     }
 
@@ -537,24 +531,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_migration_preserves_existing_agents_with_independent_defaults() {
+    async fn voice_config_defaults_and_json_constraint_apply_in_v2_schema() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
             .expect("database");
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
-            .expect("existing schema");
+            .expect("v2 initial schema");
         sqlx::query("INSERT INTO agents(owner_type,agent_id,name,model,updated_at) VALUES('agent','existing','Existing','model',91)")
             .execute(&pool).await.expect("existing agent");
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0105_agent_voice_config.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("upgrade");
         let row = sqlx::query(
             "SELECT name,updated_at,voice_config FROM agents WHERE agent_id='existing'",
         )

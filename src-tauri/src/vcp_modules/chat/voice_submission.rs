@@ -315,11 +315,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("../../../migrations/0109_hub_foundation.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
             .unwrap();
@@ -358,13 +354,6 @@ mod tests {
 
         let (app, target, message) = fixture().await;
         let db = app.state::<DbState>();
-        for migration in [
-            include_str!("../../../migrations/0102_stream_stop_intent.sql"),
-            include_str!("../../../migrations/0105_agent_voice_config.sql"),
-            include_str!("../../../migrations/0108_attachment_hidden_in_context.sql"),
-        ] {
-            sqlx::raw_sql(migration).execute(&db.pool).await.unwrap();
-        }
         app.manage(AgentConfigState::new());
         app.manage(ActiveRequests::default());
         app.manage(crate::vcp_modules::infra::lifecycle_state::LifecycleState::new());

@@ -29,7 +29,7 @@
 
 ## 所有权与双通道边界
 
-- **双源共存、严格隔离。** 远端目录与从桌面拉取的消息标为 `sync_origin = 'hub'` 且 `remote_ordinal >= 0`（旧 Wire 1.6 存量消息标为 `'legacy'`）；移动端离线新建的消息标为 `sync_origin = 'local'` 且 `remote_ordinal IS NULL`。任何远端 `bootstrap`、话题重置、分页覆盖、全量重灌或软删除，都**绝不**删除或覆写 `sync_origin = 'local' AND remote_ordinal IS NULL` 的行，也绝不碰正在 `active_generations` 中的在途生成行。
+- **双源共存、严格隔离。** 远端目录与从桌面拉取的消息标为 `sync_origin = 'hub'` 且 `remote_ordinal >= 0`；移动端离线新建的消息标为 `sync_origin = 'local'` 且 `remote_ordinal IS NULL`（VCPMobile 2.0 初始 Schema 直接通过 `CHECK (sync_origin IN ('local', 'hub'))` 彻底移除旧 `'legacy'` 来源）。任何远端 `bootstrap`、话题重置、分页覆盖、全量重灌或软删除，都**绝不**删除或覆写 `sync_origin = 'local' AND remote_ordinal IS NULL` 的行，也绝不碰正在 `active_generations` 中的在途生成行。
 - **双通道自然回退。** 仅当同时满足 `hub.enabled == true`、`state == HubOnline` 且 `cdsReady == true` 时，`HubConnectionManager::is_online()` 为真。不满足时，所有分页入口立即返回 `EnsureOutcome::LocalOnly`，全局搜索直接查本地 FTS5，聊天与发送继续走既有直连 VCPToolBox 链路，零网络等待。
 - **写事务边界。** 全部中枢写库统一经 `DbState::write_transaction("hub.apply")` 或 `DbState::write_transaction("hub.bulk")` 串行化；绝不在持有 SQLite 写事务期间等待网络或文件系统 IO（本地 CAS 附件路径探测统一在进入写事务前通过 `spawn_blocking` 完成）。
 - **无状态 HTTP 客户端与反代安全（`hub/client.rs`）。** 根地址经 `validate_http_url` 校验，禁止 URL 查询串（防止误把 token 拼进地址），禁止自动重定向（`redirect::Policy::none()`），所有端点路径一律通过 `vcp_http_endpoint::append_url_segments` 拼接，完整保留 `https://host/vcp` 类反向代理子路径。全部受保护请求仅使用 `Authorization: Bearer <token>`。
@@ -70,11 +70,13 @@
 | `hub.token` | `string` | `""` | 共享 Bearer 令牌（脱敏存储，不出现在 URL） |
 | `hub.autoCacheHistory` | `bool` | `false` | 载荷层自动全量缓存开关 |
 
-### 迁移 `0109_hub_foundation.sql`
+### 数据库 Schema（VCPMobile 2.0 `0001_initial_schema.sql`）
+
+VCPMobile 2.0 为破坏性更新，旧版 `0001..0109` 迁移链已归零重写为单一 `0001_initial_schema.sql`（不迁移 1.x 旧库，启动时按 `version = 1` SHA-384 checksum 拒绝旧库并提示清数据或重装）。其中 Hub 相关表与列直接内建在初始 Schema 中：
 
 - **`hub_sync_state(key PRIMARY KEY, value)`**：持久化 `hub_epoch`、`last_applied_seq`、`last_bootstrap_at`、`hub_url_fingerprint`、`protocol_version`。
-- **`topics` 新增 6 列**：`remote_msg_count`（`NULL` 表示非中枢绑定或已解绑本地话题）、`remote_last_message_at`、`remote_revision`（`<hub_epoch>:<history_reset_seq>`）、`loaded_ranges_json`（默认 `'[]'`）、`remote_change_seq`、`last_synced_seq`。
-- **`messages` 新增 2 列与 1 索引**：`sync_origin`（默认 `'legacy'`；中枢写入 `'hub'`；本地写入 `'local'`）、`remote_ordinal`（远端序号，本地新消息为 `NULL`）；部分索引 `idx_messages_topic_remote_ordinal`（`WHERE deleted_at IS NULL`）。
+- **`topics` 中枢列**：`remote_msg_count`（`NULL` 表示非中枢绑定或已解绑本地话题）、`remote_last_message_at`、`remote_revision`（`<hub_epoch>:<history_reset_seq>`）、`loaded_ranges_json`（默认 `'[]'`）、`remote_change_seq`、`last_synced_seq`。
+- **`messages` 中枢列与索引**：`sync_origin`（默认 `'local'`，约束 `IN ('local', 'hub')`；中枢写入 `'hub'`，本地写入 `'local'`）、`remote_ordinal`（远端序号，本地新消息为 `NULL`）；部分索引 `idx_messages_topic_remote_ordinal`（`WHERE deleted_at IS NULL`）。
 - **`message_live_references`**：独立只读表，主键 `(owner_type, owner_id, topic_id, msg_id, ref_order)`，外键 `ON DELETE CASCADE` 关联 `messages`，保存 `display_name`、`source_path`、`live_source`、`hidden_in_context`。话题分支（`topic_service.rs`）会连带复制该表行。
 
 ### 本地专有字段保护
@@ -82,7 +84,7 @@
 全部中枢落库均使用 `INSERT ... ON CONFLICT(...) DO UPDATE`（严禁 `INSERT OR REPLACE`），避免触发外键级联删除或破坏移动端独有列：
 
 - `agents`：严格保留 `mobile_system_prompt`、`use_temperature`、`voice_config`。
-- `groups`：避免触发 `0104` 删除触发器误清 `group_local_settings`。
+- `groups`：避免触发 `group_local_settings` 删除触发器误清本机群组设置。
 - `attachments`：已存在的本地 `internal_path`、缩略图、`extracted_text`、`image_frames` 与 `extraction_version` 不被覆盖。
 - `render_cache`：不因外键级联被意外清空；仅在既有消息正文或渲染指纹真正变化时显式删除。
 

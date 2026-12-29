@@ -1327,28 +1327,10 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0102_stream_stop_intent.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0108_attachment_hidden_in_context.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0109_hub_foundation.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
         sqlx::raw_sql("INSERT INTO agents(owner_type,agent_id,name,model,updated_at) VALUES('agent','a','Agent','test',1);
             INSERT INTO topics(owner_type,owner_id,topic_id,title,created_at,updated_at) VALUES('agent','a','t','Topic',1,1);").execute(&pool).await.unwrap();
         (
@@ -1548,10 +1530,6 @@ mod tests {
     #[tokio::test]
     async fn old_document_cannot_page_a_retained_window_after_live_rows_are_pinned() {
         let (db, key) = fixture().await;
-        sqlx::raw_sql(include_str!("../../../migrations/0103_config_domains.sql"))
-            .execute(&db.pool)
-            .await
-            .unwrap();
         insert_rows(&db, 1, 10).await;
         let app = tauri::test::mock_app();
         app.manage(db.clone());

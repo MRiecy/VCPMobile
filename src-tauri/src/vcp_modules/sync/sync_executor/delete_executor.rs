@@ -286,10 +286,10 @@ mod tests {
             .connect_with(options)
             .await
             .expect("open full sync SQLx pool");
-        sqlx::raw_sql(include_str!("../../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
-            .expect("create full sync baseline");
+            .expect("create v2 initial schema");
 
         let app = tauri::test::mock_app();
         let db_state = DbState::new(pool.clone(), db_path);

@@ -743,7 +743,7 @@ mod plain_text_history_tests {
              CREATE TABLE messages (
                 owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT,
                 role TEXT, name TEXT, agent_id TEXT, content TEXT, timestamp INTEGER,
-                sync_origin TEXT NOT NULL DEFAULT 'legacy', remote_ordinal INTEGER, deleted_at INTEGER
+                sync_origin TEXT NOT NULL DEFAULT 'local', remote_ordinal INTEGER, deleted_at INTEGER
              );
              CREATE TABLE agents (owner_type TEXT, agent_id TEXT, name TEXT);
              CREATE TABLE active_generations (owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT);
@@ -760,7 +760,7 @@ mod plain_text_history_tests {
             ("deleted", "deleted".into(), 5, Some(9)),
         ] {
             sqlx::query(
-                "INSERT INTO messages VALUES ('group','g','t',?,'assistant',NULL,'a',?,?,'legacy',NULL,?)",
+                "INSERT INTO messages VALUES ('group','g','t',?,'assistant',NULL,'a',?,?,'local',NULL,?)",
             )
             .bind(id)
             .bind(text)
@@ -815,7 +815,7 @@ mod plain_text_history_tests {
              CREATE TABLE messages (
                 owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT,
                 role TEXT, name TEXT, agent_id TEXT, content TEXT, timestamp INTEGER,
-                sync_origin TEXT NOT NULL DEFAULT 'legacy', remote_ordinal INTEGER, deleted_at INTEGER
+                sync_origin TEXT NOT NULL DEFAULT 'local', remote_ordinal INTEGER, deleted_at INTEGER
              );
              CREATE TABLE agents (owner_type TEXT, agent_id TEXT, name TEXT);
              CREATE TABLE active_generations (owner_type TEXT, owner_id TEXT, topic_id TEXT, msg_id TEXT);
@@ -2527,28 +2527,10 @@ mod stream_lifecycle_tests {
             .connect("sqlite::memory:")
             .await
             .expect("in-memory sqlite");
-        sqlx::raw_sql(include_str!("../../../migrations/0100_baseline_v2.sql"))
+        sqlx::raw_sql(crate::vcp_modules::db_manager::V2_INITIAL_SCHEMA_SQL)
             .execute(&pool)
             .await
-            .expect("baseline schema");
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0102_stream_stop_intent.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("stream stop intent schema");
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0108_attachment_hidden_in_context.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("attachment hidden schema");
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0109_hub_foundation.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("hub foundation schema");
+            .expect("v2 initial schema");
         sqlx::query(
             "INSERT INTO agents (owner_type, agent_id, name, model, updated_at)
              VALUES ('agent', 'agent-1', 'Agent', 'test', 1)",
