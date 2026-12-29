@@ -1441,10 +1441,10 @@ pub(crate) async fn resolve_cas_attachments_for_batch(
     }
 
     let hashes: Vec<String> = hash_sizes.keys().cloned().collect();
-    let mut existing_paths: HashMap<String, String> = HashMap::new();
+    let mut existing_cas: HashMap<String, (String, u64)> = HashMap::new();
     for chunk in hashes.chunks(400) {
         let mut q = QueryBuilder::<Sqlite>::new(
-            "SELECT hash, internal_path FROM attachments WHERE hash IN (",
+            "SELECT hash, internal_path, size FROM attachments WHERE hash IN (",
         );
         let mut sep = q.separated(",");
         for h in chunk {
@@ -1459,8 +1459,9 @@ pub(crate) async fn resolve_cas_attachments_for_batch(
         for row in rows {
             let h: String = row.try_get("hash").map_err(|e| e.to_string())?;
             let path: String = row.try_get("internal_path").map_err(|e| e.to_string())?;
+            let local_size: i64 = row.try_get("size").unwrap_or(0);
             if !path.is_empty() {
-                existing_paths.insert(h, path);
+                existing_cas.insert(h, (path, u64::try_from(local_size).unwrap_or(0)));
             }
         }
     }
@@ -1468,13 +1469,28 @@ pub(crate) async fn resolve_cas_attachments_for_batch(
     let root_owned: Option<PathBuf> = attachments_root.map(Path::to_path_buf);
     tokio::task::spawn_blocking(move || {
         let mut resolved = HashMap::with_capacity(hash_sizes.len());
-        for (hash, size) in hash_sizes {
-            let stored_path = existing_paths.get(&hash).cloned().unwrap_or_default();
+        for (hash, remote_size) in hash_sizes {
+            let (stored_path, local_size) = existing_cas
+                .get(&hash)
+                .cloned()
+                .unwrap_or_else(|| (String::new(), 0));
+            // Prefer the locally verified CAS size when present so remote DTOs with
+            // missing/zero or stale size never demote an already-downloaded attachment.
+            let expected_size = if local_size > 0 {
+                local_size
+            } else {
+                remote_size
+            };
             let existing = if !stored_path.is_empty() {
                 root_owned.as_deref().and_then(|root| {
-                    file_manager::resolve_existing_attachment_path(root, &hash, &stored_path, size)
-                        .ok()
-                        .flatten()
+                    file_manager::resolve_existing_attachment_path(
+                        root,
+                        &hash,
+                        &stored_path,
+                        expected_size,
+                    )
+                    .ok()
+                    .flatten()
                 })
             } else {
                 None
@@ -1889,8 +1905,16 @@ pub(crate) async fn upsert_hub_messages_in_tx(
                         hash, mime_type, size, internal_path, created_at, updated_at
                      ) VALUES (?, ?, ?, ?, ?, ?)
                      ON CONFLICT(hash) DO UPDATE SET
-                        mime_type = CASE WHEN excluded.mime_type <> '' THEN excluded.mime_type ELSE attachments.mime_type END,
-                        size = CASE WHEN excluded.size > 0 THEN excluded.size ELSE attachments.size END,
+                        mime_type = CASE
+                            WHEN attachments.internal_path <> '' AND attachments.mime_type <> '' THEN attachments.mime_type
+                            WHEN excluded.mime_type <> '' THEN excluded.mime_type
+                            ELSE attachments.mime_type
+                        END,
+                        size = CASE
+                            WHEN attachments.internal_path <> '' AND attachments.size > 0 THEN attachments.size
+                            WHEN excluded.size > 0 THEN excluded.size
+                            ELSE attachments.size
+                        END,
                         internal_path = CASE WHEN attachments.internal_path <> '' THEN attachments.internal_path ELSE excluded.internal_path END,
                         updated_at = MAX(attachments.updated_at, excluded.updated_at)",
                 )

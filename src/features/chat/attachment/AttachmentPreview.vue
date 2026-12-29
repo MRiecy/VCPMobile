@@ -64,6 +64,7 @@ const attachmentStore = useAttachmentStore();
 const sessionStore = useChatSessionStore();
 
 let disposed = false;
+let selectionToken = 0;
 onUnmounted(() => {
   disposed = true;
 });
@@ -99,7 +100,7 @@ const openReadyAttachment = (att: Attachment) => {
   }
 };
 
-const handleDesktopOnlySelect = async (att: Attachment) => {
+const handleDesktopOnlySelect = async (att: Attachment, mySelectionToken: number) => {
   if (hubDownloadMode.value === 'disabled') return;
   if (hubDownloadMode.value === 'offline') {
     notificationStore.addNotification({
@@ -134,7 +135,7 @@ const handleDesktopOnlySelect = async (att: Attachment) => {
     };
     const stillSameConversation =
       capturedEpoch === undefined || sessionStore.currentConversationKey?.epoch === capturedEpoch;
-    if (!disposed && stillSameConversation) {
+    if (!disposed && stillSameConversation && selectionToken === mySelectionToken && !isViewerOpen.value) {
       openReadyAttachment(readyAttachment);
     }
   } catch (error) {
@@ -150,8 +151,9 @@ const handleDesktopOnlySelect = async (att: Attachment) => {
 
 const openViewer = (att: Attachment) => {
   if (att.status === 'loading' || att.status === 'processing') return;
+  const myToken = ++selectionToken;
   if (att.status === 'desktop_only') {
-    void handleDesktopOnlySelect(att);
+    void handleDesktopOnlySelect(att, myToken);
     return;
   }
   openReadyAttachment(att);

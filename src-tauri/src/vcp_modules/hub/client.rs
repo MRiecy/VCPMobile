@@ -555,23 +555,17 @@ impl HubClient {
         let safe_name = sanitize_upload_filename(original_name, &normalized_hash, mime_type);
         let url = self.endpoint_url(&["hub", "attachments"])?;
         let mut headers = self.auth_headers()?;
-        let normalized_mime = mime_type
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        if !normalized_mime.is_empty() {
-            if let Ok(ct) = HeaderValue::from_str(&normalized_mime) {
-                headers.insert(CONTENT_TYPE, ct);
-            }
+        let normalized_mime = normalize_chatcore_mime(mime_type)
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        if let Ok(ct) = HeaderValue::from_str(&normalized_mime) {
+            headers.insert(CONTENT_TYPE, ct);
         }
         headers.insert(CONTENT_LENGTH, HeaderValue::from(size));
 
-        let mut query_pairs: Vec<(&str, String)> = vec![("name", safe_name)];
-        if !normalized_mime.is_empty() {
-            query_pairs.push(("type", normalized_mime));
-        }
+        let query_pairs: Vec<(&str, String)> = vec![
+            ("name", safe_name),
+            ("type", normalized_mime),
+        ];
 
         let stream = ReaderStream::with_capacity(file, 64 * 1024);
         let resp = self
@@ -820,6 +814,58 @@ fn strip_etag_quotes(raw: &str) -> String {
         .to_string()
 }
 
+/// Mirror of Desktop ChatCore `checked_type`: validates canonical `family/subtype` MIME.
+fn normalize_chatcore_mime(declared: &str) -> Option<String> {
+    let kind = declared
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let valid_token = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
+    };
+    match kind.split_once('/') {
+        Some((family, sub)) if kind.len() <= 127 && valid_token(family) && valid_token(sub) => {
+            Some(kind)
+        }
+        _ => None,
+    }
+}
+
+/// Mirror of Node `path.extname` / ChatCore `attachments::extension`.
+pub(crate) fn chatcore_extension(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(at) if at > 0 => &name[at..],
+        _ => "",
+    }
+}
+
+/// Exact mirror of Desktop ChatCore `attachments::checked_name`.
+pub(crate) fn is_valid_chatcore_filename(name: &str) -> bool {
+    const MAX_NAME_CHARS: usize = 255;
+    const MAX_EXT_CHARS: usize = 32;
+    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+        return false;
+    }
+    if name == "."
+        || name == ".."
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+    {
+        return false;
+    }
+    let tail: Vec<char> = chatcore_extension(name).chars().skip(1).collect();
+    let plain = tail
+        .iter()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'));
+    !name.ends_with(['.', ' ']) && tail.len() <= MAX_EXT_CHARS && plain
+}
+
 /// Sanitize a mobile attachment filename so it strictly satisfies ChatCore's
 /// `checked_name` contract (1..=255 chars, no path/control/`: * ? " < > |`,
 /// no trailing dot/space, extension `<= 32` alphanumeric/`_`/`-` chars).
@@ -865,9 +911,13 @@ pub(crate) fn sanitize_upload_filename(raw_name: &str, hash: &str, mime_type: &s
         _ => "",
     };
 
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    let fallback_name = |ext_suffix: &str| {
         let short = &hash[..hash.len().min(12)];
-        return format!("attachment_{short}{fallback_ext}");
+        format!("attachment_{short}{ext_suffix}")
+    };
+
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return fallback_name(fallback_ext);
     }
 
     let (stem, ext) = match trimmed.rfind('.') {
@@ -889,25 +939,58 @@ pub(crate) fn sanitize_upload_filename(raw_name: &str, hash: &str, mime_type: &s
 
     let safe_stem = stem.trim_end_matches(['.', ' ']);
     if safe_stem.is_empty() || safe_stem == "." || safe_stem == ".." {
-        let short = &hash[..hash.len().min(12)];
         let final_ext = if ext.is_empty() {
-            fallback_ext.to_string()
+            fallback_ext
         } else {
-            ext
+            ext.as_str()
         };
-        return format!("attachment_{short}{final_ext}");
+        return fallback_name(final_ext);
     }
 
     let ext_chars = ext.chars().count();
     let max_stem_chars = MAX_NAME_CHARS.saturating_sub(ext_chars).max(1);
     let truncated_stem: String = safe_stem.chars().take(max_stem_chars).collect();
     let final_stem = truncated_stem.trim_end_matches(['.', ' ']);
-    if final_stem.is_empty() {
-        let short = &hash[..hash.len().min(12)];
-        format!("attachment_{short}{ext}")
+    let mut candidate = if final_stem.is_empty() {
+        fallback_name(&ext)
     } else {
         format!("{final_stem}{ext}")
+    };
+
+    // If stripping an invalid trailing extension exposed an earlier dot whose segment
+    // fails ChatCore::checked_name (spaces, symbols, or >32 chars), flatten internal
+    // dots after index 0 so the final filename is guaranteed acceptable to ChatCore.
+    if !is_valid_chatcore_filename(&candidate) {
+        let flattened_stem: String = final_stem
+            .chars()
+            .enumerate()
+            .map(|(idx, c)| if idx > 0 && c == '.' { '_' } else { c })
+            .collect();
+        let flattened_stem = flattened_stem.trim_end_matches(['.', ' ']);
+        candidate = if flattened_stem.is_empty()
+            || flattened_stem == "."
+            || flattened_stem == ".."
+        {
+            let final_ext = if ext.is_empty() {
+                fallback_ext
+            } else {
+                ext.as_str()
+            };
+            fallback_name(final_ext)
+        } else {
+            format!("{flattened_stem}{ext}")
+        };
+        if !is_valid_chatcore_filename(&candidate) {
+            let final_ext = if ext.is_empty() {
+                fallback_ext
+            } else {
+                ext.as_str()
+            };
+            candidate = fallback_name(final_ext);
+        }
     }
+
+    candidate
 }
 
 fn decompress_zstd_bounded(bytes: &[u8], limit: usize) -> Result<Vec<u8>, HubClientError> {
@@ -986,6 +1069,26 @@ mod tests {
         let sanitized = sanitize_upload_filename(&long, &h, "text/plain");
         assert!(sanitized.chars().count() <= 255);
         assert!(sanitized.ends_with(".txt"));
+
+        // Edge cases where stripping an invalid final extension exposes an earlier dot
+        // with spaces, symbols, or >32 chars (must STILL pass ChatCore::checked_name!).
+        for tricky in [
+            "notes.v1 (copy).+++",
+            "report.a+b.!!!",
+            "file.a_very_long_segment_exceeding_thirty_two_characters_12345.+++",
+            ".config.a+b.+++",
+            "hello.world\u{00A0}.+++",
+            "...",
+            "a.b.c.",
+            "a\n\tb.png",
+            &format!("prefix.{}.+++", "z".repeat(64)),
+        ] {
+            let out = sanitize_upload_filename(tricky, &h, "application/octet-stream");
+            assert!(
+                is_valid_chatcore_filename(&out),
+                "sanitize_upload_filename({tricky:?}) produced invalid ChatCore name {out:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -64,6 +64,9 @@ export const useAttachmentStore = defineStore("attachment", () => {
       const payload = event.payload;
       if (!payload?.hash) return;
       const key = payload.hash.trim().toLowerCase();
+      // Ignore late/reordered progress events once the download promise has settled
+      // so a failed or finished attachment can never stay stuck in downloading state.
+      if (!inflightHubDownloads.has(key)) return;
       hubDownloads.value = {
         ...hubDownloads.value,
         [key]: {

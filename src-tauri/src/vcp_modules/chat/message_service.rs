@@ -1139,17 +1139,16 @@ pub async fn begin_stream_message(
     Ok(())
 }
 
-fn trigger_post_send_hub_attachment_upload<R: tauri::Runtime>(
-    app_handle: &AppHandle<R>,
+fn collect_post_send_upload_targets(
     message: &ChatMessage,
-) {
+) -> Vec<crate::vcp_modules::hub::HubAttachmentUploadTarget> {
     if !message.role.eq_ignore_ascii_case("user") {
-        return;
+        return Vec::new();
     }
     let Some(attachments) = message.attachments.as_deref() else {
-        return;
+        return Vec::new();
     };
-    let targets: Vec<crate::vcp_modules::hub::HubAttachmentUploadTarget> = attachments
+    attachments
         .iter()
         .filter(|att| att.status.as_deref() == Some("ready"))
         .filter_map(|att| {
@@ -1164,7 +1163,14 @@ fn trigger_post_send_hub_attachment_upload<R: tauri::Runtime>(
                 mime_type,
             })
         })
-        .collect();
+        .collect()
+}
+
+fn trigger_post_send_hub_attachment_upload<R: tauri::Runtime>(
+    app_handle: &AppHandle<R>,
+    message: &ChatMessage,
+) {
+    let targets = collect_post_send_upload_targets(message);
     if targets.is_empty() {
         return;
     }
@@ -3354,5 +3360,153 @@ mod stream_lifecycle_tests {
             &[],
         );
         assert_eq!(hash, expected_hash);
+    }
+
+    #[tokio::test]
+    async fn post_send_hub_upload_triggers_only_for_ready_user_attachments_and_streams_to_hub() {
+        use axum::{
+            body::Body as AxumBody,
+            extract::Query as AxumQuery,
+            http::StatusCode as AxumStatus,
+            routing::post,
+            Json, Router,
+        };
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let temp = tempfile::tempdir().unwrap();
+        let att_dir = temp.path().join("attachments");
+        tokio::fs::create_dir_all(&att_dir).await.unwrap();
+
+        let payload = b"hello post-send hub attachment upload".to_vec();
+        let hash = crate::vcp_modules::infra::utils::calculate_sha256(&payload);
+        let cas_path = att_dir.join(format!("{hash}.txt"));
+        tokio::fs::write(&cas_path, &payload).await.unwrap();
+
+        let pool = test_pool().await;
+        sqlx::query(
+            "INSERT INTO attachments (hash, mime_type, size, internal_path, created_at, updated_at)
+             VALUES (?, 'text/plain', ?, ?, 1000, 1000)",
+        )
+        .bind(&hash)
+        .bind(payload.len() as i64)
+        .bind(cas_path.to_string_lossy().into_owned())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        type ReceivedUploads = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+        let received: ReceivedUploads = Arc::new(Mutex::new(Vec::new()));
+        let received_route = received.clone();
+        let expected_hash = hash.clone();
+        let router = Router::new().route(
+            "/hub/attachments",
+            post(move |AxumQuery(q): AxumQuery<HashMap<String, String>>, body: AxumBody| {
+                let received_route = received_route.clone();
+                let expected_hash = expected_hash.clone();
+                async move {
+                    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap().to_vec();
+                    let name = q.get("name").cloned().unwrap_or_default();
+                    received_route.lock().unwrap().push((name.clone(), bytes.clone()));
+                    (
+                        AxumStatus::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "existing": false,
+                            "textExtraction": "notExtracted",
+                            "attachment": {
+                                "hash": expected_hash,
+                                "internalFileName": format!("{expected_hash}.txt"),
+                                "name": name,
+                                "type": "text/plain",
+                                "size": bytes.len(),
+                                "createdAt": 1700000000000_u64
+                            }
+                        })),
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(pool.clone(), temp.path().join("test.db")));
+        let hub = crate::vcp_modules::hub::HubConnectionManager::new();
+        let client =
+            crate::vcp_modules::hub::client::HubClient::new(&format!("http://{addr}"), "tok")
+                .unwrap();
+        hub.configure_test_online(client, "epoch-post-send", att_dir)
+            .await;
+        app.manage(hub);
+
+        let make_att = |status: &str, h: &str, name: &str| Attachment {
+            r#type: "text/plain".to_string(),
+            src: String::new(),
+            name: name.to_string(),
+            size: payload.len() as u64,
+            hash: Some(h.to_string()),
+            status: Some(status.to_string()),
+            attachment_order: Some(0),
+            internal_path: String::new(),
+            extracted_text: None,
+            image_frames: None,
+            thumbnail_path: None,
+            created_at: Some(1000),
+            hidden_in_context: false,
+        };
+
+        // 1. Assistant message and desktop_only attachment must produce ZERO targets / uploads.
+        let assistant_msg = ChatMessage {
+            id: "m-assistant".into(),
+            role: "assistant".into(),
+            attachments: Some(vec![make_att("ready", &hash, "a.txt")]),
+            ..Default::default()
+        };
+        assert!(collect_post_send_upload_targets(&assistant_msg).is_empty());
+        trigger_post_send_hub_attachment_upload(app.handle(), &assistant_msg);
+
+        let desktop_only_msg = ChatMessage {
+            id: "m-desktop".into(),
+            role: "user".into(),
+            attachments: Some(vec![make_att("desktop_only", &hash, "b.txt")]),
+            ..Default::default()
+        };
+        assert!(collect_post_send_upload_targets(&desktop_only_msg).is_empty());
+        trigger_post_send_hub_attachment_upload(app.handle(), &desktop_only_msg);
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(received.lock().unwrap().is_empty());
+
+        // 2. Ready user attachment triggers background upload streaming exact bytes to Hub.
+        let user_msg = ChatMessage {
+            id: "m-user".into(),
+            role: "user".into(),
+            attachments: Some(vec![make_att("ready", &hash, "笔记 12:30.txt")]),
+            ..Default::default()
+        };
+        trigger_post_send_hub_attachment_upload(app.handle(), &user_msg);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if !received.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for post-send attachment upload"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let guard = received.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert_eq!(guard[0].0, "笔记 12_30.txt");
+        assert_eq!(guard[0].1, payload);
+
+        server.abort();
     }
 }

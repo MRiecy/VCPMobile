@@ -607,7 +607,7 @@ pub(crate) async fn resolve_attachment_cas_file_at(
     })
 }
 
-fn normalize_attachment_mime(value: &str) -> Result<String, String> {
+pub(crate) fn normalize_attachment_mime(value: &str) -> Result<String, String> {
     let mime = value
         .split(';')
         .next()
@@ -971,9 +971,11 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
 ) -> Result<AttachmentData, String> {
     let attachments_root = get_attachments_root_dir(app_handle)?;
     let thumbnails_root = get_thumbnails_root_dir(app_handle).ok();
+    let db_state = app_handle.state::<DbState>();
+    let _ = pool;
     register_attachment_with_operation_at(
         app_handle,
-        pool,
+        db_state.inner(),
         attachments_root,
         thumbnails_root,
         hash,
@@ -989,7 +991,7 @@ async fn register_attachment_with_operation<R: tauri::Runtime>(
 #[allow(clippy::too_many_arguments)]
 async fn register_attachment_with_operation_at<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
-    pool: &sqlx::SqlitePool,
+    db_state: &DbState,
     attachments_root: PathBuf,
     thumbnails_root: Option<PathBuf>,
     hash: String,
@@ -1000,7 +1002,7 @@ async fn register_attachment_with_operation_at<R: tauri::Runtime>(
     operation: &operations::Operation,
 ) -> Result<AttachmentData, String> {
     let now = crate::vcp_modules::infra::utils::now_secs() as u64;
-    let db_state = app_handle.state::<DbState>();
+    let pool = &db_state.pool;
     let registration_root = attachments_root.clone();
     let registration_hash = hash.clone();
     let internal_path = tokio::task::spawn_blocking(move || {
@@ -1033,7 +1035,7 @@ async fn register_attachment_with_operation_at<R: tauri::Runtime>(
         let mut commit_guard = operation.status.lock().await;
         operation.check()?;
         commit_registered_attachment(
-            &db_state,
+            db_state,
             &hash,
             &existing.mime_type,
             existing.size_bytes,
@@ -1114,7 +1116,7 @@ async fn register_attachment_with_operation_at<R: tauri::Runtime>(
         if is_pdf_attachment(&existing.path, &existing.mime_type) {
             let _ = ensure_extracted_text_for_context(
                 Some(app_handle),
-                &db_state,
+                db_state,
                 &hash,
                 &existing_path,
                 &existing.mime_type,
@@ -1142,7 +1144,7 @@ async fn register_attachment_with_operation_at<R: tauri::Runtime>(
     operation.check()?;
     // 1. 原子更新 CAS 索引，并把仍然存活的 desktop_only 关系提升为 ready。
     commit_registered_attachment(
-        &db_state,
+        db_state,
         &hash,
         &mime_type,
         size,
@@ -1215,7 +1217,7 @@ async fn register_attachment_with_operation_at<R: tauri::Runtime>(
     // 杜绝大文本数据在前端 WebView 绕一圈所导致的数据丢失或内存积压泄漏！
     if extracted_text.is_some() || thumbnail_path.is_some() || extraction_version > 0 {
         let derived_update = persist_attachment_derived_metadata(
-            &db_state,
+            db_state,
             &hash,
             extracted_text.as_deref(),
             thumbnail_path.as_deref(),
@@ -1315,7 +1317,7 @@ pub(crate) async fn try_promote_existing_cas_attachment_at<R: tauri::Runtime>(
     };
     let data = register_attachment_with_operation_at(
         app_handle,
-        &db_state.pool,
+        db_state,
         roots.attachments_dir.clone(),
         roots.thumbnails_dir.clone(),
         normalized,
@@ -1367,11 +1369,35 @@ pub(crate) async fn ingest_verified_attachment_file_at<R: tauri::Runtime>(
         return Err("已下载附件大小与校验记录不一致".to_string());
     }
 
-    let initial_mime = mime_hint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("application/octet-stream");
-    let refined_mime = get_refined_mime_type(&source_path, original_name, initial_mime);
+    let validated_hint = mime_hint
+        .and_then(|raw| normalize_attachment_mime(raw).ok())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let sniff_path = source_path.clone();
+    let orig_name_owned = original_name.to_string();
+    let refined_mime = tokio::task::spawn_blocking(move || {
+        // Trust physical magic bytes for known raster images and PDF so stale or
+        // mismatched remote hints never poison local CAS MIME or break previews.
+        if let Ok(Some(kind)) = infer::get_from_path(&sniff_path) {
+            let detected = kind.mime_type();
+            if matches!(
+                detected,
+                "image/png"
+                    | "image/jpeg"
+                    | "image/gif"
+                    | "image/webp"
+                    | "image/bmp"
+                    | "image/tiff"
+                    | "application/pdf"
+            ) {
+                return detected.to_string();
+            }
+        }
+        let refined = get_refined_mime_type(&sniff_path, &orig_name_owned, &validated_hint);
+        normalize_attachment_mime(&refined)
+            .unwrap_or_else(|_| "application/octet-stream".to_string())
+    })
+    .await
+    .map_err(|e| format!("识别附件 MIME 类型任务失败: {e}"))?;
 
     let extension = safe_storage_extension(original_name)
         .or_else(|| inferred_extension_for_mime(&refined_mime));
@@ -1390,8 +1416,24 @@ pub(crate) async fn ingest_verified_attachment_file_at<R: tauri::Runtime>(
         .ok_or_else(|| "无效的目标附件路径字符".to_string())?
         .to_string();
 
-    let need_remove_source = if dest_path.exists() {
-        check_existing_cas_size_async(&dest_path, size).await?;
+    let already_intact = if dest_path.exists() {
+        if check_existing_cas_size_async(&dest_path, size).await.is_ok() {
+            true
+        } else {
+            // Self-heal: replace a truncated or corrupted local leftover with our
+            // freshly SHA-256-verified download (mirroring Desktop ChatCore behavior).
+            log::warn!(
+                "[FileManager] Replacing mismatched/corrupt CAS leftover at {:?} with verified download",
+                dest_path
+            );
+            let _ = tokio::fs::remove_file(&dest_path).await;
+            false
+        }
+    } else {
+        false
+    };
+
+    let need_remove_source = if already_intact {
         true
     } else if tokio::fs::rename(&source_path, &dest_path).await.is_ok() {
         false
@@ -1430,7 +1472,7 @@ pub(crate) async fn ingest_verified_attachment_file_at<R: tauri::Runtime>(
 
     register_attachment_with_operation_at(
         app_handle,
-        &db_state.pool,
+        db_state,
         roots.attachments_dir.clone(),
         roots.thumbnails_dir.clone(),
         normalized_hash,

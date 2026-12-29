@@ -5,7 +5,7 @@
 //!   staging to uphold D6 zero-orphan guarantee; consumed directly by Step 3
 //!   online `submit` and Unified Outbox).
 
-use super::client::HubClient;
+use super::client::{chatcore_extension, sanitize_upload_filename, HubClient};
 use super::types::{
     HubAttachmentDownloadProgress, HubAttachmentDownloadResult, HubAttachmentUploadResponse,
     HubAttachmentUploadStatusEvent, HubAttachmentUploadTarget, HubUploadedAttachmentDto,
@@ -101,10 +101,19 @@ async fn wait_single_flight<T: Clone>(
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedUploadReceipt {
+    internal_file_name: String,
+    mime_type: String,
+    size: u64,
+    created_at: u64,
+    text_extraction: String,
+}
+
 pub struct HubAttachmentCoordinator {
     download_inflight: InflightMap<HubAttachmentDownloadResult>,
     upload_inflight: InflightMap<HubAttachmentUploadResponse>,
-    uploaded_cache: StdMutex<HashSet<(String, String)>>,
+    uploaded_cache: StdMutex<HashMap<(String, String, String), CachedUploadReceipt>>,
     upload_semaphore: Arc<Semaphore>,
 }
 
@@ -119,7 +128,7 @@ impl HubAttachmentCoordinator {
         Self {
             download_inflight: Arc::new(StdMutex::new(HashMap::new())),
             upload_inflight: Arc::new(StdMutex::new(HashMap::new())),
-            uploaded_cache: StdMutex::new(HashSet::new()),
+            uploaded_cache: StdMutex::new(HashMap::new()),
             upload_semaphore: Arc::new(Semaphore::new(UPLOAD_CONCURRENCY)),
         }
     }
@@ -136,20 +145,32 @@ impl HubAttachmentCoordinator {
         self.uploaded_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(_, h)| h != &normalized);
+            .retain(|(_, h, _), _| h != &normalized);
     }
 
-    fn is_cached_uploaded(&self, epoch: &str, hash: &str) -> bool {
+    fn get_cached_upload(
+        &self,
+        epoch: &str,
+        hash: &str,
+        ext: &str,
+    ) -> Option<CachedUploadReceipt> {
         if epoch.is_empty() {
-            return false;
+            return None;
         }
         self.uploaded_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&(epoch.to_string(), hash.to_string()))
+            .get(&(epoch.to_string(), hash.to_string(), ext.to_string()))
+            .cloned()
     }
 
-    fn mark_cached_uploaded(&self, epoch: &str, hash: &str) {
+    fn mark_cached_uploaded(
+        &self,
+        epoch: &str,
+        hash: &str,
+        ext: &str,
+        uploaded: &HubAttachmentUploadResponse,
+    ) {
         if epoch.is_empty() {
             return;
         }
@@ -157,7 +178,16 @@ impl HubAttachmentCoordinator {
         if cache.len() >= UPLOADED_CACHE_MAX_ENTRIES {
             cache.clear();
         }
-        cache.insert((epoch.to_string(), hash.to_string()));
+        cache.insert(
+            (epoch.to_string(), hash.to_string(), ext.to_string()),
+            CachedUploadReceipt {
+                internal_file_name: uploaded.attachment.internal_file_name.clone(),
+                mime_type: uploaded.attachment.mime_type.clone(),
+                size: uploaded.attachment.size,
+                created_at: uploaded.attachment.created_at,
+                text_extraction: uploaded.text_extraction.clone(),
+            },
+        );
     }
 
     /// Download a `desktop_only` attachment on demand from VChat Hub, verify SHA-256,
@@ -285,13 +315,9 @@ impl HubAttachmentCoordinator {
                     return;
                 }
                 last_emit = now;
-                let progress = total.and_then(|t| {
-                    if t == 0 {
-                        None
-                    } else {
-                        Some(((seen.saturating_mul(100)) / t).min(99) as u8)
-                    }
-                });
+                let progress = total
+                    .and_then(|t| seen.saturating_mul(100).checked_div(t))
+                    .map(|pct| pct.min(99) as u8);
                 let _ = app.emit(
                     "vcp-hub-attachment-download-progress",
                     HubAttachmentDownloadProgress {
@@ -317,11 +343,18 @@ impl HubAttachmentCoordinator {
             },
         );
 
-        // Prefer explicit hint unless generic/empty, falling back to server Content-Type.
-        let effective_mime = mime_hint
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("application/octet-stream"))
-            .or(downloaded.content_type.as_deref());
+        // Validate MIME hint strictly before preferring it over ChatCore's Content-Type;
+        // invalid non-MIME hints (e.g. legacy "image"/"document") fall back cleanly, and
+        // ingest_verified_attachment_file_at further enforces physical magic for raster images/PDF.
+        let normalized_hint = mime_hint
+            .and_then(|raw| file_manager::normalize_attachment_mime(raw).ok())
+            .filter(|m| m != "application/octet-stream");
+        let normalized_server = downloaded
+            .content_type
+            .as_deref()
+            .and_then(|raw| file_manager::normalize_attachment_mime(raw).ok())
+            .filter(|m| m != "application/octet-stream");
+        let effective_mime = normalized_hint.or(normalized_server);
 
         let data = file_manager::ingest_verified_attachment_file_at(
             app,
@@ -330,7 +363,7 @@ impl HubAttachmentCoordinator {
             &temp_path,
             &downloaded.sha256,
             original_name,
-            effective_mime,
+            effective_mime.as_deref(),
             downloaded.size,
         )
         .await?;
@@ -400,35 +433,48 @@ impl HubAttachmentCoordinator {
                 .await
                 .map_err(|e| format!("无法解析本地 CAS 附件: {e}"))?;
 
-        let epoch = hub_epoch.unwrap_or_default();
-        if !force && self.is_cached_uploaded(epoch, &normalized_hash) {
-            let internal_file_name = cas
-                .path
+        let client = client.ok_or_else(|| "VChat 中枢当前未在线，无法上传附件".to_string())?;
+        let display_name = if original_name.trim().is_empty() {
+            cas.path
                 .file_name()
                 .and_then(|v| v.to_str())
-                .unwrap_or(&normalized_hash)
-                .to_string();
-            let display_name = if original_name.trim().is_empty() {
-                internal_file_name.clone()
-            } else {
-                original_name.to_string()
-            };
-            return Ok(HubAttachmentUploadResponse {
-                ok: true,
-                existing: true,
-                text_extraction: "notApplicable".to_string(),
-                attachment: HubUploadedAttachmentDto {
-                    hash: normalized_hash,
-                    internal_file_name,
-                    name: display_name,
-                    mime_type: cas.mime_type,
-                    size: cas.size_bytes,
-                    created_at: 0,
-                },
-            });
+                .unwrap_or(&cas.sha256)
+                .to_string()
+        } else {
+            original_name.to_string()
+        };
+
+        // Sniff actual magic bytes so extension-renamed gallery images/PDFs never fail
+        // ChatCore's `415 TYPE_MISMATCH` check.
+        let base_mime = mime_hint
+            .and_then(|raw| file_manager::normalize_attachment_mime(raw).ok())
+            .filter(|m| m != "application/octet-stream")
+            .unwrap_or_else(|| cas.mime_type.clone());
+        let effective_mime = sniff_upload_mime(&cas.path, &base_mime).await;
+        let safe_name = sanitize_upload_filename(&display_name, &normalized_hash, &effective_mime);
+        let desktop_ext = chatcore_extension(&safe_name).to_string();
+
+        let epoch = hub_epoch.unwrap_or_default();
+        if !force {
+            if let Some(cached) = self.get_cached_upload(epoch, &normalized_hash, &desktop_ext) {
+                return Ok(HubAttachmentUploadResponse {
+                    ok: true,
+                    existing: true,
+                    text_extraction: cached.text_extraction,
+                    attachment: HubUploadedAttachmentDto {
+                        hash: normalized_hash,
+                        internal_file_name: cached.internal_file_name,
+                        name: safe_name,
+                        mime_type: cached.mime_type,
+                        size: cached.size,
+                        created_at: cached.created_at,
+                    },
+                });
+            }
         }
 
-        let (tx, _guard) = match acquire_single_flight(&self.upload_inflight, &normalized_hash) {
+        let inflight_key = format!("{normalized_hash}{desktop_ext}");
+        let (tx, _guard) = match acquire_single_flight(&self.upload_inflight, &inflight_key) {
             SingleFlightSlot::Follower(rx) => {
                 return wait_single_flight(rx, "附件上传已取消").await;
             }
@@ -441,8 +487,9 @@ impl HubAttachmentCoordinator {
                 client,
                 epoch,
                 &cas,
-                original_name,
-                mime_hint,
+                &safe_name,
+                &desktop_ext,
+                &effective_mime,
             )
             .await;
 
@@ -450,34 +497,17 @@ impl HubAttachmentCoordinator {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upload_cas_attachment_inner<R: tauri::Runtime>(
         &self,
         app: &AppHandle<R>,
-        client: Option<HubClient>,
+        client: HubClient,
         hub_epoch: &str,
         cas: &file_manager::AttachmentCasFile,
-        original_name: &str,
-        mime_hint: Option<&str>,
+        display_name: &str,
+        desktop_ext: &str,
+        effective_mime: &str,
     ) -> Result<HubAttachmentUploadResponse, String> {
-        let client = client.ok_or_else(|| "VChat 中枢当前未在线，无法上传附件".to_string())?;
-        let display_name = if original_name.trim().is_empty() {
-            cas.path
-                .file_name()
-                .and_then(|v| v.to_str())
-                .unwrap_or(&cas.sha256)
-                .to_string()
-        } else {
-            original_name.to_string()
-        };
-
-        // Sniff actual magic bytes so extension-renamed gallery images never fail ChatCore's
-        // `415 TYPE_MISMATCH` check.
-        let base_mime = mime_hint
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("application/octet-stream"))
-            .unwrap_or(cas.mime_type.as_str());
-        let effective_mime = sniff_upload_mime(&cas.path, base_mime).await;
-
         let _ = app.emit(
             "vcp-hub-attachment-upload-status",
             HubAttachmentUploadStatusEvent {
@@ -489,11 +519,11 @@ impl HubAttachmentCoordinator {
         );
 
         match client
-            .upload_attachment(&cas.path, &cas.sha256, &display_name, &effective_mime)
+            .upload_attachment(&cas.path, &cas.sha256, display_name, effective_mime)
             .await
         {
             Ok(uploaded) => {
-                self.mark_cached_uploaded(hub_epoch, &cas.sha256);
+                self.mark_cached_uploaded(hub_epoch, &cas.sha256, desktop_ext, &uploaded);
                 let _ = app.emit(
                     "vcp-hub-attachment-upload-status",
                     HubAttachmentUploadStatusEvent {
@@ -531,12 +561,53 @@ impl HubAttachmentCoordinator {
         targets: Vec<HubAttachmentUploadTarget>,
         force: bool,
     ) -> Vec<(String, Result<HubAttachmentUploadResponse, String>)> {
+        let attachments_dir = match file_manager::get_attachments_root_dir(app) {
+            Ok(dir) => dir,
+            Err(err) => {
+                return targets
+                    .into_iter()
+                    .map(|t| (t.hash, Err(err.clone())))
+                    .collect();
+            }
+        };
+        self.upload_message_attachments_at(
+            app,
+            db,
+            attachments_dir,
+            client,
+            hub_epoch,
+            targets,
+            force,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn upload_message_attachments_at<R: tauri::Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        db: &DbState,
+        attachments_dir: PathBuf,
+        client: Option<HubClient>,
+        hub_epoch: Option<String>,
+        targets: Vec<HubAttachmentUploadTarget>,
+        force: bool,
+    ) -> Vec<(String, Result<HubAttachmentUploadResponse, String>)> {
         let mut seen = HashSet::new();
         let unique: Vec<HubAttachmentUploadTarget> = targets
             .into_iter()
             .filter_map(|mut t| {
                 t.hash = t.hash.trim().to_ascii_lowercase();
-                if is_valid_cas_hash(&t.hash) && seen.insert(t.hash.clone()) {
+                if !is_valid_cas_hash(&t.hash) {
+                    return None;
+                }
+                let ext = chatcore_extension(&sanitize_upload_filename(
+                    &t.name,
+                    &t.hash,
+                    t.mime_type.as_deref().unwrap_or("application/octet-stream"),
+                ))
+                .to_string();
+                if seen.insert((t.hash.clone(), ext)) {
                     Some(t)
                 } else {
                     None
@@ -551,6 +622,7 @@ impl HubAttachmentCoordinator {
             let sem = self.upload_semaphore.clone();
             let client_c = client.clone();
             let epoch_c = hub_epoch.clone();
+            let dir_c = attachments_dir.clone();
             futures.push(async move {
                 let _permit = match sem.acquire_owned().await {
                     Ok(permit) => permit,
@@ -562,9 +634,10 @@ impl HubAttachmentCoordinator {
                     }
                 };
                 let res = self
-                    .upload_cas_attachment(
+                    .upload_cas_attachment_at(
                         app,
                         db,
+                        dir_c,
                         client_c,
                         epoch_c.as_deref(),
                         &target.hash,
@@ -626,8 +699,19 @@ async fn bump_messages_updated_at_for_attachment(db: &DbState, hash: &str) -> Re
 async fn sniff_upload_mime(path: &Path, fallback: &str) -> String {
     let mut head = [0_u8; 32];
     if let Ok(mut file) = tokio::fs::File::open(path).await {
-        if let Ok(read) = file.read(&mut head).await {
-            if let Some(kind) = infer::get(&head[..read]) {
+        let mut filled = 0;
+        while filled < head.len() {
+            match file.read(&mut head[filled..]).await {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => {
+                    filled = 0;
+                    break;
+                }
+            }
+        }
+        if filled > 0 {
+            if let Some(kind) = infer::get(&head[..filled]) {
                 let detected = kind.mime_type();
                 if matches!(
                     detected,
@@ -637,6 +721,7 @@ async fn sniff_upload_mime(path: &Path, fallback: &str) -> String {
                         | "image/webp"
                         | "image/bmp"
                         | "image/tiff"
+                        | "application/pdf"
                 ) {
                     return detected.to_string();
                 }
@@ -930,7 +1015,7 @@ mod tests {
         assert!(!r1.existing);
         assert_eq!(upload_hits.load(Ordering::SeqCst), 1);
 
-        // Same epoch short-circuits via cache (0 network calls).
+        // Same epoch & same extension short-circuits via cache and preserves real Desktop receipt.
         let r2 = coord
             .upload_cas_attachment_at(
                 &handle,
@@ -946,9 +1031,46 @@ mod tests {
             .await
             .expect("cached upload succeeds");
         assert!(r2.existing);
+        assert_eq!(r2.attachment.mime_type, "image/png");
+        assert_eq!(r2.attachment.internal_file_name, format!("{hash}.jpg"));
         assert_eq!(upload_hits.load(Ordering::SeqCst), 1);
 
-        // Invalidating hash or changing epoch re-uploads cleanly.
+        // Offline upload (client=None) MUST fail even when cached for the same epoch!
+        let offline_err = coord
+            .upload_cas_attachment_at(
+                &handle,
+                &db,
+                att_dir.clone(),
+                None,
+                Some("epoch-1"),
+                &hash,
+                "renamed.jpg",
+                Some("image/jpeg"),
+                false,
+            )
+            .await
+            .expect_err("offline upload must never return false Ok from cache");
+        assert!(offline_err.contains("未在线"));
+        assert_eq!(upload_hits.load(Ordering::SeqCst), 1);
+
+        // Different extension with same content uploads so Desktop creates `<hash>.png`.
+        let _ = coord
+            .upload_cas_attachment_at(
+                &handle,
+                &db,
+                att_dir.clone(),
+                Some(client.clone()),
+                Some("epoch-1"),
+                &hash,
+                "renamed.png",
+                Some("image/png"),
+                false,
+            )
+            .await
+            .expect("different extension upload succeeds");
+        assert_eq!(upload_hits.load(Ordering::SeqCst), 2);
+
+        // Invalidating hash clears all extension entries and re-uploads cleanly.
         coord.invalidate_uploaded_hash(&hash);
         let _ = coord
             .upload_cas_attachment_at(
@@ -964,7 +1086,142 @@ mod tests {
             )
             .await
             .expect("re-upload succeeds");
-        assert_eq!(upload_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(upload_hits.load(Ordering::SeqCst), 3);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_normalizes_malformed_or_mismatched_mime_self_heals_corrupt_cas_and_survives_zero_size_resync()
+    {
+        let app = tauri::test::mock_app();
+        let (db, temp) = setup_test_db().await;
+        app.manage(db.clone());
+        let handle = app.handle().clone();
+        let roots = file_manager::AttachmentCasRoots {
+            attachments_dir: temp.path().join("attachments"),
+            thumbnails_dir: Some(temp.path().join("thumbnails")),
+            uploads_dir: temp.path().join("uploads"),
+        };
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nREAL_PNG_BYTES_FOR_SELF_HEAL_TEST".to_vec();
+        let hash = calculate_sha256(&png_bytes);
+
+        // Plant a corrupt/truncated leftover CAS file at the exact destination path.
+        tokio::fs::create_dir_all(&roots.attachments_dir)
+            .await
+            .unwrap();
+        let corrupt_dest = roots.attachments_dir.join(format!("{hash}.png"));
+        tokio::fs::write(&corrupt_dest, b"short").await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO attachments (hash, mime_type, size, internal_path, created_at, updated_at)
+             VALUES (?, 'image', 0, '', 1000, 1000)",
+        )
+        .bind(&hash)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO message_attachments VALUES ('agent', 'a1', 't1', 'm1', ?, 0, 'photo.png', '', 'desktop_only', 1000, 0)",
+        )
+        .bind(&hash)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let payload_route = png_bytes.clone();
+        let router = Router::new().route(
+            "/hub/attachments/{id}",
+            get(move |AxumPath(_id): AxumPath<String>| {
+                let payload_route = payload_route.clone();
+                async move {
+                    axum::response::Response::builder()
+                        .status(AxumStatus::OK)
+                        .header("content-type", "image/png")
+                        .header("content-length", payload_route.len().to_string())
+                        .body(AxumBody::from(payload_route))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = HubClient::new(&format!("http://{addr}"), "tok").unwrap();
+        let coord = HubAttachmentCoordinator::new();
+
+        // Pass malformed non-MIME hint "image" (or mismatched "image/jpeg"): must normalize to "image/png"
+        // and replace the truncated leftover file at `corrupt_dest`.
+        let res = coord
+            .download_and_upgrade_with_roots(
+                &handle,
+                &db,
+                &roots,
+                Some(client),
+                &hash,
+                "photo.png",
+                Some("image"),
+            )
+            .await
+            .expect("self-healing download must succeed even with malformed mime hint and corrupt leftover");
+        assert_eq!(res.status, "ready");
+        assert_eq!(res.mime_type, "image/png");
+        assert_eq!(res.size, png_bytes.len() as u64);
+
+        // Downstream CAS resolver (used by get_attachment_image / read_attachment_text_preview)
+        // must succeed with the normalized MIME and intact file bytes.
+        let cas = file_manager::resolve_attachment_cas_file_at(
+            roots.attachments_dir.clone(),
+            &db.pool,
+            &hash,
+        )
+        .await
+        .expect("CAS resolution must succeed after download");
+        assert_eq!(cas.mime_type, "image/png");
+        assert_eq!(cas.size_bytes, png_bytes.len() as u64);
+        assert_eq!(tokio::fs::read(&cas.path).await.unwrap(), png_bytes);
+
+        // Verify resolve_cas_attachments_for_batch keeps status='ready' even if a subsequent
+        // Hub message DTO carries size=0 and malformed type="image".
+        let batch_msg = crate::vcp_modules::hub::types::HubMessageDto {
+            id: "m1".to_string(),
+            role: "user".to_string(),
+            name: None,
+            speaker_agent_id: None,
+            is_group_message: false,
+            group_id: None,
+            content: "hi".to_string(),
+            timestamp: 1000,
+            updated_at: 1000,
+            finish_reason: None,
+            remote_ordinal: 0,
+            content_hash: String::new(),
+            attachments: vec![crate::vcp_modules::hub::types::HubAttachmentDto {
+                hash: hash.clone(),
+                name: "photo.png".to_string(),
+                mime_type: "image".to_string(),
+                size: 0,
+                created_at: Some(1000),
+                hidden_in_context: false,
+            }],
+            live_references: Vec::new(),
+        };
+        let resolved = crate::vcp_modules::hub::apply::resolve_cas_attachments_for_batch(
+            &db.pool,
+            Some(&roots.attachments_dir),
+            &[batch_msg],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolved.get(&hash).map(|r| r.status),
+            Some("ready"),
+            "subsequent Hub batch with size=0 must NOT demote a downloaded local attachment"
+        );
 
         server.abort();
     }

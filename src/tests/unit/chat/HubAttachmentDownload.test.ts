@@ -335,4 +335,82 @@ describe('Step 2 VChat Hub on-demand attachment download & UI states', () => {
     expect(chatWindow.currentChatHistory.value[1].attachments?.[0].status).toBe('ready');
     expect(chatWindow.currentChatHistory.value[1].attachments?.[1].status).toBe('desktop_only');
   });
+
+  it('ignores late progress events after failure and never hijacks viewer when user opens another attachment', async () => {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    useNotificationStore().updateHubStatus(makeHubStatus());
+    const session = useChatSessionStore();
+    installWindow(session, { id: 'a1', name: 'Agent', type: 'agent' }, 't1');
+
+    // 1. Late progress event after failure must NOT lock card in downloading state.
+    mockInvoke('hub_download_attachment', () => Promise.reject(new Error('network reset')));
+    const attachmentStore = useAttachmentStore();
+    await expect(attachmentStore.downloadHubAttachment(makeDesktopAttachment())).rejects.toThrow(
+      'network reset',
+    );
+    emitTauriEvent('vcp-hub-attachment-download-progress', {
+      hash: HASH,
+      phase: 'downloading',
+      downloadedBytes: 12345,
+      totalBytes: 49152,
+      progress: 25,
+    });
+    await flushPromises();
+    expect(attachmentStore.hubDownloads[HASH]).toBeUndefined();
+
+    // 2. Completing a slow download must NOT replace AttachmentViewer if user opened another ready attachment.
+    const pending = deferred<HubAttachmentDownloadResult>();
+    mockInvoke('hub_download_attachment', () => pending.promise);
+    const readyOther: Attachment = {
+      id: 'att-ready-other',
+      name: 'already-local.png',
+      type: 'image/png',
+      size: 1024,
+      src: 'file:///cas/other.png',
+      internalPath: '/cas/other.png',
+      hash: 'c'.repeat(64),
+      status: 'ready',
+    };
+
+    const wrapper = mount(AttachmentPreview, {
+      props: { attachments: [makeDesktopAttachment(), readyOther] },
+      global: {
+        plugins: [pinia],
+        stubs: {
+          Teleport: true,
+          AttachmentViewer: {
+            name: 'AttachmentViewer',
+            props: ['file', 'isOpen'],
+            template: '<div data-testid="stub-viewer" :data-open="String(isOpen)" :data-name="file?.name || \'\'" />',
+          },
+        },
+      },
+    });
+
+    const cards = wrapper.findAll('.vcp-attachment-card');
+    await cards[0].trigger('click'); // starts download of spec.png
+    await flushPromises();
+    await cards[1].trigger('click'); // opens already-local.png in viewer
+    await flushPromises();
+
+    const viewer = wrapper.find('[data-testid="stub-viewer"]');
+    expect(viewer.attributes('data-open')).toBe('true');
+    expect(viewer.attributes('data-name')).toBe('already-local.png');
+
+    pending.resolve({
+      hash: HASH,
+      internalPath: `/cas/${HASH}.png`,
+      src: `file:///cas/${HASH}.png`,
+      mimeType: 'image/png',
+      size: 49152,
+      thumbnailPath: null,
+      status: 'ready',
+    });
+    await flushPromises();
+
+    // Viewer stays on already-local.png instead of being hijacked by spec.png
+    expect(viewer.attributes('data-name')).toBe('already-local.png');
+    wrapper.unmount();
+  });
 });

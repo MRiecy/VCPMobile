@@ -67,6 +67,8 @@ struct HubManagerInner {
     dirty_debounce_cancel: Mutex<Option<CancellationToken>>,
     avatar_inflight: Mutex<HashSet<(String, String)>>,
     avatar_semaphore: Arc<Semaphore>,
+    #[cfg(test)]
+    test_attachments_dir: RwLock<Option<PathBuf>>,
 }
 
 #[derive(Clone)]
@@ -101,6 +103,8 @@ impl HubConnectionManager {
                 dirty_debounce_cancel: Mutex::new(None),
                 avatar_inflight: Mutex::new(HashSet::new()),
                 avatar_semaphore: Arc::new(Semaphore::new(AVATAR_CONCURRENCY)),
+                #[cfg(test)]
+                test_attachments_dir: RwLock::new(None),
             }),
         }
     }
@@ -341,11 +345,35 @@ impl HubConnectionManager {
             .ok_or_else(|| "数据库尚未初始化".to_string())?;
         let client = self.online_client().await;
         let hub_epoch = self.inner.status.read().await.hub_epoch.clone();
+        #[cfg(test)]
+        if let Some(dir) = self.inner.test_attachments_dir.read().await.clone() {
+            return Ok(self
+                .inner
+                .attachments
+                .upload_message_attachments_at(app, db.inner(), dir, client, hub_epoch, targets, force)
+                .await);
+        }
         Ok(self
             .inner
             .attachments
             .upload_message_attachments(app, db.inner(), client, hub_epoch, targets, force)
             .await)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn configure_test_online(
+        &self,
+        client: HubClient,
+        hub_epoch: &str,
+        attachments_dir: PathBuf,
+    ) {
+        *self.inner.active_client.write().await = Some(client);
+        *self.inner.test_attachments_dir.write().await = Some(attachments_dir);
+        let mut st = self.inner.status.write().await;
+        st.enabled = true;
+        st.state = HubConnectionState::HubOnline;
+        st.cds_ready = true;
+        st.hub_epoch = Some(hub_epoch.to_string());
     }
 
     /// Step 2 best-effort post-send hook: only invoked AFTER a user message with ready
