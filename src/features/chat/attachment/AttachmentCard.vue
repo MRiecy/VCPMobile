@@ -19,6 +19,7 @@ import type {
   Attachment,
   HubAttachmentDownloadMode,
   HubAttachmentDownloadProgress,
+  HubAttachmentUploadStatusEvent,
 } from '../../../core/types/chat';
 import {
   classifyAttachment,
@@ -37,6 +38,7 @@ const props = withDefaults(
     interactive?: boolean;
     hubDownloadMode?: HubAttachmentDownloadMode;
     downloadState?: HubAttachmentDownloadProgress | null;
+    uploadState?: HubAttachmentUploadStatusEvent | null;
   }>(),
   {
     variant: 'message',
@@ -45,6 +47,7 @@ const props = withDefaults(
     interactive: true,
     hubDownloadMode: 'disabled',
     downloadState: null,
+    uploadState: null,
   },
 );
 
@@ -57,6 +60,11 @@ const emit = defineEmits<{
 const kind = computed(() => classifyAttachment(props.file.type, props.file.name));
 const isDesktopOnly = computed(() => props.file.status === 'desktop_only');
 const isDownloading = computed(() => isDesktopOnly.value && props.downloadState != null);
+const isUploading = computed(() => !isDesktopOnly.value && props.uploadState?.status === 'uploading');
+const isUploadError = computed(() => !isDesktopOnly.value && props.uploadState?.status === 'error');
+const uploadErrorTitle = computed(() =>
+  isUploadError.value ? (props.uploadState?.error || '附件上传至中枢失败') : undefined,
+);
 const isHidden = computed(() => props.file.hiddenInContext === true);
 const isLoading = computed(() => props.file.status === 'loading');
 const isProcessing = computed(() => props.file.status === 'processing');
@@ -112,6 +120,10 @@ const metaLine = computed(() => {
     } else {
       base = '桌面专用 · 未同步';
     }
+  } else if (isUploading.value) {
+    base = `上传中 · ${sizeBadge}`;
+  } else if (isUploadError.value) {
+    base = `上传失败 · ${sizeBadge}`;
   } else {
     base = sizeBadge;
   }
@@ -157,7 +169,8 @@ const canSelect = computed(() =>
 );
 
 const linearAccentClass = computed(() => {
-  if (isDownloading.value) return 'border-l-2 border-l-blue-500/80';
+  if (isDownloading.value || isUploading.value) return 'border-l-2 border-l-blue-500/80';
+  if (isUploadError.value) return 'border-l-2 border-l-red-500/80';
   if (isHidden.value) return 'border-l-2 border-l-amber-500/80';
   if (isDesktopOnly.value) {
     return props.hubDownloadMode === 'online'
@@ -165,6 +178,19 @@ const linearAccentClass = computed(() => {
       : 'border-l-2 border-l-gray-400/75';
   }
   return '';
+});
+
+const mediaAccentClass = computed(() => {
+  if (isUploading.value) return 'border-l-2 border-l-blue-500/80';
+  if (isUploadError.value) return 'border-l-2 border-l-red-500/80';
+  return '';
+});
+
+const attachmentDataStatus = computed(() => {
+  if (isDownloading.value) return 'downloading';
+  if (isUploading.value) return 'uploading';
+  if (isUploadError.value) return 'upload_error';
+  return props.file.status || 'ready';
 });
 
 const handleCardClick = () => {
@@ -177,7 +203,7 @@ const handleCardClick = () => {
     class="vcp-attachment-card relative isolate shrink-0 rounded-lg border border-black/10 dark:border-white/10 bg-black/5 dark:bg-white/5 overflow-hidden select-none transition-opacity"
     :class="[
       useMediaCard
-        ? ['vcp-attachment-card--media', variant === 'staged' ? 'w-14 h-14' : 'w-20 h-20']
+        ? ['vcp-attachment-card--media', variant === 'staged' ? 'w-14 h-14' : 'w-20 h-20', mediaAccentClass]
         : [
             'vcp-attachment-card--file flex items-center',
             variant === 'staged' ? 'h-14 min-w-[144px] max-w-[216px]' : 'min-h-[48px] min-w-[152px] max-w-[240px]',
@@ -185,7 +211,8 @@ const handleCardClick = () => {
           ],
       canSelect ? 'cursor-pointer active:opacity-80' : 'cursor-default',
     ]"
-    :data-attachment-status="isDownloading ? 'downloading' : (file.status || 'ready')"
+    :title="uploadErrorTitle"
+    :data-attachment-status="attachmentDataStatus"
     @click="handleCardClick"
   >
     <!-- 媒体预览卡（图片 / 有封面缩略图的视频） -->
@@ -228,14 +255,23 @@ const handleCardClick = () => {
         <Play :size="10" class="fill-current translate-x-[0.5px]" />
       </span>
 
-      <!-- 单一加载/处理遮罩 -->
+      <!-- 单一加载/处理/上传遮罩（纯半透明实底，零 backdrop-blur） -->
       <div
-        v-if="isPending"
+        v-if="isPending || isUploading"
         class="absolute inset-0 z-[1] bg-black/60 flex flex-col items-center justify-center gap-0.5 px-1 pointer-events-none"
       >
         <div class="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
         <span class="text-[9px] text-white font-mono font-semibold tabular-nums leading-none">
-          {{ progressLabel }}
+          {{ isPending ? progressLabel : '上传中' }}
+        </span>
+      </div>
+      <div
+        v-else-if="isUploadError"
+        data-testid="media-upload-error-badge"
+        class="absolute inset-x-0 bottom-0 z-[1] bg-red-600/90 px-1 py-0.5 text-center pointer-events-none"
+      >
+        <span class="block text-[9px] text-white font-mono font-semibold leading-none truncate">
+          上传失败
         </span>
       </div>
 
@@ -280,8 +316,9 @@ const handleCardClick = () => {
       >
         <div class="w-5 h-5 shrink-0 flex items-center justify-center">
           <div
-            v-if="isBusy"
+            v-if="isBusy || isUploading"
             class="w-4 h-4 border-2 border-current/25 border-t-current rounded-full animate-spin opacity-75"
+            :class="isUploading ? 'text-blue-500' : ''"
           />
           <component :is="FileTypeIcon" v-else :size="18" :class="iconClass" />
         </div>
@@ -290,7 +327,11 @@ const handleCardClick = () => {
           <span class="text-xs font-medium truncate text-[var(--primary-text)] leading-tight" :title="file.name">
             {{ displayName }}
           </span>
-          <span class="text-[10px] font-mono opacity-55 truncate leading-tight mt-0.5 tabular-nums">
+          <span
+            class="text-[10px] font-mono truncate leading-tight mt-0.5 tabular-nums"
+            :class="isUploadError ? 'text-red-500 dark:text-red-400 opacity-90' : isUploading ? 'text-blue-600 dark:text-blue-400 opacity-85' : 'opacity-55'"
+            :title="uploadErrorTitle"
+          >
             {{ metaLine }}
           </span>
         </div>

@@ -1108,9 +1108,9 @@ pub async fn set_topic_unread(
     Ok(updated)
 }
 
-fn validate_agent_topic_key(key: &TopicKey) -> Result<(), String> {
-    if key.owner_type != "agent" || !key.is_valid() {
-        return Err("Unread state requires an exact Agent Topic identity".to_string());
+fn validate_unread_topic_key(key: &TopicKey) -> Result<(), String> {
+    if !matches!(key.owner_type.as_str(), "agent" | "group") || !key.is_valid() {
+        return Err("Unread state requires an exact Agent or Group Topic identity".to_string());
     }
     Ok(())
 }
@@ -1121,7 +1121,7 @@ async fn set_topic_unread_in_db(
     unread: bool,
     hub_tracking: bool,
 ) -> Result<Option<i64>, String> {
-    validate_agent_topic_key(key)?;
+    validate_unread_topic_key(key)?;
     let unread_int = if unread { 1 } else { 0 };
     let mut tx = db_state.write_transaction("identity.topic.unread").await?;
 
@@ -1177,7 +1177,7 @@ pub async fn increment_topic_unread_count(
     topic_id: String,
 ) -> Result<TopicUnreadMutationDto, String> {
     let key = TopicKey::new(owner_type, owner_id, topic_id);
-    validate_agent_topic_key(&key)?;
+    validate_unread_topic_key(&key)?;
     let hub_tracking = is_hub_tracking_enabled_for_app(&app_handle);
 
     let mut tx = db_state
@@ -1196,7 +1196,7 @@ pub async fn increment_topic_unread_count(
     if incremented.rows_affected() != 1 {
         tx.commit().await.map_err(|e| e.to_string())?;
         return Err(format!(
-            "Agent Topic {}/{}/{} is missing or deleted",
+            "Topic {}/{}/{} is missing or deleted",
             key.owner_type, key.owner_id, key.topic_id
         ));
     }
@@ -2141,10 +2141,13 @@ pub async fn get_archived_topics(
                 Ok(resp) => {
                     source = "hub_merged".to_string();
                     remote_total = Some(resp.total);
+                    let mut remote_archived_ids = HashSet::with_capacity(resp.items.len());
+                    let is_complete_catalog = clamped_offset == 0 && resp.items.len() >= resp.total;
                     for item in resp.items {
                         if item.deleted_at.is_some() || suppressed.contains(&item.topic_id) {
                             continue;
                         }
+                        remote_archived_ids.insert(item.topic_id.clone());
                         let created_at = item.created_at.unwrap_or(item.updated_at);
                         let archived_at = item
                             .metadata
@@ -2185,6 +2188,29 @@ pub async fn get_archived_topics(
                                 locked,
                             },
                         );
+                    }
+                    // MOB-G3: when Desktop returned the complete archived list for this owner,
+                    // prune stale local Hub archived rows that Desktop has deleted/unarchived.
+                    if is_complete_catalog {
+                        match crate::vcp_modules::hub::apply::prune_stale_local_archived_topics(
+                            &db_state,
+                            &owner_type,
+                            &owner_id,
+                            &remote_archived_ids,
+                        )
+                        .await
+                        {
+                            Ok(pruned) => {
+                                for pruned_id in pruned {
+                                    merged.remove(&pruned_id);
+                                }
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "[TopicService] Failed to prune stale archived topics for {owner_type}/{owner_id}: {err}"
+                                );
+                            }
+                        }
                     }
                 }
                 Err(err) => {

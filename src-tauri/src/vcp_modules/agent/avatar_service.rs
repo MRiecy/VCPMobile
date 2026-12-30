@@ -15,15 +15,15 @@ pub(crate) fn is_valid_avatar_owner(owner_type: &str, owner_id: &str) -> bool {
 }
 
 const SAVE_AVATAR_SQL: &str =
-    "INSERT INTO avatars (owner_type, owner_id, avatar_hash, mime_type, image_data, dominant_color, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
+    "INSERT INTO avatars (owner_type, owner_id, avatar_hash, mime_type, image_data, dominant_color, updated_at, deleted_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
      ON CONFLICT(owner_type, owner_id) DO UPDATE SET
         avatar_hash = excluded.avatar_hash,
         mime_type = excluded.mime_type,
         image_data = excluded.image_data,
         dominant_color = excluded.dominant_color,
-        updated_at = excluded.updated_at
-     WHERE avatars.deleted_at IS NULL";
+        updated_at = excluded.updated_at,
+        deleted_at = NULL";
 const GET_AVATAR_SQL: &str = "SELECT avatar_hash, mime_type, image_data, dominant_color, updated_at FROM avatars
      WHERE owner_type = ? AND owner_id = ? AND deleted_at IS NULL
        AND ((owner_type = 'user' AND owner_id = 'user_avatar')

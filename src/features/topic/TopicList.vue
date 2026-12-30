@@ -8,6 +8,7 @@ import {
   type Topic,
 } from "../../core/stores/topicListManager";
 import { useChatSessionStore } from "../../core/stores/chatSessionStore";
+import { useChatStreamStore } from "../../core/stores/chatStreamStore";
 import { useLayoutStore } from "../../core/stores/layout";
 import { useOverlayStore } from "../../core/stores/overlay";
 import { useNotificationStore } from "../../core/stores/notification";
@@ -36,6 +37,7 @@ const emit = defineEmits<{
 
 const topicListStore = useTopicStore();
 const sessionStore = useChatSessionStore();
+const streamStore = useChatStreamStore();
 const layoutStore = useLayoutStore();
 const overlayStore = useOverlayStore();
 const notificationStore = useNotificationStore();
@@ -214,18 +216,16 @@ const showTopicContextMenu = (topicId: string) => {
     },
   ];
 
-  // 锁定 / 解锁（对齐桌面 deleteProtected，单聊与群聊均可切换）
-  menuItems.push({
-    label: topic.locked ? "解锁话题" : "锁定话题",
-    icon: topic.locked ? LockOpen : Lock,
-    handler: () => {
-      topicListStore.toggleTopicLock(itemId, ownerType, topic.id);
+  // 锁定 / 解锁（对齐桌面 deleteProtected）与未读标记（单聊与群聊均支持）
+  menuItems.push(
+    {
+      label: topic.locked ? "解锁话题" : "锁定话题",
+      icon: topic.locked ? LockOpen : Lock,
+      handler: () => {
+        topicListStore.toggleTopicLock(itemId, ownerType, topic.id);
+      },
     },
-  });
-
-  // 未读标记仅限单聊（群聊不维护未读计数）
-  if (ownerType === "agent") {
-    menuItems.push({
+    {
       label: topic.unread ? "标为已读" : "标为未读",
       icon: CheckCircle,
       handler: () => {
@@ -236,8 +236,8 @@ const showTopicContextMenu = (topicId: string) => {
           !topic.unread,
         );
       },
-    });
-  }
+    },
+  );
 
   menuItems.push(
     {
@@ -313,6 +313,9 @@ const isArchivedPreviewActive = (topic: ArchivedTopicListItem) => {
     && preview.topic.ownerType === topic.ownerType,
   );
 };
+
+const isTopicGenerating = (topic: Topic) =>
+  streamStore.isTopicGenerating(topic.ownerId, topic.ownerType, topic.id);
 
 const formatArchivedDate = (ts: number) => {
   if (!ts || !Number.isFinite(ts)) return "";
@@ -516,7 +519,8 @@ onUnmounted(() => {
             :class="[
               !topicListStore.archivedPreview && sessionStore.currentTopicId === item.data.topic.id
                 ? 'glass-panel-active'
-                : 'border-transparent hover:bg-black/5 dark:hover:bg-white/5'
+                : 'border-transparent hover:bg-black/5 dark:hover:bg-white/5',
+              isTopicGenerating(item.data.topic) ? 'border-l-2 !border-l-blue-500' : '',
             ]">
             <!-- 未读小红点 / 计数角标 (基于桌面端主题同步) -->
             <div v-if="item.data.topic.unreadCount && item.data.topic.unreadCount > 0"
@@ -536,12 +540,22 @@ onUnmounted(() => {
               </svg>
             </div>
             <div class="flex flex-col overflow-hidden flex-1">
-              <div class="flex justify-between items-center w-full">
-                <span class="font-bold text-sm truncate text-primary-text">{{
-                  item.data.topic.name
-                  }}</span>
+              <div class="flex justify-between items-center w-full gap-1.5">
+                <div class="flex items-center min-w-0 flex-1 gap-1.5">
+                  <span class="font-bold text-sm truncate text-primary-text">{{
+                    item.data.topic.name
+                    }}</span>
+                  <span
+                    v-if="isTopicGenerating(item.data.topic)"
+                    data-testid="topic-generating-badge"
+                    class="inline-flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded font-mono text-[9px] font-bold tracking-tight text-blue-600 dark:text-blue-400 bg-blue-500/10 border border-blue-500/25 leading-none"
+                  >
+                    <span aria-hidden="true" class="w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0"></span>
+                    <span>生成中</span>
+                  </span>
+                </div>
                 <span v-if="item.data.topic.msgCount !== undefined"
-                  class="text-[11px] font-bold shrink-0 ml-2 px-[8px] py-[3px] rounded-[10px]" style="
+                  class="text-[11px] font-bold shrink-0 px-[8px] py-[3px] rounded-[10px]" style="
                     background-color: var(--accent-bg);
                     color: var(--highlight-text);
                     font-family: 'Arial Rounded MT Bold', 'Helvetica Rounded', Arial, sans-serif;

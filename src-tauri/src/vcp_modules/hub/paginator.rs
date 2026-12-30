@@ -6,6 +6,7 @@
 
 use super::apply::{apply_topic_messages_page, HubPageApplyMode, PageApplyOutcome};
 use super::client::{HubClient, HubClientError, HubMessagesQuery};
+use super::outbox::current_destructive_outbox_epoch;
 use super::types::{parse_loaded_ranges, segment_containing, tail_range, LoadedRange};
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::topic_types::TopicKey;
@@ -18,6 +19,8 @@ use tokio::sync::{watch, Mutex};
 pub const DEFAULT_PAGE_LIMIT: usize = 30;
 /// Bounded retry cap when `projector.rs` filters out every message in a raw CDS window.
 pub const MAX_EMPTY_FILTER_PAGES: usize = 5;
+/// Bounded retry cap when a destructive Outbox op lands mid-fetch (`MOB-G4`).
+const MAX_STALE_EPOCH_RETRIES: usize = 2;
 /// Re-opening a cached topic uses lightweight `since_seq` only when missing <= 30 tail msgs.
 const SINCE_SEQ_MAX_GAP: i64 = 30;
 
@@ -33,7 +36,6 @@ enum FlightKey {
 type FlightWaiter = watch::Receiver<Option<Result<EnsureOutcome, String>>>;
 
 /// High-level request corresponding to all 6 `WindowRead` branches in `chat_window.rs`.
-#[allow(dead_code)] // All 6 modes wired in M1.4 chat_window.rs
 #[derive(Debug, Clone)]
 pub enum WindowEnsureMode {
     Open {
@@ -96,7 +98,6 @@ impl HubPaginator {
 
     /// Hydrate an anchor message into SQLite before `chat_navigation.rs::resolve_target`
     /// queries `messages` (prevents returning `NavigationResult::Missing` on uncached search hits).
-    #[allow(dead_code)] // Wired in M1.4 chat_navigation.rs
     pub async fn ensure_anchor_hydrated(
         &self,
         db: &DbState,
@@ -460,63 +461,79 @@ impl HubPaginator {
                     before,
                     after,
                 };
-                let resp = match client.topic_messages(key, &query).await {
-                    Ok(r) => r,
-                    Err(HubClientError::NotFound(_)) => return Ok(EnsureOutcome::AnchorNotFound),
-                    Err(err) => return Err(err.to_string()),
-                };
-                match apply_topic_messages_page(
-                    db,
-                    root_owned.as_deref(),
-                    key,
-                    HubPageApplyMode::Around,
-                    &resp,
-                )
-                .await?
-                {
-                    PageApplyOutcome::Applied {
-                        written_messages, ..
-                    } => Ok(EnsureOutcome::Fetched {
-                        pages: 1,
-                        written_messages,
-                        history_reset: false,
-                    }),
-                    PageApplyOutcome::HistoryResetNeeded { .. } => {
-                        // Local cache was reset; re-apply the same Around response cleanly!
-                        match apply_topic_messages_page(
-                            db,
-                            root_owned.as_deref(),
-                            key,
-                            HubPageApplyMode::Around,
-                            &resp,
-                        )
-                        .await?
-                        {
-                            PageApplyOutcome::Applied {
-                                written_messages, ..
-                            } => Ok(EnsureOutcome::Fetched {
+                for _ in 0..=MAX_STALE_EPOCH_RETRIES {
+                    let epoch_before = current_destructive_outbox_epoch();
+                    let resp = match client.topic_messages(key, &query).await {
+                        Ok(r) => r,
+                        Err(HubClientError::NotFound(_)) => {
+                            return Ok(EnsureOutcome::AnchorNotFound)
+                        }
+                        Err(err) => return Err(err.to_string()),
+                    };
+                    match apply_topic_messages_page(
+                        db,
+                        root_owned.as_deref(),
+                        key,
+                        HubPageApplyMode::Around,
+                        &resp,
+                        Some(epoch_before),
+                    )
+                    .await?
+                    {
+                        PageApplyOutcome::Applied {
+                            written_messages, ..
+                        } => {
+                            return Ok(EnsureOutcome::Fetched {
                                 pages: 1,
                                 written_messages,
-                                history_reset: true,
-                            }),
-                            _ => Ok(EnsureOutcome::Fetched {
-                                pages: 1,
-                                written_messages: 0,
-                                history_reset: true,
-                            }),
+                                history_reset: false,
+                            });
                         }
-                    }
-                    PageApplyOutcome::FallbackToLatestNeeded => {
-                        fetch_latest_with_empty_retry(
-                            db,
-                            client,
-                            root_owned.as_deref(),
-                            key,
-                            DEFAULT_PAGE_LIMIT,
-                        )
-                        .await
+                        PageApplyOutcome::HistoryResetNeeded { .. } => {
+                            // Local cache was reset; re-apply the same Around response cleanly!
+                            match apply_topic_messages_page(
+                                db,
+                                root_owned.as_deref(),
+                                key,
+                                HubPageApplyMode::Around,
+                                &resp,
+                                Some(epoch_before),
+                            )
+                            .await?
+                            {
+                                PageApplyOutcome::Applied {
+                                    written_messages, ..
+                                } => {
+                                    return Ok(EnsureOutcome::Fetched {
+                                        pages: 1,
+                                        written_messages,
+                                        history_reset: true,
+                                    });
+                                }
+                                PageApplyOutcome::StaleOutboxEpoch => continue,
+                                _ => {
+                                    return Ok(EnsureOutcome::Fetched {
+                                        pages: 1,
+                                        written_messages: 0,
+                                        history_reset: true,
+                                    });
+                                }
+                            }
+                        }
+                        PageApplyOutcome::FallbackToLatestNeeded => {
+                            return fetch_latest_with_empty_retry(
+                                db,
+                                client,
+                                root_owned.as_deref(),
+                                key,
+                                DEFAULT_PAGE_LIMIT,
+                            )
+                            .await;
+                        }
+                        PageApplyOutcome::StaleOutboxEpoch => continue,
                     }
                 }
+                Ok(EnsureOutcome::AlreadySatisfied)
             },
         )
         .await
@@ -543,87 +560,103 @@ impl HubPaginator {
                 tail_hi,
                 limit,
             };
-            let resp = client
-                .topic_messages(key, &query)
-                .await
-                .map_err(|e| e.to_string())?;
-            match apply_topic_messages_page(
-                db,
-                root_owned.as_deref(),
-                key,
-                HubPageApplyMode::SinceSeq {
-                    cur_tail_hi: tail_hi,
-                },
-                &resp,
-            )
-            .await?
-            {
-                PageApplyOutcome::Applied {
-                    written_messages, ..
-                } => Ok(EnsureOutcome::Fetched {
-                    pages: 1,
-                    written_messages,
-                    history_reset: false,
-                }),
-                PageApplyOutcome::HistoryResetNeeded { .. } => {
-                    // Per §4.3: if opened topic has an anchor, try Around first (404 -> Latest).
-                    if let Some(anchor) = anchor_owned.as_deref() {
-                        match client
-                            .topic_messages(
-                                key,
-                                &HubMessagesQuery::AroundMsgId {
-                                    anchor_msg_id: anchor.to_string(),
-                                    before: 12,
-                                    after: 8,
-                                },
-                            )
-                            .await
-                        {
-                            Ok(around_resp) => {
-                                if let PageApplyOutcome::Applied {
-                                    written_messages, ..
-                                } = apply_topic_messages_page(
-                                    db,
-                                    root_owned.as_deref(),
+            for _ in 0..=MAX_STALE_EPOCH_RETRIES {
+                let epoch_before = current_destructive_outbox_epoch();
+                let resp = client
+                    .topic_messages(key, &query)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                match apply_topic_messages_page(
+                    db,
+                    root_owned.as_deref(),
+                    key,
+                    HubPageApplyMode::SinceSeq {
+                        cur_tail_hi: tail_hi,
+                    },
+                    &resp,
+                    Some(epoch_before),
+                )
+                .await?
+                {
+                    PageApplyOutcome::Applied {
+                        written_messages, ..
+                    } => {
+                        return Ok(EnsureOutcome::Fetched {
+                            pages: 1,
+                            written_messages,
+                            history_reset: false,
+                        });
+                    }
+                    PageApplyOutcome::HistoryResetNeeded { .. } => {
+                        // Per §4.3: if opened topic has an anchor, try Around first (404 -> Latest).
+                        if let Some(anchor) = anchor_owned.as_deref() {
+                            let around_epoch = current_destructive_outbox_epoch();
+                            match client
+                                .topic_messages(
                                     key,
-                                    HubPageApplyMode::Around,
-                                    &around_resp,
+                                    &HubMessagesQuery::AroundMsgId {
+                                        anchor_msg_id: anchor.to_string(),
+                                        before: 12,
+                                        after: 8,
+                                    },
                                 )
-                                .await?
-                                {
-                                    return Ok(EnsureOutcome::Fetched {
-                                        pages: 2,
-                                        written_messages,
-                                        history_reset: true,
-                                    });
+                                .await
+                            {
+                                Ok(around_resp) => {
+                                    if let PageApplyOutcome::Applied {
+                                        written_messages, ..
+                                    } = apply_topic_messages_page(
+                                        db,
+                                        root_owned.as_deref(),
+                                        key,
+                                        HubPageApplyMode::Around,
+                                        &around_resp,
+                                        Some(around_epoch),
+                                    )
+                                    .await?
+                                    {
+                                        return Ok(EnsureOutcome::Fetched {
+                                            pages: 2,
+                                            written_messages,
+                                            history_reset: true,
+                                        });
+                                    }
                                 }
+                                Err(HubClientError::NotFound(_)) => {}
+                                Err(err) => return Err(err.to_string()),
                             }
-                            Err(HubClientError::NotFound(_)) => {}
-                            Err(err) => return Err(err.to_string()),
                         }
+                        let mut latest = fetch_latest_with_empty_retry(
+                            db,
+                            client,
+                            root_owned.as_deref(),
+                            key,
+                            limit,
+                        )
+                        .await?;
+                        if let EnsureOutcome::Fetched {
+                            ref mut history_reset,
+                            ..
+                        } = latest
+                        {
+                            *history_reset = true;
+                        }
+                        return Ok(latest);
                     }
-                    let mut latest = fetch_latest_with_empty_retry(
-                        db,
-                        client,
-                        root_owned.as_deref(),
-                        key,
-                        limit,
-                    )
-                    .await?;
-                    if let EnsureOutcome::Fetched {
-                        ref mut history_reset,
-                        ..
-                    } = latest
-                    {
-                        *history_reset = true;
+                    PageApplyOutcome::FallbackToLatestNeeded => {
+                        return fetch_latest_with_empty_retry(
+                            db,
+                            client,
+                            root_owned.as_deref(),
+                            key,
+                            limit,
+                        )
+                        .await;
                     }
-                    Ok(latest)
-                }
-                PageApplyOutcome::FallbackToLatestNeeded => {
-                    fetch_latest_with_empty_retry(db, client, root_owned.as_deref(), key, limit)
-                        .await
+                    PageApplyOutcome::StaleOutboxEpoch => continue,
                 }
             }
+            Ok(EnsureOutcome::AlreadySatisfied)
         })
         .await
     }
@@ -636,46 +669,79 @@ async fn fetch_latest_with_empty_retry(
     key: &TopicKey,
     limit: usize,
 ) -> Result<EnsureOutcome, String> {
-    let resp = client
-        .topic_messages(key, &HubMessagesQuery::Latest { limit })
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let mut pages = 1usize;
+    let mut pages = 0usize;
     let mut total_written = 0usize;
     let mut history_reset = false;
+    let mut latest_resp = None;
 
-    match apply_topic_messages_page(db, attachments_root, key, HubPageApplyMode::Latest, &resp)
+    for _ in 0..=MAX_STALE_EPOCH_RETRIES {
+        let epoch_before = current_destructive_outbox_epoch();
+        let resp = client
+            .topic_messages(key, &HubMessagesQuery::Latest { limit })
+            .await
+            .map_err(|e| e.to_string())?;
+        pages += 1;
+
+        match apply_topic_messages_page(
+            db,
+            attachments_root,
+            key,
+            HubPageApplyMode::Latest,
+            &resp,
+            Some(epoch_before),
+        )
         .await?
-    {
-        PageApplyOutcome::Applied {
-            written_messages, ..
-        } => {
-            total_written += written_messages;
-        }
-        PageApplyOutcome::HistoryResetNeeded { .. } => {
-            history_reset = true;
-            if let PageApplyOutcome::Applied {
+        {
+            PageApplyOutcome::Applied {
                 written_messages, ..
-            } = apply_topic_messages_page(
-                db,
-                attachments_root,
-                key,
-                HubPageApplyMode::Latest,
-                &resp,
-            )
-            .await?
-            {
+            } => {
                 total_written += written_messages;
+                latest_resp = Some(resp);
+                break;
             }
+            PageApplyOutcome::HistoryResetNeeded { .. } => {
+                history_reset = true;
+                match apply_topic_messages_page(
+                    db,
+                    attachments_root,
+                    key,
+                    HubPageApplyMode::Latest,
+                    &resp,
+                    Some(epoch_before),
+                )
+                .await?
+                {
+                    PageApplyOutcome::Applied {
+                        written_messages, ..
+                    } => {
+                        total_written += written_messages;
+                        latest_resp = Some(resp);
+                        break;
+                    }
+                    PageApplyOutcome::StaleOutboxEpoch => continue,
+                    _ => {
+                        latest_resp = Some(resp);
+                        break;
+                    }
+                }
+            }
+            PageApplyOutcome::FallbackToLatestNeeded => {
+                latest_resp = Some(resp);
+                break;
+            }
+            PageApplyOutcome::StaleOutboxEpoch => continue,
         }
-        PageApplyOutcome::FallbackToLatestNeeded => {}
     }
+
+    let Some(resp) = latest_resp else {
+        return Ok(EnsureOutcome::AlreadySatisfied);
+    };
 
     // Bounded 5-page empty-filter retry for `mode=latest` when projector filtered all rows.
     if resp.messages.is_empty() {
         if let Some(mut next_before) = resp.range_start.filter(|&rs| rs > 0) {
             for _ in 0..MAX_EMPTY_FILTER_PAGES {
+                let epoch_before = current_destructive_outbox_epoch();
                 let older_resp = client
                     .topic_messages(
                         key,
@@ -693,6 +759,7 @@ async fn fetch_latest_with_empty_retry(
                     key,
                     HubPageApplyMode::Older,
                     &older_resp,
+                    Some(epoch_before),
                 )
                 .await?
                 {
@@ -705,7 +772,8 @@ async fn fetch_latest_with_empty_retry(
                         history_reset = true;
                         break;
                     }
-                    PageApplyOutcome::FallbackToLatestNeeded => break,
+                    PageApplyOutcome::FallbackToLatestNeeded
+                    | PageApplyOutcome::StaleOutboxEpoch => break,
                 }
                 if !older_resp.messages.is_empty() {
                     break;
@@ -736,11 +804,13 @@ async fn fetch_older_with_empty_retry(
     let mut next_before = initial_before;
     let mut pages = 0usize;
     let mut total_written = 0usize;
+    let mut stale_retries = 0usize;
 
     for _ in 0..=MAX_EMPTY_FILTER_PAGES {
         if next_before <= 0 {
             break;
         }
+        let epoch_before = current_destructive_outbox_epoch();
         let resp = client
             .topic_messages(
                 key,
@@ -753,8 +823,15 @@ async fn fetch_older_with_empty_retry(
             .map_err(|e| e.to_string())?;
         pages += 1;
 
-        match apply_topic_messages_page(db, attachments_root, key, HubPageApplyMode::Older, &resp)
-            .await?
+        match apply_topic_messages_page(
+            db,
+            attachments_root,
+            key,
+            HubPageApplyMode::Older,
+            &resp,
+            Some(epoch_before),
+        )
+        .await?
         {
             PageApplyOutcome::Applied {
                 written_messages, ..
@@ -776,6 +853,13 @@ async fn fetch_older_with_empty_retry(
             PageApplyOutcome::FallbackToLatestNeeded => {
                 return fetch_latest_with_empty_retry(db, client, attachments_root, key, limit)
                     .await;
+            }
+            PageApplyOutcome::StaleOutboxEpoch => {
+                stale_retries += 1;
+                if stale_retries <= MAX_STALE_EPOCH_RETRIES {
+                    continue;
+                }
+                break;
             }
         }
 
@@ -806,8 +890,10 @@ async fn fetch_newer_with_empty_retry(
     let mut next_after = initial_after;
     let mut pages = 0usize;
     let mut total_written = 0usize;
+    let mut stale_retries = 0usize;
 
     for _ in 0..=MAX_EMPTY_FILTER_PAGES {
+        let epoch_before = current_destructive_outbox_epoch();
         let resp = client
             .topic_messages(
                 key,
@@ -820,8 +906,15 @@ async fn fetch_newer_with_empty_retry(
             .map_err(|e| e.to_string())?;
         pages += 1;
 
-        match apply_topic_messages_page(db, attachments_root, key, HubPageApplyMode::Newer, &resp)
-            .await?
+        match apply_topic_messages_page(
+            db,
+            attachments_root,
+            key,
+            HubPageApplyMode::Newer,
+            &resp,
+            Some(epoch_before),
+        )
+        .await?
         {
             PageApplyOutcome::Applied {
                 written_messages, ..
@@ -843,6 +936,13 @@ async fn fetch_newer_with_empty_retry(
             PageApplyOutcome::FallbackToLatestNeeded => {
                 return fetch_latest_with_empty_retry(db, client, attachments_root, key, limit)
                     .await;
+            }
+            PageApplyOutcome::StaleOutboxEpoch => {
+                stale_retries += 1;
+                if stale_retries <= MAX_STALE_EPOCH_RETRIES {
+                    continue;
+                }
+                break;
             }
         }
 
@@ -962,7 +1062,6 @@ mod tests {
                     topic_id: "t1".into(),
                     display_name: Some("T1".into()),
                     created_at: Some(1000),
-                    content_revision: 1,
                     metadata: json!({}),
                     locked: Some(true),
                     unread: Some(false),

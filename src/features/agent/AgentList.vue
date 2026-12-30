@@ -364,6 +364,12 @@ const filteredCombinedItems = computed<AssistantListItem[]>(() => {
               ]" :style="{
                 transform: `translateX(${activeSwipeId === ownerSwipeKey('group', group.id) ? currentSwipeX : 0}px)`,
               }">
+            <div v-if="
+              assistantStore.unreadCounts[`group:${group.id}`] === -1 ||
+              assistantStore.unreadCounts[`group:${group.id}`] > 0
+            " class="absolute -top-1 -right-1 w-3 h-3 rounded-full border-2 border-white dark:border-gray-900 z-10 shadow-sm shrink-0"
+              style="background: #ff6b6b"></div>
+
             <AvatarWaveSlot
               class="vcp-sidebar-avatar-slot w-10 h-10 shrink-0 pointer-events-none"
               :active="streamStore.isOwnerGenerating(group.id, 'group')"

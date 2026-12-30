@@ -9,7 +9,9 @@ use super::{
     voice_service::VoiceCallState,
 };
 use crate::vcp_modules::db_manager::DbState;
-use crate::vcp_modules::hub::types::{parse_loaded_ranges, segment_containing, LoadedRange};
+use crate::vcp_modules::hub::types::{
+    parse_loaded_ranges, segment_containing, synced_tail_range, LoadedRange,
+};
 use crate::vcp_modules::hub::{ActiveTopicView, HubConnectionManager, WindowEnsureMode};
 use crate::vcp_modules::infra::file_manager;
 use serde::{Deserialize, Serialize};
@@ -300,20 +302,6 @@ enum WindowRead<'a> {
     Around { anchor_id: &'a str },
     Latest,
     Reconcile { follow_latest: bool },
-}
-
-/// Returns the last cached range ONLY if it represents an actual synced tail
-/// (either reaches `remote_msg_count - 1` or `last_synced_seq > 0`, matching
-/// `message_service.rs::resolve_context_segment_clamp`). An `Around`-only
-/// mid-history island (`last_synced_seq == 0 && hi + 1 < remote_count`) returns `None`.
-fn synced_tail_range(
-    loaded_ranges: &[LoadedRange],
-    remote_msg_count: Option<i64>,
-    last_synced_seq: i64,
-) -> Option<LoadedRange> {
-    let tail = loaded_ranges.last().copied()?;
-    let remote_count = remote_msg_count.unwrap_or(0).max(0);
-    (remote_count <= 0 || tail.hi() + 1 >= remote_count || last_synced_seq > 0).then_some(tail)
 }
 
 fn make_range_clamp(

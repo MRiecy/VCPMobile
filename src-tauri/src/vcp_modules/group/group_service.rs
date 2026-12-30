@@ -885,32 +885,70 @@ async fn internal_write_group_config<R: Runtime>(
     let win_size = canonical_config.local_settings.context_message_window_size as i32;
     let use_unified_int = i32::from(canonical_config.use_unified_model);
 
-    let any_changed = existing_row.as_ref().is_none_or(|row| {
+    let name_changed = existing_row.as_ref().is_none_or(|row| {
         row.try_get::<String, _>("name").ok().as_deref() != Some(canonical_config.name.as_str())
-            || row.try_get::<String, _>("mode").ok().as_deref()
-                != Some(canonical_config.mode.as_str())
-            || row.try_get::<String, _>("mode_settings_json").ok().as_deref()
-                != Some(mode_settings_json.as_str())
-            || row
-                .try_get::<i64, _>("enable_context_message_window")
-                .ok()
-                != Some(i64::from(enable_win))
-            || row.try_get::<i64, _>("context_message_window_size").ok()
-                != Some(i64::from(win_size))
-            || row.try_get::<Option<String>, _>("group_prompt").ok().flatten()
-                != canonical_config.group_prompt
-            || row.try_get::<Option<String>, _>("invite_prompt").ok().flatten()
-                != canonical_config.invite_prompt
-            || row.try_get::<i64, _>("use_unified_model").ok() != Some(i64::from(use_unified_int))
-            || row.try_get::<Option<String>, _>("unified_model").ok().flatten()
-                != canonical_config.unified_model
-            || row.try_get::<Option<String>, _>("tag_match_mode").ok().flatten()
-                != canonical_config.tag_match_mode
-            || row.try_get::<String, _>("member_tags").ok().as_deref()
-                != Some(member_tags.as_str())
-            || row.try_get::<i64, _>("created_at").ok() != Some(canonical_config.created_at)
-            || existing_members != canonical_config.members
     });
+    let mode_changed = existing_row.as_ref().is_none_or(|row| {
+        row.try_get::<String, _>("mode").ok().as_deref() != Some(canonical_config.mode.as_str())
+    });
+    let mode_settings_changed = existing_row.as_ref().is_none_or(|row| {
+        row.try_get::<String, _>("mode_settings_json").ok().as_deref()
+            != Some(mode_settings_json.as_str())
+    });
+    let enable_win_changed = existing_row.as_ref().is_none_or(|row| {
+        row.try_get::<i64, _>("enable_context_message_window").ok() != Some(i64::from(enable_win))
+    });
+    let win_size_changed = existing_row.as_ref().is_none_or(|row| {
+        row.try_get::<i64, _>("context_message_window_size").ok() != Some(i64::from(win_size))
+    });
+    let group_prompt_changed = existing_row.as_ref().is_none_or(|row| {
+        row.try_get::<Option<String>, _>("group_prompt")
+            .ok()
+            .flatten()
+            != canonical_config.group_prompt
+    });
+    let invite_prompt_changed = existing_row.as_ref().is_none_or(|row| {
+        row.try_get::<Option<String>, _>("invite_prompt")
+            .ok()
+            .flatten()
+            != canonical_config.invite_prompt
+    });
+    let use_unified_changed = existing_row.as_ref().is_none_or(|row| {
+        row.try_get::<i64, _>("use_unified_model").ok() != Some(i64::from(use_unified_int))
+    });
+    let unified_model_changed = existing_row.as_ref().is_none_or(|row| {
+        row.try_get::<Option<String>, _>("unified_model")
+            .ok()
+            .flatten()
+            != canonical_config.unified_model
+    });
+    let tag_match_mode_changed = existing_row.as_ref().is_none_or(|row| {
+        row.try_get::<Option<String>, _>("tag_match_mode")
+            .ok()
+            .flatten()
+            != canonical_config.tag_match_mode
+    });
+    let member_tags_changed = existing_row.as_ref().is_none_or(|row| {
+        row.try_get::<String, _>("member_tags").ok().as_deref() != Some(member_tags.as_str())
+    });
+    let created_at_changed = existing_row.as_ref().is_none_or(|row| {
+        row.try_get::<i64, _>("created_at").ok() != Some(canonical_config.created_at)
+    });
+    let members_changed = existing_members != canonical_config.members;
+
+    let any_changed = name_changed
+        || mode_changed
+        || mode_settings_changed
+        || enable_win_changed
+        || win_size_changed
+        || group_prompt_changed
+        || invite_prompt_changed
+        || use_unified_changed
+        || unified_model_changed
+        || tag_match_mode_changed
+        || member_tags_changed
+        || created_at_changed
+        || members_changed;
     if any_changed {
         sqlx::query(
             "INSERT INTO groups (
@@ -974,8 +1012,73 @@ async fn internal_write_group_config<R: Runtime>(
         }
 
         if hub_tracking {
-            if let Some(patch_obj) = group_config_to_hub_json(&canonical_config).as_object().cloned()
-            {
+            // MOB-G8: emit minimal partial patch so single-field edits on mobile do not
+            // overwrite unrelated desktop group fields (`saveAgentGroupConfig` merges patches).
+            let mut patch_obj = serde_json::Map::new();
+            if name_changed {
+                patch_obj.insert("name".into(), serde_json::json!(canonical_config.name));
+            }
+            if mode_changed {
+                patch_obj.insert("mode".into(), serde_json::json!(canonical_config.mode));
+            }
+            if members_changed || existing_row.is_none() {
+                patch_obj.insert("members".into(), serde_json::json!(canonical_config.members));
+            }
+            if group_prompt_changed {
+                patch_obj.insert(
+                    "groupPrompt".into(),
+                    serde_json::json!(canonical_config.group_prompt),
+                );
+            }
+            if invite_prompt_changed {
+                patch_obj.insert(
+                    "invitePrompt".into(),
+                    serde_json::json!(canonical_config.invite_prompt),
+                );
+            }
+            if use_unified_changed {
+                patch_obj.insert(
+                    "useUnifiedModel".into(),
+                    serde_json::json!(canonical_config.use_unified_model),
+                );
+            }
+            if unified_model_changed {
+                patch_obj.insert(
+                    "unifiedModel".into(),
+                    serde_json::json!(canonical_config.unified_model),
+                );
+            }
+            if tag_match_mode_changed {
+                patch_obj.insert(
+                    "tagMatchMode".into(),
+                    serde_json::json!(canonical_config.tag_match_mode),
+                );
+            }
+            if member_tags_changed {
+                patch_obj.insert(
+                    "memberTags".into(),
+                    serde_json::json!(canonical_config.member_tags),
+                );
+            }
+            if mode_settings_changed {
+                patch_obj.insert(
+                    "modeSettings".into(),
+                    serde_json::json!(canonical_config.local_settings.mode_settings),
+                );
+            }
+            if enable_win_changed {
+                patch_obj.insert(
+                    "enableContextMessageWindow".into(),
+                    serde_json::json!(canonical_config.local_settings.enable_context_message_window),
+                );
+            }
+            if win_size_changed {
+                patch_obj.insert(
+                    "contextMessageWindowSize".into(),
+                    serde_json::json!(canonical_config.local_settings.context_message_window_size),
+                );
+            }
+            if !patch_obj.is_empty() {
                 crate::vcp_modules::hub::outbox::enqueue_owner_patch_in_tx(
                     &mut tx,
                     "group",
@@ -1110,15 +1213,11 @@ pub async fn delete_group_internal<R: Runtime>(
         .await
         .map_err(|e| e.to_string())?;
 
-    sqlx::query(
-        "UPDATE avatars SET deleted_at = ?
-         WHERE owner_type = 'group' AND owner_id = ? AND deleted_at IS NULL",
-    )
-    .bind(now)
-    .bind(group_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
+    sqlx::query("DELETE FROM avatars WHERE owner_type = 'group' AND owner_id = ?")
+        .bind(group_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let active_keys: Vec<MessageKey> = sqlx::query_as::<_, (String, String)>(
         "SELECT topic_id, msg_id FROM active_generations

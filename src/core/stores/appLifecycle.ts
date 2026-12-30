@@ -250,6 +250,10 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
           return checkAndPromptPendingConfigRestore();
         })
         .catch((err) => console.warn('[Lifecycle] Hub directory owner refresh failed:', err));
+    } else {
+      void assistantStore
+        .refreshUnreadCounts()
+        .catch((err) => console.warn('[Lifecycle] Hub directory unread refresh failed:', err));
     }
     const selected = sessionStore.currentSelectedItem;
     if (selected?.id && (selected.type === 'agent' || selected.type === 'group')) {

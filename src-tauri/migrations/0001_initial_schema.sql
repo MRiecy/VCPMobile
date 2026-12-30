@@ -350,4 +350,4 @@ CREATE INDEX IF NOT EXISTS idx_outbox_pending_schedule
     ON offline_outbox(status, next_retry_at, seq);
 
 CREATE INDEX IF NOT EXISTS idx_outbox_target_lookup
-    ON offline_outbox(owner_type, owner_id, topic_id, target_id, status);
+    ON offline_outbox(owner_type, owner_id, status, topic_id, target_id);

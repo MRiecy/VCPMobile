@@ -65,7 +65,7 @@ pub(super) fn resume_after_verification(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn ensure_writable() -> Result<(), String> {
+pub(crate) fn ensure_writable() -> Result<(), String> {
     if is_quarantined() {
         if let Some(marker) = MARKER.get() {
             persist_marker(marker).map_err(|e| format!("{RESTART} 无法保存核查标志：{e}"))?;
@@ -95,14 +95,14 @@ pub(super) async fn protect_sqlx(
     Ok(())
 }
 
-pub(super) fn protect_rusqlite(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
+pub(crate) fn protect_rusqlite(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
     connection.commit_hook(Some(is_quarantined))
 }
 
 /// A blocking worker can be reused for other tasks after this call.
-pub(super) struct MainRusqliteScope(bool, std::marker::PhantomData<std::rc::Rc<()>>);
+pub(crate) struct MainRusqliteScope(bool, std::marker::PhantomData<std::rc::Rc<()>>);
 impl MainRusqliteScope {
-    pub(super) fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         Self(MAIN_RUSQLITE.replace(true), std::marker::PhantomData)
     }
 }

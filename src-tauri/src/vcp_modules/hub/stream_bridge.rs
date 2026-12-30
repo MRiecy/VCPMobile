@@ -222,12 +222,27 @@ impl HubStreamBridge {
         st.sync_socket_subscriptions();
     }
 
-    pub async fn on_ws_disconnected<R: Runtime>(&self, _app: &AppHandle<R>) {
-        let live_handles: Vec<Arc<Mutex<HubLiveTurn>>> = {
+    pub async fn on_ws_disconnected(&self, app: &AppHandle) {
+        let (live_handles, idle_round_events): (Vec<Arc<Mutex<HubLiveTurn>>>, Vec<StreamEvent>) = {
             let mut st = self.state.lock().await;
             st.ws_tx = None;
             st.subscribed_on_socket.clear();
-            st.live_turns.values().cloned().collect()
+            let lives = st.live_turns.values().cloned().collect();
+            let drained_rounds: Vec<(TopicKey, HubActiveGroupRound)> =
+                st.active_group_rounds.drain().collect();
+            let mut events = Vec::with_capacity(drained_rounds.len());
+            for (topic, prev) in drained_rounds {
+                st.group_round_revision = st.group_round_revision.saturating_add(1);
+                let rev = st.group_round_revision;
+                events.push(group_round_to_stream_event(
+                    &topic,
+                    &prev.round,
+                    rev,
+                    false,
+                    prev.origin_user_message_id.as_deref(),
+                ));
+            }
+            (lives, events)
         };
         for handle in live_handles {
             let live = handle.lock().await;
@@ -238,6 +253,17 @@ impl HubStreamBridge {
                 context: Some(ctx),
                 ..Default::default()
             });
+        }
+        if !idle_round_events.is_empty() {
+            let out_ch = app
+                .try_state::<ActiveRequests>()
+                .and_then(|requests| current_chat_output_channel(&requests));
+            for event in idle_round_events {
+                crate::vcp_modules::chat::voice_service::feed_chat_event(app, &event);
+                if let Some(ref ch) = out_ch {
+                    let _ = ch.send(event);
+                }
+            }
         }
     }
 
@@ -376,7 +402,7 @@ impl HubStreamBridge {
         let topic = topic_ref.to_topic_key();
         let active_set: HashSet<&str> = active_reply_ids.iter().map(String::as_str).collect();
 
-        let orphans: Vec<Arc<Mutex<HubLiveTurn>>> = {
+        let (orphans, surviving_live, orphan_pending, deferred_pending_ids) = {
             let mut st = self.state.lock().await;
             let orphan_keys: Vec<MessageKey> = st
                 .live_turns
@@ -384,16 +410,95 @@ impl HubStreamBridge {
                 .filter(|k| k.topic == topic && !active_set.contains(k.msg_id.as_str()))
                 .cloned()
                 .collect();
-            let mut removed = Vec::with_capacity(orphan_keys.len());
+            let mut removed_live = Vec::with_capacity(orphan_keys.len());
             for key in orphan_keys {
                 if let Some(handle) = st.live_turns.remove(&key) {
-                    removed.push(handle);
+                    removed_live.push(handle);
                 }
             }
-            removed
+            let surviving: Vec<Arc<Mutex<HubLiveTurn>>> = st
+                .live_turns
+                .iter()
+                .filter(|(k, _)| k.topic == topic)
+                .map(|(_, h)| h.clone())
+                .collect();
+
+            // MOB-G1: also reconcile submitted `pending_turns` on this topic so `await_hub_turn`
+            // can never hang when a turn finishes while `/ws-hub` is disconnected.
+            let has_unbound_active_reply = active_reply_ids
+                .iter()
+                .any(|rid| !st.live_turns.contains_key(&MessageKey::new(topic.clone(), rid.clone())));
+            let submitted_pending_ids: Vec<Uuid> = st
+                .pending_turns
+                .values()
+                .filter(|p| p.topic == topic && p.submitted)
+                .map(|p| p.request_id)
+                .collect();
+
+            let (removed_pending, deferred_ids) = if !has_unbound_active_reply {
+                let mut taken = Vec::with_capacity(submitted_pending_ids.len());
+                for req_id in submitted_pending_ids {
+                    if let Some(p) = st.pending_turns.remove(&req_id) {
+                        taken.push(p);
+                    }
+                }
+                (taken, Vec::new())
+            } else {
+                // Gateway emits `turn_snapshot` immediately after `view_reset` for every active
+                // reply; allow a brief grace window for that burst to bind matching pending turns,
+                // then reconcile any still-unbound submitted pending turns as orphans.
+                (Vec::new(), submitted_pending_ids)
+            };
+
+            (removed_live, surviving, removed_pending, deferred_ids)
         };
 
-        if orphans.is_empty() {
+        // Reset `last_seq` on surviving live turns so a gateway-rebuilt `turn_snapshot` after
+        // `view_reset` (whose `seq` restarts from 1) is never dropped by the monotonic seq guard.
+        for handle in surviving_live {
+            let mut live = handle.lock().await;
+            live.last_seq = 0;
+        }
+
+        if !deferred_pending_ids.is_empty() {
+            let bridge = self.clone();
+            let app_c = app.clone();
+            let hub_c = hub.clone();
+            let topic_c = topic.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let still_unbound: Vec<HubPendingTurn> = {
+                    let mut st = bridge.state.lock().await;
+                    let mut taken = Vec::new();
+                    for req_id in deferred_pending_ids {
+                        if let Some(p) = st.pending_turns.remove(&req_id) {
+                            taken.push(p);
+                        }
+                    }
+                    taken
+                };
+                if still_unbound.is_empty() {
+                    return;
+                }
+                let dec_count = still_unbound.len();
+                for mut p in still_unbound {
+                    let dummy_key = MessageKey::new(p.topic.clone(), "");
+                    p.output.send_activity(&dummy_key, p.request_id, false);
+                    if let Some(tx) = p.done_tx.take() {
+                        let _ = tx.send(HubTurnOutcome::OrphanReconciled);
+                    }
+                }
+                {
+                    let mut st = bridge.state.lock().await;
+                    for _ in 0..dec_count {
+                        st.dec_turn_subscription(&topic_c);
+                    }
+                }
+                hub_c.refresh_topic_on_demand(app_c, topic_c);
+            });
+        }
+
+        if orphans.is_empty() && orphan_pending.is_empty() {
             return;
         }
 
@@ -421,6 +526,15 @@ impl HubStreamBridge {
                 dec_count += 1;
             }
             if let Some(tx) = live.done_tx.take() {
+                let _ = tx.send(HubTurnOutcome::OrphanReconciled);
+            }
+        }
+
+        for mut p in orphan_pending {
+            let dummy_key = MessageKey::new(p.topic.clone(), "");
+            p.output.send_activity(&dummy_key, p.request_id, false);
+            dec_count += 1;
+            if let Some(tx) = p.done_tx.take() {
                 let _ = tx.send(HubTurnOutcome::OrphanReconciled);
             }
         }
@@ -497,6 +611,18 @@ impl HubStreamBridge {
         let mut live = handle.lock().await;
         if live.ended {
             return;
+        }
+        // MOB-G8: monotonic seq guard prevents stale/reordered snapshots from rolling back text.
+        if seq > 0 && live.last_seq > 0 {
+            if seq < live.last_seq {
+                return;
+            }
+            if seq == live.last_seq
+                && content == live.aurora.full_text
+                && live.has_emitted_thinking
+            {
+                return;
+            }
         }
 
         if !live.has_emitted_thinking {
@@ -1339,10 +1465,17 @@ fn take_matching_pending_turn(
             return pending.remove(&req_id);
         }
     }
-    // 3. Fallback: single submitted pending turn on this topic
+    // 3. Fallback: single submitted pending turn on this topic whose entryId does not conflict
     let submitted_ids: Vec<Uuid> = pending
         .values()
-        .filter(|p| &p.topic == topic && p.submitted)
+        .filter(|p| {
+            &p.topic == topic
+                && p.submitted
+                && match (entry_id.filter(|s| !s.is_empty()), p.entry_id.as_deref()) {
+                    (Some(frame_eid), Some(pending_eid)) => frame_eid == pending_eid,
+                    _ => true,
+                }
+        })
         .map(|p| p.request_id)
         .collect();
     if submitted_ids.len() == 1 {
@@ -1639,7 +1772,9 @@ pub(crate) async fn submit_chat_with_attachment_heal(
                 let mime = att_meta.map(|a| a.mime_type.as_str());
                 hub.upload_cas_attachment(app, hash, name, mime, true)
                     .await
-                    .map_err(|err| HubClientError::Transport(format!("附件补传失败 ({hash}): {err}")))?;
+                    .map_err(|err| {
+                        HubClientError::Transport(format!("附件补传失败 ({hash}): {err}"))
+                    })?;
             }
             client.chat_submit(request).await.map_err(|err| match err {
                 HubClientError::AttachmentMissing { .. } => HubClientError::AttachmentMissing {

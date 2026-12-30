@@ -6,23 +6,25 @@
 //! scopes concurrently with strict FIFO ordering per `scope_key` and
 //! owner-before-topic causality.
 
+use super::apply::purge_remote_messages_in_topic;
+use super::attachments::HubAttachmentUploadError;
 use super::client::{HubClient, HubClientError};
 use super::manager::HubConnectionManager;
 use super::types::{
     clamp_loaded_ranges, merge_loaded_ranges, parse_loaded_ranges, serialize_loaded_ranges,
-    HubOutboxItemDto, HubOutboxRejectedEvent, HubOutboxStatusDto, HubTurnAppendAttachment,
-    HubTurnAppendMessage, HubTurnAppendRequest, HubTurnAppendResponse, HubTurnForkedEvent,
-    LoadedRange,
+    synced_tail_range, HubOutboxItemDto, HubOutboxRejectedEvent, HubOutboxStatusDto,
+    HubTurnAppendAttachment, HubTurnAppendMessage, HubTurnAppendRequest, HubTurnAppendResponse,
+    HubTurnForkedEvent, LoadedRange,
 };
 use crate::vcp_modules::db_manager::DbState;
-use crate::vcp_modules::infra::utils::{is_valid_cas_hash, now_millis};
+use crate::vcp_modules::infra::utils::{calculate_sha256, is_valid_cas_hash, now_millis};
 use crate::vcp_modules::topic_types::{recompute_topic_activity, TopicKey};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
@@ -33,6 +35,28 @@ const MAX_CONCURRENT_SCOPES: usize = 3;
 const MAX_ONLINE_RETRIES: i32 = 12;
 const INITIAL_BACKOFF_MS: i64 = 1_000;
 const MAX_BACKOFF_MS: i64 = 60_000;
+
+/// Monotonic epoch bumped whenever a destructive Outbox op (`message.delete`,
+/// `messages.truncate_after`, `topic.delete`, `owner.delete`) is enqueued OR completed.
+/// Paginator & Bulk snapshot this BEFORE HTTP fetch and verify inside the SQLite write tx
+/// so in-flight pre-delete responses can never resurrect rows after `complete_row` deletes
+/// the Outbox shield row.
+static DESTRUCTIVE_OUTBOX_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn current_destructive_outbox_epoch() -> u64 {
+    DESTRUCTIVE_OUTBOX_EPOCH.load(Ordering::Acquire)
+}
+
+pub(crate) fn bump_destructive_outbox_epoch() -> u64 {
+    DESTRUCTIVE_OUTBOX_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn is_destructive_op_type(op_type: &str) -> bool {
+    matches!(
+        op_type,
+        "message.delete" | "messages.truncate_after" | "topic.delete" | "owner.delete"
+    )
+}
 
 /// Strongly typed Outbox operation taxonomy (Step 3 + Step 4, zero SQL CHECK).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -159,6 +183,7 @@ struct OutboxRow {
     target_id: String,
     payload_json: String,
     retry_count: i32,
+    created_at: i64,
 }
 
 // ============================================================================
@@ -476,12 +501,9 @@ pub async fn enqueue_offline_turn_if_tracking<R: Runtime>(
             return Ok(false);
         }
 
-        let base_msg_id: Option<String> = sqlx::query_scalar(
-            "SELECT msg_id FROM messages
-             WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
-               AND deleted_at IS NULL AND remote_ordinal IS NOT NULL
-             ORDER BY remote_ordinal DESC
-             LIMIT 1",
+        let topic_window_meta: Option<(Option<i64>, String, i64)> = sqlx::query_as(
+            "SELECT remote_msg_count, loaded_ranges_json, last_synced_seq FROM topics
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
         )
         .bind(&key.owner_type)
         .bind(&key.owner_id)
@@ -489,6 +511,32 @@ pub async fn enqueue_offline_turn_if_tracking<R: Runtime>(
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+
+        // Constrain `baseMsgId` strictly to `synced_tail_range` so an `Around`-only
+        // mid-history island never masquerades as the synced tail base.
+        let tail_seg = topic_window_meta.and_then(|(remote_cnt, ranges_json, synced_seq)| {
+            let ranges = parse_loaded_ranges(&ranges_json);
+            synced_tail_range(&ranges, remote_cnt, synced_seq)
+        });
+        let base_msg_id: Option<String> = match tail_seg {
+            Some(tail) => sqlx::query_scalar(
+                "SELECT msg_id FROM messages
+                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
+                   AND deleted_at IS NULL
+                   AND remote_ordinal BETWEEN ? AND ?
+                 ORDER BY remote_ordinal DESC
+                 LIMIT 1",
+            )
+            .bind(&key.owner_type)
+            .bind(&key.owner_id)
+            .bind(&key.topic_id)
+            .bind(tail.lo())
+            .bind(tail.hi())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?,
+            None => None,
+        };
 
         enqueue_turn_append_in_tx(&mut tx, key, &to_enqueue, base_msg_id.as_deref()).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
@@ -545,7 +593,9 @@ pub async fn enqueue_message_delete_in_tx(
         target,
         &json!({ "msgIds": remote_msg_ids }),
     )
-    .await
+    .await?;
+    bump_destructive_outbox_epoch();
+    Ok(())
 }
 
 /// Coalesced `messages.truncate_after` enqueue (ONLY call when anchor has `remote_ordinal IS NOT NULL`).
@@ -583,7 +633,9 @@ pub async fn enqueue_messages_truncate_after_in_tx(
         anchor_msg_id,
         &json!({ "anchorMsgId": anchor_msg_id }),
     )
-    .await
+    .await?;
+    bump_destructive_outbox_epoch();
+    Ok(())
 }
 
 /// Coalesced `attachment.set_hidden` enqueue (ONLY call when message has `remote_ordinal IS NOT NULL`).
@@ -827,6 +879,7 @@ pub async fn enqueue_owner_delete_in_tx(
     .map_err(|e| e.to_string())?;
 
     if had_unpushed_create {
+        bump_destructive_outbox_epoch();
         return Ok(());
     }
 
@@ -840,7 +893,9 @@ pub async fn enqueue_owner_delete_in_tx(
         owner_id,
         &json!({ "ownerId": owner_id }),
     )
-    .await
+    .await?;
+    bump_destructive_outbox_epoch();
+    Ok(())
 }
 
 pub async fn enqueue_avatar_upload_in_tx(
@@ -990,6 +1045,7 @@ pub async fn enqueue_topic_delete_in_tx(
     .map_err(|e| e.to_string())?;
 
     if had_unpushed_create {
+        bump_destructive_outbox_epoch();
         return Ok(());
     }
 
@@ -1003,7 +1059,9 @@ pub async fn enqueue_topic_delete_in_tx(
         &key.topic_id,
         &json!({ "topicId": key.topic_id }),
     )
-    .await
+    .await?;
+    bump_destructive_outbox_epoch();
+    Ok(())
 }
 
 pub async fn enqueue_topic_branch_in_tx(
@@ -1711,7 +1769,7 @@ impl OutboxEngine {
         let row = if force_immediate {
             sqlx::query(
                 "SELECT seq, op_id, scope_key, op_type, owner_type, owner_id, topic_id,
-                        target_id, payload_json, retry_count
+                        target_id, payload_json, retry_count, created_at
                  FROM offline_outbox
                  WHERE scope_key = ? AND status IN ('pending', 'retry_wait')
                  ORDER BY seq ASC LIMIT 1",
@@ -1723,7 +1781,7 @@ impl OutboxEngine {
         } else {
             sqlx::query(
                 "SELECT seq, op_id, scope_key, op_type, owner_type, owner_id, topic_id,
-                        target_id, payload_json, retry_count
+                        target_id, payload_json, retry_count, created_at
                  FROM offline_outbox
                  WHERE scope_key = ?
                    AND (status = 'pending' OR (status = 'retry_wait' AND next_retry_at <= ?))
@@ -1752,6 +1810,7 @@ impl OutboxEngine {
             target_id: row.try_get("target_id").map_err(|e| e.to_string())?,
             payload_json: row.try_get("payload_json").map_err(|e| e.to_string())?,
             retry_count: row.try_get("retry_count").map_err(|e| e.to_string())?,
+            created_at: row.try_get("created_at").map_err(|e| e.to_string())?,
         };
 
         sqlx::query("UPDATE offline_outbox SET status = 'inflight', updated_at = ? WHERE seq = ?")
@@ -1818,6 +1877,9 @@ impl OutboxEngine {
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
+        if is_destructive_op_type(&row.op_type) {
+            bump_destructive_outbox_epoch();
+        }
         let emit = match post {
             PostSuccessAction::None => None,
             PostSuccessAction::MarkTopicRemoteCreated(key) => {
@@ -1881,24 +1943,29 @@ impl OutboxEngine {
                 migrated_msg_ids,
                 resp,
             } => {
-                let migrated_count = commit_continuation_fork_in_tx(
+                let (migrated_count, source_soft_deleted) = commit_continuation_fork_in_tx(
                     &mut tx,
                     &source_key,
                     &fork_key,
                     &fork_title,
+                    &reason,
                     &migrated_msg_ids,
                     &resp,
                 )
                 .await?;
-                Some(PostCommitEmit::TurnForked(HubTurnForkedEvent {
-                    owner_type: fork_key.owner_type,
-                    owner_id: fork_key.owner_id,
-                    source_topic_id: source_key.topic_id,
-                    new_topic_id: fork_key.topic_id,
-                    title: fork_title,
-                    migrated_count,
-                    reason,
-                }))
+                Some(PostCommitEmit::TurnForked {
+                    event: HubTurnForkedEvent {
+                        owner_type: fork_key.owner_type,
+                        owner_id: fork_key.owner_id,
+                        source_topic_id: source_key.topic_id.clone(),
+                        new_topic_id: fork_key.topic_id,
+                        title: fork_title,
+                        migrated_count,
+                        reason,
+                    },
+                    source_key,
+                    source_soft_deleted,
+                })
             }
         };
         tx.commit().await.map_err(|e| e.to_string())?;
@@ -1922,7 +1989,21 @@ impl OutboxEngine {
                     }),
                 );
             }
-            PostCommitEmit::TurnForked(event) => {
+            PostCommitEmit::TurnForked {
+                event,
+                source_key,
+                source_soft_deleted,
+            } => {
+                let archived_topics = if event.reason == "topic_archived" {
+                    vec![source_key.clone()]
+                } else {
+                    Vec::new()
+                };
+                let soft_deleted_topics = if source_soft_deleted {
+                    vec![source_key]
+                } else {
+                    Vec::new()
+                };
                 let _ = app.emit(
                     "vcp-hub-directory-updated",
                     json!({
@@ -1931,9 +2012,9 @@ impl OutboxEngine {
                         "dirtyTopics": [],
                         "historyResetTopics": [],
                         "recoveredTopics": [],
-                        "archivedTopics": [],
+                        "archivedTopics": archived_topics,
                         "unboundTopics": [],
-                        "softDeletedTopics": [],
+                        "softDeletedTopics": soft_deleted_topics,
                     }),
                 );
                 let _ = app.emit(
@@ -2054,15 +2135,10 @@ impl OutboxEngine {
                 {
                     Ok(_) => Ok(PostSuccessAction::None),
                     Err(err) => {
-                        if err.contains("413")
-                            || err.contains("415")
-                            || err.contains("400")
-                            || err.contains("SHA-256")
-                            || err.contains("无法解析本地 CAS")
-                        {
-                            Err(OpExecError::Reject(err))
+                        if err.is_permanent_rejection() {
+                            Err(OpExecError::Reject(err.to_string()))
                         } else {
-                            Err(OpExecError::Retryable(err))
+                            Err(OpExecError::Retryable(err.to_string()))
                         }
                     }
                 }
@@ -2081,7 +2157,7 @@ impl OutboxEngine {
                     .patch_message(&row.op_id, &key, msg_id, content, updated_at)
                     .await
                     .map(|_| PostSuccessAction::None)
-                    .map_err(|e| classify_client_error(e, false))
+                    .map_err(classify_client_error)
             }
             OutboxOpType::MessageDelete => {
                 let msg_ids: Vec<String> = payload
@@ -2105,7 +2181,7 @@ impl OutboxEngine {
                         if e.is_not_found() {
                             Ok(PostSuccessAction::None)
                         } else {
-                            Err(classify_client_error(e, true))
+                            Err(classify_client_error(e))
                         }
                     })
             }
@@ -2118,7 +2194,7 @@ impl OutboxEngine {
                     .truncate_after(&row.op_id, &key, anchor_msg_id)
                     .await
                     .map(|_| PostSuccessAction::None)
-                    .map_err(|e| classify_client_error(e, false))
+                    .map_err(classify_client_error)
             }
             OutboxOpType::AttachmentSetHidden => {
                 let msg_id = payload
@@ -2138,7 +2214,7 @@ impl OutboxEngine {
                     .set_attachment_hidden(&row.op_id, &key, msg_id, hash, hidden, order)
                     .await
                     .map(|_| PostSuccessAction::None)
-                    .map_err(|e| classify_client_error(e, false))
+                    .map_err(classify_client_error)
             }
             OutboxOpType::AttachmentDelete => {
                 let msg_id = payload
@@ -2158,7 +2234,7 @@ impl OutboxEngine {
                         if e.is_not_found() {
                             Ok(PostSuccessAction::None)
                         } else {
-                            Err(classify_client_error(e, true))
+                            Err(classify_client_error(e))
                         }
                     })
             }
@@ -2173,13 +2249,13 @@ impl OutboxEngine {
                     .create_owner(&row.op_id, &row.owner_type, owner_id, name, config)
                     .await
                     .map(|_| PostSuccessAction::None)
-                    .map_err(|e| classify_client_error(e, false))
+                    .map_err(classify_client_error)
             }
             OutboxOpType::OwnerPatch => client
                 .patch_owner(&row.op_id, &row.owner_type, &row.owner_id, &payload)
                 .await
                 .map(|_| PostSuccessAction::None)
-                .map_err(|e| classify_client_error(e, false)),
+                .map_err(classify_client_error),
             OutboxOpType::OwnerDelete => client
                 .delete_owner(&row.op_id, &row.owner_type, &row.owner_id)
                 .await
@@ -2188,7 +2264,7 @@ impl OutboxEngine {
                     if e.is_not_found() {
                         Ok(PostSuccessAction::None)
                     } else {
-                        Err(classify_client_error(e, true))
+                        Err(classify_client_error(e))
                     }
                 }),
             OutboxOpType::AvatarUpload => {
@@ -2216,7 +2292,7 @@ impl OutboxEngine {
                     )
                     .await
                     .map(|_| PostSuccessAction::None)
-                    .map_err(|e| classify_client_error(e, false))
+                    .map_err(classify_client_error)
             }
             OutboxOpType::TopicCreate => {
                 let topic_id = payload
@@ -2237,13 +2313,13 @@ impl OutboxEngine {
                             topic_id,
                         ))
                     })
-                    .map_err(|e| classify_client_error(e, false))
+                    .map_err(classify_client_error)
             }
             OutboxOpType::TopicPatch => client
                 .patch_topic(&row.op_id, &key, &payload)
                 .await
                 .map(|_| PostSuccessAction::None)
-                .map_err(|e| classify_client_error(e, false)),
+                .map_err(classify_client_error),
             OutboxOpType::TopicDelete => client
                 .delete_topic(&row.op_id, &key)
                 .await
@@ -2252,7 +2328,7 @@ impl OutboxEngine {
                     if e.is_not_found() {
                         Ok(PostSuccessAction::None)
                     } else {
-                        Err(classify_client_error(e, true))
+                        Err(classify_client_error(e))
                     }
                 }),
             OutboxOpType::TopicBranch => {
@@ -2287,7 +2363,7 @@ impl OutboxEngine {
                         key: TopicKey::new(&row.owner_type, &row.owner_id, new_topic_id),
                         msg_count: resp.msg_count,
                     })
-                    .map_err(|e| classify_client_error(e, false))
+                    .map_err(classify_client_error)
             }
             OutboxOpType::TopicArchive => client
                 .archive_topic(&row.op_id, &key)
@@ -2296,12 +2372,12 @@ impl OutboxEngine {
                     key,
                     archived_at: resp.archived_at,
                 })
-                .map_err(|e| classify_client_error(e, false)),
+                .map_err(classify_client_error),
             OutboxOpType::TopicUnarchive => client
                 .unarchive_topic(&row.op_id, &key)
                 .await
                 .map(|_| PostSuccessAction::None)
-                .map_err(|e| classify_client_error(e, false)),
+                .map_err(classify_client_error),
             OutboxOpType::TurnAppend => {
                 let msg_ids: Vec<String> = payload
                     .get("msgIds")
@@ -2377,7 +2453,7 @@ impl OutboxEngine {
                         )
                         .await
                     }
-                    Err(err) => Err(classify_client_error(err, false)),
+                    Err(err) => Err(classify_client_error(err)),
                 }
             }
         }
@@ -2547,7 +2623,11 @@ enum PostCommitEmit {
         key: TopicKey,
         written_messages: usize,
     },
-    TurnForked(HubTurnForkedEvent),
+    TurnForked {
+        event: HubTurnForkedEvent,
+        source_key: TopicKey,
+        source_soft_deleted: bool,
+    },
 }
 
 enum OpExecError {
@@ -2680,7 +2760,7 @@ async fn append_turn_with_attachment_heal(
                 };
                 hub.upload_cas_attachment(app, &hash, &name, mime.as_deref(), true)
                     .await
-                    .map_err(HubClientError::Transport)?;
+                    .map_err(HubAttachmentUploadError::into_client_error)?;
             }
             client.append_topic_turn(op_id, key, req).await
         }
@@ -2728,31 +2808,38 @@ async fn execute_continuation_fork(
         }
     );
 
-    let now = now_millis();
-    let op_tag: String = row
-        .op_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(6)
-        .collect();
-    let fork_topic_id = if source_key.owner_type == "group" {
-        format!("group_topic_{now}_{op_tag}")
+    // Deterministic fork_topic_id from row.created_at + op_id hash ensures 100% retry
+    // idempotency across Gateway `OpIdCache` hits, and prefer the `topic_id` returned by desktop.
+    let deterministic_ts = row.created_at.max(0);
+    let op_hash = calculate_sha256(row.op_id.as_bytes());
+    let op_tag = &op_hash[..8];
+    let requested_fork_topic_id = if source_key.owner_type == "group" {
+        format!("group_topic_{deterministic_ts}_{op_tag}")
     } else {
-        format!("topic_{now}_{op_tag}")
+        format!("topic_{deterministic_ts}_{op_tag}")
     };
-    let fork_key = TopicKey::new(&source_key.owner_type, &source_key.owner_id, &fork_topic_id);
 
     let create_op_id = format!("{}-fork-create", row.op_id);
-    client
+    let created = client
         .create_topic(
             &create_op_id,
-            &fork_key.owner_type,
-            &fork_key.owner_id,
-            &fork_key.topic_id,
+            &source_key.owner_type,
+            &source_key.owner_id,
+            &requested_fork_topic_id,
             &fork_title,
         )
         .await
-        .map_err(|e| classify_client_error(e, false))?;
+        .map_err(classify_client_error)?;
+    let actual_fork_topic_id = if !created.topic_id.trim().is_empty() {
+        created.topic_id.trim().to_string()
+    } else {
+        requested_fork_topic_id
+    };
+    let fork_key = TopicKey::new(
+        &source_key.owner_type,
+        &source_key.owner_id,
+        &actual_fork_topic_id,
+    );
 
     let fork_req = HubTurnAppendRequest {
         base_msg_id: None,
@@ -2769,7 +2856,7 @@ async fn execute_continuation_fork(
         &fork_req,
     )
     .await
-    .map_err(|e| classify_client_error(e, false))?;
+    .map_err(classify_client_error)?;
 
     Ok(PostSuccessAction::CommitContinuationFork {
         source_key: source_key.clone(),
@@ -2836,8 +2923,15 @@ async fn promote_turn_append_in_tx(
         let clamped = clamp_loaded_ranges(merged, next_count);
         let next_ranges_json = serialize_loaded_ranges(&clamped);
         let topic_seq = resp.topic_seq.max(0);
+        let single_contiguous_tail = clamped.is_empty()
+            || (clamped.len() == 1 && (next_count == 0 || clamped[0].hi() + 1 >= next_count));
+        let advance_synced_seq = if topic_seq > 0 && single_contiguous_tail {
+            topic_seq
+        } else {
+            0
+        };
         // Guard `last_synced_seq`: only advance when Desktop returned a non-zero `topicSeq`
-        // so async mirror lag never skips subsequent remote changes.
+        // AND merged loaded ranges form a single contiguous coverage with the tail.
         sqlx::query(
             "UPDATE topics
              SET remote_msg_count = ?,
@@ -2852,8 +2946,8 @@ async fn promote_turn_append_in_tx(
         .bind(&resp.revision)
         .bind(&resp.revision)
         .bind(topic_seq)
-        .bind(topic_seq)
-        .bind(topic_seq)
+        .bind(advance_synced_seq)
+        .bind(advance_synced_seq)
         .bind(&key.owner_type)
         .bind(&key.owner_id)
         .bind(&key.topic_id)
@@ -2871,9 +2965,10 @@ async fn commit_continuation_fork_in_tx(
     source_key: &TopicKey,
     fork_key: &TopicKey,
     fork_title: &str,
+    reason: &str,
     migrated_msg_ids: &[String],
     resp: &HubTurnAppendResponse,
-) -> Result<usize, String> {
+) -> Result<(usize, bool), String> {
     let now = now_millis();
     let ordinal_map: HashMap<&str, i64> = resp
         .assigned_ordinals
@@ -3141,12 +3236,72 @@ async fn commit_continuation_fork_in_tx(
         .map_err(|e| e.to_string())?;
     }
 
-    recompute_topic_activity(tx, source_key).await?;
+    if reason == "topic_not_found" {
+        // Desktop no longer has this topic; purge stale cached remote rows too.
+        purge_remote_messages_in_topic(tx, source_key, false).await?;
+    }
+
+    let remaining_source_msgs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+    )
+    .bind(&source_key.owner_type)
+    .bind(&source_key.owner_id)
+    .bind(&source_key.topic_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut source_soft_deleted = false;
+    if remaining_source_msgs == 0 {
+        if reason == "topic_archived" {
+            sqlx::query(
+                "UPDATE topics
+                 SET is_archived = 1,
+                     archived_at = COALESCE(archived_at, ?),
+                     updated_at = MAX(updated_at, ?)
+                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(&source_key.owner_type)
+            .bind(&source_key.owner_id)
+            .bind(&source_key.topic_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        } else {
+            let res = sqlx::query(
+                "UPDATE topics
+                 SET deleted_at = COALESCE(deleted_at, ?),
+                     remote_msg_count = NULL,
+                     remote_last_message_at = 0,
+                     remote_revision = NULL,
+                     loaded_ranges_json = '[]',
+                     remote_change_seq = 0,
+                     last_synced_seq = 0,
+                     msg_count = 0
+                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+            )
+            .bind(now)
+            .bind(&source_key.owner_type)
+            .bind(&source_key.owner_id)
+            .bind(&source_key.topic_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            source_soft_deleted = res.rows_affected() > 0;
+        }
+    }
+
+    if !source_soft_deleted {
+        recompute_topic_activity(tx, source_key).await?;
+    }
     recompute_topic_activity(tx, fork_key).await?;
-    Ok(migrated_count)
+    Ok((migrated_count, source_soft_deleted))
 }
 
-fn classify_client_error(err: HubClientError, _is_idempotent_delete: bool) -> OpExecError {
+fn classify_client_error(err: HubClientError) -> OpExecError {
     if err.is_retryable() {
         OpExecError::Retryable(err.to_string())
     } else if matches!(err, HubClientError::Unauthorized(_)) {
@@ -3430,11 +3585,12 @@ mod tests {
         tx.commit().await.unwrap();
 
         let mut tx = db.write_transaction("test.fork.commit").await.unwrap();
-        let migrated = commit_continuation_fork_in_tx(
+        let (migrated, source_deleted) = commit_continuation_fork_in_tx(
             &mut tx,
             &archived_key,
             &fork_key,
             "归档话题 · 离线续聊",
+            "topic_archived",
             &["u_f1".into()],
             &HubTurnAppendResponse {
                 ok: true,
@@ -3452,6 +3608,7 @@ mod tests {
         .await
         .unwrap();
         tx.commit().await.unwrap();
+        assert!(!source_deleted);
         assert_eq!(
             migrated, 2,
             "both promoted turn and pending local turn migrate together"

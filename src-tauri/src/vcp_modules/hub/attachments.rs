@@ -5,7 +5,7 @@
 //!   staging to uphold D6 zero-orphan guarantee; consumed directly by Step 3
 //!   online `submit` and Unified Outbox).
 
-use super::client::{chatcore_extension, sanitize_upload_filename, HubClient};
+use super::client::{chatcore_extension, sanitize_upload_filename, HubClient, HubClientError};
 use super::types::{
     HubAttachmentDownloadProgress, HubAttachmentDownloadResult, HubAttachmentUploadResponse,
     HubAttachmentUploadStatusEvent, HubUploadedAttachmentDto,
@@ -14,6 +14,7 @@ use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::infra::file_manager;
 use crate::vcp_modules::infra::utils::is_valid_cas_hash;
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -25,14 +26,57 @@ const DOWNLOAD_PROGRESS_THROTTLE: Duration = Duration::from_millis(120);
 const UPLOAD_CONCURRENCY: usize = 2;
 const UPLOADED_CACHE_MAX_ENTRIES: usize = 2048;
 
-type InflightMap<T> = Arc<StdMutex<HashMap<String, watch::Receiver<Option<Result<T, String>>>>>>;
+#[derive(Debug, Clone)]
+pub enum HubAttachmentUploadError {
+    InvalidHash(String),
+    CasMissing(String),
+    Offline(String),
+    Client(HubClientError),
+    Internal(String),
+}
 
-struct SingleFlightGuard<T> {
-    map: InflightMap<T>,
+impl HubAttachmentUploadError {
+    pub fn is_permanent_rejection(&self) -> bool {
+        match self {
+            Self::InvalidHash(_) | Self::CasMissing(_) => true,
+            Self::Offline(_) | Self::Internal(_) => false,
+            Self::Client(err) => {
+                !err.is_retryable() && !matches!(err, HubClientError::Unauthorized(_))
+            }
+        }
+    }
+
+    pub fn into_client_error(self) -> HubClientError {
+        match self {
+            Self::Client(err) => err,
+            Self::InvalidHash(msg) | Self::CasMissing(msg) => HubClientError::BadRequest(msg),
+            Self::Offline(msg) | Self::Internal(msg) => HubClientError::Transport(msg),
+        }
+    }
+}
+
+impl fmt::Display for HubAttachmentUploadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidHash(msg)
+            | Self::CasMissing(msg)
+            | Self::Offline(msg)
+            | Self::Internal(msg) => write!(f, "{msg}"),
+            Self::Client(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for HubAttachmentUploadError {}
+
+type InflightMap<T, E = String> = Arc<StdMutex<HashMap<String, watch::Receiver<Option<Result<T, E>>>>>>;
+
+struct SingleFlightGuard<T, E = String> {
+    map: InflightMap<T, E>,
     key: String,
 }
 
-impl<T> Drop for SingleFlightGuard<T> {
+impl<T, E> Drop for SingleFlightGuard<T, E> {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.map.lock() {
             guard.remove(&self.key);
@@ -63,12 +107,15 @@ impl Drop for TempFileGuard {
     }
 }
 
-enum SingleFlightSlot<T> {
-    Leader(watch::Sender<Option<Result<T, String>>>, SingleFlightGuard<T>),
-    Follower(watch::Receiver<Option<Result<T, String>>>),
+enum SingleFlightSlot<T, E = String> {
+    Leader(watch::Sender<Option<Result<T, E>>>, SingleFlightGuard<T, E>),
+    Follower(watch::Receiver<Option<Result<T, E>>>),
 }
 
-fn acquire_single_flight<T: Clone>(map: &InflightMap<T>, key: &str) -> SingleFlightSlot<T> {
+fn acquire_single_flight<T: Clone, E: Clone>(
+    map: &InflightMap<T, E>,
+    key: &str,
+) -> SingleFlightSlot<T, E> {
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(rx) = guard.get(key) {
         return SingleFlightSlot::Follower(rx.clone());
@@ -84,19 +131,16 @@ fn acquire_single_flight<T: Clone>(map: &InflightMap<T>, key: &str) -> SingleFli
     )
 }
 
-async fn wait_single_flight<T: Clone>(
-    mut rx: watch::Receiver<Option<Result<T, String>>>,
-    cancelled_msg: &str,
-) -> Result<T, String> {
+async fn wait_single_flight<T: Clone, E: Clone>(
+    mut rx: watch::Receiver<Option<Result<T, E>>>,
+    on_cancelled: impl FnOnce() -> E,
+) -> Result<T, E> {
     loop {
         if let Some(result) = rx.borrow().clone() {
             return result;
         }
         if rx.changed().await.is_err() {
-            return rx
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| Err(cancelled_msg.to_string()));
+            return rx.borrow().clone().unwrap_or_else(|| Err(on_cancelled()));
         }
     }
 }
@@ -112,7 +156,7 @@ struct CachedUploadReceipt {
 
 pub struct HubAttachmentCoordinator {
     download_inflight: InflightMap<HubAttachmentDownloadResult>,
-    upload_inflight: InflightMap<HubAttachmentUploadResponse>,
+    upload_inflight: InflightMap<HubAttachmentUploadResponse, HubAttachmentUploadError>,
     uploaded_cache: StdMutex<HashMap<(String, String, String), CachedUploadReceipt>>,
     upload_semaphore: Arc<Semaphore>,
 }
@@ -234,7 +278,7 @@ impl HubAttachmentCoordinator {
 
         let (tx, _guard) = match acquire_single_flight(&self.download_inflight, &normalized_hash) {
             SingleFlightSlot::Follower(rx) => {
-                return wait_single_flight(rx, "附件下载已取消").await;
+                return wait_single_flight(rx, || "附件下载已取消".to_string()).await;
             }
             SingleFlightSlot::Leader(tx, guard) => (tx, guard),
         };
@@ -396,8 +440,9 @@ impl HubAttachmentCoordinator {
         original_name: &str,
         mime_hint: Option<&str>,
         force: bool,
-    ) -> Result<HubAttachmentUploadResponse, String> {
-        let attachments_dir = file_manager::get_attachments_root_dir(app)?;
+    ) -> Result<HubAttachmentUploadResponse, HubAttachmentUploadError> {
+        let attachments_dir = file_manager::get_attachments_root_dir(app)
+            .map_err(HubAttachmentUploadError::Internal)?;
         self.upload_cas_attachment_at(
             app,
             db,
@@ -424,18 +469,22 @@ impl HubAttachmentCoordinator {
         original_name: &str,
         mime_hint: Option<&str>,
         force: bool,
-    ) -> Result<HubAttachmentUploadResponse, String> {
+    ) -> Result<HubAttachmentUploadResponse, HubAttachmentUploadError> {
         let normalized_hash = hash.trim().to_ascii_lowercase();
         if !is_valid_cas_hash(&normalized_hash) {
-            return Err("待上传附件缺少有效的 64 位 SHA-256 哈希".to_string());
+            return Err(HubAttachmentUploadError::InvalidHash(
+                "待上传附件缺少有效的 64 位 SHA-256 哈希".to_string(),
+            ));
         }
 
         let cas =
             file_manager::resolve_attachment_cas_file_at(attachments_dir, &db.pool, &normalized_hash)
                 .await
-                .map_err(|e| format!("无法解析本地 CAS 附件: {e}"))?;
+                .map_err(|e| HubAttachmentUploadError::CasMissing(format!("无法解析本地 CAS 附件: {e}")))?;
 
-        let client = client.ok_or_else(|| "VChat 中枢当前未在线，无法上传附件".to_string())?;
+        let client = client.ok_or_else(|| {
+            HubAttachmentUploadError::Offline("VChat 中枢当前未在线，无法上传附件".to_string())
+        })?;
         let display_name = if original_name.trim().is_empty() {
             cas.path
                 .file_name()
@@ -501,7 +550,10 @@ impl HubAttachmentCoordinator {
         let inflight_key = format!("{normalized_hash}{desktop_ext}");
         let (tx, _guard) = match acquire_single_flight(&self.upload_inflight, &inflight_key) {
             SingleFlightSlot::Follower(rx) => {
-                return wait_single_flight(rx, "附件上传已取消").await;
+                return wait_single_flight(rx, || {
+                    HubAttachmentUploadError::Offline("附件上传已取消".to_string())
+                })
+                .await;
             }
             SingleFlightSlot::Leader(tx, guard) => (tx, guard),
         };
@@ -532,12 +584,12 @@ impl HubAttachmentCoordinator {
         display_name: &str,
         desktop_ext: &str,
         effective_mime: &str,
-    ) -> Result<HubAttachmentUploadResponse, String> {
+    ) -> Result<HubAttachmentUploadResponse, HubAttachmentUploadError> {
         let _permit = self
             .upload_semaphore
             .acquire()
             .await
-            .map_err(|_| "附件上传并发控制已关闭".to_string())?;
+            .map_err(|_| HubAttachmentUploadError::Internal("附件上传并发控制已关闭".to_string()))?;
         let _ = app.emit(
             "vcp-hub-attachment-upload-status",
             HubAttachmentUploadStatusEvent {
@@ -579,10 +631,10 @@ impl HubAttachmentCoordinator {
                         hash: cas.sha256.clone(),
                         status: "error".to_string(),
                         existing: None,
-                        error: Some(msg.clone()),
+                        error: Some(msg),
                     },
                 );
-                Err(msg)
+                Err(HubAttachmentUploadError::Client(error))
             }
         }
     }
@@ -980,7 +1032,7 @@ mod tests {
             )
             .await
             .expect_err("offline upload must never return false Ok from cache");
-        assert!(offline_err.contains("未在线"));
+        assert!(offline_err.to_string().contains("未在线"));
         assert_eq!(upload_hits.load(Ordering::SeqCst), 1);
 
         // Different extension with same content uploads so Desktop creates `<hash>.png`.

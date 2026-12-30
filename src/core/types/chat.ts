@@ -224,6 +224,21 @@ export interface HubAttachmentDownloadResult {
   status: "ready" | string;
 }
 
+export interface HubAttachmentUploadStatusEvent {
+  hash: string;
+  status: "uploading" | "uploaded" | "error";
+  existing?: boolean | null;
+  error?: string | null;
+}
+
+export interface HubActivityItem {
+  ownerType: "agent" | "group";
+  ownerId: string;
+  topicId: string;
+  speaker?: string | null;
+  phase: string;
+}
+
 export interface LiveReferenceMeta {
   refOrder?: number;
   displayName: string;

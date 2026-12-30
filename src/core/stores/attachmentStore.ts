@@ -17,6 +17,7 @@ import type {
   AttachmentRegisterProgressDto,
   HubAttachmentDownloadProgress,
   HubAttachmentDownloadResult,
+  HubAttachmentUploadStatusEvent,
 } from "../types/chat";
 
 
@@ -26,7 +27,11 @@ export const useAttachmentStore = defineStore("attachment", () => {
   const stagedAttachments = ref<Attachment[]>([]);
   // 桌面附件按需下载中的实时进度，按小写 SHA-256 哈希索引（跨气泡共享进度）
   const hubDownloads = ref<Record<string, HubAttachmentDownloadProgress>>({});
+  // 附件向 VChat 中枢上传的实时状态，按小写 SHA-256 哈希索引
+  const hubUploads = ref<Record<string, HubAttachmentUploadStatusEvent>>({});
   const inflightHubDownloads = new Map<string, Promise<HubAttachmentDownloadResult>>();
+  const notificationStore = useNotificationStore();
+  let disposed = false;
 
   const clearHubDownloadState = (hash: string) => {
     const key = hash.trim().toLowerCase();
@@ -34,6 +39,15 @@ export const useAttachmentStore = defineStore("attachment", () => {
       const next = { ...hubDownloads.value };
       delete next[key];
       hubDownloads.value = next;
+    }
+  };
+
+  const clearHubUploadState = (hash: string) => {
+    const key = hash.trim().toLowerCase();
+    if (key in hubUploads.value) {
+      const next = { ...hubUploads.value };
+      delete next[key];
+      hubUploads.value = next;
     }
   };
 
@@ -80,10 +94,44 @@ export const useAttachmentStore = defineStore("attachment", () => {
   const hubAttachmentReadyListener = listen<HubAttachmentDownloadResult>(
     "vcp-hub-attachment-ready",
     (event) => {
-      if (event.payload?.hash) {
+      if (!disposed && event.payload?.hash) {
         clearHubDownloadState(event.payload.hash);
       }
     },
+  );
+
+  const hubUploadStatusListener = listen<HubAttachmentUploadStatusEvent>(
+    "vcp-hub-attachment-upload-status",
+    (event) => {
+      if (disposed) return;
+      const payload = event.payload;
+      if (!payload?.hash || notificationStore.hubStatus.standaloneMode) return;
+      const key = payload.hash.trim().toLowerCase();
+      if (!key) return;
+      if (payload.status === "uploaded") {
+        clearHubUploadState(key);
+        return;
+      }
+      if (payload.status === "uploading" || payload.status === "error") {
+        hubUploads.value = {
+          ...hubUploads.value,
+          [key]: {
+            ...payload,
+            hash: key,
+          },
+        };
+      }
+    },
+  );
+
+  const stopStandaloneUploadWatch = watch(
+    () => notificationStore.hubStatus.standaloneMode,
+    (standalone) => {
+      if (standalone) {
+        hubUploads.value = {};
+      }
+    },
+    { flush: "sync" },
   );
 
   /**
@@ -438,7 +486,10 @@ export const useAttachmentStore = defineStore("attachment", () => {
       const removed = stagedAttachments.value[index];
       if (removed.id) cancelOperation(removed.id);
       stagedAttachments.value.splice(index, 1);
-      if (removed.hash) discardUnreferencedHash(removed.hash);
+      if (removed.hash) {
+        clearHubUploadState(removed.hash);
+        discardUnreferencedHash(removed.hash);
+      }
     }
   };
 
@@ -473,17 +524,23 @@ export const useAttachmentStore = defineStore("attachment", () => {
   };
 
   onScopeDispose(() => {
+    disposed = true;
+    stopStandaloneUploadWatch();
     clearStaged();
     hubDownloads.value = {};
+    hubUploads.value = {};
     inflightHubDownloads.clear();
     void progressListener.then((unlisten) => unlisten()).catch(console.warn);
     void hubDownloadProgressListener.then((unlisten) => unlisten()).catch(console.warn);
     void hubAttachmentReadyListener.then((unlisten) => unlisten()).catch(console.warn);
+    void hubUploadStatusListener.then((unlisten) => unlisten()).catch(console.warn);
   });
 
   return {
     stagedAttachments,
     hubDownloads,
+    hubUploads,
+    clearHubUploadState,
     handleAttachment,
     attachStagedFile,
     downloadHubAttachment,

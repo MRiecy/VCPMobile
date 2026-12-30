@@ -5,17 +5,17 @@
 use super::apply::{
     apply_avatar_downloads_batch, apply_bootstrap, apply_changes, read_hub_sync_state,
 };
-use super::attachments::HubAttachmentCoordinator;
+use super::attachments::{HubAttachmentCoordinator, HubAttachmentUploadError};
 use super::bulk::run_bulk_cache;
 use super::client::{HubAvatarFetch, HubClient, HubClientError};
 use super::outbox::{has_pending_topic_create_or_branch, OutboxEngine};
 use super::paginator::{EnsureOutcome, HubPaginator, WindowEnsureMode};
 use super::stream_bridge::HubStreamBridge;
 use super::types::{
-    is_fully_loaded, parse_loaded_ranges, AvatarFetchTarget, HubAttachmentDownloadResult,
-    HubAttachmentUploadResponse, HubBulkProgress, HubBulkStatus, HubCacheSummary,
-    HubConnectionState, HubConnectionTestResult, HubSearchRequest, HubSearchResponse,
-    HubStatusSnapshot, HubWsFrame,
+    is_fully_loaded, parse_loaded_ranges, AvatarFetchTarget, HubActivityItem,
+    HubAttachmentDownloadResult, HubAttachmentUploadResponse, HubBulkProgress, HubBulkStatus,
+    HubCacheSummary, HubConnectionState, HubConnectionTestResult, HubSearchRequest,
+    HubSearchResponse, HubStatusSnapshot, HubWsFrame,
 };
 use crate::vcp_modules::chat::chat_focus::DeleteScope;
 use crate::vcp_modules::chat::chat_navigation::observe_target_deletion;
@@ -29,7 +29,7 @@ use crate::vcp_modules::topic_types::TopicKey;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -73,6 +73,7 @@ pub struct ActiveTopicView {
 
 struct PendingReconcile {
     client: HubClient,
+    settings_generation: u64,
     hub_epoch: String,
     latest_seq: i64,
     is_hello: bool,
@@ -86,6 +87,7 @@ struct HubManagerInner {
     state_tx: watch::Sender<HubConnectionState>,
     _state_rx: watch::Receiver<HubConnectionState>,
     standalone_mode: AtomicBool,
+    settings_generation: AtomicU64,
     started: AtomicBool,
     status: RwLock<HubStatusSnapshot>,
     active_client: RwLock<Option<HubClient>>,
@@ -129,6 +131,7 @@ impl HubConnectionManager {
                 state_tx,
                 _state_rx: state_rx,
                 standalone_mode: AtomicBool::new(false),
+                settings_generation: AtomicU64::new(0),
                 started: AtomicBool::new(false),
                 status: RwLock::new(HubStatusSnapshot::default()),
                 active_client: RwLock::new(None),
@@ -180,6 +183,19 @@ impl HubConnectionManager {
         self.inner
             .standalone_mode
             .store(config.standalone_mode, Ordering::Release);
+        if connection_changed {
+            // MOB-G5: bump settings generation BEFORE updating client/state so any in-flight
+            // bootstrap/changes HTTP request from the previous server/mode cannot write SQLite
+            // or transition back to HubOnline after `await`.
+            self.inner
+                .settings_generation
+                .fetch_add(1, Ordering::AcqRel);
+            *self
+                .inner
+                .pending_reconcile
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
 
         let client_opt = if configured {
             HubClient::new(&config.url, &config.token).ok()
@@ -198,7 +214,9 @@ impl HubConnectionManager {
                 st.cds_ready = false;
                 st.last_error = None;
                 let _ = self.inner.state_tx.send(HubConnectionState::Disabled);
-            } else if !configured {
+            } else if !configured || connection_changed {
+                // MOB-G5: immediately exit HubOnline whenever URL/token/standalone changes so
+                // callers never treat an unverified new server as HubOnline.
                 st.state = HubConnectionState::ToolBoxFallback;
                 st.cds_ready = false;
                 st.last_error = None;
@@ -206,18 +224,13 @@ impl HubConnectionManager {
                     .inner
                     .state_tx
                     .send(HubConnectionState::ToolBoxFallback);
-            } else if connection_changed && st.state == HubConnectionState::Disabled {
-                st.state = HubConnectionState::ToolBoxFallback;
-                let _ = self
-                    .inner
-                    .state_tx
-                    .send(HubConnectionState::ToolBoxFallback);
             }
         }
 
-        if config.standalone_mode || !configured {
+        if config.standalone_mode || !configured || connection_changed {
             self.cancel_bulk_internal().await;
             self.cancel_dirty_debounce().await;
+            let _ = app.emit("vcp-hub-activity", Vec::<HubActivityItem>::new());
         }
         if connection_changed {
             self.inner.attachments.clear_uploaded_cache();
@@ -250,6 +263,14 @@ impl HubConnectionManager {
     /// explicitly enables `standaloneMode = true`.
     pub fn is_tracking_enabled(&self) -> bool {
         !self.inner.standalone_mode.load(Ordering::Acquire)
+    }
+
+    fn current_settings_generation(&self) -> u64 {
+        self.inner.settings_generation.load(Ordering::Acquire)
+    }
+
+    fn is_generation_current(&self, expected_generation: u64) -> bool {
+        self.is_tracking_enabled() && self.current_settings_generation() == expected_generation
     }
 
     pub fn outbox(&self) -> Arc<OutboxEngine> {
@@ -357,17 +378,28 @@ impl HubConnectionManager {
     pub fn trigger_reconcile_after_rejection(&self, app: AppHandle, topic: Option<TopicKey>) {
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
+            let gen = manager.current_settings_generation();
             let Some(client) = manager.online_client().await else {
                 return;
             };
             if let Ok(info) = client.info().await {
-                if info.cds_ready {
+                if info.cds_ready && manager.is_generation_current(gen) {
                     manager
-                        .reconcile_from_signal(&app, &client, &info.hub_epoch, info.latest_seq, false)
+                        .reconcile_from_signal(
+                            &app,
+                            &client,
+                            gen,
+                            &info.hub_epoch,
+                            info.latest_seq,
+                            false,
+                        )
                         .await;
                 }
             }
             if let Some(key) = topic {
+                if !manager.is_generation_current(gen) {
+                    return;
+                }
                 let view = ActiveTopicView {
                     key,
                     pinned: false,
@@ -380,7 +412,6 @@ impl HubConnectionManager {
         });
     }
 
-    #[allow(dead_code)] // Wired in M1.4 chat_window / chat_navigation
     pub fn paginator(&self) -> Arc<HubPaginator> {
         self.inner.paginator.clone()
     }
@@ -395,65 +426,8 @@ impl HubConnectionManager {
         self.inner.active_topic.read().await.clone()
     }
 
-    /// M1.4 entrypoint for `chat_window.rs::window_projection`: returns immediately
-    /// with `LocalOnly` when Hub is offline/disabled (zero network stall).
-    #[allow(dead_code)] // Wired in M1.4 chat_window.rs
-    pub async fn ensure_window_ready(
-        &self,
-        app: &AppHandle,
-        key: &TopicKey,
-        mode: WindowEnsureMode,
-    ) -> Result<EnsureOutcome, String> {
-        let Some(client) = self.online_client().await else {
-            return Ok(EnsureOutcome::LocalOnly);
-        };
-        let Some(db) = app.try_state::<DbState>() else {
-            return Ok(EnsureOutcome::LocalOnly);
-        };
-        let attachments_root = file_manager::get_attachments_root_dir(app).ok();
-        self.inner
-            .paginator
-            .ensure_window_ready(
-                db.inner(),
-                &client,
-                attachments_root.as_deref(),
-                key,
-                mode,
-            )
-            .await
-    }
-
-    /// M1.4 entrypoint for `chat_navigation.rs::resolve_target`: hydrates a remote
-    /// anchor message via `around_msg_id` when Hub is online and message is missing locally.
-    #[allow(dead_code)] // Wired in M1.4 chat_navigation.rs
-    pub async fn ensure_anchor_hydrated(
-        &self,
-        app: &AppHandle,
-        key: &TopicKey,
-        anchor_msg_id: &str,
-    ) -> Result<bool, String> {
-        let Some(client) = self.online_client().await else {
-            return Ok(false);
-        };
-        let Some(db) = app.try_state::<DbState>() else {
-            return Ok(false);
-        };
-        let attachments_root = file_manager::get_attachments_root_dir(app).ok();
-        self.inner
-            .paginator
-            .ensure_anchor_hydrated(
-                db.inner(),
-                &client,
-                attachments_root.as_deref(),
-                key,
-                anchor_msg_id,
-            )
-            .await
-    }
-
-    /// M1.4 entrypoint for Q6 zero-switch global search: returns `Ok(None)` when
-    /// Hub is not online so caller runs pure local FTS5 with zero network wait.
-    #[allow(dead_code)] // Wired in M1.4 db_manager.rs search_messages_fts
+    /// Q6 zero-switch global search: returns `Ok(None)` when Hub is not online so
+    /// caller runs pure local FTS5 with zero network wait.
     pub async fn search_messages_remote(
         &self,
         request: &HubSearchRequest,
@@ -486,7 +460,6 @@ impl HubConnectionManager {
 
     /// Step 2/3 primitive: stream a committed local CAS attachment to Desktop ChatCore
     /// (`POST /hub/attachments`). Never called during staging.
-    #[allow(dead_code)] // Consumed directly by Step 3 online submit & Unified Outbox
     pub async fn upload_cas_attachment<R: tauri::Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -494,10 +467,10 @@ impl HubConnectionManager {
         original_name: &str,
         mime_hint: Option<&str>,
         force: bool,
-    ) -> Result<HubAttachmentUploadResponse, String> {
+    ) -> Result<HubAttachmentUploadResponse, HubAttachmentUploadError> {
         let db = app
             .try_state::<DbState>()
-            .ok_or_else(|| "数据库尚未初始化".to_string())?;
+            .ok_or_else(|| HubAttachmentUploadError::Internal("数据库尚未初始化".to_string()))?;
         let client = self.online_client().await;
         let hub_epoch = self.inner.status.read().await.hub_epoch.clone();
         self.inner
@@ -827,13 +800,16 @@ impl HubConnectionManager {
 
             let healthy = socket_healthy || heartbeat.confirmed();
             self.inner.stream_bridge.on_ws_disconnected(&app).await;
-            self.set_state(
-                &app,
-                HubConnectionState::ToolBoxFallback,
-                Some(false),
-                Some(Some("中枢连接已断开，等待重连".to_string())),
-            )
-            .await;
+            let _ = app.emit("vcp-hub-activity", Vec::<HubActivityItem>::new());
+            if self.is_tracking_enabled() {
+                self.set_state(
+                    &app,
+                    HubConnectionState::ToolBoxFallback,
+                    Some(false),
+                    Some(Some("中枢连接已断开，等待重连".to_string())),
+                )
+                .await;
+            }
 
             if !retry.disconnected(healthy) {
                 retry.wait(&mut config_rx, &mut activity_rx).await;
@@ -855,7 +831,7 @@ impl HubConnectionManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match slot.as_mut() {
-                Some(prev) => {
+                Some(prev) if prev.settings_generation == req.settings_generation => {
                     prev.client = req.client;
                     if req.query_info_first {
                         prev.query_info_first = true;
@@ -868,7 +844,7 @@ impl HubConnectionManager {
                     prev.is_hello |= req.is_hello;
                     prev.resubscribe_after |= req.resubscribe_after;
                 }
-                None => {
+                _ => {
                     *slot = Some(req);
                 }
             }
@@ -897,19 +873,29 @@ impl HubConnectionManager {
                         continue;
                     };
 
+                    if !manager.is_generation_current(req.settings_generation) {
+                        continue;
+                    }
+
                     if req.query_info_first {
                         match req.client.info().await {
                             Ok(info) if info.cds_ready => {
+                                if !manager.is_generation_current(req.settings_generation) {
+                                    continue;
+                                }
                                 manager
                                     .reconcile_from_signal(
                                         &app_c,
                                         &req.client,
+                                        req.settings_generation,
                                         &info.hub_epoch,
                                         info.latest_seq,
                                         req.is_hello,
                                     )
                                     .await;
-                                if req.resubscribe_after {
+                                if req.resubscribe_after
+                                    && manager.is_generation_current(req.settings_generation)
+                                {
                                     manager
                                         .inner
                                         .stream_bridge
@@ -918,24 +904,28 @@ impl HubConnectionManager {
                                 }
                             }
                             Ok(_) => {
-                                manager
-                                    .set_state(
-                                        &app_c,
-                                        HubConnectionState::ToolBoxFallback,
-                                        Some(false),
-                                        None,
-                                    )
-                                    .await;
+                                if manager.is_generation_current(req.settings_generation) {
+                                    manager
+                                        .set_state(
+                                            &app_c,
+                                            HubConnectionState::ToolBoxFallback,
+                                            Some(false),
+                                            None,
+                                        )
+                                        .await;
+                                }
                             }
                             Err(err) => {
-                                manager
-                                    .set_state(
-                                        &app_c,
-                                        HubConnectionState::ToolBoxFallback,
-                                        Some(false),
-                                        Some(Some(err.to_string())),
-                                    )
-                                    .await;
+                                if manager.is_generation_current(req.settings_generation) {
+                                    manager
+                                        .set_state(
+                                            &app_c,
+                                            HubConnectionState::ToolBoxFallback,
+                                            Some(false),
+                                            Some(Some(err.to_string())),
+                                        )
+                                        .await;
+                                }
                             }
                         }
                     } else {
@@ -943,12 +933,15 @@ impl HubConnectionManager {
                             .reconcile_from_signal(
                                 &app_c,
                                 &req.client,
+                                req.settings_generation,
                                 &req.hub_epoch,
                                 req.latest_seq,
                                 req.is_hello,
                             )
                             .await;
-                        if req.resubscribe_after {
+                        if req.resubscribe_after
+                            && manager.is_generation_current(req.settings_generation)
+                        {
                             manager
                                 .inner
                                 .stream_bridge
@@ -980,10 +973,12 @@ impl HubConnectionManager {
                     .await;
                     return;
                 }
+                let settings_generation = self.current_settings_generation();
                 self.schedule_reconcile(
                     app,
                     PendingReconcile {
                         client: client.clone(),
+                        settings_generation,
                         hub_epoch,
                         latest_seq,
                         is_hello: true,
@@ -996,10 +991,12 @@ impl HubConnectionManager {
                 hub_epoch,
                 latest_seq,
             } => {
+                let settings_generation = self.current_settings_generation();
                 self.schedule_reconcile(
                     app,
                     PendingReconcile {
                         client: client.clone(),
+                        settings_generation,
                         hub_epoch,
                         latest_seq,
                         is_hello: false,
@@ -1100,6 +1097,7 @@ impl HubConnectionManager {
             }
             HubWsFrame::CdsState { cds_ready } => {
                 if !cds_ready {
+                    let _ = app.emit("vcp-hub-activity", Vec::<HubActivityItem>::new());
                     self.set_state(
                         app,
                         HubConnectionState::ToolBoxFallback,
@@ -1108,10 +1106,12 @@ impl HubConnectionManager {
                     )
                     .await;
                 } else {
+                    let settings_generation = self.current_settings_generation();
                     self.schedule_reconcile(
                         app,
                         PendingReconcile {
                             client: client.clone(),
+                            settings_generation,
                             hub_epoch: String::new(),
                             latest_seq: 0,
                             is_hello: true,
@@ -1124,15 +1124,20 @@ impl HubConnectionManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn reconcile_from_signal(
         &self,
         app: &AppHandle,
         client: &HubClient,
+        expected_generation: u64,
         remote_epoch: &str,
         remote_seq: i64,
         is_hello: bool,
     ) {
         let _guard = self.inner.reconcile_lock.lock().await;
+        if !self.is_generation_current(expected_generation) {
+            return;
+        }
         let Some(db_state) = app.try_state::<DbState>() else {
             return;
         };
@@ -1153,6 +1158,9 @@ impl HubConnectionManager {
 
         if !needs_bootstrap && remote_seq <= local.last_applied_seq {
             if is_hello {
+                if !self.is_generation_current(expected_generation) {
+                    return;
+                }
                 {
                     let mut st = self.inner.status.write().await;
                     st.hub_epoch = Some(remote_epoch.to_string());
@@ -1172,20 +1180,28 @@ impl HubConnectionManager {
         }
 
         if is_hello || needs_bootstrap {
+            if !self.is_generation_current(expected_generation) {
+                return;
+            }
             self.set_state(app, HubConnectionState::HubReconciling, Some(true), None)
                 .await;
         }
 
         if needs_bootstrap {
-            if let Err(err) = self.run_bootstrap(app, db, client, &url_fp).await {
+            if let Err(err) = self
+                .run_bootstrap(app, db, client, expected_generation, &url_fp)
+                .await
+            {
                 log::warn!("[Hub] Bootstrap failed: {err}");
-                self.set_state(
-                    app,
-                    HubConnectionState::ToolBoxFallback,
-                    Some(!err.contains("503")),
-                    Some(Some(err)),
-                )
-                .await;
+                if self.is_generation_current(expected_generation) {
+                    self.set_state(
+                        app,
+                        HubConnectionState::ToolBoxFallback,
+                        Some(!err.contains("503")),
+                        Some(Some(err)),
+                    )
+                    .await;
+                }
             }
             return;
         }
@@ -1193,16 +1209,25 @@ impl HubConnectionManager {
         // Incremental `/hub/changes`
         match client.changes(local.last_applied_seq).await {
             Ok(changes) => {
+                // MOB-G5: verify settings/standaloneMode did not change while HTTP awaited.
+                if !self.is_generation_current(expected_generation) {
+                    return;
+                }
                 if changes.truncated || changes.hub_epoch != remote_epoch {
-                    if let Err(err) = self.run_bootstrap(app, db, client, &url_fp).await {
+                    if let Err(err) = self
+                        .run_bootstrap(app, db, client, expected_generation, &url_fp)
+                        .await
+                    {
                         log::warn!("[Hub] Truncated changes -> bootstrap failed: {err}");
-                        self.set_state(
-                            app,
-                            HubConnectionState::ToolBoxFallback,
-                            Some(!err.contains("503")),
-                            Some(Some(err)),
-                        )
-                        .await;
+                        if self.is_generation_current(expected_generation) {
+                            self.set_state(
+                                app,
+                                HubConnectionState::ToolBoxFallback,
+                                Some(!err.contains("503")),
+                                Some(Some(err)),
+                            )
+                            .await;
+                        }
                     }
                     return;
                 }
@@ -1218,6 +1243,10 @@ impl HubConnectionManager {
                         }
                         for owner in &outcome.soft_deleted_owners {
                             observe_target_deletion(app, &DeleteScope::Owner(owner.clone())).await;
+                        }
+
+                        if !self.is_generation_current(expected_generation) {
+                            return;
                         }
 
                         {
@@ -1254,6 +1283,7 @@ impl HubConnectionManager {
                             self.spawn_avatar_fetcher(
                                 app.clone(),
                                 client.clone(),
+                                expected_generation,
                                 outcome.avatars_to_fetch,
                             );
                         }
@@ -1320,26 +1350,30 @@ impl HubConnectionManager {
                     }
                     Err(err) => {
                         log::error!("[Hub] Failed to apply /hub/changes: {err}");
-                        self.set_state(
-                            app,
-                            HubConnectionState::ToolBoxFallback,
-                            None,
-                            Some(Some(err)),
-                        )
-                        .await;
+                        if self.is_generation_current(expected_generation) {
+                            self.set_state(
+                                app,
+                                HubConnectionState::ToolBoxFallback,
+                                None,
+                                Some(Some(err)),
+                            )
+                            .await;
+                        }
                     }
                 }
             }
             Err(err) => {
                 log::warn!("[Hub] /hub/changes failed: {err}");
-                let cds_ready = !err.is_cds_unavailable();
-                self.set_state(
-                    app,
-                    HubConnectionState::ToolBoxFallback,
-                    Some(cds_ready),
-                    Some(Some(err.to_string())),
-                )
-                .await;
+                if self.is_generation_current(expected_generation) {
+                    let cds_ready = !err.is_cds_unavailable();
+                    self.set_state(
+                        app,
+                        HubConnectionState::ToolBoxFallback,
+                        Some(cds_ready),
+                        Some(Some(err.to_string())),
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -1349,9 +1383,17 @@ impl HubConnectionManager {
         app: &AppHandle,
         db: &DbState,
         client: &HubClient,
+        expected_generation: u64,
         url_fp: &str,
     ) -> Result<(), String> {
+        if !self.is_generation_current(expected_generation) {
+            return Ok(());
+        }
         let resp = client.bootstrap().await.map_err(|e| e.to_string())?;
+        // MOB-G5: re-verify generation & standaloneMode BEFORE writing SQLite.
+        if !self.is_generation_current(expected_generation) {
+            return Ok(());
+        }
         let outcome = apply_bootstrap(db, url_fp, &resp).await?;
         invalidate_entity_caches(app);
 
@@ -1360,6 +1402,11 @@ impl HubConnectionManager {
         }
         for owner in &outcome.soft_deleted_owners {
             observe_target_deletion(app, &DeleteScope::Owner(owner.clone())).await;
+        }
+
+        // MOB-G5: re-verify generation & standaloneMode BEFORE setting HubOnline.
+        if !self.is_generation_current(expected_generation) {
+            return Ok(());
         }
 
         {
@@ -1390,7 +1437,12 @@ impl HubConnectionManager {
         );
 
         if !outcome.avatars_to_fetch.is_empty() {
-            self.spawn_avatar_fetcher(app.clone(), client.clone(), outcome.avatars_to_fetch);
+            self.spawn_avatar_fetcher(
+                app.clone(),
+                client.clone(),
+                expected_generation,
+                outcome.avatars_to_fetch,
+            );
         }
 
         if let Some(view) = self.active_topic_view().await {
@@ -1580,6 +1632,7 @@ impl HubConnectionManager {
         &self,
         app: AppHandle,
         client: HubClient,
+        expected_generation: u64,
         targets: Vec<AvatarFetchTarget>,
     ) {
         let manager = self.clone();
@@ -1610,6 +1663,10 @@ impl HubConnectionManager {
                             return None;
                         }
                     };
+                    if !manager_c.is_generation_current(expected_generation) {
+                        manager_c.inner.avatar_inflight.lock().await.remove(&dedup_key);
+                        return None;
+                    }
                     let fetched = match client_c
                         .avatar(
                             &target.owner_type,
@@ -1618,9 +1675,9 @@ impl HubConnectionManager {
                         )
                         .await
                     {
-                        Ok(HubAvatarFetch::Fetched {
-                            bytes, mime_type, ..
-                        }) => Some((target.owner_type, target.owner_id, mime_type, bytes)),
+                        Ok(HubAvatarFetch::Fetched { bytes, mime_type }) => {
+                            Some((target.owner_type, target.owner_id, mime_type, bytes))
+                        }
                         Ok(HubAvatarFetch::NotModified | HubAvatarFetch::NotFound) => None,
                         Err(err) => {
                             log::debug!(
@@ -1644,8 +1701,15 @@ impl HubConnectionManager {
                 }
             }
 
+            if !manager.is_generation_current(expected_generation) {
+                return;
+            }
+
             let mut wrote_any = false;
             for chunk in downloaded.chunks(20) {
+                if !manager.is_generation_current(expected_generation) {
+                    return;
+                }
                 match apply_avatar_downloads_batch(&db, chunk).await {
                     Ok(written) if written > 0 => {
                         wrote_any = true;
@@ -1950,13 +2014,21 @@ pub async fn hub_sync_now(
     app: AppHandle,
     hub: State<'_, HubConnectionManager>,
 ) -> Result<HubBulkProgress, String> {
+    let gen = hub.current_settings_generation();
     let Some(client) = hub.online_client().await else {
         return Err("VChat 中枢当前未在线，无法立即同步".to_string());
     };
     if let Ok(info) = client.info().await {
-        if info.cds_ready {
-            hub.reconcile_from_signal(&app, &client, &info.hub_epoch, info.latest_seq, false)
-                .await;
+        if info.cds_ready && hub.is_generation_current(gen) {
+            hub.reconcile_from_signal(
+                &app,
+                &client,
+                gen,
+                &info.hub_epoch,
+                info.latest_seq,
+                false,
+            )
+            .await;
         }
     }
     hub.notify_outbox();
@@ -2019,7 +2091,6 @@ mod tests {
                             hub_epoch: "ep-test".into(),
                             protocol_version: 1,
                             latest_seq: 42,
-                            retention_floor_seq: 0,
                             cds_ready: true,
                             capabilities: vec!["hub.readonly.v1".into()],
                         })

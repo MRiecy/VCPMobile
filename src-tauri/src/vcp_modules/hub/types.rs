@@ -106,6 +106,19 @@ pub fn tail_range(ranges: &[LoadedRange]) -> Option<LoadedRange> {
     ranges.last().copied()
 }
 
+/// Returns the last cached range ONLY if it represents an actual synced tail
+/// (either reaches `remote_msg_count - 1` or `last_synced_seq > 0`). An `Around`-only
+/// mid-history island (`last_synced_seq == 0 && hi + 1 < remote_count`) returns `None`.
+pub fn synced_tail_range(
+    loaded_ranges: &[LoadedRange],
+    remote_msg_count: Option<i64>,
+    last_synced_seq: i64,
+) -> Option<LoadedRange> {
+    let tail = loaded_ranges.last().copied()?;
+    let remote_count = remote_msg_count.unwrap_or(0).max(0);
+    (remote_count <= 0 || tail.hi() + 1 >= remote_count || last_synced_seq > 0).then_some(tail)
+}
+
 // ============================================================================
 // External `/hub/*` & `/ws-hub` Wire DTOs
 // ============================================================================
@@ -143,8 +156,6 @@ pub struct HubInfoResponse {
     #[serde(default)]
     pub latest_seq: i64,
     #[serde(default)]
-    pub retention_floor_seq: i64,
-    #[serde(default)]
     pub cds_ready: bool,
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -179,8 +190,6 @@ pub struct HubTopicDto {
     pub display_name: Option<String>,
     #[serde(default)]
     pub created_at: Option<i64>,
-    #[serde(default)]
-    pub content_revision: i64,
     #[serde(default)]
     pub metadata: serde_json::Value,
     #[serde(default)]
@@ -348,7 +357,6 @@ pub struct HubTopicMessagesResponse {
     pub tail_end_ordinal: Option<i64>,
 }
 
-#[allow(dead_code)] // Wired in M1.4 Q6 dual-channel search
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubSearchCursor {
@@ -359,7 +367,6 @@ pub struct HubSearchCursor {
     pub before_message_id: String,
 }
 
-#[allow(dead_code)] // Wired in M1.4 Q6 dual-channel search
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubSearchRequest {
@@ -388,7 +395,6 @@ pub struct HubSearchRequest {
     pub cursor: Option<HubSearchCursor>,
 }
 
-#[allow(dead_code)] // Wired in M1.4 Q6 dual-channel search
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubSearchItem {
@@ -404,7 +410,6 @@ pub struct HubSearchItem {
     pub snippet: String,
 }
 
-#[allow(dead_code)] // Wired in M1.4 Q6 dual-channel search
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubSearchResponse {
@@ -442,14 +447,6 @@ pub enum HubBulkFrame {
         owner_type: String,
         owner_id: String,
         topic_id: String,
-        #[serde(default)]
-        history_reset_seq: i64,
-        #[serde(default)]
-        history_revision: String,
-        #[serde(default)]
-        remote_msg_count: i64,
-        #[serde(default)]
-        topic_seq: i64,
     },
     Message(HubMessageDto),
     #[serde(rename_all = "camelCase")]
@@ -458,13 +455,9 @@ pub enum HubBulkFrame {
         owner_id: String,
         topic_id: String,
         #[serde(default)]
-        count: i64,
-        #[serde(default)]
         range_start: Option<i64>,
         #[serde(default)]
         range_end: Option<i64>,
-        #[serde(default)]
-        history_reset_seq: i64,
         #[serde(default)]
         history_revision: String,
         #[serde(default)]
@@ -879,12 +872,6 @@ pub struct HubChatWithdrawRequest {
     pub entry_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HubChatResumeRequest {
-    pub topic: HubTopicRef,
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubOkResponse {
@@ -1145,13 +1132,8 @@ mod tests {
         let end_json = r#"{"type":"topic_end","ownerType":"agent","ownerId":"a1","topicId":"t1","count":1,"rangeStart":0,"rangeEnd":4,"historyResetSeq":2,"historyRevision":"ep1:2","remoteMsgCount":5,"topicSeq":42}"#;
 
         match serde_json::from_str::<HubBulkFrame>(start_json).expect("topic_start") {
-            HubBulkFrame::TopicStart {
-                topic_id,
-                topic_seq,
-                ..
-            } => {
+            HubBulkFrame::TopicStart { topic_id, .. } => {
                 assert_eq!(topic_id, "t1");
-                assert_eq!(topic_seq, 42);
             }
             other => panic!("expected TopicStart, got {other:?}"),
         }
@@ -1168,14 +1150,14 @@ mod tests {
         }
         match serde_json::from_str::<HubBulkFrame>(end_json).expect("topic_end") {
             HubBulkFrame::TopicEnd {
-                count,
                 range_start,
                 range_end,
+                topic_seq,
                 ..
             } => {
-                assert_eq!(count, 1);
                 assert_eq!(range_start, Some(0));
                 assert_eq!(range_end, Some(4));
+                assert_eq!(topic_seq, 42);
             }
             other => panic!("expected TopicEnd, got {other:?}"),
         }

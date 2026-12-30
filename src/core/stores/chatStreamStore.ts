@@ -1,6 +1,7 @@
 import { defineStore } from "pinia";
-import { ref, computed, reactive, onScopeDispose } from "vue";
+import { ref, computed, reactive, watch, onScopeDispose } from "vue";
 import { invoke, type Channel } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { useChatSessionStore, type ConversationKey, type ConversationOwnerType } from "./chatSessionStore";
 import { useAssistantStore } from "./assistant";
@@ -21,6 +22,7 @@ import type {
   MessageShell,
   InterruptRequestDto,
   GroupTurnSnapshotDto,
+  HubActivityItem,
   ReconnectChatStreamsDto,
   StreamBlock,
   StreamEventDto,
@@ -121,6 +123,7 @@ export const useChatStreamStore = defineStore("chatStream", () => {
   const groupConsumerRevisions = new Map<string, number>();
   const activeRequests = reactive(new Map<string, Set<string>>());
   const requestConsumerRevisions = new Map<string, number>();
+  const hubRemoteActivities = ref<HubActivityItem[]>([]);
   const MAX_REQUEST_ACTIVITY_REVISIONS = 1024;
   const activityInventoryKnown = ref(false);
   let reconnectChannel: Channel<StreamEventDto> | null = null;
@@ -130,7 +133,62 @@ export const useChatStreamStore = defineStore("chatStream", () => {
   let receiptEventConversations: Set<string> | null = null;
   let receiptEventMessages: Set<string> | null = null;
   let receiptRequestKeys: Set<string> | null = null;
+  let hubActivityUnlisten: UnlistenFn | null = null;
   let disposed = false;
+
+  const notificationStore = useNotificationStore();
+
+  void listen<HubActivityItem[]>("vcp-hub-activity", ({ payload }) => {
+    if (disposed) return;
+    if (notificationStore.hubStatus.standaloneMode || notificationStore.hubStatus.state === "disabled") {
+      hubRemoteActivities.value = [];
+      return;
+    }
+    if (!Array.isArray(payload)) {
+      hubRemoteActivities.value = [];
+      return;
+    }
+    hubRemoteActivities.value = payload.filter(
+      (item): item is HubActivityItem =>
+        Boolean(item)
+        && (item.ownerType === "agent" || item.ownerType === "group")
+        && typeof item.ownerId === "string"
+        && item.ownerId.length > 0
+        && typeof item.topicId === "string"
+        && item.topicId.length > 0,
+    );
+  })
+    .then((unlisten) => {
+      if (disposed) unlisten();
+      else hubActivityUnlisten = unlisten;
+    })
+    .catch(() => {});
+
+  const stopHubActivityWatch = watch(
+    () => [notificationStore.hubStatus.standaloneMode, notificationStore.hubStatus.state] as const,
+    ([standaloneMode, state]) => {
+      if (standaloneMode || (state !== "online" && state !== "reconciling")) {
+        hubRemoteActivities.value = [];
+      }
+    },
+    { flush: "sync" },
+  );
+
+  const remoteBusyTopicKeys = computed(() => {
+    const keys = new Set<string>();
+    for (const item of hubRemoteActivities.value) {
+      keys.add(conversationMapKey(item.ownerId, item.ownerType, item.topicId));
+    }
+    return keys;
+  });
+
+  const remoteBusyOwnerKeys = computed(() => {
+    const keys = new Set<string>();
+    for (const item of hubRemoteActivities.value) {
+      keys.add(`${item.ownerType}:${item.ownerId}`);
+    }
+    return keys;
+  });
 
   function isStreamDebugEnabled(): boolean {
     return Boolean(import.meta.env.DEV && (window as any).__VCP_STREAM_DEBUG__);
@@ -880,7 +938,8 @@ export const useChatStreamStore = defineStore("chatStream", () => {
       || conversationOperations.has(key)
       || activeGroupTurns.has(key)
       || activeRequests.has(key)
-      || Boolean(sessionActiveStreams.value[key]?.length);
+      || Boolean(sessionActiveStreams.value[key]?.length)
+      || remoteBusyTopicKeys.value.has(key);
   }
 
   function isConversationPreparing(
@@ -894,6 +953,7 @@ export const useChatStreamStore = defineStore("chatStream", () => {
 
   function isOwnerBusy(ownerId: string, ownerType: ConversationOwnerType): boolean {
     if (!activityInventoryKnown.value) return true;
+    if (remoteBusyOwnerKeys.value.has(`${ownerType}:${ownerId}`)) return true;
     const keys = new Set([
       ...conversationOperations.keys(),
       ...activeGroupTurns.keys(),
@@ -907,30 +967,19 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     return false;
   }
 
-  // 侧栏生成活动汇总：按 ownerType:ownerId 跨话题归并真实生成态。
-  // 与 isOwnerBusy 不同：未确认活动清单时不假定活动，且等待重试（waiting_retry）的可恢复中断不显示为正在生成。
-  const generatingOwnerKeys = computed(() => {
-    const owners = new Set<string>();
-    const addOwnerFromConversationKey = (conversationKey: string) => {
-      const [type, id] = JSON.parse(conversationKey) as [
-        ConversationOwnerType,
-        string,
-        string,
-      ];
-      if ((type === "agent" || type === "group") && id) {
-        owners.add(`${type}:${id}`);
-      }
-    };
+  // 话题级真实生成态汇总：合并本机流/请求/群聊回合与桌面中枢远端生成态。
+  const generatingTopicKeys = computed(() => {
+    const topics = new Set<string>(remoteBusyTopicKeys.value);
 
     for (const key of conversationOperations.keys()) {
-      addOwnerFromConversationKey(key);
+      topics.add(key);
     }
     for (const key of activeGroupTurns.keys()) {
-      addOwnerFromConversationKey(key);
+      topics.add(key);
     }
     for (const [key, requests] of activeRequests.entries()) {
       if (requests.size > 0) {
-        addOwnerFromConversationKey(key);
+        topics.add(key);
       }
     }
     for (const [key, messageIds] of Object.entries(sessionActiveStreams.value)) {
@@ -941,7 +990,34 @@ export const useChatStreamStore = defineStore("chatStream", () => {
         return msg?.streamRecoveryState !== "waiting_retry";
       });
       if (hasGeneratingStream) {
-        addOwnerFromConversationKey(key);
+        topics.add(key);
+      }
+    }
+    return topics;
+  });
+
+  function isTopicGenerating(
+    ownerId: string,
+    ownerType: ConversationOwnerType,
+    topicId: string,
+  ): boolean {
+    return generatingTopicKeys.value.has(
+      conversationMapKey(ownerId, ownerType, topicId),
+    );
+  }
+
+  // 侧栏生成活动汇总：按 ownerType:ownerId 跨话题归并真实生成态（含桌面中枢远端活动）。
+  // 与 isOwnerBusy 不同：未确认活动清单时不假定活动，且等待重试（waiting_retry）的可恢复中断不显示为正在生成。
+  const generatingOwnerKeys = computed(() => {
+    const owners = new Set<string>(remoteBusyOwnerKeys.value);
+    for (const conversationKey of generatingTopicKeys.value) {
+      const [type, id] = JSON.parse(conversationKey) as [
+        ConversationOwnerType,
+        string,
+        string,
+      ];
+      if ((type === "agent" || type === "group") && id) {
+        owners.add(`${type}:${id}`);
       }
     }
     return owners;
@@ -1560,6 +1636,10 @@ export const useChatStreamStore = defineStore("chatStream", () => {
 
   onScopeDispose(() => {
     disposed = true;
+    stopHubActivityWatch();
+    hubActivityUnlisten?.();
+    hubActivityUnlisten = null;
+    hubRemoteActivities.value = [];
     connectionEpoch += 1;
     reconnectChannel = null;
     receiptEventConversations = null;
@@ -1782,6 +1862,9 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     isConversationBusy,
     isConversationPreparing,
     isOwnerBusy,
+    hubRemoteActivities,
+    generatingTopicKeys,
+    isTopicGenerating,
     generatingOwnerKeys,
     isOwnerGenerating,
     activityInventoryKnown,

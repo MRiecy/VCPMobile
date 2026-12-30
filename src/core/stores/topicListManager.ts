@@ -525,9 +525,7 @@ export const useTopicStore = defineStore("topic", () => {
         );
         void loadArchivedTopics(ownerId, ownerType).catch(() => {});
       }
-      if (ownerType === "agent") {
-        await enqueueUnreadMutation(() => assistantStore.refreshUnreadCounts());
-      }
+      await enqueueUnreadMutation(() => assistantStore.refreshUnreadCounts());
 
       notificationStore.addNotification({
         type: "success",
@@ -605,6 +603,7 @@ export const useTopicStore = defineStore("topic", () => {
           ...topics.value.filter((candidate) => candidate.id !== restored.id),
         ]);
       }
+      await enqueueUnreadMutation(() => assistantStore.refreshUnreadCounts());
 
       if (
         archivedPreview.value
@@ -950,9 +949,7 @@ export const useTopicStore = defineStore("topic", () => {
           replacement ? [replacement, ...remaining] : remaining,
         );
       }
-      if (ownerType === "agent") {
-        await enqueueUnreadMutation(() => assistantStore.refreshUnreadCounts());
-      }
+      await enqueueUnreadMutation(() => assistantStore.refreshUnreadCounts());
 
       notificationStore.addNotification({
         type: "success",
@@ -1122,7 +1119,7 @@ export const useTopicStore = defineStore("topic", () => {
     ownerType: string,
     topicId: string,
   ): Promise<void> => {
-    if (ownerType !== "agent") return Promise.resolve();
+    if (ownerType !== "agent" && ownerType !== "group") return Promise.resolve();
     return enqueueUnreadMutation(async () => {
       try {
         const result = await invoke<TopicUnreadMutationDto>("increment_topic_unread_count", {
@@ -1208,7 +1205,7 @@ export const useTopicStore = defineStore("topic", () => {
    * 标记话题为已读 (清空未读数并取消未读标记)
    */
   const markTopicAsRead = (ownerId: string, ownerType: string, topicId: string) => {
-    if (ownerType !== "agent") return;
+    if (ownerType !== "agent" && ownerType !== "group") return;
     void setTopicUnread(ownerId, ownerType, topicId, false).catch(() => {});
   };
 

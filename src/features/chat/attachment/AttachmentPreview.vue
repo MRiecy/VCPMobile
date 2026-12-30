@@ -16,6 +16,7 @@ import type {
   Attachment,
   HubAttachmentDownloadMode,
   HubAttachmentDownloadProgress,
+  HubAttachmentUploadStatusEvent,
   LiveReferenceMeta,
 } from '../../../core/types/chat';
 
@@ -78,6 +79,11 @@ const hubDownloadMode = computed<HubAttachmentDownloadMode>(() => {
 const getDownloadState = (att: Attachment): HubAttachmentDownloadProgress | null => {
   if (att.status !== 'desktop_only' || !att.hash) return null;
   return attachmentStore.hubDownloads[att.hash.trim().toLowerCase()] ?? null;
+};
+
+const getUploadState = (att: Attachment): HubAttachmentUploadStatusEvent | null => {
+  if (!att.hash || notificationStore.hubStatus.standaloneMode) return null;
+  return attachmentStore.hubUploads[att.hash.trim().toLowerCase()] ?? null;
 };
 
 const canRemove = () =>
@@ -251,6 +257,7 @@ const handleRemove = async (index: number) => {
 
   try {
     await historyStore.deleteAttachment(messageKey, att.attachmentOrder ?? index, att.hash);
+    attachmentStore.clearHubUploadState(att.hash);
   } catch (err) {
     console.error('[AttachmentPreview] Failed to delete attachment:', err);
     notificationStore.addNotification({
@@ -318,6 +325,7 @@ const handleToggleHidden = async (index: number) => {
       :show-hide-toggle="canToggleHidden(att)"
       :hub-download-mode="hubDownloadMode"
       :download-state="getDownloadState(att)"
+      :upload-state="getUploadState(att)"
       @select="openViewer(att)"
       @remove="handleRemove(index)"
       @toggle-hidden="handleToggleHidden(index)"

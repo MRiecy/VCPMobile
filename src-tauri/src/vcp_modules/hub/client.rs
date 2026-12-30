@@ -7,10 +7,10 @@
 use super::types::{
     HubArchivedTopicMessagesResponse, HubArchivedTopicsResponse, HubAttachmentUploadResponse,
     HubAvatarUploadResponse, HubBootstrapResponse, HubBulkRequest, HubChangesResponse,
-    HubChatResumeRequest, HubChatStopRequest, HubChatStopResponse, HubChatSubmitRequest,
-    HubChatSubmitResponse, HubChatWithdrawRequest, HubErrorEnvelope, HubHealthResponse,
-    HubInfoResponse, HubMutateResponse, HubOkResponse, HubOwnerCreateResponse, HubSearchRequest,
-    HubSearchResponse, HubTopicArchiveResponse, HubTopicBranchResponse, HubTopicCreateResponse,
+    HubChatStopRequest, HubChatStopResponse, HubChatSubmitRequest, HubChatSubmitResponse,
+    HubChatWithdrawRequest, HubErrorEnvelope, HubHealthResponse, HubInfoResponse,
+    HubMutateResponse, HubOkResponse, HubOwnerCreateResponse, HubSearchRequest, HubSearchResponse,
+    HubTopicArchiveResponse, HubTopicBranchResponse, HubTopicCreateResponse,
     HubTopicDeleteResponse, HubTopicMessagesResponse, HubTurnAppendRequest, HubTurnAppendResponse,
 };
 use crate::vcp_modules::agent::avatar_service::MAX_AVATAR_BYTES;
@@ -20,7 +20,7 @@ use crate::vcp_modules::topic_types::TopicKey;
 use futures_util::StreamExt;
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH,
-    CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+    CONTENT_TYPE, IF_NONE_MATCH,
 };
 use reqwest::{Body as ReqwestBody, Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -60,7 +60,6 @@ pub enum HubClientError {
         status: u16,
         code: Option<String>,
         message: String,
-        #[allow(dead_code)] // Inspected by M1.4 / Step 2+ retry policies
         retryable: bool,
     },
     Transport(String),
@@ -165,8 +164,6 @@ pub enum HubAvatarFetch {
     Fetched {
         bytes: Vec<u8>,
         mime_type: String,
-        #[allow(dead_code)] // Retained for diagnostics / ETag logging
-        etag: Option<String>,
     },
 }
 
@@ -230,11 +227,6 @@ impl HubClient {
             token: trimmed_token,
             bearer_header,
         })
-    }
-
-    #[allow(dead_code)] // Exposed for M1.4 endpoint preview / diagnostics
-    pub fn base_url(&self) -> &Url {
-        &self.base_url
     }
 
     pub fn token(&self) -> &str {
@@ -462,11 +454,6 @@ impl HubClient {
                 )));
             }
         }
-        let resp_etag = resp
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(strip_etag_quotes);
         let header_mime = resp
             .headers()
             .get(CONTENT_TYPE)
@@ -501,15 +488,10 @@ impl HubClient {
                 }
             },
         };
-        Ok(HubAvatarFetch::Fetched {
-            bytes,
-            mime_type,
-            etag: resp_etag,
-        })
+        Ok(HubAvatarFetch::Fetched { bytes, mime_type })
     }
 
     /// `POST /hub/search/messages` with caller-controlled short timeout (e.g. 2.5s).
-    #[allow(dead_code)] // Wired in M1.4 Q6 dual-channel search
     pub async fn search_messages(
         &self,
         request: &HubSearchRequest,
@@ -824,24 +806,6 @@ impl HubClient {
         request: &HubChatWithdrawRequest,
     ) -> Result<HubOkResponse, HubClientError> {
         let url = self.endpoint_url(&["hub", "chat", "withdraw"])?;
-        let resp = self
-            .http
-            .post(url)
-            .headers(self.auth_headers()?)
-            .json(request)
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
-    }
-
-    #[allow(dead_code)] // Available for paused queue resume
-    pub async fn chat_resume(
-        &self,
-        request: &HubChatResumeRequest,
-    ) -> Result<HubOkResponse, HubClientError> {
-        let url = self.endpoint_url(&["hub", "chat", "resume"])?;
         let resp = self
             .http
             .post(url)
@@ -1498,16 +1462,6 @@ impl HubClient {
     }
 }
 
-fn strip_etag_quotes(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let without_weak = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
-    without_weak
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(without_weak)
-        .to_string()
-}
-
 /// Mirror of Desktop ChatCore `checked_type`: validates canonical `family/subtype` MIME.
 fn normalize_chatcore_mime(declared: &str) -> Option<String> {
     let kind = declared
@@ -1734,13 +1688,6 @@ mod tests {
 
         assert!(HubClient::new("http://127.0.0.1:5976?token=leak", "tok").is_err());
         assert!(HubClient::new("ftp://127.0.0.1:5976", "tok").is_err());
-    }
-
-    #[test]
-    fn etag_quotes_and_weak_prefix_are_stripped() {
-        assert_eq!(strip_etag_quotes("\"abcdef\""), "abcdef");
-        assert_eq!(strip_etag_quotes("W/\"abcdef\""), "abcdef");
-        assert_eq!(strip_etag_quotes("abcdef"), "abcdef");
     }
 
     #[test]

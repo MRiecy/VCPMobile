@@ -8,7 +8,7 @@
 //! `message_live_references`) stay safe.
 
 use super::outbox::{
-    has_pending_avatar_outbox, has_pending_owner_outbox,
+    current_destructive_outbox_epoch, has_pending_avatar_outbox, has_pending_owner_outbox,
     has_pending_topic_destructive_outbox, has_pending_topic_meta_outbox,
     pending_outbox_message_ids,
 };
@@ -99,6 +99,7 @@ pub enum PageApplyOutcome {
         history_reset_seq: i64,
     },
     FallbackToLatestNeeded,
+    StaleOutboxEpoch,
 }
 
 #[derive(Debug, Clone)]
@@ -886,14 +887,10 @@ fn normalize_topic_dto(topic: &HubTopicDto) -> NormalizedTopicMeta {
         .or(topic.locked)
         .or_else(|| topic.metadata.get("locked").and_then(|v| v.as_bool()))
         .unwrap_or(true);
-    let unread = if topic.owner_type == "group" {
-        false
-    } else {
-        topic
-            .unread
-            .or_else(|| topic.metadata.get("unread").and_then(|v| v.as_bool()))
-            .unwrap_or(false)
-    };
+    let unread = topic
+        .unread
+        .or_else(|| topic.metadata.get("unread").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
     let archived_at = if topic.is_archived {
         Some(
             json_i64(&topic.metadata, "archivedAt")
@@ -999,11 +996,10 @@ async fn upsert_topic_bootstrap_in_tx(
     if !key.is_valid() {
         return Ok(());
     }
-    if prefetch.pending_topic_meta_outbox.contains(&key)
-        || prefetch.pending_topic_destructive_outbox.contains(&key)
-    {
+    if prefetch.pending_topic_destructive_outbox.contains(&key) {
         return Ok(());
     }
+    let meta_shielded = prefetch.pending_topic_meta_outbox.contains(&key);
     let meta = normalize_topic_dto(topic);
 
     // Bootstrap resets loaded_ranges_json and last_synced_seq and clears stale remote cache rows
@@ -1011,7 +1007,36 @@ async fn upsert_topic_bootstrap_in_tx(
     if prefetch.topics_with_remote_messages.contains(&key) {
         purge_remote_messages_in_topic(tx, &key, false).await?;
     }
-    let needs_recompute = prefetch.topics_with_local_or_deleted_msgs.contains(&key);
+    let needs_recompute = meta_shielded || prefetch.topics_with_local_or_deleted_msgs.contains(&key);
+
+    if meta_shielded {
+        // MOB-G3: preserve locally pending metadata (title/locked/unread/is_archived) while still
+        // applying remote watermarks & hub_epoch cache resets.
+        let updated = sqlx::query(
+            "UPDATE topics
+             SET remote_msg_count = ?,
+                 remote_last_message_at = ?,
+                 remote_revision = ?,
+                 loaded_ranges_json = '[]',
+                 remote_change_seq = ?,
+                 last_synced_seq = 0
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+        )
+        .bind(meta.remote_msg_count)
+        .bind(meta.remote_last_message_at)
+        .bind(&meta.remote_revision)
+        .bind(meta.remote_change_seq)
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("Bootstrap 更新受保护话题远端水位({}) 失败: {e}", key.topic_id))?;
+        if updated.rows_affected() > 0 {
+            recompute_topic_activity(tx, &key).await?;
+            return Ok(());
+        }
+    }
 
     sqlx::query(
         "INSERT INTO topics (
@@ -1168,8 +1193,17 @@ pub async fn apply_bootstrap(
         ..Default::default()
     };
 
-    // Pre-fetch outbox shields, tombstoned agents, and topic message residency ONCE
-    // before chunk loops so bootstrap avoids thousands of per-entity N+1 queries.
+    // Pre-fetch previous hub_sync_state to detect hub_epoch / server switch, plus
+    // outbox shields, tombstoned agents, and topic message residency ONCE before chunk loops.
+    let prev_sync_state = read_hub_sync_state(&db.pool).await?;
+    let epoch_or_server_changed = prev_sync_state
+        .hub_epoch
+        .as_deref()
+        .is_some_and(|e| e != payload.hub_epoch)
+        || prev_sync_state
+            .url_fingerprint
+            .as_deref()
+            .is_some_and(|fp| fp != url_fingerprint);
     let mut prefetch = load_bootstrap_prefetch(&db.pool).await?;
 
     // 1. Upsert agents first, then groups (so group_members references see live agents).
@@ -1221,6 +1255,7 @@ pub async fn apply_bootstrap(
     let mut active_topics: Vec<&HubTopicDto> = Vec::new();
     let mut archived_topics: Vec<&HubTopicDto> = Vec::new();
     let mut live_topic_keys: HashSet<TopicKey> = HashSet::new();
+    let mut archived_topic_keys: HashSet<TopicKey> = HashSet::new();
     for topic in &payload.topics {
         if topic.deleted_at.is_some() {
             continue;
@@ -1230,6 +1265,7 @@ pub async fn apply_bootstrap(
             continue;
         }
         if topic.is_archived {
+            archived_topic_keys.insert(key);
             archived_topics.push(topic);
         } else {
             live_topic_keys.insert(key);
@@ -1257,22 +1293,36 @@ pub async fn apply_bootstrap(
     let mut tx = db.write_transaction("hub.apply").await?;
     let now = now_millis();
 
-    // 3a. Orphaned active Hub topics (synced previously via Hub, absent from current bootstrap).
-    // Preserve archived topics and topics with pending outbox mutations.
-    let orphan_topic_rows = sqlx::query(
-        "SELECT owner_type, owner_id, topic_id FROM topics
-         WHERE deleted_at IS NULL AND is_archived = 0 AND remote_msg_count IS NOT NULL",
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
+    // 3a. Orphaned Hub topics (synced previously via Hub, absent from current bootstrap).
+    // Preserve valid archived topics during same-epoch active-only bootstrap, but purge
+    // stale old-epoch archived Hub topics when `hub_epoch` / server changes (MOB-G3).
+    let orphan_topic_rows = if epoch_or_server_changed {
+        sqlx::query(
+            "SELECT owner_type, owner_id, topic_id FROM topics
+             WHERE deleted_at IS NULL AND remote_msg_count IS NOT NULL",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?
+    } else {
+        sqlx::query(
+            "SELECT owner_type, owner_id, topic_id FROM topics
+             WHERE deleted_at IS NULL AND is_archived = 0 AND remote_msg_count IS NOT NULL",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?
+    };
     for row in orphan_topic_rows {
         let key = TopicKey::new(
             row.try_get::<String, _>("owner_type").map_err(|e| e.to_string())?,
             row.try_get::<String, _>("owner_id").map_err(|e| e.to_string())?,
             row.try_get::<String, _>("topic_id").map_err(|e| e.to_string())?,
         );
-        if !live_topic_keys.contains(&key) && !has_pending_topic_meta_outbox(&mut tx, &key).await? {
+        if !live_topic_keys.contains(&key)
+            && !archived_topic_keys.contains(&key)
+            && !has_pending_topic_meta_outbox(&mut tx, &key).await?
+        {
             match remove_or_unbind_topic(&mut tx, &key, now).await? {
                 TopicRemovalResult::Unbound => outcome.unbound_topics.push(key),
                 TopicRemovalResult::SoftDeleted => outcome.soft_deleted_topics.push(key),
@@ -1974,6 +2024,7 @@ pub(crate) async fn upsert_hub_messages_in_tx<M: std::borrow::Borrow<HubMessageD
     for msg_item in messages {
         let msg = msg_item.borrow();
         if msg.id.is_empty()
+            || msg.remote_ordinal < 0
             || active_gens.contains(&msg.id)
             || pending_msg_ids.contains(&msg.id)
         {
@@ -2308,20 +2359,73 @@ pub(crate) async fn upsert_hub_messages_in_tx<M: std::borrow::Borrow<HubMessageD
     Ok(written)
 }
 
+/// Prune local Hub-bound archived topics (`is_archived = 1 AND remote_msg_count IS NOT NULL`)
+/// for `(owner_type, owner_id)` that are absent from Desktop's complete archived catalog
+/// (MOB-G3). Topics with pending outbox mutations or unsynced local messages stay protected.
+pub(crate) async fn prune_stale_local_archived_topics(
+    db: &DbState,
+    owner_type: &str,
+    owner_id: &str,
+    remote_archived_ids: &HashSet<String>,
+) -> Result<HashSet<String>, String> {
+    let mut tx = db.write_transaction("hub.apply.prune_archived").await?;
+    let local_archived_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT topic_id FROM topics
+         WHERE owner_type = ? AND owner_id = ?
+           AND deleted_at IS NULL AND is_archived = 1 AND remote_msg_count IS NOT NULL",
+    )
+    .bind(owner_type)
+    .bind(owner_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let now = now_millis();
+    let mut pruned = HashSet::new();
+    for topic_id in local_archived_ids {
+        if remote_archived_ids.contains(&topic_id) {
+            continue;
+        }
+        let key = TopicKey::new(owner_type, owner_id, &topic_id);
+        if has_pending_topic_meta_outbox(&mut tx, &key).await? {
+            continue;
+        }
+        if matches!(
+            remove_or_unbind_topic(&mut tx, &key, now).await?,
+            TopicRemovalResult::SoftDeleted
+        ) {
+            pruned.insert(topic_id);
+        }
+    }
+    tx.commit().await?;
+    Ok(pruned)
+}
+
 /// Apply one `/hub/topics/:ownerType/:ownerId/:topicId/messages` response with full
-/// range guards, `historyRevision` / `historyResetSeq` checks, and cache invalidation.
+/// range guards, `historyRevision` / `historyResetSeq` checks, destructive-outbox epoch
+/// check, and cache invalidation.
 pub async fn apply_topic_messages_page(
     db: &DbState,
     attachments_root: Option<&Path>,
     key: &TopicKey,
     mode: HubPageApplyMode,
     response: &HubTopicMessagesResponse,
+    expected_destructive_epoch: Option<u64>,
 ) -> Result<PageApplyOutcome, String> {
     // Resolve CAS paths BEFORE entering SQLite write transaction.
     let cas_map = resolve_cas_attachments_for_batch(&db.pool, attachments_root, &response.messages)
         .await?;
 
     let mut tx = db.write_transaction("hub.apply").await?;
+
+    // MOB-G4: reject stale pre-delete responses if a destructive Outbox op was enqueued
+    // or completed while the HTTP fetch was in flight.
+    if let Some(expected) = expected_destructive_epoch {
+        if current_destructive_outbox_epoch() != expected {
+            tx.commit().await?;
+            return Ok(PageApplyOutcome::StaleOutboxEpoch);
+        }
+    }
 
     let topic_row = sqlx::query(
         "SELECT remote_revision, loaded_ranges_json, last_synced_seq, remote_change_seq
@@ -2531,14 +2635,19 @@ pub async fn apply_topic_messages_page(
         clamp_loaded_ranges(updated, remote_count)
     };
 
-    // Only `Latest` and `SinceSeq` advance `last_synced_seq` (`Older`/`Newer`/`Around` do not).
+    // MOB-G6: Only `Latest` and `SinceSeq` advance `last_synced_seq`, AND ONLY when
+    // merged `loaded_ranges` forms a single contiguous coverage with the tail (never
+    // jump `last_synced_seq` past an earlier disconnected mid-history island).
+    let single_contiguous_tail = next_ranges.is_empty()
+        || (next_ranges.len() == 1
+            && (remote_count == 0 || next_ranges[0].hi() + 1 >= remote_count));
     let next_synced_seq = match mode {
-        HubPageApplyMode::Latest | HubPageApplyMode::SinceSeq { .. } => {
+        HubPageApplyMode::Latest | HubPageApplyMode::SinceSeq { .. }
+            if single_contiguous_tail =>
+        {
             local_synced_seq.max(response.topic_seq.max(0))
         }
-        HubPageApplyMode::Older | HubPageApplyMode::Newer | HubPageApplyMode::Around => {
-            local_synced_seq
-        }
+        _ => local_synced_seq,
     };
 
     let next_ranges_json = serialize_loaded_ranges(&next_ranges);
@@ -2577,12 +2686,20 @@ pub async fn apply_topic_messages_page(
 
 /// Atomically persist the terminal `HubMessageDto` attached to a `/ws-hub` `turn_end` frame,
 /// pre-compiling its `render_cache` blocks outside SQLite so the UI settles with zero extra fetch.
+/// Plan B (`GW-G4`): strictly enforces `msg.remote_ordinal >= 0` so negative ordinals can never
+/// poison `messages.remote_ordinal` (caller falls back to `since_seq` / `Latest` reconciliation).
 pub(crate) async fn apply_single_hub_message_from_turn_end(
     db: &DbState,
     attachments_root: Option<&Path>,
     key: &TopicKey,
     msg: &HubMessageDto,
 ) -> Result<(Vec<ContentBlock>, u64, i64), String> {
+    if msg.remote_ordinal < 0 {
+        return Err(format!(
+            "turn_end 消息 {} 缺少有效远端序号 ({})",
+            msg.id, msg.remote_ordinal
+        ));
+    }
     let (blocks, render_bytes) = compile_and_serialize_render_async(msg.content.clone()).await?;
     let cas_map =
         resolve_cas_attachments_for_batch(&db.pool, attachments_root, std::slice::from_ref(msg))
@@ -2632,14 +2749,10 @@ pub(crate) async fn apply_single_hub_message_from_turn_end(
             .unwrap_or(0)
             .max(msg.remote_ordinal.saturating_add(1));
         let prev_ranges = parse_loaded_ranges(&ranges_json);
-        let merged = if msg.remote_ordinal >= 0 {
-            merge_loaded_ranges(
-                prev_ranges,
-                Some(LoadedRange(msg.remote_ordinal, msg.remote_ordinal)),
-            )
-        } else {
-            prev_ranges
-        };
+        let merged = merge_loaded_ranges(
+            prev_ranges,
+            Some(LoadedRange(msg.remote_ordinal, msg.remote_ordinal)),
+        );
         let clamped = clamp_loaded_ranges(merged, next_count);
         let next_ranges_json = serialize_loaded_ranges(&clamped);
         sqlx::query(
@@ -2830,7 +2943,6 @@ pub(crate) mod tests {
             topic_id: topic_id.into(),
             display_name: Some(format!("Title {topic_id}")),
             created_at: Some(1000),
-            content_revision: 1,
             metadata: json!({}),
             locked: Some(true),
             unread: Some(false),
@@ -2966,7 +3078,7 @@ pub(crate) mod tests {
             tail_contiguous: None,
             tail_end_ordinal: None,
         };
-        apply_topic_messages_page(&db, None, &key, HubPageApplyMode::Latest, &resp)
+        apply_topic_messages_page(&db, None, &key, HubPageApplyMode::Latest, &resp, None)
             .await
             .unwrap();
 
@@ -3005,6 +3117,7 @@ pub(crate) mod tests {
             &key,
             HubPageApplyMode::SinceSeq { cur_tail_hi: Some(0) },
             &resp2,
+            None,
         )
         .await
         .unwrap();
@@ -3062,6 +3175,7 @@ pub(crate) mod tests {
             &key,
             HubPageApplyMode::SinceSeq { cur_tail_hi: Some(0) },
             &resp3,
+            None,
         )
         .await
         .unwrap();
@@ -3110,7 +3224,7 @@ pub(crate) mod tests {
             tail_contiguous: None,
             tail_end_ordinal: None,
         };
-        apply_topic_messages_page(&db, None, &key, HubPageApplyMode::Latest, &resp)
+        apply_topic_messages_page(&db, None, &key, HubPageApplyMode::Latest, &resp, None)
             .await
             .unwrap();
 
@@ -3146,6 +3260,7 @@ pub(crate) mod tests {
             &key,
             HubPageApplyMode::SinceSeq { cur_tail_hi: Some(1) },
             &reset_resp,
+            None,
         )
         .await
         .unwrap();
@@ -3252,6 +3367,7 @@ pub(crate) mod tests {
                 tail_contiguous: None,
                 tail_end_ordinal: None,
             },
+            None,
         )
         .await
         .unwrap();
@@ -3276,6 +3392,7 @@ pub(crate) mod tests {
                 tail_contiguous: Some(true),
                 tail_end_ordinal: Some(20),
             },
+            None,
         )
         .await
         .unwrap();
@@ -3320,6 +3437,7 @@ pub(crate) mod tests {
                 tail_contiguous: None,
                 tail_end_ordinal: None,
             },
+            None,
         )
         .await
         .unwrap();
@@ -3345,6 +3463,7 @@ pub(crate) mod tests {
                 tail_contiguous: None,
                 tail_end_ordinal: None,
             },
+            None,
         )
         .await
         .unwrap();
@@ -3392,6 +3511,7 @@ pub(crate) mod tests {
                 tail_contiguous: None,
                 tail_end_ordinal: None,
             },
+            None,
         )
         .await
         .unwrap();
@@ -3470,6 +3590,7 @@ pub(crate) mod tests {
                 tail_contiguous: None,
                 tail_end_ordinal: None,
             },
+            None,
         )
         .await
         .unwrap();
@@ -3507,5 +3628,169 @@ pub(crate) mod tests {
         assert_eq!(title, "Renamed Topic");
         assert_eq!(remote_change_seq, 10);
         assert_eq!(last_synced_seq, 10);
+    }
+
+    #[tokio::test]
+    async fn guarded_turn_end_rejects_negative_ordinal_and_latest_preserves_island_seq() {
+        let db = create_hub_test_db().await;
+        let key = TopicKey::new("agent", "a1", "t1");
+        let group_topic_key = TopicKey::new("group", "g1", "gt1");
+        let mut group_topic = sample_topic("group", "g1", "gt1", 1, 5);
+        group_topic.unread = Some(true);
+
+        apply_bootstrap(
+            &db,
+            "fp-1",
+            &HubBootstrapResponse {
+                hub_epoch: "ep1".into(),
+                latest_seq: 10,
+                owners: vec![
+                    sample_agent("a1", "Bot"),
+                    sample_group("g1", "Grp", &["a1"]),
+                ],
+                topics: vec![sample_topic("agent", "a1", "t1", 100, 10), group_topic],
+                avatars: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // GW-G3: group topic unread must be preserved from Hub DTO
+        let group_unread: i64 = sqlx::query_scalar(
+            "SELECT unread FROM topics WHERE owner_type = 'group' AND topic_id = ?",
+        )
+        .bind(&group_topic_key.topic_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(group_unread, 1);
+
+        // Plan B (GW-G4): turn_end.message with negative remote_ordinal must be rejected without writing
+        let neg_msg = sample_msg("m-neg", -1, "bad ordinal", 'z');
+        assert!(
+            apply_single_hub_message_from_turn_end(&db, None, &key, &neg_msg)
+                .await
+                .is_err()
+        );
+        let neg_written: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE msg_id = 'm-neg')")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(!neg_written);
+
+        // MOB-G6: Around island [20, 30] + Latest [80, 99] must NOT jump last_synced_seq to 50
+        apply_topic_messages_page(
+            &db,
+            None,
+            &key,
+            HubPageApplyMode::Around,
+            &HubTopicMessagesResponse {
+                history_reset_seq: 0,
+                history_revision: "ep1:0".into(),
+                remote_msg_count: 100,
+                topic_seq: 10,
+                range_start: Some(20),
+                range_end: Some(30),
+                messages: vec![sample_msg("m25", 25, "mid", 'a')],
+                deleted_ids: Vec::new(),
+                history_reset: false,
+                too_many_changes: false,
+                tail_contiguous: None,
+                tail_end_ordinal: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let out = apply_topic_messages_page(
+            &db,
+            None,
+            &key,
+            HubPageApplyMode::Latest,
+            &HubTopicMessagesResponse {
+                history_reset_seq: 0,
+                history_revision: "ep1:0".into(),
+                remote_msg_count: 100,
+                topic_seq: 50,
+                range_start: Some(80),
+                range_end: Some(99),
+                messages: vec![sample_msg("m99", 99, "tail", 'b')],
+                deleted_ids: Vec::new(),
+                history_reset: false,
+                too_many_changes: false,
+                tail_contiguous: None,
+                tail_end_ordinal: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            out,
+            PageApplyOutcome::Applied {
+                last_synced_seq: 0,
+                ..
+            }
+        ));
+
+        // MOB-G3: pending topic.patch during bootstrap keeps local title while updating remote watermarks
+        // AND epoch change purges stale archived topics from the previous epoch.
+        sqlx::query(
+            "UPDATE topics SET title = 'Local Pending Title' WHERE topic_id = 't1';
+             INSERT INTO topics (owner_type, owner_id, topic_id, title, created_at, updated_at, remote_msg_count, is_archived, archived_at)
+             VALUES ('agent', 'a1', 't-old-arch', 'Old Archived', 100, 100, 5, 1, 100);",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let mut tx = db.write_transaction("test.mob_g3").await.unwrap();
+        let mut patch = serde_json::Map::new();
+        patch.insert("title".into(), json!("Local Pending Title"));
+        crate::vcp_modules::hub::outbox::enqueue_topic_patch_in_tx(&mut tx, &key, patch)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut next_epoch_topic = sample_topic("agent", "a1", "t1", 12, 99);
+        next_epoch_topic.display_name = Some("Remote Stale Title".into());
+        next_epoch_topic.history_revision = "ep2:0".into();
+        apply_bootstrap(
+            &db,
+            "fp-1",
+            &HubBootstrapResponse {
+                hub_epoch: "ep2".into(),
+                latest_seq: 99,
+                owners: vec![sample_agent("a1", "Bot")],
+                topics: vec![next_epoch_topic],
+                avatars: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let (t1_title, t1_rev, t1_ranges, t1_remote_cnt): (String, String, String, i64) =
+            sqlx::query_as(
+                "SELECT title, remote_revision, loaded_ranges_json, remote_msg_count FROM topics WHERE topic_id = 't1'",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(t1_title, "Local Pending Title");
+        assert_eq!(t1_rev, "ep2:0");
+        assert_eq!(t1_ranges, "[]");
+        assert_eq!(t1_remote_cnt, 12);
+
+        let old_arch_deleted: Option<i64> = sqlx::query_scalar(
+            "SELECT deleted_at FROM topics WHERE topic_id = 't-old-arch'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(
+            old_arch_deleted.is_some(),
+            "epoch change must purge stale old-epoch archived Hub topic"
+        );
     }
 }

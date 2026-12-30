@@ -1,17 +1,62 @@
-# VChat Hub：同步落库、连续区间分页与双通道检索
+# VChat Hub：水位引擎、同步落库、连续区间分页与离线回灌
 
-总览、连接状态机、配置迁移与 IPC 列表见 `docs/VChat-Hub.md`；桌面端水位与网关协议见 `VCPChat/docs/VChat-Mobile-Hub.md`。本文给出移动端数据一致性、防空洞连续区间模型、流式全量消费与零开关双通道检索的实现约定。
+总览、连接状态机、配置迁移与 IPC 列表见 `docs/VChat-Hub.md`；桌面端水位与网关协议见 `VCPChat/docs/VChat-Mobile-Hub.md`。本文从第一性原理推导水位引擎的系统论模型，并给出移动端数据一致性、Outbox 保护盾、防空洞连续区间分页、流式全量消费、双通道检索与离线回灌/实时流收敛的实现约定。
+
+## 0. 水位引擎纯系统论模型（从第一性原理推导）
+
+### 公理 0：非对称权威源与四层状态分区
+
+VChat Hub 在物理上划分为四个严格隔离的状态层级：
+
+1. **权威磁盘源（Desktop `AppData/`）**：`history.json`、`archived-topics/<id>/history.json`、`config.json` 与 CAS 附件目录，由桌面端 `ChatCore` 与 Electron `hostActions` 独占写入。
+2. **派生查询与水位镜像（CDS Schema `v5`，`vcp_chat_data_service`）**：`chat_data.sqlite3` + Tantivy 索引。**全系统唯一**的全局纪元、单调事务序号与话题三平面水位生产者。
+3. **无状态投影与扇出网关（`vcp_mobile_hub`）**：零磁盘持久化（不引入 `rusqlite`），仅在内存中维护 `(hubEpoch, latestSeq, retentionFloorSeq, cdsReady)` 快照、`OpIdCache`（2,048 项 / 10 分钟 TTL / `in_flight` 去重）与 `run_view_stream_supervisor`（`cds_client.rs`）维护的订阅引用计数。
+4. **部分无空洞移动端缓存与本地优先队列（VCPMobile `0001_initial_schema.sql`）**：为每个 Hub 绑定话题（`remote_msg_count IS NOT NULL`）维护连续区间缓存（`loaded_ranges_json`）、严密隔离的未同步本地尾段（`sync_origin = 'local' AND remote_ordinal IS NULL`）、在途生成锁（`active_generations`）与因果 FIFO 外发队列（`offline_outbox`）。
+
+### 状态变量与三平面正交代数
+
+全局坐标（CDS `service_meta` ↔ Mobile `hub_sync_state`）：
+
+- **`hub_epoch`**：UUIDv4，标识一条连续的 CDS SQLite 镜像谱系。仅当桌面数据库被重建或迁移恢复时轮换；跨 `hub_epoch` 的 `seq` 比较在数学上无效，强制移动端执行全量 `bootstrap` 重新锚定。
+- **`hub_seq` ↔ `last_applied_seq`**：同一 `hub_epoch` 内严格单调非减的事务水位。
+- **`hub_retention_floor_seq`**：静态墓碑基线（CDS 固定为 `'0'`、不执行周期性墓碑 GC）；移动端 `HubInfoResponse` 已裁剪未消费的 `retention_floor_seq` 字段。
+- **`hub_url_fingerprint`**：本地根地址哈希，变更时强制全量 `bootstrap`。
+
+为避免话题改名或元数据微调触发高成本的消息窗口重拉，系统将话题水位拆解为三个**正交平面**：
+
+1. **目录/控制平面（`change_seq`）**：`owners.change_seq`、`avatars.change_seq`、`topics.change_seq`、`messages.change_seq`。任何实体、头像、话题元数据或消息变更均推进，供 `/hub/changes?after_seq=...` 索引。
+2. **消息/数据平面（`topics.msg_change_seq` ↔ `topics.remote_change_seq` / `topics.last_synced_seq`）**：仅在消息正文增删改时推进（标题、锁定、未读等元数据变动只推 `topics.change_seq`）。移动端落库 `remote_change_seq` 并用 `last_synced_seq` 追踪消息追平进度，从而使元数据变更对消息窗口零扰动。
+3. **坐标连续平面（`topics.history_reset_seq` ↔ `topics.remote_revision`）**：仅当 `ingest_topic` 检测到已有消息 `ordinal` 发生漂移（中段插删或重排）时置为 `tx_seq`，并构造 `historyRevision = "<hub_epoch>:<history_reset_seq>"`。纯尾部追加或尾部删除仅推进 `msg_change_seq`，不触发历史重置。
+
+### 提交先后序、读隔离与边缘防抖
+
+- **事务内懒分配（`TxSeqAllocator`）**：CDS 每个写方法开启 SQLite `Immediate` 事务；仅在真正产生行变更时才递增 `service_meta['hub_seq']` 并缓存该事务统一的 `tx_seq`，无变更的 no-op 同步不消耗水位。
+- **提交先于发布（Commit-Before-Publish）**：`Database::publish_seq` 严格在 `transaction.commit()?` 返回 `Ok` 后执行，向 SSE 推送 `seq_advance`；CDS 并发只读池（`ReadPool` 4 连接 `query_only=ON`）与无池化 bulk 连接绝不会读到未提交水位或半成品行。
+- **多级防抖收敛**：网关 `cds_client.rs` 对 CDS SSE `seq_advance` 实施 **80ms 尾沿防抖 / 400ms 最大合并窗口**（同 epoch 取最大 `latestSeq`），并在 SSE 重连时主动回查 `/v1/hub/info`；移动端 `manager.rs` 通过 `PendingReconcile` 合并信号并在 `reconcile_lock` 内串行执行对账，后台非活跃脏话题再经 `1500ms`（`DIRTY_TOPIC_DEBOUNCE`）防抖后批量补齐。
+
+### 为什么区间状态直接存储在 `topics.loaded_ranges_json`
+
+**Schema 实态说明**：`0001_initial_schema.sql` 中**不存在**独立的 `topic_message_windows` 表；连续已缓存序号区间直接作为 JSON 闭区间数组 `topics.loaded_ranges_json`（默认 `'[]'`）内嵌在 `topics` 行上。该设计将“远端计数 `remote_msg_count`、已加载区间 `loaded_ranges_json`、远端消息水位 `remote_change_seq`、本地追平水位 `last_synced_seq` 与历史版本 `remote_revision`”收束在同一行内，使分页落库、全量 `TopicEnd`、回合升级（`promote_turn_append_in_tx`）与历史重置可以在**单行原子 `UPDATE`** 中维持严格不变量，无需跨表联查与级联同步。
 
 ## 1. 目录落库与生命周期规则（`hub/apply.rs`）
 
 ### `apply_bootstrap`（崩溃可重入）
 
-- 按顺序分批提交（每批最多 `BOOTSTRAP_BATCH_SIZE = 250` 条），保证大目录同步期间 UI 读与本地写可穿插执行：先写全部存活 `agent`，再写全部存活 `group`（确保 `group_members` 校验能看到最新 Agent 存活态，且自动过滤本地已软删成员），再写全部存活非归档 `topic`。
+- 按顺序分批提交（每批最多 `BOOTSTRAP_BATCH_SIZE = 250` 条），保证大目录同步期间 UI 读与本地写可穿插执行：先写全部存活 `agent`，再写全部存活 `group`（确保 `group_members` 校验能看到最新 Agent 存活态，且自动过滤本地已软删成员），再写活跃话题（`upsert_topic_bootstrap_in_tx`）。
 - 最终单一事务原子完成四件事：
-  1. 清理此前由中枢绑定（`remote_msg_count IS NOT NULL`）但不在本次快照中的孤儿话题（按下方软删/解绑规则处理）。
+  1. 清理此前由中枢绑定但不在本次快照中的孤儿话题：同 `hub_epoch` 活跃快照仅清理 `is_archived = 0` 的活跃孤儿（保留有效归档话题）；当 `hub_epoch` 或 `hub_url_fingerprint` 切换时连同旧纪元残留的 `is_archived = 1 AND remote_msg_count IS NOT NULL` 归档话题一并软删/解绑；此外，在线打开归档列表（`get_archived_topics`）且桌面返回完整归档目录时，通过 `prune_stale_local_archived_topics` 清理桌面已删/已解档的本地归档残余（均尊重待发 Outbox 与未同步本地消息保护）。
   2. 清理不在本次快照且名下已无存活本地话题的孤儿 Agent / Group（连带清理对应头像）。
   3. 对账全部头像元数据，移除快照内已无头像的本地记录，收集需要下载的目标列表。
   4. **仅在最后提交 `hub_sync_state`**（`hub_epoch`、`last_applied_seq`、`last_bootstrap_at`、`hub_url_fingerprint`、`protocol_version`）。中途崩溃或断电后重启时本地水位未推进，下次上线会干净重跑。
+
+### Outbox 保护盾与实态差异（`apply.rs` / `outbox.rs`）
+
+目录与消息应用层不再使用早期占位桩，而是通过 4 个细粒度谓词防止远端拉取覆写本地尚未回灌到桌面的变更：
+
+- **`has_pending_owner_outbox`**：当 `offline_outbox` 存在活跃的 `owner.create` / `owner.patch` / `owner.delete` 时，跳过该 Owner 的目录覆写与孤儿删除。
+- **`has_pending_topic_meta_outbox`**：当存在活跃的 `topic.create` / `topic.patch` / `topic.delete` / `topic.branch` / `topic.archive` / `topic.unarchive` 时保护话题元数据。在 `apply_changes` 与 `apply_bootstrap`（`upsert_topic_bootstrap_in_tx`）中语义保持完全一致：只要未命中破坏性盾，命中 `meta_shielded` 时均执行**部分更新**（保留本地待发 `title`/`locked`/`unread`/`is_archived`，同时继续推进 `remote_msg_count`、`remote_revision`、`loaded_ranges_json`、`remote_change_seq`、`last_synced_seq` 并响应 `hub_epoch` 缓存重置）。
+- **`has_pending_topic_destructive_outbox` 与 `destructive_outbox_epoch` 防复活栅栏**：当存在活跃的 `messages.truncate_after` / `topic.delete` / `topic.branch` 时跳过远端消息覆盖；同时 `outbox.rs` 维护全局单调 `DESTRUCTIVE_OUTBOX_EPOCH`（在 `message.delete` / `messages.truncate_after` / `topic.delete` / `owner.delete` **入队与完成删行**时均递增）。分页器（`paginator.rs`）与全量流（`bulk.rs`）在发起 HTTP 请求前采集快照，并在 SQLite 写事务内复核——若期间发生破坏性变更则放弃写入旧快照并干净重拉（最多 2 次），彻底消除 HTTP 飞行中 `complete_row` 撤盾导致的已删行复活竞态。
+- **`pending_outbox_message_ids`**：收集活跃的 `message.patch` / `message.delete` / `attachment.set_hidden` / `attachment.delete` / `turn.append` 目标消息 ID，在逐行 upsert 与 `deletedIds` 删除时予以跳过保护。
 
 ### 软删、解绑与恢复
 
@@ -39,7 +84,7 @@
 
 | 变更类型 | `messages` 行 | `messages.updated_at` | `render_cache` | `messages_fts` | `message_attachments` / `message_live_references` |
 |---|---|---|---|---|---|
-| 命中 `active_generations` 或 `has_pending_outbox == true` | 跳过 | 不动 | 不动 | 不动 | 不动 |
+| 命中 `active_generations` 或 `pending_outbox_message_ids`（或话题命中 `has_pending_topic_destructive_outbox`） | 跳过 | 不动 | 不动 | 不动 | 不动 |
 | 新增消息 | `INSERT`（`sync_origin='hub'`） | `MAX(msg.updated_at, timestamp)` | 不预编译（首次展示按需编译） | 写入 | 写入 |
 | 正文或 `content_hash` 变化（含删除复活） | `ON CONFLICT DO UPDATE` | 单调递增 `MAX(now, prev+1, msg.updated_at)` | **删除**（强制重编译） | 删除后重写 | 按 diff 更新 |
 | 仅 `hiddenInContext`、附件名或 `liveReferences` 变化（`content_hash` 未变） | `ON CONFLICT DO UPDATE` | 单调递增 `MAX(now, prev+1, msg.updated_at)` | **保留热缓存** | **不重写** | 按 diff 更新 |
@@ -61,7 +106,7 @@
 
 `HubPaginator` 用 `HashMap<FlightKey, watch::Receiver<...>>` 对同一话题的同向分页请求做单飞合流（`Latest`、`Older(lo)`、`Newer(hi)`、`Around(msgId)`、`SinceSeq(seq)`），防止快速滑动触发重复 HTTP 请求。
 
-`chat_window.rs::window_projection` 在进入 SQLite 读事务前调用 `HubConnectionManager::ensure_window_ready`，覆盖全部 6 种窗口读模式：
+`chat_window.rs::window_projection` 在进入 SQLite 读事务前直接调用 `hub.paginator().ensure_window_ready(...)`（`HubPaginator::ensure_window_ready`），覆盖全部 6 种窗口读模式：
 
 | `WindowEnsureMode` | 触发条件与请求策略 |
 |---|---|
@@ -75,9 +120,9 @@
 ### 关键分页守卫
 
 - **空页有界续翻（`MAX_EMPTY_FILTER_PAGES = 5`）**：若整页原始消息均被 `projector.rs` 过滤（返回空 `messages` 但 `rangeStart`/`rangeEnd` 有效），分页器自动合并已扫过的空区间并沿当前方向续翻，最多 5 页，覆盖 `Older`、`Newer` 与 `Latest`（向前补翻）。
-- **`since_seq` 写保护**：仅写入落入现有已加载区间内的修改行，以及当 `tailContiguous == true` 时位于 `cur_tail_hi` 之后的新增尾行；若服务端返回 `tooManyChanges: true` 或 `tailContiguous == false`，清空远端缓存并自动回退 `mode=latest`。
+- **`since_seq` / `Latest` 水位推进守卫**：仅写入落入现有已加载区间内的修改行及 `tailContiguous == true` 时的新增尾行；若返回 `tooManyChanges: true` 或 `tailContiguous == false`，清空远端缓存并回退 `mode=latest`。同时，`apply_topic_messages_page` 仅在合并后的 `loaded_ranges` 构成**单一连续尾段覆盖**（`loaded_ranges.is_empty()` 或 `len == 1 && hi + 1 >= remote_count`）时才推进 `last_synced_seq`，若存在更早的未连通中段孤岛（如 `Around` 留下的 `[40, 60]`）则保留原 `last_synced_seq`，避免跳过中段孤岛的增量更新。
 - **历史重置自愈**：任一分页响应触发 `historyReset`、`historyResetSeq > last_synced_seq` 或 `historyRevision` 不匹配时，原子清空远端缓存并重置区间与水位，再按当前视图重拉（`Around` 锚点若已消失则回退 `Latest`）。
-- **搜索锚点预水合**：`chat_navigation.rs::resolve_target` 在判定目标消息缺失前先调用 `ensure_anchor_hydrated`（`before=12, after=8`），避免跨话题跳转到未缓存的桌面搜索命中时误报 `NavigationResult::Missing`。
+- **搜索锚点预水合**：`chat_navigation.rs::resolve_target` 在判定目标消息缺失前先调用 `hub.paginator().ensure_anchor_hydrated(...)`（`HubPaginator::ensure_anchor_hydrated`，参数 `before=12, after=8`），避免跨话题跳转到未缓存的桌面搜索命中时误报 `NavigationResult::Missing`。
 
 ## 4. 防空洞视窗裁剪与离线上下文
 
@@ -109,22 +154,24 @@
 
 ## 5. 线速流式全量缓存（`hub/bulk.rs`）
 
-手动一键全量缓存与 `autoCacheHistory` 后台镜像共用 `run_bulk_cache` 单流管线：
+手动一键全量缓存与 `autoCacheHistory` 后台镜像共用 `run_bulk_cache` 三段流水线：
 
 ```text
-find_pending_bulk_topics (<1ms)
+find_pending_bulk_topics (<1ms，排除 is_archived = 1)
   → POST /hub/bulk/messages { mode: "topics", topics: [...] }
   → reqwest::bytes_stream()
-  → StreamingNdjsonDecoder (识别 zstd 魔数 28 B5 2F FD，64 KiB 缓冲，32 MiB 单行上限)
-  → tokio::sync::mpsc::channel(8) 背压
-  → 批量 SQLite 写入（2,500 行/tx，DbState::write_transaction("hub.bulk")，零 render_cache 预编译）
+  → raw_tx(16) 有界原始字节通道 (RAW_CHUNK_CHANNEL_CAPACITY = 16)
+  → spawn_blocking StreamingNdjsonDecoder (zstd 魔数 28 B5 2F FD，128 KiB 解压缓冲，32 MiB 单行上限；小话题折叠为 WholeTopic)
+  → tokio::sync::mpsc::channel(8) 背压 (BULK_CHANNEL_CAPACITY = 8)
+  → PersistentBulkRusqliteWorker (WriteCoordinator::acquire_lease("hub.bulk") + db_health 隔离守卫 + prepare_cached 多行 INSERT ... RETURNING)
 ```
 
-- **待补话题筛选**：查询所有 `deleted_at IS NULL AND remote_msg_count IS NOT NULL` 的话题，按 `remote_last_message_at DESC` 排序，挑出未满载（`!is_fully_loaded`）或落后水位（`last_synced_seq < remote_change_seq`）的话题列表。
-- **增量 `zstd` 帧解码**：`StreamingNdjsonDecoder` 根据前 4 字节自动识别原始 `zstd` 流或明文 NDJSON，支持多帧拼接；通过维护 `zstd_frame_remaining`（检测到魔数置 `1`，随 `run_on_buffers` 更新）区分正常帧结束（`0`）与半途截断（非 `0` 报错），避免帧完成后继续抽空误判截断。
-- **防幽灵与原生断点续传**：
-  - 收到 `TopicStart` 时先清理该话题旧远端缓存行（保留 `'local'` 与 `active_generations`）并归零 `loaded_ranges_json` 与 `last_synced_seq`，确保桌面已删除消息不会在重镜像后残留为幽灵行。
-  - 消息累积至 `2,500` 条即执行一次 `hub.bulk` 事务写入（不预编译 `render_cache`），内存占用恒定。
+- **待补话题筛选**：查询所有 `deleted_at IS NULL AND is_archived = 0 AND remote_msg_count IS NOT NULL` 的话题，按 `remote_last_message_at DESC` 排序，挑出未满载（`!is_fully_loaded`）或落后水位（`last_synced_seq < remote_change_seq`）的话题列表。
+- **增量 `zstd` 帧解码**：`StreamingNdjsonDecoder` 分配 **128 KiB** 解压输出缓冲（`DECOMPRESS_BUF_SIZE = 128 * 1024`）与 `32 MiB` 单行硬上限，根据前 4 字节自动识别原始 `zstd` 流或明文 NDJSON 并支持多帧拼接；通过维护 `zstd_frame_remaining`（检测到魔数置 `1`，随 `run_on_buffers` 更新）区分正常帧结束（`0`）与半途截断（非 `0` 报错），避免帧完成后继续抽空误判截断。
+- **持久 `rusqlite` 吞吐写手与健康/防复活保护**：
+  - 生产与单测（均使用 `tempfile` SQLite 文件）统一走 `PersistentBulkRusqliteWorker` 单一写路径（冗余的 `*_sqlx` 写路径已彻底删除）。连接打开与每批事务均挂接 `db_health::MainRusqliteScope::enter()`、`db_health::ensure_writable()` 与 `db_health::protect_rusqlite` 提交钩子，并受 `WriteCoordinator::acquire_lease("hub.bulk")` 协调与 `destructive_outbox_epoch` 防复活校验。
+  - 解码线程将消息数 `<= 2,500` 且未中途溢出的话题折叠为 `BulkWriteItem::WholeTopic`，写入线程每次最多合并 `MAX_COALESCED_TOPICS = 100` 个小话题或 `2,500` 行（`DEFAULT_BULK_BATCH_SIZE`）进同一 SQLite `Immediate` 事务，零 `render_cache` 预编译；所有多行 `INSERT ... RETURNING` 严格受 `SQLITE_MAX_PARAMS = 999` 分块约束。
+  - 大话题收到 `TopicStart` 时先清理该话题旧远端缓存行（保留 `'local'`、`active_generations` 与受 `rusqlite_has_pending_destructive_outbox` / `rusqlite_pending_outbox_message_ids`（含 `turn.append`）保护的行）并归零 `loaded_ranges_json` 与 `last_synced_seq`，确保桌面已删除消息不会残留为幽灵行。
   - 收到 `TopicEnd` 时冲刷尾批消息，原子写入最终 `loaded_ranges_json`（覆盖 `[[0, N-1]]`）、`remote_revision`、`remote_msg_count` 与 `last_synced_seq = topic_seq` 并重算活动度。任意时刻取消或断网，已完成的话题永久保留进度，下次触发仅续传剩余话题。
 
 ## 6. 零开关双通道全局搜索（`persistence/db_manager.rs`）
@@ -140,3 +187,22 @@ find_pending_bulk_topics (<1ms)
 合并排序约定：
 - `sort == "rank"`：以桌面 Tantivy 相关性顺序为先，追加本机未同步增量结果去重并截断至 `limit`。
 - `sort == "time"`（默认）：两路结果按 5 元组 `(timestamp DESC, owner_type DESC, owner_id DESC, topic_id DESC, msg_id DESC)` 统一降序重排去重并截断至 `limit`，与本机 SQLite 及桌面 CDS 键集游标完全同序。
+
+## 7. 离线回合回灌与实时流收敛（`offline_outbox` / `turns/append` / `HubStreamBridge`）
+
+### 因果 FIFO 外发引擎（`hub/outbox.rs`）
+
+- **本地提交即入队**：只要 `!hub.standaloneMode`，所有非流式变更与离线生成的回合（单聊、群聊、离线 `invite_only`）均在本地 SQLite 写事务内原子写入 `offline_outbox`（共 17 种强类型 `OutboxOpType`），其中 `turn.append` 动态引用已落库消息 ID 并在回灌前从 SQLite 物化正文与附件，`baseMsgId` 严格限定在 `synced_tail_range` 内选取，附件上传错误按强类型 `HubAttachmentUploadError` 区分永久拒绝与可重试。
+- **因果序与并发调度**：后台 `drainer_loop` 最多并发排空 `MAX_CONCURRENT_SCOPES = 3` 个 `scope_key`（单作用域严格按 `seq` FIFO）；`pick_ready_scopes` 强制校验 `owner:<ot>:<oid>` 必须全部排空后才允许挑选其名下 `topic:<ot>:<oid>:*`。可重试错误按 `1s..60s`（`INITIAL_BACKOFF_MS = 1_000`、`MAX_BACKOFF_MS = 60_000`）指数退避，最多在线重试 `MAX_ONLINE_RETRIES = 12` 次；4xx 语义拒绝进入 `rejected` 并触发 `vcp-hub-outbox-rejected` 与方向性补偿对账。
+- **提交前屏障（`flush_scope`）**：在线向桌面提交生成前，先对目标 `owner` 与 `topic` 作用域执行 `flush_scope`（忽略退避定时器立即冲刷），确保桌面先看到移动端的最新改名、删改与离线历史。
+
+### 离线回合回灌与续聊分叉（`POST .../turns/append` & `execute_continuation_fork`）
+
+- **服务端空闲锁与自愈**：CDS 对 `turns/append` 施加 `require_idle: true` CAS 门控（若桌面正在生成返回 `409 message_streaming` / `topic_busy`，Mobile 退避重试）；若桌面缺少附件返回 `422 attachment_missing { missingHashes }`，`append_turn_with_attachment_heal` 立即失效对应 CAS epoch 缓存并串行上传缺失文件后原 `op_id` 重试；`msg_id` 在服务端幂等去重，时间戳经 D4-A 单调钳位（`clamped_ts = raw_ts.max(prev + 1)`）。
+- **原地升格（`promote_turn_append_in_tx`）**：回灌成功后，移动端在同一 SQLite 事务内将对应消息从 `'local'` 升格为 `sync_origin = 'hub'`、写入 `assignedOrdinals`、合入 `loaded_ranges_json`、推进 `remote_change_seq = MAX(...)`，并仅在 `topicSeq > 0` 且合并区间为单一连续尾段覆盖时推进 `last_synced_seq`。
+- **分叉边界与幂等重试**：当移动端的 `baseMsgId` 与桌面当前最后一条消息不一致（双端离线并发发言产生时间线分歧）时，**不会**触发分叉——CDS（`hub_feed.rs`）直接以 D4-A 单调时间戳钳位将该离线回合尾合入同一话题。**仅当**服务端返回 `409 topic_archived` 或 `404 topic_not_found` 时，Outbox 才调用 `execute_continuation_fork` 创建 `<原标题> · 离线续聊` 新话题：分叉 ID 由 `row.created_at` 与 `sha256(row.op_id)` 前 8 位确定性推导并优先采用桌面 `create_topic` 返回的 `topic_id`（跨 `OpIdCache` 重试完全幂等）；原话题在全部未同步消息迁出后若无存活消息，按原因分别收敛为 `is_archived = 1` 或软删清理，并将后续待回灌回合重定向至新分支。
+
+### 实时流桥接与收敛（`hub/stream_bridge.rs`）
+
+- **生命周期与订阅管理**：`HubStreamBridge` 基于 `active_viewed_topic` 与 `turn_subscriptions` 引用计数维护 `/ws-hub` 话题订阅；`begin_preparing_turn` 先注册 `pending_turns` 并触发 `request_activity` 指示，拿到 `entryId` 后由 `mark_submitted` 关联，收到 `turn_snapshot`（带单调 `seq` 防回退守卫）/ `turn_delta` 后转入 `live_turns` 驱动 `AuroraBuffer`（`AURORA_TICK = 33ms` 节拍）向前端与 D5 语音管线输出流式事件。WS 断连时除向活跃流发出 `reconnecting` 外，立即清空 `active_group_rounds` 并广播 `idle` `group_turn` 事件。
+- **断线重同步与脱离 WS 落库**：WS 重连或网关背压溢出收到 `#588` `view_reset` 时，同时扫描 `live_turns` 与已提交（`submitted == true`）的 `pending_turns`——不在 `active_reply_ids` 中的孤儿立即收敛（释放 `request_activity` 与 `turn_subscriptions`、以 `OrphanReconciled` 解除 `await_hub_turn` 挂起并触发 `refresh_topic_on_demand`），存活的 `live_turns` 重置 `last_seq = 0` 以承接新快照；收到 `turn_end` 时通过 `detach_turn_end` 微秒级摘除并生成 `DetachedTurnEnd` 异步编译 AST 并调用 `apply_single_hub_message_from_turn_end`（严格校验权威 `remote_ordinal >= 0`，合入 `loaded_ranges_json` 并原子落库 `messages` 与 `render_cache`）。
