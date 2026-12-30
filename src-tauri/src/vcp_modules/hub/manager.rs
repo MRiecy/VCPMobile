@@ -1,6 +1,6 @@
 //! VChat Hub Connection Manager FSM, `/ws-hub` supervision loop, background
-//! avatar fetcher (bounded 5-way concurrency), `autoCacheHistory` scheduler,
-//! and Tauri IPC commands.
+//! avatar fetcher (bounded 5-way concurrency), unified watermark sync scheduler,
+//! active-topic priority completion lane, and Tauri IPC commands.
 
 use super::apply::{
     apply_avatar_downloads_batch, apply_bootstrap, apply_changes, read_hub_sync_state,
@@ -12,9 +12,8 @@ use super::live_receiver::HubLiveReceiver;
 use super::outbox::{has_pending_topic_create_or_branch, OutboxEngine};
 use super::paginator::{EnsureOutcome, HubPaginator, WindowEnsureMode};
 use super::types::{
-    is_fully_loaded, parse_loaded_ranges, AvatarFetchTarget,
-    HubAttachmentDownloadResult, HubAttachmentUploadResponse, HubBulkProgress, HubBulkStatus,
-    HubCacheSummary, HubConnectionState, HubConnectionTestResult, HubSearchRequest,
+    AvatarFetchTarget, HubAttachmentDownloadResult, HubAttachmentUploadResponse, HubBulkProgress,
+    HubBulkStatus, HubCacheSummary, HubConnectionState, HubConnectionTestResult, HubSearchRequest,
     HubSearchResponse, HubStatusSnapshot, HubWsFrame,
 };
 use crate::vcp_modules::chat::chat_focus::DeleteScope;
@@ -81,6 +80,7 @@ struct PendingReconcile {
 }
 
 struct HubManagerInner {
+    app_handle: RwLock<Option<AppHandle>>,
     config_tx: watch::Sender<(u64, HubConfig)>,
     _config_rx: watch::Receiver<(u64, HubConfig)>,
     state_tx: watch::Sender<HubConnectionState>,
@@ -99,6 +99,7 @@ struct HubManagerInner {
     outbox: Arc<OutboxEngine>,
     live_receiver: Arc<HubLiveReceiver>,
     active_topic: RwLock<Option<ActiveTopicView>>,
+    active_sync_task: Mutex<Option<(TopicKey, CancellationToken)>>,
     bulk_progress: Arc<RwLock<HubBulkProgress>>,
     bulk_cancel: Mutex<Option<CancellationToken>>,
     bulk_running: AtomicBool,
@@ -125,6 +126,7 @@ impl HubConnectionManager {
         let (state_tx, state_rx) = watch::channel(HubConnectionState::Disabled);
         Self {
             inner: Arc::new(HubManagerInner {
+                app_handle: RwLock::new(None),
                 config_tx,
                 _config_rx: config_rx,
                 state_tx,
@@ -143,6 +145,7 @@ impl HubConnectionManager {
                 outbox: Arc::new(OutboxEngine::new()),
                 live_receiver: Arc::new(HubLiveReceiver::new()),
                 active_topic: RwLock::new(None),
+                active_sync_task: Mutex::new(None),
                 bulk_progress: Arc::new(RwLock::new(HubBulkProgress::default())),
                 bulk_cancel: Mutex::new(None),
                 bulk_running: AtomicBool::new(false),
@@ -156,6 +159,7 @@ impl HubConnectionManager {
 
     /// Start supervision loop once during `lifecycle_manager::bootstrap`.
     pub async fn start(&self, app: AppHandle, initial_config: HubConfig) {
+        *self.inner.app_handle.write().await = Some(app.clone());
         self.reconcile_settings(&app, initial_config).await;
         self.inner.outbox.ensure_started(app.clone(), self.clone());
         self.inner
@@ -171,13 +175,12 @@ impl HubConnectionManager {
     }
 
     /// Reconcile runtime Hub configuration after `settings_manager` commits changes.
-    /// Changing only `auto_cache_history` keeps the WebSocket connected.
     pub async fn reconcile_settings(&self, app: &AppHandle, config: HubConfig) {
+        *self.inner.app_handle.write().await = Some(app.clone());
         let prev_cfg = self.inner.config_tx.borrow().1.clone();
         let connection_changed = prev_cfg.standalone_mode != config.standalone_mode
             || prev_cfg.url.trim() != config.url.trim()
             || prev_cfg.token.trim() != config.token.trim();
-        let auto_cache_enabled_now = !prev_cfg.auto_cache_history && config.auto_cache_history;
         let configured = !config.standalone_mode
             && !config.url.trim().is_empty()
             && !config.token.trim().is_empty();
@@ -210,7 +213,6 @@ impl HubConnectionManager {
             let mut st = self.inner.status.write().await;
             st.standalone_mode = config.standalone_mode;
             st.configured = configured;
-            st.auto_cache_history = config.auto_cache_history;
             if config.standalone_mode {
                 st.state = HubConnectionState::Disabled;
                 st.cds_ready = false;
@@ -231,6 +233,7 @@ impl HubConnectionManager {
 
         if config.standalone_mode || !configured || connection_changed {
             self.cancel_bulk_internal().await;
+            self.cancel_active_topic_sync().await;
             self.cancel_dirty_debounce().await;
             self.inner.live_receiver.clear_all_live_state(app, true).await;
         }
@@ -259,8 +262,6 @@ impl HubConnectionManager {
             tauri::async_runtime::spawn(async move {
                 manager.run_supervisor(app_clone).await;
             });
-        } else if auto_cache_enabled_now && !connection_changed && self.is_online().await {
-            let _ = self.spawn_bulk_cache(app.clone(), None).await;
         }
     }
 
@@ -437,7 +438,18 @@ impl HubConnectionManager {
     }
 
     pub async fn set_active_topic_view(&self, view: Option<ActiveTopicView>) {
+        let next_key = view.as_ref().map(|v| v.key.clone());
         *self.inner.active_topic.write().await = view;
+        match next_key {
+            Some(key) => {
+                if let Some(app) = self.inner.app_handle.read().await.clone() {
+                    self.ensure_active_topic_hydrated(&app, key).await;
+                }
+            }
+            None => {
+                self.cancel_active_topic_sync().await;
+            }
+        }
     }
 
     pub async fn active_topic_view(&self) -> Option<ActiveTopicView> {
@@ -1064,9 +1076,10 @@ impl HubConnectionManager {
                 let _ = self.inner.state_tx.send(HubConnectionState::HubOnline);
                 self.inner.outbox.notify();
                 self.emit_status(app).await;
-                if self.inner.config_tx.borrow().1.auto_cache_history {
-                    let _ = self.spawn_bulk_cache(app.clone(), None).await;
+                if let Some(view) = self.active_topic_view().await {
+                    self.ensure_active_topic_hydrated(app, view.key).await;
                 }
+                let _ = self.spawn_bulk_cache(app.clone(), None).await;
             }
             return;
         }
@@ -1228,16 +1241,14 @@ impl HubConnectionManager {
                             }
                         }
 
-                        if self.inner.config_tx.borrow().1.auto_cache_history {
-                            let closed_dirty: Vec<TopicKey> = outcome
-                                .dirty_topics
-                                .into_iter()
-                                .filter(|k| active_key.as_ref() != Some(k))
-                                .collect();
-                            if !closed_dirty.is_empty() {
-                                self.schedule_debounced_dirty_catchup(app.clone(), closed_dirty)
-                                    .await;
-                            }
+                        let closed_dirty: Vec<TopicKey> = outcome
+                            .dirty_topics
+                            .into_iter()
+                            .filter(|k| active_key.as_ref() != Some(k))
+                            .collect();
+                        if !closed_dirty.is_empty() {
+                            self.schedule_debounced_dirty_catchup(app.clone(), closed_dirty)
+                                .await;
                         }
                     }
                     Err(err) => {
@@ -1368,9 +1379,7 @@ impl HubConnectionManager {
             }
         }
 
-        if self.inner.config_tx.borrow().1.auto_cache_history {
-            let _ = self.spawn_bulk_cache(app.clone(), None).await;
-        }
+        let _ = self.spawn_bulk_cache(app.clone(), None).await;
 
         Ok(())
     }
@@ -1473,6 +1482,7 @@ impl HubConnectionManager {
                     "writtenMessages": written_messages,
                 }),
             );
+            self.ensure_active_topic_hydrated(app, view.key).await;
             return;
         }
 
@@ -1518,6 +1528,7 @@ impl HubConnectionManager {
                 );
             }
         }
+        self.ensure_active_topic_hydrated(app, view.key).await;
     }
 
     fn spawn_avatar_fetcher(
@@ -1638,7 +1649,7 @@ impl HubConnectionManager {
                 _ = token.cancelled() => return,
                 _ = tokio::time::sleep(DIRTY_TOPIC_DEBOUNCE) => {}
             }
-            if !manager.inner.config_tx.borrow().1.auto_cache_history || !manager.is_online().await {
+            if !manager.is_online().await {
                 return;
             }
             let batch: Vec<TopicKey> = {
@@ -1657,6 +1668,107 @@ impl HubConnectionManager {
             prev.cancel();
         }
         self.inner.dirty_topics.lock().await.clear();
+    }
+
+    async fn cancel_active_topic_sync(&self) {
+        if let Some((_, prev)) = self.inner.active_sync_task.lock().await.take() {
+            prev.cancel();
+        }
+    }
+
+    /// High-priority silent completion lane for the currently opened topic.
+    /// Runs independently of the background bulk queue so an opened topic is never stuck
+    /// waiting behind older historical topics, using pure watermark delta (`sinceSeq = last_synced_seq`).
+    pub async fn ensure_active_topic_hydrated(&self, app: &AppHandle, key: TopicKey) {
+        let Some(client) = self.online_client().await else {
+            return;
+        };
+        let Some(db_state) = app.try_state::<DbState>() else {
+            return;
+        };
+
+        let needs_sync: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM topics
+                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
+                   AND deleted_at IS NULL
+                   AND is_archived = 0
+                   AND remote_msg_count IS NOT NULL
+                   AND (
+                     last_synced_seq < remote_change_seq
+                     OR (remote_msg_count > 0 AND last_synced_seq = 0)
+                   )
+             )",
+        )
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .fetch_one(&db_state.pool)
+        .await
+        .unwrap_or(false);
+
+        if !needs_sync {
+            return;
+        }
+
+        let cancel = {
+            let mut slot = self.inner.active_sync_task.lock().await;
+            if let Some((ref cur_key, ref cur_cancel)) = *slot {
+                if cur_key == &key && !cur_cancel.is_cancelled() {
+                    return;
+                }
+                cur_cancel.cancel();
+            }
+            let next_cancel = CancellationToken::new();
+            *slot = Some((key.clone(), next_cancel.clone()));
+            next_cancel
+        };
+
+        let db = db_state.inner().clone();
+        let attachments_root: Option<PathBuf> = file_manager::get_attachments_root_dir(app).ok();
+        let manager = self.clone();
+        let app_for_emit = app.clone();
+        let target_key = key.clone();
+        let local_progress = Arc::new(RwLock::new(HubBulkProgress::default()));
+
+        tauri::async_runtime::spawn(async move {
+            let emit_app = app_for_emit.clone();
+            let res = run_bulk_cache(
+                db,
+                client,
+                attachments_root,
+                Some(vec![target_key.clone()]),
+                cancel.clone(),
+                local_progress,
+                |_| {},
+                move |committed_key, history_reset| {
+                    let _ = emit_app.emit(
+                        "vcp-hub-topic-updated",
+                        serde_json::json!({
+                            "ownerType": committed_key.owner_type,
+                            "ownerId": committed_key.owner_id,
+                            "topicId": committed_key.topic_id,
+                            "historyReset": history_reset,
+                            "writtenMessages": 0,
+                        }),
+                    );
+                },
+            )
+            .await;
+            if let Err(err) = res {
+                log::debug!(
+                    "[Hub] Active-topic silent completion ended for {}: {err}",
+                    target_key.topic_id
+                );
+            }
+            let mut slot = manager.inner.active_sync_task.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|(cur_key, cur_cancel)| cur_key == &target_key && cur_cancel.is_cancelled() == cancel.is_cancelled())
+            {
+                *slot = None;
+            }
+        });
     }
 
     pub async fn spawn_bulk_cache(
@@ -1693,6 +1805,8 @@ impl HubConnectionManager {
 
         tauri::async_runtime::spawn(async move {
             let emit_app = app_for_emit.clone();
+            let commit_app = app_for_emit.clone();
+            let commit_manager = manager.clone();
             let res = run_bulk_cache(
                 db,
                 client,
@@ -1702,6 +1816,27 @@ impl HubConnectionManager {
                 progress_arc,
                 move |prog| {
                     let _ = emit_app.emit("vcp-hub-bulk-progress", prog);
+                },
+                move |committed_key, history_reset| {
+                    let is_active = commit_manager
+                        .inner
+                        .active_topic
+                        .try_read()
+                        .ok()
+                        .and_then(|guard| guard.as_ref().map(|v| v.key == *committed_key))
+                        .unwrap_or(false);
+                    if is_active {
+                        let _ = commit_app.emit(
+                            "vcp-hub-topic-updated",
+                            serde_json::json!({
+                                "ownerType": committed_key.owner_type,
+                                "ownerId": committed_key.owner_id,
+                                "topicId": committed_key.topic_id,
+                                "historyReset": history_reset,
+                                "writtenMessages": 0,
+                            }),
+                        );
+                    }
                 },
             )
             .await;
@@ -1860,8 +1995,8 @@ pub async fn hub_get_bulk_progress(
 pub async fn hub_get_cache_summary(
     db_state: State<'_, DbState>,
 ) -> Result<HubCacheSummary, String> {
-    let topic_rows: Vec<(Option<i64>, String)> = sqlx::query_as(
-        "SELECT remote_msg_count, loaded_ranges_json
+    let topic_rows: Vec<(Option<i64>, i64, i64)> = sqlx::query_as(
+        "SELECT remote_msg_count, remote_change_seq, last_synced_seq
          FROM topics
          WHERE deleted_at IS NULL AND is_archived = 0",
     )
@@ -1872,12 +2007,11 @@ pub async fn hub_get_cache_summary(
     let total_active_topics = topic_rows.len();
     let mut fully_cached_topics = 0usize;
     let mut pending_topics = 0usize;
-    for (remote_msg_count, ranges_json) in topic_rows {
+    for (remote_msg_count, remote_change_seq, last_synced_seq) in topic_rows {
         match remote_msg_count {
-            None => fully_cached_topics += 1,
-            Some(remote_cnt) => {
-                let ranges = parse_loaded_ranges(&ranges_json);
-                if is_fully_loaded(&ranges, remote_cnt) {
+            None | Some(0) => fully_cached_topics += 1,
+            Some(_) => {
+                if last_synced_seq > 0 && last_synced_seq >= remote_change_seq {
                     fully_cached_topics += 1;
                 } else {
                     pending_topics += 1;

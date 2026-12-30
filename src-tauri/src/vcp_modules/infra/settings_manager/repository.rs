@@ -1042,7 +1042,6 @@ mod tests {
         let state = SettingsState::new();
         let base = state.read_snapshot(&db).await.unwrap();
         assert!(!base.data.hub.standalone_mode);
-        assert!(!base.data.hub.auto_cache_history);
 
         // Filling URL without token in non-standalone mode is rejected
         let missing_token = save(
@@ -1092,7 +1091,7 @@ mod tests {
             vec![(ConfigDomain::Hub, "url".into())]
         );
 
-        // Valid subpath URL + token + autoCacheHistory succeeds
+        // Valid subpath URL + token succeeds
         let ok = saved(
             save(
                 &state,
@@ -1102,8 +1101,7 @@ mod tests {
                     ConfigDomain::Hub,
                     json!({
                         "url": "https://example.com/vcp",
-                        "token": "secret-token",
-                        "autoCacheHistory": true
+                        "token": "secret-token"
                     }),
                 )],
             )
@@ -1112,7 +1110,6 @@ mod tests {
         assert!(!ok.data.hub.standalone_mode);
         assert_eq!(ok.data.hub.url, "https://example.com/vcp");
         assert_eq!(ok.data.hub.token, "secret-token");
-        assert!(ok.data.hub.auto_cache_history);
 
         // Enabling standaloneMode succeeds without requiring credentials
         let standalone = saved(

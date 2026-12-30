@@ -299,7 +299,6 @@ onUnmounted(() => {
     >
       <div class="flex items-center justify-between gap-2 text-[10px] font-mono uppercase tracking-wider opacity-60">
         <span>{{ isHubMode ? 'DUAL-CHANNEL STATUS' : 'LOCAL STANDALONE' }}</span>
-        <span v-if="isHubMode && hubStatus.autoCacheHistory">AUTO-CACHE</span>
       </div>
 
       <div class="space-y-1 border-t border-black/5 dark:border-white/10 pt-2">

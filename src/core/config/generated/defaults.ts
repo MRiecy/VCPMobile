@@ -25,8 +25,7 @@ export const SETTINGS_DEFAULTS: Settings = {
   "hub": {
     "standaloneMode": false,
     "url": "",
-    "token": "",
-    "autoCacheHistory": false
+    "token": ""
   },
   "distributed": {
     "enabled": false,

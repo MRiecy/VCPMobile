@@ -120,9 +120,16 @@ const {
   turns: topicTurns,
   totalTurns: topicTotalTurns,
   truncated: topicTurnsTruncated,
+  fullySynced: topicTurnsFullySynced,
   activeTurnIndex,
   jumpToTurn,
 } = useTopicTurnIndex({ activeViewportMessageId, scrollToMessage });
+
+const isJumpRailWaitingForSync = computed(() => {
+  const hub = notificationStore.hubStatus;
+  const hubOnline = !hub.standaloneMode && hub.state === "online" && hub.cdsReady;
+  return hubOnline && !topicTurnsFullySynced.value;
+});
 
 const isPresentationMenuOpen = computed(
   () => overlayStore.contextMenuConfig?.title === "消息呈现",
@@ -540,7 +547,7 @@ onUnmounted(() => {
       :active-turn-index="activeTurnIndex"
       :scroll-activity-token="scrollActivityToken"
       :footer-height="footerHeight"
-      :disabled="isArchivedPreview || voiceCall.active || keyboardHeight > 0"
+      :disabled="isArchivedPreview || voiceCall.active || keyboardHeight > 0 || isJumpRailWaitingForSync"
       @jump="jumpToTurn"
     />
 

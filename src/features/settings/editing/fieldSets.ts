@@ -18,7 +18,6 @@ export const CONNECTION_FIELDS = [
   "hub.standaloneMode",
   "hub.url",
   "hub.token",
-  "hub.autoCacheHistory",
   "server.fileKey",
 ] as const;
 

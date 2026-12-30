@@ -142,17 +142,6 @@ export const SETTINGS_FIELDS: FieldDescriptor[] = [
   },
   {
     "domain": "hub",
-    "path": "autoCacheHistory",
-    "kind": "boolean",
-    "backup": true,
-    "secret": false,
-    "validationGroup": "autoCacheHistory",
-    "effect": "immediate",
-    "options": [],
-    "required": false
-  },
-  {
-    "domain": "hub",
     "path": "standaloneMode",
     "kind": "boolean",
     "backup": true,

@@ -3,14 +3,12 @@ import { computed, onUnmounted, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { ChevronLeft, ChevronRight, RefreshCw, Settings } from '@lucide/vue';
 import SlidePage from '../../components/ui/SlidePage.vue';
-import SettingsSwitch from '../../components/settings/SettingsSwitch.vue';
 import {
   useNotificationStore,
   type HubBulkProgress,
   type HubCacheSummary,
   type HubOutboxStatusDto,
 } from '../../core/stores/notification';
-import { useSettingsStore } from '../../core/stores/settings';
 import { useOverlayStore } from '../../core/stores/overlay';
 
 const props = withDefaults(
@@ -29,7 +27,6 @@ const emit = defineEmits<{
 }>();
 
 const notificationStore = useNotificationStore();
-const settingsStore = useSettingsStore();
 const overlayStore = useOverlayStore();
 
 const cacheSummary = ref<HubCacheSummary | null>(null);
@@ -37,7 +34,6 @@ const summaryLoading = ref(false);
 const syncNowBusy = ref(false);
 const bulkActionBusy = ref(false);
 const outboxBusy = ref(false);
-const autoCacheBusy = ref(false);
 const actionError = ref('');
 
 let disposed = false;
@@ -126,10 +122,6 @@ const bulkStatusLine = computed(() => {
   }
   return '';
 });
-
-const autoCacheHistory = computed(
-  () => settingsStore.settings?.hub.autoCacheHistory ?? hubStatus.value.autoCacheHistory,
-);
 
 const refreshCacheSummary = async () => {
   if (disposed || summaryLoading.value) return;
@@ -245,24 +237,6 @@ const handleToggleBulkCache = async () => {
     }
   } finally {
     if (!disposed) bulkActionBusy.value = false;
-  }
-};
-
-const handleToggleAutoCache = async (enabled: boolean) => {
-  if (autoCacheBusy.value || isStandalone.value) return;
-  autoCacheBusy.value = true;
-  actionError.value = '';
-  try {
-    if (!settingsStore.snapshot) {
-      await settingsStore.fetchSettings();
-    }
-    await settingsStore.updateFields({ 'hub.autoCacheHistory': enabled });
-  } catch (err) {
-    if (!disposed) {
-      actionError.value = err instanceof Error ? err.message : String(err);
-    }
-  } finally {
-    if (!disposed) autoCacheBusy.value = false;
   }
 };
 
@@ -447,22 +421,6 @@ const openConnectionSettings = () => {
               >
                 {{ bulkStatusLine }}
               </p>
-            </div>
-
-            <div class="px-3.5 py-3 flex items-center justify-between gap-3">
-              <div class="min-w-0">
-                <div class="text-[12.5px] font-semibold">自动后台全量镜像</div>
-                <p class="mt-0.5 text-[10.5px] opacity-55 leading-snug">
-                  开启后在线自动后台拉齐全部纯文本历史（关闭则按需懒拉；附件始终按需下载）
-                </p>
-              </div>
-              <SettingsSwitch
-                :model-value="autoCacheHistory"
-                :disabled="isStandalone || autoCacheBusy"
-                aria-label="自动后台全量镜像"
-                class="shrink-0"
-                @update:model-value="handleToggleAutoCache"
-              />
             </div>
           </div>
         </section>

@@ -46,7 +46,6 @@ export interface HubStatusSnapshot {
   hubEpoch: string | null;
   lastAppliedSeq: number;
   lastError: string | null;
-  autoCacheHistory: boolean;
   bulk: HubBulkProgress;
 }
 
@@ -128,7 +127,6 @@ const createDefaultHubStatus = (): HubStatusSnapshot => ({
   hubEpoch: null,
   lastAppliedSeq: 0,
   lastError: null,
-  autoCacheHistory: false,
   bulk: createDefaultHubBulkProgress(),
 });
 

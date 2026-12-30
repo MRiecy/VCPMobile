@@ -120,7 +120,7 @@ VChat Hub 在物理上划分为四个严格隔离的状态层级：
 ### 关键分页守卫
 
 - **空页有界续翻（`MAX_EMPTY_FILTER_PAGES = 5`）**：若整页原始消息均被 `projector.rs` 过滤（返回空 `messages` 但 `rangeStart`/`rangeEnd` 有效），分页器自动合并已扫过的空区间并沿当前方向续翻，最多 5 页，覆盖 `Older`、`Newer` 与 `Latest`（向前补翻）。
-- **`since_seq` / `Latest` 水位推进守卫**：仅写入落入现有已加载区间内的修改行及 `tailContiguous == true` 时的新增尾行；若返回 `tooManyChanges: true` 或 `tailContiguous == false`，清空远端缓存并回退 `mode=latest`。同时，`apply_topic_messages_page` 仅在合并后的 `loaded_ranges` 构成**单一连续尾段覆盖**（`loaded_ranges.is_empty()` 或 `len == 1 && hi + 1 >= remote_count`）时才推进 `last_synced_seq`，若存在更早的未连通中段孤岛（如 `Around` 留下的 `[40, 60]`）则保留原 `last_synced_seq`，避免跳过中段孤岛的增量更新。
+- **`since_seq` / `Latest` 纯水位推进守卫**：仅写入落入现有已加载区间内的修改行及 `tailContiguous == true` 时的新增尾行；若返回 `tooManyChanges: true` 或 `tailContiguous == false`，清空远端缓存并回退 `mode=latest`。同时，`apply_topic_messages_page` 严格维护纯水位不变量：**仅当合并后的 `loaded_ranges` 完整覆盖 `[0..remote_count - 1]`（或 `remote_count == 0`）时才推进 `last_synced_seq`**；热传输局部尾切片（`lo > 0`）或中段 `Around` 孤岛一律保持 `last_synced_seq` 不变，确保统一增量流 `last_synced_seq < remote_change_seq` 无损补齐剩余历史。
 - **历史重置自愈**：任一分页响应触发 `historyReset`、`historyResetSeq > last_synced_seq` 或 `historyRevision` 不匹配时，原子清空远端缓存并重置区间与水位，再按当前视图重拉（`Around` 锚点若已消失则回退 `Latest`）。
 - **搜索锚点预水合**：`chat_navigation.rs::resolve_target` 在判定目标消息缺失前先调用 `hub.paginator().ensure_anchor_hydrated(...)`（`HubPaginator::ensure_anchor_hydrated`，参数 `before=12, after=8`），避免跨话题跳转到未缓存的桌面搜索命中时误报 `NavigationResult::Missing`。
 
@@ -152,13 +152,17 @@ VChat Hub 在物理上划分为四个严格隔离的状态层级：
   - `message_live_references` 中未标 `hidden_in_context` 的条目动态追加 `[桌面实时引用: <display_name> (<source_path>)]`（无路径时省略括号），不修改库中原始 `messages.content`。
   - 若用户消息包含附件或实时引用、全部被隐藏且正文为空，自动补入 `(用户消息中的附件已从上下文隐藏)`。
 
-## 5. 线速流式全量缓存（`hub/bulk.rs`）
+## 5. 统一热传输 + 线速增量全量静默补全（`hub/bulk.rs` / `hub/manager.rs`）
 
-手动一键全量缓存与 `autoCacheHistory` 后台镜像共用 `run_bulk_cache` 三段流水线：
+系统已移除 `autoCacheHistory` 双模式开关，连上 Hub 后默认自动全量静默镜像纯文本历史（重型附件仍按需下载），并保留底层 `paginator.rs` 按需定位能力供首屏热传输与搜索落点：
+
+- **统一热传输 + 活跃话题高优插队**：打开或搜索跳入任意话题时，热传输（`Latest` / `Around`）在 20~30 ms 内秒开首屏/落点；同时 `set_active_topic_view` 为满足 `last_synced_seq < remote_change_seq` 的当前话题启动独立高优静默补全通道（不排队等待后台其余话题），完成后发出 `vcp-hub-topic-updated` 自动刷新窗口与快速跳转滑动条（`turn_index.rs` 按 `last_synced_seq > 0 || remote_msg_count == 0` 判定完整水位）。
+- **纯水位增量流（`0 → N` 也是增量）**：
 
 ```text
-find_pending_bulk_topics (<1ms，排除 is_archived = 1)
-  → POST /hub/bulk/messages { mode: "topics", topics: [...] }
+find_pending_bulk_topics (<1ms，唯一谓词 last_synced_seq < remote_change_seq，直接传 sinceSeq = last_synced_seq)
+  → POST /hub/bulk/messages { mode: "topics", topics: [{ ..., sinceSeq }] }
+  → CDS: sinceSeq == 0 || history_reset_seq > sinceSeq 走全量流 (incremental: false)；sinceSeq > 0 && history_reset_seq <= sinceSeq 走 change_seq > sinceSeq 增量行 + deletedIds (incremental: true)
   → reqwest::bytes_stream()
   → raw_tx(16) 有界原始字节通道 (RAW_CHUNK_CHANNEL_CAPACITY = 16)
   → spawn_blocking StreamingNdjsonDecoder (zstd 魔数 28 B5 2F FD，128 KiB 解压缓冲，32 MiB 单行上限；小话题折叠为 WholeTopic)
@@ -166,13 +170,12 @@ find_pending_bulk_topics (<1ms，排除 is_archived = 1)
   → PersistentBulkRusqliteWorker (WriteCoordinator::acquire_lease("hub.bulk") + db_health 隔离守卫 + prepare_cached 多行 INSERT ... RETURNING)
 ```
 
-- **待补话题筛选**：查询所有 `deleted_at IS NULL AND is_archived = 0 AND remote_msg_count IS NOT NULL` 的话题，按 `remote_last_message_at DESC` 排序，挑出未满载（`!is_fully_loaded`）或落后水位（`last_synced_seq < remote_change_seq`）的话题列表。
 - **增量 `zstd` 帧解码**：`StreamingNdjsonDecoder` 分配 **128 KiB** 解压输出缓冲（`DECOMPRESS_BUF_SIZE = 128 * 1024`）与 `32 MiB` 单行硬上限，根据前 4 字节自动识别原始 `zstd` 流或明文 NDJSON 并支持多帧拼接；通过维护 `zstd_frame_remaining`（检测到魔数置 `1`，随 `run_on_buffers` 更新）区分正常帧结束（`0`）与半途截断（非 `0` 报错），避免帧完成后继续抽空误判截断。
-- **持久 `rusqlite` 吞吐写手与健康/防复活保护**：
-  - 生产与单测（均使用 `tempfile` SQLite 文件）统一走 `PersistentBulkRusqliteWorker` 单一写路径（冗余的 `*_sqlx` 写路径已彻底删除）。连接打开与每批事务均挂接 `db_health::MainRusqliteScope::enter()`、`db_health::ensure_writable()` 与 `db_health::protect_rusqlite` 提交钩子，并受 `WriteCoordinator::acquire_lease("hub.bulk")` 协调与 `destructive_outbox_epoch` 防复活校验。
+- **持久 `rusqlite` 原位无闪烁写手与健康/防复活保护**：
+  - 生产与单测（均使用 `tempfile` SQLite 文件）统一走 `PersistentBulkRusqliteWorker` 单一写路径。连接打开与每批事务均挂接 `db_health::MainRusqliteScope::enter()`、`db_health::ensure_writable()` 与 `db_health::protect_rusqlite` 提交钩子，并受 `WriteCoordinator::acquire_lease("hub.bulk")` 协调与 `destructive_outbox_epoch` 防复活校验。
   - 解码线程将消息数 `<= 2,500` 且未中途溢出的话题折叠为 `BulkWriteItem::WholeTopic`，写入线程每次最多合并 `MAX_COALESCED_TOPICS = 100` 个小话题或 `2,500` 行（`DEFAULT_BULK_BATCH_SIZE`）进同一 SQLite `Immediate` 事务，零 `render_cache` 预编译；所有多行 `INSERT ... RETURNING` 严格受 `SQLITE_MAX_PARAMS = 999` 分块约束。
-  - 大话题收到 `TopicStart` 时先清理该话题旧远端缓存行（保留 `'local'`、`active_generations` 与受 `rusqlite_has_pending_destructive_outbox` / `rusqlite_pending_outbox_message_ids`（含 `turn.append`）保护的行）并归零 `loaded_ranges_json` 与 `last_synced_seq`，确保桌面已删除消息不会残留为幽灵行。
-  - 收到 `TopicEnd` 时冲刷尾批消息，原子写入最终 `loaded_ranges_json`（覆盖 `[[0, N-1]]`）、`remote_revision`、`remote_msg_count` 与 `last_synced_seq = topic_seq` 并重算活动度。任意时刻取消或断网，已完成的话题永久保留进度，下次触发仅续传剩余话题。
+  - **原位零闪烁对账**：大话题不再在 `TopicStart` 清空旧缓存；所有批次一律原位 diff-upsert（完全保活热传输已编译的 `render_cache`），在 `TopicEnd` 同一提交事务内按模式清理：`incremental == true` 仅删除 `deletedIds`，`incremental == false` 仅剔除不在本次快照中的多余旧远端行（均保留 `'local'`、`active_generations` 与 Outbox 受保护行）。
+  - 收到 `TopicEnd` 时冲刷尾批消息，原子写入最终 `loaded_ranges_json`（覆盖 `[[0, N-1]]`）、`remote_revision`、`remote_msg_count` 与 `last_synced_seq = topic_seq` 并重算活动度；若该话题正是当前打开话题，立即发射 `vcp-hub-topic-updated`。任意时刻取消或断网，已完成的话题永久保留水位进度，下次触发仅续传剩余话题。
 
 ## 6. 零开关双通道全局搜索（`persistence/db_manager.rs`）
 

@@ -14,7 +14,7 @@ const FIELD_LABELS: Record<SettingsFieldPath, string> = {
   'server.humanToolToken': 'HumanTool 独立令牌', 'server.humanToolUrl': 'HumanTool 独立地址', 'server.humanToolLegacyCompat': '兼容旧版 HumanTool',
   'server.adminUsername': '管理员账号', 'server.adminPassword': '管理员密码', 'server.fileKey': '图床密钥',
   'log.url': '日志服务器地址', 'log.key': '日志鉴权 Key',
-  'hub.standaloneMode': '单机模式', 'hub.url': '中枢地址', 'hub.token': '中枢访问令牌', 'hub.autoCacheHistory': '自动缓存全部文本历史',
+  'hub.standaloneMode': '单机模式', 'hub.url': '中枢地址', 'hub.token': '中枢访问令牌',
   'distributed.enabled': '分布式连接开关', 'distributed.wsUrl': '分布式服务器地址',
   'distributed.vcpKey': '分布式鉴权 Key', 'distributed.deviceName': '设备名称',
   'conversation.topicSummaryModel': '话题总结模型',

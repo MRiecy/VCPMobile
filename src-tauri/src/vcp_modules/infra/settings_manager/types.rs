@@ -164,7 +164,6 @@ config_struct!(HubConfig {
     standalone_mode: bool = false,
     url: String = String::new(),
     token: String = String::new(),
-    auto_cache_history: bool = false,
 });
 config_struct!(DistributedConfig {
     enabled: bool = false,

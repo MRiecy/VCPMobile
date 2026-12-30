@@ -21,7 +21,7 @@ export type ServerConfig = { url: string, apiKey: string, endpointMode: ChatEndp
 
 export type LogConfig = { url: string, key: string, };
 
-export type HubConfig = { standaloneMode: boolean, url: string, token: string, autoCacheHistory: boolean, };
+export type HubConfig = { standaloneMode: boolean, url: string, token: string, };
 
 export type DistributedConfig = { enabled: boolean, wsUrl: string, vcpKey: string, deviceName: string, };
 

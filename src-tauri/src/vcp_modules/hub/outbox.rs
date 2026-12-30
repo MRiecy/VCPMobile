@@ -11,10 +11,10 @@ use super::attachments::HubAttachmentUploadError;
 use super::client::{HubClient, HubClientError};
 use super::manager::HubConnectionManager;
 use super::types::{
-    clamp_loaded_ranges, merge_loaded_ranges, parse_loaded_ranges, serialize_loaded_ranges,
-    synced_tail_range, HubOutboxItemDto, HubOutboxRejectedEvent, HubOutboxStatusDto,
-    HubTurnAppendAttachment, HubTurnAppendMessage, HubTurnAppendRequest, HubTurnAppendResponse,
-    HubTurnForkedEvent, LoadedRange,
+    clamp_loaded_ranges, is_fully_loaded, merge_loaded_ranges, parse_loaded_ranges,
+    serialize_loaded_ranges, synced_tail_range, HubOutboxItemDto, HubOutboxRejectedEvent,
+    HubOutboxStatusDto, HubTurnAppendAttachment, HubTurnAppendMessage, HubTurnAppendRequest,
+    HubTurnAppendResponse, HubTurnForkedEvent, LoadedRange,
 };
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::infra::utils::{calculate_sha256, is_valid_cas_hash, now_millis};
@@ -2923,15 +2923,14 @@ async fn promote_turn_append_in_tx(
         let clamped = clamp_loaded_ranges(merged, next_count);
         let next_ranges_json = serialize_loaded_ranges(&clamped);
         let topic_seq = resp.topic_seq.max(0);
-        let single_contiguous_tail = clamped.is_empty()
-            || (clamped.len() == 1 && (next_count == 0 || clamped[0].hi() + 1 >= next_count));
-        let advance_synced_seq = if topic_seq > 0 && single_contiguous_tail {
+        let full_coverage = is_fully_loaded(&clamped, next_count);
+        let advance_synced_seq = if topic_seq > 0 && full_coverage {
             topic_seq
         } else {
             0
         };
         // Guard `last_synced_seq`: only advance when Desktop returned a non-zero `topicSeq`
-        // AND merged loaded ranges form a single contiguous coverage with the tail.
+        // AND merged loaded ranges form complete `[0..next_count - 1]` coverage.
         sqlx::query(
             "UPDATE topics
              SET remote_msg_count = ?,

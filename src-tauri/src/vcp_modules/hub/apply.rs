@@ -13,7 +13,7 @@ use super::outbox::{
     pending_outbox_message_ids,
 };
 use super::types::{
-    clamp_loaded_ranges, merge_loaded_ranges, parse_loaded_ranges, ranges_contain,
+    clamp_loaded_ranges, is_fully_loaded, merge_loaded_ranges, parse_loaded_ranges, ranges_contain,
     serialize_loaded_ranges, AvatarFetchTarget, HubAttachmentDto, HubAvatarMetaDto,
     HubBootstrapResponse, HubChangesResponse, HubLiveReferenceDto, HubMessageDto, HubOwnerDto,
     HubTopicDto, HubTopicMessagesResponse, LoadedRange, HUB_PROTOCOL_VERSION,
@@ -2617,16 +2617,14 @@ pub async fn apply_topic_messages_page(
         clamp_loaded_ranges(updated, remote_count)
     };
 
-    // MOB-G6: Only `Latest` and `SinceSeq` advance `last_synced_seq`, AND ONLY when
-    // merged `loaded_ranges` forms a single contiguous coverage with the tail (never
-    // jump `last_synced_seq` past an earlier disconnected mid-history island).
-    let single_contiguous_tail = next_ranges.is_empty()
-        || (next_ranges.len() == 1
-            && (remote_count == 0 || next_ranges[0].hi() + 1 >= remote_count));
+    // Pure watermark invariant: `last_synced_seq > 0` iff Mobile holds the COMPLETE
+    // contiguous topic `[0..remote_count - 1]` (or `remote_count == 0`). Partial hot-path
+    // slices (`Latest` / `Around` / `Older` with `lo > 0`) MUST keep `last_synced_seq`
+    // unchanged (0 until hydrated) so unified watermark sync (`last_synced_seq < remote_change_seq`)
+    // seamlessly streams the exact delta from 0 or S without any redundant full-vs-partial branch.
+    let full_coverage = is_fully_loaded(&next_ranges, remote_count);
     let next_synced_seq = match mode {
-        HubPageApplyMode::Latest | HubPageApplyMode::SinceSeq { .. }
-            if single_contiguous_tail =>
-        {
+        HubPageApplyMode::Latest | HubPageApplyMode::SinceSeq { .. } if full_coverage => {
             local_synced_seq.max(response.topic_seq.max(0))
         }
         _ => local_synced_seq,
@@ -3387,7 +3385,8 @@ pub(crate) mod tests {
             } => {
                 assert_eq!(written_messages, 1, "out-of-range ordinal 5 must be discarded");
                 assert_eq!(loaded_ranges, vec![LoadedRange(15, 20)]);
-                assert_eq!(last_synced_seq, 12);
+                // Pure watermark invariant: partial tail [15, 20] does not cover 0, so last_synced_seq stays 0.
+                assert_eq!(last_synced_seq, 0);
             }
             other => panic!("expected Applied, got {other:?}"),
         }

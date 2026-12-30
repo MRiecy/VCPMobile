@@ -110,7 +110,6 @@ fn collect_fields(
         validation_group: prefix.into(),
         effect: match domain {
             ConfigDomain::Log | ConfigDomain::Distributed => ConfigEffect::Reconnect,
-            ConfigDomain::Hub if prefix == "autoCacheHistory" => ConfigEffect::Immediate,
             ConfigDomain::Hub => ConfigEffect::Reconnect,
             ConfigDomain::Identity
             | ConfigDomain::Server

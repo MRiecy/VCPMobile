@@ -43,7 +43,6 @@ const makeHubStatus = (overrides: Partial<HubStatusSnapshot> = {}): HubStatusSna
   hubEpoch: 'ep-1',
   lastAppliedSeq: 10,
   lastError: null,
-  autoCacheHistory: false,
   bulk: {
     status: 'idle',
     completedTopics: 0,

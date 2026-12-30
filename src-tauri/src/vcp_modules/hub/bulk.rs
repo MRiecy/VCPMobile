@@ -18,9 +18,9 @@ use super::apply::{
 use super::client::HubClient;
 use super::outbox::current_destructive_outbox_epoch;
 use super::types::{
-    clamp_loaded_ranges, is_fully_loaded, merge_loaded_ranges, parse_loaded_ranges,
-    serialize_loaded_ranges, HubAttachmentDto, HubBulkFrame, HubBulkProgress, HubBulkRequest,
-    HubBulkStatus, HubBulkTopicTarget, HubLiveReferenceDto, HubMessageDto, LoadedRange,
+    clamp_loaded_ranges, merge_loaded_ranges, parse_loaded_ranges, serialize_loaded_ranges,
+    HubAttachmentDto, HubBulkFrame, HubBulkProgress, HubBulkRequest, HubBulkStatus,
+    HubBulkTopicTarget, HubLiveReferenceDto, HubMessageDto, LoadedRange,
 };
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::infra::utils::{is_valid_cas_hash, now_millis};
@@ -53,6 +53,8 @@ const MAX_BULK_STALE_RESTARTS: usize = 2;
 struct WholeTopicBatch {
     key: TopicKey,
     messages: Vec<HubMessageDto>,
+    incremental: bool,
+    deleted_ids: Vec<String>,
     range_start: Option<i64>,
     range_end: Option<i64>,
     history_revision: String,
@@ -72,6 +74,9 @@ enum BulkWriteItem {
     TopicEnd {
         key: TopicKey,
         messages: Vec<HubMessageDto>,
+        incremental: bool,
+        deleted_ids: Vec<String>,
+        snapshot_msg_ids: Option<HashSet<String>>,
         range_start: Option<i64>,
         range_end: Option<i64>,
         history_revision: String,
@@ -83,17 +88,24 @@ enum BulkWriteItem {
     WholeTopic(WholeTopicBatch),
 }
 
-/// Query SQLite (`<1ms`) for live synced topics that are either not completely cached
-/// (`loaded_ranges_json != [[0, remote_msg_count - 1]]`) or behind `remote_change_seq`.
+/// Query SQLite (`<1ms`) for live synced topics behind their causal watermark
+/// (`last_synced_seq < remote_change_seq`, or non-empty topics with `last_synced_seq == 0`).
+/// Passes each topic's `last_synced_seq` directly as `since_seq` (`0` = full delta from zero,
+/// `> 0` = incremental delta since watermark).
 pub async fn find_pending_bulk_topics(
     pool: &SqlitePool,
     filter_keys: Option<&[TopicKey]>,
 ) -> Result<Vec<HubBulkTopicTarget>, String> {
     let rows = sqlx::query(
-        "SELECT owner_type, owner_id, topic_id, remote_msg_count, loaded_ranges_json,
-                remote_change_seq, last_synced_seq
+        "SELECT owner_type, owner_id, topic_id, remote_msg_count, remote_change_seq, last_synced_seq
          FROM topics
-         WHERE deleted_at IS NULL AND is_archived = 0 AND remote_msg_count IS NOT NULL
+         WHERE deleted_at IS NULL
+           AND is_archived = 0
+           AND remote_msg_count IS NOT NULL
+           AND (
+             last_synced_seq < remote_change_seq
+             OR (remote_msg_count > 0 AND last_synced_seq = 0)
+           )
          ORDER BY remote_last_message_at DESC, owner_type, owner_id, topic_id",
     )
     .fetch_all(pool)
@@ -114,25 +126,13 @@ pub async fn find_pending_bulk_topics(
                 continue;
             }
         }
-        let remote_msg_count: i64 = row.try_get("remote_msg_count").map_err(|e| e.to_string())?;
-        let ranges_json: String = row.try_get("loaded_ranges_json").map_err(|e| e.to_string())?;
-        let remote_change_seq: i64 =
-            row.try_get("remote_change_seq").map_err(|e| e.to_string())?;
         let last_synced_seq: i64 = row.try_get("last_synced_seq").map_err(|e| e.to_string())?;
-
-        let ranges = parse_loaded_ranges(&ranges_json);
-        let fully_loaded = is_fully_loaded(&ranges, remote_msg_count);
-        let needs_sync = !fully_loaded || last_synced_seq < remote_change_seq;
-        if needs_sync {
-            pending.push(HubBulkTopicTarget {
-                owner_type,
-                owner_id,
-                topic_id,
-                // Always pull complete topic snapshot when ranges are incomplete or dirty
-                // so topic_end guarantees contiguous [[0, N-1]] without orphan deletions.
-                since_seq: None,
-            });
-        }
+        pending.push(HubBulkTopicTarget {
+            owner_type,
+            owner_id,
+            topic_id,
+            since_seq: Some(last_synced_seq.max(0)),
+        });
     }
     Ok(pending)
 }
@@ -328,7 +328,8 @@ fn feed_lines(
 }
 
 /// Run a streaming bulk cache job against `POST /hub/bulk/messages`.
-pub async fn run_bulk_cache<F>(
+#[allow(clippy::too_many_arguments)]
+pub async fn run_bulk_cache<F, C>(
     db: DbState,
     client: HubClient,
     attachments_root: Option<PathBuf>,
@@ -336,11 +337,14 @@ pub async fn run_bulk_cache<F>(
     cancel: CancellationToken,
     progress_state: Arc<RwLock<HubBulkProgress>>,
     on_progress: F,
+    on_topic_committed: C,
 ) -> Result<HubBulkProgress, String>
 where
     F: Fn(&HubBulkProgress) + Send + Sync + 'static,
+    C: Fn(&TopicKey, bool) + Send + Sync + 'static,
 {
     let on_progress = Arc::new(on_progress);
+    let on_topic_committed = Arc::new(on_topic_committed);
     for attempt in 0..=MAX_BULK_STALE_RESTARTS {
         let targets = find_pending_bulk_topics(&db.pool, filter_keys.as_deref()).await?;
         let total_topics = targets.len();
@@ -396,6 +400,7 @@ where
             .map(|res| res.map_err(|e| format!("读取 bulk 响应流失败: {e}")));
 
         let cb = on_progress.clone();
+        let commit_cb = on_topic_committed.clone();
         let (prog, stale_epoch) = run_bulk_from_byte_stream_inner(
             db.clone(),
             attachments_root.clone(),
@@ -405,6 +410,7 @@ where
             cancel.clone(),
             progress_state.clone(),
             cb,
+            commit_cb,
         )
         .await?;
         if !stale_epoch || cancel.is_cancelled() || attempt == MAX_BULK_STALE_RESTARTS {
@@ -443,13 +449,14 @@ where
         cancel,
         progress_state,
         Arc::new(on_progress),
+        Arc::new(|_: &TopicKey, _: bool| {}),
     )
     .await?;
     Ok(prog)
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_bulk_from_byte_stream_inner<S, F>(
+async fn run_bulk_from_byte_stream_inner<S, F, C>(
     db: DbState,
     attachments_root: Option<PathBuf>,
     byte_stream: S,
@@ -458,10 +465,12 @@ async fn run_bulk_from_byte_stream_inner<S, F>(
     cancel: CancellationToken,
     progress_state: Arc<RwLock<HubBulkProgress>>,
     on_progress: Arc<F>,
+    on_topic_committed: Arc<C>,
 ) -> Result<(HubBulkProgress, bool), String>
 where
     S: Stream<Item = Result<Bytes, String>> + Unpin + Send + 'static,
     F: Fn(&HubBulkProgress) + Send + Sync + 'static,
+    C: Fn(&TopicKey, bool) + Send + Sync + 'static,
 {
     let batch_size = batch_size.clamp(1, 5_000);
     let (raw_tx, raw_rx) = mpsc::channel::<Bytes>(RAW_CHUNK_CHANNEL_CAPACITY);
@@ -474,6 +483,7 @@ where
     let writer_stale = stale_abort.clone();
     let writer_progress = progress_state.clone();
     let writer_cb = on_progress.clone();
+    let writer_commit_cb = on_topic_committed.clone();
     let writer_handle = tokio::spawn(async move {
         bulk_writer_loop(
             writer_db,
@@ -485,6 +495,7 @@ where
             writer_stale,
             writer_progress,
             writer_cb,
+            writer_commit_cb,
         )
         .await
     });
@@ -581,7 +592,9 @@ where
 
 struct DecoderTopicState {
     current_topic: Option<TopicKey>,
+    current_incremental: bool,
     had_intermediate_batches: bool,
+    streamed_msg_ids: HashSet<String>,
     pending_msgs: Vec<HubMessageDto>,
     batch_size: usize,
 }
@@ -590,7 +603,9 @@ impl DecoderTopicState {
     fn new(batch_size: usize) -> Self {
         Self {
             current_topic: None,
+            current_incremental: false,
             had_intermediate_batches: false,
+            streamed_msg_ids: HashSet::new(),
             pending_msgs: Vec::with_capacity(batch_size.min(4096)),
             batch_size,
         }
@@ -680,12 +695,14 @@ fn handle_bulk_frame_line(
             owner_type,
             owner_id,
             topic_id,
-            ..
+            incremental,
         } => {
             // Defer emitting TopicStart until either batch_size is exceeded or TopicEnd arrives,
             // so small topics fold into a single `WholeTopic` item for multi-topic coalescing.
             state.pending_msgs.clear();
+            state.streamed_msg_ids.clear();
             state.had_intermediate_batches = false;
+            state.current_incremental = incremental;
             state.current_topic = Some(TopicKey::new(owner_type, owner_id, topic_id));
         }
         HubBulkFrame::Message(msg) => {
@@ -697,6 +714,13 @@ fn handle_bulk_frame_line(
                         outgoing.push(BulkWriteItem::TopicStart { key: key.clone() });
                     }
                     let batch = state.take_pending_keeping_capacity();
+                    if !state.current_incremental {
+                        for m in &batch {
+                            if !m.id.is_empty() {
+                                state.streamed_msg_ids.insert(m.id.clone());
+                            }
+                        }
+                    }
                     outgoing.push(BulkWriteItem::Messages {
                         key,
                         messages: batch,
@@ -708,22 +732,40 @@ fn handle_bulk_frame_line(
             owner_type,
             owner_id,
             topic_id,
+            incremental,
             range_start,
             range_end,
             history_revision,
             remote_msg_count,
             topic_seq,
-            ..
+            deleted_ids,
         } => {
             let key = TopicKey::new(owner_type, owner_id, topic_id);
             let tail_batch = state.take_pending_keeping_capacity();
             let was_streamed = state.had_intermediate_batches;
+            let effective_incremental = incremental || state.current_incremental;
             state.current_topic = None;
+            state.current_incremental = false;
             state.had_intermediate_batches = false;
             if was_streamed {
+                let snapshot_msg_ids = if !effective_incremental {
+                    let mut ids = std::mem::take(&mut state.streamed_msg_ids);
+                    for m in &tail_batch {
+                        if !m.id.is_empty() {
+                            ids.insert(m.id.clone());
+                        }
+                    }
+                    Some(ids)
+                } else {
+                    state.streamed_msg_ids.clear();
+                    None
+                };
                 outgoing.push(BulkWriteItem::TopicEnd {
                     key,
                     messages: tail_batch,
+                    incremental: effective_incremental,
+                    deleted_ids,
+                    snapshot_msg_ids,
                     range_start,
                     range_end,
                     history_revision,
@@ -731,9 +773,12 @@ fn handle_bulk_frame_line(
                     topic_seq,
                 });
             } else {
+                state.streamed_msg_ids.clear();
                 outgoing.push(BulkWriteItem::WholeTopic(WholeTopicBatch {
                     key,
                     messages: tail_batch,
+                    incremental: effective_incremental,
+                    deleted_ids,
                     range_start,
                     range_end,
                     history_revision,
@@ -751,9 +796,6 @@ fn handle_bulk_frame_line(
 // ============================================================================
 
 enum BulkRusqliteBatch {
-    TopicStart {
-        key: TopicKey,
-    },
     Messages {
         key: TopicKey,
         messages: Vec<HubMessageDto>,
@@ -763,6 +805,9 @@ enum BulkRusqliteBatch {
         key: TopicKey,
         messages: Vec<HubMessageDto>,
         cas_map: HashMap<String, ResolvedCasAttachment>,
+        incremental: bool,
+        deleted_ids: Vec<String>,
+        snapshot_msg_ids: Option<HashSet<String>>,
         range_start: Option<i64>,
         range_end: Option<i64>,
         history_revision: String,
@@ -775,10 +820,15 @@ enum BulkRusqliteBatch {
     },
 }
 
+enum BulkTxOutcome {
+    StaleEpoch,
+    Committed(Vec<(TopicKey, bool)>),
+}
+
 struct RusqliteWorkerCommand {
     batch: BulkRusqliteBatch,
     expected_destructive_epoch: Option<u64>,
-    reply: oneshot::Sender<Result<bool, String>>,
+    reply: oneshot::Sender<Result<BulkTxOutcome, String>>,
 }
 
 struct PersistentBulkRusqliteWorker {
@@ -828,7 +878,7 @@ impl PersistentBulkRusqliteWorker {
         db: &DbState,
         batch: BulkRusqliteBatch,
         expected_destructive_epoch: Option<u64>,
-    ) -> Result<bool, String> {
+    ) -> Result<BulkTxOutcome, String> {
         db_health::ensure_writable()?;
         let Some(tx_chan) = self.cmd_tx.as_ref() else {
             return Err("Bulk rusqlite 写线程已关闭".to_string());
@@ -852,8 +902,8 @@ impl PersistentBulkRusqliteWorker {
             .map_err(|_| "Bulk rusqlite 写事务未返回结果".to_string())?;
         let elapsed = started.elapsed();
         match &result {
-            Ok(true) => lease.finish("committed", elapsed),
-            Ok(false) => lease.finish("stale_epoch", elapsed),
+            Ok(BulkTxOutcome::Committed(_)) => lease.finish("committed", elapsed),
+            Ok(BulkTxOutcome::StaleEpoch) => lease.finish("stale_epoch", elapsed),
             Err(_) => lease.finish("failed", elapsed),
         }
         result
@@ -890,7 +940,7 @@ fn execute_bulk_rusqlite_tx(
     conn: &mut Connection,
     batch: BulkRusqliteBatch,
     expected_destructive_epoch: Option<u64>,
-) -> Result<bool, String> {
+) -> Result<BulkTxOutcome, String> {
     let _scope = db_health::MainRusqliteScope::enter();
     db_health::ensure_writable()?;
     let tx = conn
@@ -903,26 +953,12 @@ fn execute_bulk_rusqlite_tx(
         if current_destructive_outbox_epoch() != expected {
             tx.commit()
                 .map_err(|e| format!("提交 Bulk rusqlite 事务失败: {e}"))?;
-            return Ok(false);
+            return Ok(BulkTxOutcome::StaleEpoch);
         }
     }
 
+    let mut committed_topics: Vec<(TopicKey, bool)> = Vec::new();
     match batch {
-        BulkRusqliteBatch::TopicStart { key } => {
-            if rusqlite_topic_live(&tx, &key)? && !rusqlite_has_pending_destructive_outbox(&tx, &key)?
-            {
-                rusqlite_purge_remote_messages(&tx, &key)?;
-                tx.prepare_cached(
-                    "UPDATE topics
-                     SET loaded_ranges_json = '[]',
-                         last_synced_seq = 0
-                     WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3",
-                )
-                .map_err(|e| e.to_string())?
-                .execute(rusqlite::params![&key.owner_type, &key.owner_id, &key.topic_id])
-                .map_err(|e| e.to_string())?;
-            }
-        }
         BulkRusqliteBatch::Messages {
             key,
             messages,
@@ -936,46 +972,57 @@ fn execute_bulk_rusqlite_tx(
             key,
             messages,
             cas_map,
+            incremental,
+            deleted_ids,
+            snapshot_msg_ids,
             range_start,
             range_end,
             history_revision,
             remote_msg_count,
             topic_seq,
         } => {
-            rusqlite_finish_topic(
+            if let Some(history_reset) = rusqlite_finish_topic(
                 &tx,
                 &key,
                 &messages,
                 &cas_map,
-                false,
+                incremental,
+                &deleted_ids,
+                snapshot_msg_ids.as_ref(),
                 range_start,
                 range_end,
                 &history_revision,
                 remote_msg_count,
                 topic_seq,
-            )?;
+            )? {
+                committed_topics.push((key, history_reset));
+            }
         }
         BulkRusqliteBatch::WholeTopics { topics, cas_map } => {
             for topic in &topics {
-                rusqlite_finish_topic(
+                if let Some(history_reset) = rusqlite_finish_topic(
                     &tx,
                     &topic.key,
                     &topic.messages,
                     &cas_map,
-                    true,
+                    topic.incremental,
+                    &topic.deleted_ids,
+                    None,
                     topic.range_start,
                     topic.range_end,
                     &topic.history_revision,
                     topic.remote_msg_count,
                     topic.topic_seq,
-                )?;
+                )? {
+                    committed_topics.push((topic.key.clone(), history_reset));
+                }
             }
         }
     }
 
     tx.commit()
         .map_err(|e| format!("提交 Bulk rusqlite 事务失败: {e}"))?;
-    Ok(true)
+    Ok(BulkTxOutcome::Committed(committed_topics))
 }
 
 fn rusqlite_topic_live(tx: &Transaction<'_>, key: &TopicKey) -> Result<bool, String> {
@@ -1085,22 +1132,97 @@ fn rusqlite_purge_remote_messages(tx: &Transaction<'_>, key: &TopicKey) -> Resul
     Ok(())
 }
 
+fn rusqlite_delete_hub_messages_by_ids(
+    tx: &Transaction<'_>,
+    key: &TopicKey,
+    msg_ids: &[String],
+) -> Result<(), String> {
+    if msg_ids.is_empty() {
+        return Ok(());
+    }
+    let pending_msg_ids = rusqlite_pending_outbox_message_ids(tx, key)?;
+    let filtered: Vec<&str> = msg_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.is_empty() && !pending_msg_ids.contains(*id))
+        .collect();
+    if filtered.is_empty() {
+        return Ok(());
+    }
+
+    for chunk in filtered.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "DELETE FROM messages
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
+               AND msg_id IN ({placeholders})
+               AND NOT (sync_origin = 'local' AND remote_ordinal IS NULL)
+               AND NOT EXISTS (
+                   SELECT 1 FROM active_generations ag
+                   WHERE ag.owner_type = messages.owner_type
+                     AND ag.owner_id = messages.owner_id
+                     AND ag.topic_id = messages.topic_id
+                     AND ag.msg_id = messages.msg_id
+               )"
+        );
+        let mut params: Vec<&str> = Vec::with_capacity(chunk.len() + 3);
+        params.push(key.owner_type.as_str());
+        params.push(key.owner_id.as_str());
+        params.push(key.topic_id.as_str());
+        params.extend_from_slice(chunk);
+        tx.prepare_cached(&sql)
+            .map_err(|e| e.to_string())?
+            .execute(params_from_iter(params))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn rusqlite_prune_remote_messages_not_in(
+    tx: &Transaction<'_>,
+    key: &TopicKey,
+    keep_ids: &HashSet<&str>,
+) -> Result<(), String> {
+    let mut stmt = tx
+        .prepare_cached(
+            "SELECT msg_id FROM messages
+             WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3
+               AND NOT (sync_origin = 'local' AND remote_ordinal IS NULL)",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt
+        .query(rusqlite::params![&key.owner_type, &key.owner_id, &key.topic_id])
+        .map_err(|e| e.to_string())?;
+    let mut stale_ids = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let id: String = row.get(0).map_err(|e| e.to_string())?;
+        if !keep_ids.contains(id.as_str()) {
+            stale_ids.push(id);
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    rusqlite_delete_hub_messages_by_ids(tx, key, &stale_ids)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rusqlite_finish_topic(
     tx: &Transaction<'_>,
     key: &TopicKey,
     messages: &[HubMessageDto],
     cas_map: &HashMap<String, ResolvedCasAttachment>,
-    purge_first: bool,
+    incremental: bool,
+    deleted_ids: &[String],
+    snapshot_msg_ids: Option<&HashSet<String>>,
     range_start: Option<i64>,
     range_end: Option<i64>,
     history_revision: &str,
     remote_msg_count: i64,
     topic_seq: i64,
-) -> Result<(), String> {
+) -> Result<Option<bool>, String> {
     let mut topic_stmt = tx
         .prepare_cached(
-            "SELECT loaded_ranges_json, last_synced_seq
+            "SELECT loaded_ranges_json, last_synced_seq, COALESCE(remote_revision, '')
              FROM topics
              WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3 AND deleted_at IS NULL",
         )
@@ -1109,45 +1231,66 @@ fn rusqlite_finish_topic(
         .query(rusqlite::params![&key.owner_type, &key.owner_id, &key.topic_id])
         .map_err(|e| e.to_string())?;
     let Some(row) = rows.next().map_err(|e| e.to_string())? else {
-        return Ok(());
+        return Ok(None);
     };
     let prev_ranges_json: String = row.get(0).map_err(|e| e.to_string())?;
     let prev_synced_seq: i64 = row.get(1).map_err(|e| e.to_string())?;
+    let prev_revision: String = row.get(2).map_err(|e| e.to_string())?;
     drop(rows);
     drop(topic_stmt);
 
     let destructive_shielded = rusqlite_has_pending_destructive_outbox(tx, key)?;
-    if purge_first && !destructive_shielded {
-        rusqlite_purge_remote_messages(tx, key)?;
-    }
-
-    if !messages.is_empty() && !destructive_shielded {
-        rusqlite_upsert_hub_messages(tx, key, messages, cas_map)?;
-    }
-
     let remote_count = remote_msg_count.max(0);
-    let next_ranges = if remote_count == 0 {
-        if !destructive_shielded {
-            rusqlite_purge_remote_messages(tx, key)?;
+
+    // Zero-flicker atomic reconciliation:
+    // - Upsert incoming messages in-place (preserves hot `render_cache` for unchanged rows).
+    // - Incremental mode: delete only `deleted_ids`.
+    // - Full snapshot mode (0 -> N or historyReset): prune only stale remote rows absent from
+    //   the snapshot inside this same commit transaction (never blanking the topic at TopicStart).
+    if !destructive_shielded {
+        if !messages.is_empty() {
+            rusqlite_upsert_hub_messages(tx, key, messages, cas_map)?;
         }
+        if remote_count == 0 {
+            rusqlite_purge_remote_messages(tx, key)?;
+        } else if incremental {
+            if !deleted_ids.is_empty() {
+                rusqlite_delete_hub_messages_by_ids(tx, key, deleted_ids)?;
+            }
+        } else if let Some(ids) = snapshot_msg_ids {
+            let keep: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            rusqlite_prune_remote_messages_not_in(tx, key, &keep)?;
+        } else {
+            let keep: HashSet<&str> = messages
+                .iter()
+                .filter(|m| !m.id.is_empty())
+                .map(|m| m.id.as_str())
+                .collect();
+            rusqlite_prune_remote_messages_not_in(tx, key, &keep)?;
+        }
+    }
+
+    let next_ranges = if remote_count == 0 {
         Vec::new()
+    } else if incremental {
+        // Pure watermark invariant: `incremental == true` only runs when `last_synced_seq > 0`
+        // (complete coverage up to prior watermark) and `history_reset_seq <= since_seq`, so
+        // applying all `change_seq > since_seq` changes yields complete `[0..remote_count - 1]`.
+        let prev = parse_loaded_ranges(&prev_ranges_json);
+        let merged = merge_loaded_ranges(prev, Some(LoadedRange(0, remote_count - 1)));
+        clamp_loaded_ranges(merged, remote_count)
     } else {
         let added = match (range_start, range_end) {
-            (Some(lo), Some(hi)) => Some(LoadedRange(lo, hi)),
+            (Some(lo), Some(hi)) => Some(LoadedRange(lo.min(0), hi.max(remote_count - 1))),
             _ => Some(LoadedRange(0, remote_count - 1)),
         };
-        let prev = if purge_first {
-            Vec::new()
-        } else {
-            parse_loaded_ranges(&prev_ranges_json)
-        };
-        clamp_loaded_ranges(merge_loaded_ranges(prev, added), remote_count)
+        clamp_loaded_ranges(merge_loaded_ranges(Vec::new(), added), remote_count)
     };
     let next_ranges_json = serialize_loaded_ranges(&next_ranges);
-    let next_synced_seq = if purge_first {
-        topic_seq.max(0)
-    } else {
+    let next_synced_seq = if incremental {
         prev_synced_seq.max(topic_seq.max(0))
+    } else {
+        topic_seq.max(0)
     };
 
     tx.prepare_cached(
@@ -1172,7 +1315,10 @@ fn rusqlite_finish_topic(
     ])
     .map_err(|e| e.to_string())?;
 
-    rusqlite_recompute_topic_activity(tx, key)
+    rusqlite_recompute_topic_activity(tx, key)?;
+    let history_reset =
+        !incremental && !history_revision.is_empty() && !prev_revision.is_empty() && prev_revision != history_revision;
+    Ok(Some(history_reset))
 }
 
 fn rusqlite_recompute_topic_activity(tx: &Transaction<'_>, key: &TopicKey) -> Result<(), String> {
@@ -1904,7 +2050,7 @@ fn rusqlite_upsert_hub_messages(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn bulk_writer_loop<F>(
+async fn bulk_writer_loop<F, C>(
     db: DbState,
     attachments_root: Option<&Path>,
     mut rx: mpsc::Receiver<BulkWriteItem>,
@@ -1914,9 +2060,11 @@ async fn bulk_writer_loop<F>(
     stale_abort: CancellationToken,
     progress_state: Arc<RwLock<HubBulkProgress>>,
     on_progress: Arc<F>,
+    on_topic_committed: Arc<C>,
 ) -> Result<bool, String>
 where
     F: Fn(&HubBulkProgress) + Send + Sync,
+    C: Fn(&TopicKey, bool) + Send + Sync,
 {
     if db.path.as_os_str().is_empty() {
         return Err("Bulk 写入需要持久 SQLite 数据库路径".to_string());
@@ -1982,7 +2130,7 @@ where
                         HashMap::new()
                     };
 
-                    if !rusqlite_worker
+                    match rusqlite_worker
                         .execute(
                             &db,
                             BulkRusqliteBatch::WholeTopics {
@@ -1993,8 +2141,15 @@ where
                         )
                         .await?
                     {
-                        stale_abort.cancel();
-                        return Ok(true);
+                        BulkTxOutcome::StaleEpoch => {
+                            stale_abort.cancel();
+                            return Ok(true);
+                        }
+                        BulkTxOutcome::Committed(committed) => {
+                            for (key, history_reset) in &committed {
+                                on_topic_committed(key, *history_reset);
+                            }
+                        }
                     }
 
                     let mut p = progress_state.write().await;
@@ -2007,21 +2162,8 @@ where
                     }
                 }
                 BulkWriteItem::TopicStart { key } => {
-                    {
-                        let mut p = progress_state.write().await;
-                        p.current_topic_id = Some(key.topic_id.clone());
-                    }
-                    if !rusqlite_worker
-                        .execute(
-                            &db,
-                            BulkRusqliteBatch::TopicStart { key },
-                            expected_destructive_epoch,
-                        )
-                        .await?
-                    {
-                        stale_abort.cancel();
-                        return Ok(true);
-                    }
+                    let mut p = progress_state.write().await;
+                    p.current_topic_id = Some(key.topic_id);
                 }
                 BulkWriteItem::Messages { key, messages } => {
                     let batch_len = messages.len() as u64;
@@ -2029,7 +2171,7 @@ where
                     let cas_map =
                         resolve_cas_attachments_for_batch(&db.pool, attachments_root, &messages)
                             .await?;
-                    if !rusqlite_worker
+                    match rusqlite_worker
                         .execute(
                             &db,
                             BulkRusqliteBatch::Messages {
@@ -2041,8 +2183,11 @@ where
                         )
                         .await?
                     {
-                        stale_abort.cancel();
-                        return Ok(true);
+                        BulkTxOutcome::StaleEpoch => {
+                            stale_abort.cancel();
+                            return Ok(true);
+                        }
+                        BulkTxOutcome::Committed(_) => {}
                     }
 
                     let mut p = progress_state.write().await;
@@ -2056,6 +2201,9 @@ where
                 BulkWriteItem::TopicEnd {
                     key,
                     messages,
+                    incremental,
+                    deleted_ids,
+                    snapshot_msg_ids,
                     range_start,
                     range_end,
                     history_revision,
@@ -2070,13 +2218,16 @@ where
                     } else {
                         HashMap::new()
                     };
-                    if !rusqlite_worker
+                    match rusqlite_worker
                         .execute(
                             &db,
                             BulkRusqliteBatch::TopicEnd {
                                 key,
                                 messages,
                                 cas_map,
+                                incremental,
+                                deleted_ids,
+                                snapshot_msg_ids,
                                 range_start,
                                 range_end,
                                 history_revision,
@@ -2087,8 +2238,15 @@ where
                         )
                         .await?
                     {
-                        stale_abort.cancel();
-                        return Ok(true);
+                        BulkTxOutcome::StaleEpoch => {
+                            stale_abort.cancel();
+                            return Ok(true);
+                        }
+                        BulkTxOutcome::Committed(committed) => {
+                            for (k, history_reset) in &committed {
+                                on_topic_committed(k, *history_reset);
+                            }
+                        }
                     }
 
                     let mut p = progress_state.write().await;
@@ -2255,6 +2413,7 @@ mod tests {
                 owner_type: "agent".into(),
                 owner_id: "a1".into(),
                 topic_id: "t1".into(),
+                incremental: false,
             },
             HubBulkFrame::Message(make_msg("m0", 0, "alpha bulk text")),
             HubBulkFrame::Message(make_msg("m1", 1, "beta bulk text")),
@@ -2263,11 +2422,13 @@ mod tests {
                 owner_type: "agent".into(),
                 owner_id: "a1".into(),
                 topic_id: "t1".into(),
+                incremental: false,
                 range_start: Some(0),
                 range_end: Some(2),
                 history_revision: "ep1:0".into(),
                 remote_msg_count: 3,
                 topic_seq: 40,
+                deleted_ids: Vec::new(),
             },
         ];
         let compressed = zstd_compress_ndjson(&t1_frames);
@@ -2336,12 +2497,55 @@ mod tests {
         assert_eq!(ranges_json, "[[0,2]]");
         assert_eq!(synced_seq, 40);
 
-        // Resumability: next find_pending_bulk_topics MUST skip t1 and return ONLY t2!
+        // Resumability: next find_pending_bulk_topics MUST skip t1 and return ONLY t2 with since_seq=0!
         let pending_after = find_pending_bulk_topics(&db.pool, None).await.unwrap();
         assert_eq!(pending_after.len(), 1);
         assert_eq!(pending_after[0].topic_id, "t2");
+        assert_eq!(pending_after[0].since_seq, Some(0));
 
-        // Re-mirroring t1 after a desktop deletion must purge ghost 'hub' row while preserving 'local' unsynced row!
+        // Incremental watermark delta (since_seq > 0): upserts m3 + deletes m2 while keeping m0, m1!
+        let inc_frames = vec![
+            HubBulkFrame::TopicStart {
+                owner_type: "agent".into(),
+                owner_id: "a1".into(),
+                topic_id: "t1".into(),
+                incremental: true,
+            },
+            HubBulkFrame::Message(make_msg("m3", 2, "delta appended")),
+            HubBulkFrame::TopicEnd {
+                owner_type: "agent".into(),
+                owner_id: "a1".into(),
+                topic_id: "t1".into(),
+                incremental: true,
+                range_start: Some(2),
+                range_end: Some(2),
+                history_revision: "ep1:0".into(),
+                remote_msg_count: 3,
+                topic_seq: 42,
+                deleted_ids: vec!["m2".into()],
+            },
+        ];
+        run_bulk_from_byte_stream(
+            db.clone(),
+            None,
+            futures_util::stream::iter(vec![Ok(Bytes::from(zstd_compress_ndjson(&inc_frames)))]),
+            2,
+            None,
+            CancellationToken::new(),
+            Arc::new(RwLock::new(HubBulkProgress::default())),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let after_inc_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT msg_id FROM messages WHERE topic_id = 't1' ORDER BY msg_id",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(after_inc_ids, vec!["m0", "m1", "m3"]);
+
+        // Re-mirroring t1 after a desktop historyReset must prune ghost 'hub' rows in-place while preserving 'local' unsynced row!
         sqlx::query(
             "INSERT INTO messages (owner_type, owner_id, topic_id, msg_id, role, content, timestamp, created_at, updated_at, sync_origin, remote_ordinal)
              VALUES ('agent', 'a1', 't1', 'local-keep', 'user', 'offline draft', 9999, 9999, 9999, 'local', NULL)",
@@ -2354,17 +2558,20 @@ mod tests {
                 owner_type: "agent".into(),
                 owner_id: "a1".into(),
                 topic_id: "t1".into(),
+                incremental: false,
             },
             HubBulkFrame::Message(make_msg("m0", 0, "alpha survives")),
             HubBulkFrame::TopicEnd {
                 owner_type: "agent".into(),
                 owner_id: "a1".into(),
                 topic_id: "t1".into(),
+                incremental: false,
                 range_start: Some(0),
                 range_end: Some(0),
                 history_revision: "ep1:45".into(),
                 remote_msg_count: 1,
                 topic_seq: 45,
+                deleted_ids: Vec::new(),
             },
         ];
         let remirror_bytes = zstd_compress_ndjson(&remirror_frames);

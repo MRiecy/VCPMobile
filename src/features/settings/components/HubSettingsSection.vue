@@ -142,11 +142,6 @@ const toggleStandaloneMode = (standalone: boolean) => {
   emit('blur');
 };
 
-const toggleAutoCache = (enabled: boolean) => {
-  emit('edit', { 'hub.autoCacheHistory': enabled });
-  emit('blur');
-};
-
 const testHubConnection = async () => {
   if (disposed || !props.active || hubControlsDisabled.value || testStatus.value.type === 'loading') return;
   const generation = ++testGeneration;
@@ -279,23 +274,10 @@ const toggleBulkCache = async () => {
       />
 
       <div class="border-t border-black/5 dark:border-white/5 pt-4 space-y-4">
-        <SettingsRow
-          title="自动后台缓存全部文本历史"
-          description="关闭为按需懒拉；开启后静默全量镜像纯文本历史并后台追平（附件仍按需下载）"
-        >
-          <template #action>
-            <SettingsSwitch
-              :model-value="settings['hub.autoCacheHistory']"
-              :disabled="hubControlsDisabled"
-              @update:model-value="toggleAutoCache"
-            />
-          </template>
-        </SettingsRow>
-
         <div class="space-y-2">
           <SettingsRow
-            title="立即缓存全部历史"
-            description="通过单连接 zstd 流按话题断点续传缓存全库纯文本历史"
+            title="立即同步全部文本历史"
+            description="在线默认自动按水位静默补全纯文本历史（附件仍按需下载）；可在此手动立即触发"
           >
             <template #action>
               <SettingsActionButton

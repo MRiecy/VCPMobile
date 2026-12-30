@@ -47,6 +47,8 @@ pub struct TopicTurnIndexItem {
     pub msg_id: String,
     pub turn_index: usize,
     pub timestamp: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_ordinal: Option<i64>,
     pub user_preview: String,
     pub reply_preview: String,
     pub attachment_count: i64,
@@ -57,6 +59,7 @@ pub struct TopicTurnIndexItem {
 pub struct TopicTurnIndex {
     pub total_turns: usize,
     pub truncated: bool,
+    pub fully_synced: bool,
     pub items: Vec<TopicTurnIndexItem>,
 }
 
@@ -65,6 +68,7 @@ struct TurnQueryRow {
     msg_id: String,
     role: String,
     timestamp: i64,
+    remote_ordinal: Option<i64>,
     preview_slice: String,
     attachment_count: i64,
 }
@@ -131,32 +135,36 @@ pub(crate) async fn query_topic_turn_index(
     owner_id: &str,
     topic_id: &str,
 ) -> Result<TopicTurnIndex, String> {
-    let topic_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM topics
-            WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL
-        )",
+    let topic_meta: Option<(Option<i64>, i64)> = sqlx::query_as(
+        "SELECT remote_msg_count, last_synced_seq
+         FROM topics
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
     )
     .bind(owner_type)
     .bind(owner_id)
     .bind(topic_id)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|e| e.to_string())?;
 
-    if !topic_exists {
+    let Some((remote_msg_count, last_synced_seq)) = topic_meta else {
         return Ok(TopicTurnIndex {
             total_turns: 0,
             truncated: false,
+            fully_synced: true,
             items: Vec::new(),
         });
-    }
+    };
+
+    let fully_synced =
+        remote_msg_count.is_none() || remote_msg_count == Some(0) || last_synced_seq > 0;
 
     let rows: Vec<TurnQueryRow> = sqlx::query_as(
         "SELECT
             m.msg_id,
             m.role,
             m.timestamp,
+            m.remote_ordinal,
             CASE
                 WHEN m.role = 'assistant'
                     AND lower(substr(ltrim(m.content, char(9, 10, 13, 32)), 1, 7)) = '<think>'
@@ -189,7 +197,7 @@ pub(crate) async fn query_topic_turn_index(
           AND m.topic_id = ?
           AND m.deleted_at IS NULL
           AND m.role IN ('user', 'assistant')
-        ORDER BY m.timestamp ASC, m.msg_id ASC",
+        ORDER BY COALESCE(m.remote_ordinal, 9223372036854775807) ASC, m.timestamp ASC, m.msg_id ASC",
     )
     .bind(SLICE_LIMIT_CHARS)
     .bind(SLICE_LIMIT_CHARS)
@@ -214,6 +222,7 @@ pub(crate) async fn query_topic_turn_index(
                 msg_id: row.msg_id,
                 turn_index,
                 timestamp: row.timestamp,
+                remote_ordinal: row.remote_ordinal,
                 user_preview,
                 reply_preview: String::new(),
                 attachment_count: row.attachment_count,
@@ -240,6 +249,7 @@ pub(crate) async fn query_topic_turn_index(
     Ok(TopicTurnIndex {
         total_turns,
         truncated,
+        fully_synced,
         items,
     })
 }

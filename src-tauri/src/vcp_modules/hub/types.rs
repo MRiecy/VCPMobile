@@ -445,6 +445,8 @@ pub enum HubBulkFrame {
         owner_type: String,
         owner_id: String,
         topic_id: String,
+        #[serde(default)]
+        incremental: bool,
     },
     Message(HubMessageDto),
     #[serde(rename_all = "camelCase")]
@@ -452,6 +454,8 @@ pub enum HubBulkFrame {
         owner_type: String,
         owner_id: String,
         topic_id: String,
+        #[serde(default)]
+        incremental: bool,
         #[serde(default)]
         range_start: Option<i64>,
         #[serde(default)]
@@ -462,6 +466,8 @@ pub enum HubBulkFrame {
         remote_msg_count: i64,
         #[serde(default)]
         topic_seq: i64,
+        #[serde(default)]
+        deleted_ids: Vec<String>,
     },
 }
 
@@ -671,7 +677,6 @@ pub struct HubStatusSnapshot {
     pub hub_epoch: Option<String>,
     pub last_applied_seq: i64,
     pub last_error: Option<String>,
-    pub auto_cache_history: bool,
     pub bulk: HubBulkProgress,
 }
 
