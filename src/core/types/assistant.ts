@@ -7,7 +7,6 @@ export interface TopicDto {
   name: string;
   createdAt: number;
   updatedAt?: number;
-  locked: boolean;
   unread: boolean;
   unreadCount: number;
   msgCount: number;

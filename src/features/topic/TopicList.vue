@@ -21,8 +21,6 @@ import {
   ChevronRight,
   Edit3,
   Eye,
-  Lock,
-  LockOpen,
   CheckCircle,
   Trash2,
   Copy,
@@ -216,15 +214,8 @@ const showTopicContextMenu = (topicId: string) => {
     },
   ];
 
-  // 锁定 / 解锁（对齐桌面 deleteProtected）与未读标记（单聊与群聊均支持）
+  // 未读标记（单聊与群聊均支持）
   menuItems.push(
-    {
-      label: topic.locked ? "解锁话题" : "锁定话题",
-      icon: topic.locked ? LockOpen : Lock,
-      handler: () => {
-        topicListStore.toggleTopicLock(itemId, ownerType, topic.id);
-      },
-    },
     {
       label: topic.unread ? "标为已读" : "标为未读",
       icon: CheckCircle,
@@ -566,13 +557,6 @@ onUnmounted(() => {
               <span class="text-[9px] text-secondary-text opacity-70 truncate font-mono tracking-tighter">{{
                 item.data.topic.id
                 }}</span>
-            </div>
-
-            <!-- 解锁状态标签 (桌面端还原) -->
-            <div v-if="!item.data.topic.locked"
-              class="absolute bottom-1 right-2 flex items-center gap-[2px] bg-black/5 dark:bg-white/10 px-1 py-[1px] rounded text-[9px] text-yellow-600 dark:text-yellow-400 border border-yellow-600/20 dark:border-yellow-400/20">
-              <LockOpen :size="8" />
-              <span class="scale-90 font-bold uppercase tracking-tighter leading-none pt-[1px]">Unlock</span>
             </div>
           </div>
         </div>

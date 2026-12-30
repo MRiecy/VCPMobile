@@ -844,7 +844,6 @@ struct NormalizedTopicMeta {
     title: String,
     created_at: i64,
     updated_at: i64,
-    locked: bool,
     unread: bool,
     archived_at: Option<i64>,
     remote_msg_count: i64,
@@ -877,16 +876,6 @@ fn normalize_topic_dto(topic: &HubTopicDto) -> NormalizedTopicMeta {
         .or_else(|| parse_embedded_topic_timestamp(&topic.topic_id))
         .unwrap_or(updated_at);
 
-    // Step 4 Q5-A: map desktop `marker.deleteProtected` to mobile `locked` for both agents & groups.
-    let delete_protected = topic
-        .metadata
-        .get("marker")
-        .and_then(|m| m.get("deleteProtected"))
-        .and_then(|v| v.as_bool());
-    let locked = delete_protected
-        .or(topic.locked)
-        .or_else(|| topic.metadata.get("locked").and_then(|v| v.as_bool()))
-        .unwrap_or(true);
     let unread = topic
         .unread
         .or_else(|| topic.metadata.get("unread").and_then(|v| v.as_bool()))
@@ -905,7 +894,6 @@ fn normalize_topic_dto(topic: &HubTopicDto) -> NormalizedTopicMeta {
         title,
         created_at,
         updated_at,
-        locked,
         unread,
         archived_at,
         remote_msg_count: topic.msg_count.max(0),
@@ -941,17 +929,16 @@ async fn upsert_archived_topic_in_tx(
     sqlx::query(
         "INSERT INTO topics (
             owner_type, owner_id, topic_id, title, created_at, updated_at,
-            last_message_updated_at, locked, unread, unread_count, msg_count,
+            last_message_updated_at, unread, unread_count, msg_count,
             deleted_at,
             remote_msg_count, remote_last_message_at, remote_revision,
             loaded_ranges_json, remote_change_seq, last_synced_seq,
             is_archived, archived_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, '[]', ?, 0, 1, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, '[]', ?, 0, 1, ?)
          ON CONFLICT(owner_type, owner_id, topic_id) DO UPDATE SET
             title = excluded.title,
             updated_at = MAX(topics.updated_at, excluded.updated_at),
             last_message_updated_at = MAX(topics.last_message_updated_at, excluded.last_message_updated_at),
-            locked = excluded.locked,
             msg_count = CASE WHEN ? THEN topics.msg_count ELSE excluded.msg_count END,
             deleted_at = NULL,
             remote_msg_count = excluded.remote_msg_count,
@@ -968,7 +955,6 @@ async fn upsert_archived_topic_in_tx(
     .bind(meta.created_at)
     .bind(meta.updated_at)
     .bind(meta.remote_last_message_at)
-    .bind(if meta.locked { 1_i32 } else { 0_i32 })
     .bind(if meta.unread { 1_i32 } else { 0_i32 })
     .bind(meta.remote_msg_count)
     .bind(meta.remote_msg_count)
@@ -1010,7 +996,7 @@ async fn upsert_topic_bootstrap_in_tx(
     let needs_recompute = meta_shielded || prefetch.topics_with_local_or_deleted_msgs.contains(&key);
 
     if meta_shielded {
-        // MOB-G3: preserve locally pending metadata (title/locked/unread/is_archived) while still
+        // MOB-G3: preserve locally pending metadata (title/unread/is_archived) while still
         // applying remote watermarks & hub_epoch cache resets.
         let updated = sqlx::query(
             "UPDATE topics
@@ -1041,18 +1027,17 @@ async fn upsert_topic_bootstrap_in_tx(
     sqlx::query(
         "INSERT INTO topics (
             owner_type, owner_id, topic_id, title, created_at, updated_at,
-            last_message_updated_at, locked, unread, unread_count, msg_count,
+            last_message_updated_at, unread, unread_count, msg_count,
             deleted_at,
             remote_msg_count, remote_last_message_at, remote_revision,
             loaded_ranges_json, remote_change_seq, last_synced_seq,
             is_archived, archived_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, '[]', ?, 0, 0, NULL)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, '[]', ?, 0, 0, NULL)
          ON CONFLICT(owner_type, owner_id, topic_id) DO UPDATE SET
             title = excluded.title,
             created_at = excluded.created_at,
             updated_at = excluded.updated_at,
             last_message_updated_at = CASE WHEN ? THEN topics.last_message_updated_at ELSE excluded.last_message_updated_at END,
-            locked = excluded.locked,
             unread = excluded.unread,
             unread_count = CASE WHEN excluded.unread = 0 THEN 0 ELSE topics.unread_count END,
             msg_count = CASE WHEN ? THEN topics.msg_count ELSE excluded.msg_count END,
@@ -1073,7 +1058,6 @@ async fn upsert_topic_bootstrap_in_tx(
     .bind(meta.created_at)
     .bind(meta.updated_at)
     .bind(meta.remote_last_message_at)
-    .bind(if meta.locked { 1_i32 } else { 0_i32 })
     .bind(if meta.unread { 1_i32 } else { 0_i32 })
     .bind(meta.remote_msg_count)
     .bind(meta.remote_msg_count)
@@ -1620,7 +1604,7 @@ pub async fn apply_changes(
         }
 
         if meta_shielded {
-            // Preserve locally pending title/locked/unread/is_archived while advancing remote watermarks.
+            // Preserve locally pending title/unread/is_archived while advancing remote watermarks.
             sqlx::query(
                 "UPDATE topics
                  SET remote_msg_count = ?,
@@ -1647,17 +1631,16 @@ pub async fn apply_changes(
             sqlx::query(
                 "INSERT INTO topics (
                     owner_type, owner_id, topic_id, title, created_at, updated_at,
-                    last_message_updated_at, locked, unread, unread_count, msg_count,
+                    last_message_updated_at, unread, unread_count, msg_count,
                     deleted_at,
                     remote_msg_count, remote_last_message_at, remote_revision,
                     loaded_ranges_json, remote_change_seq, last_synced_seq,
                     is_archived, archived_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, 0, NULL)
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, 0, NULL)
                  ON CONFLICT(owner_type, owner_id, topic_id) DO UPDATE SET
                     title = excluded.title,
                     created_at = excluded.created_at,
                     updated_at = excluded.updated_at,
-                    locked = excluded.locked,
                     unread = excluded.unread,
                     unread_count = CASE WHEN excluded.unread = 0 THEN 0 ELSE topics.unread_count END,
                     deleted_at = NULL,
@@ -1677,7 +1660,6 @@ pub async fn apply_changes(
             .bind(meta.created_at)
             .bind(meta.updated_at)
             .bind(meta.remote_last_message_at)
-            .bind(if meta.locked { 1_i32 } else { 0_i32 })
             .bind(if meta.unread { 1_i32 } else { 0_i32 })
             .bind(meta.remote_msg_count)
             .bind(meta.remote_msg_count)
@@ -2944,7 +2926,6 @@ pub(crate) mod tests {
             display_name: Some(format!("Title {topic_id}")),
             created_at: Some(1000),
             metadata: json!({}),
-            locked: Some(true),
             unread: Some(false),
             msg_count: count,
             last_message_at: 5000,

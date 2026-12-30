@@ -1063,7 +1063,6 @@ mod tests {
                     display_name: Some("T1".into()),
                     created_at: Some(1000),
                     metadata: json!({}),
-                    locked: Some(true),
                     unread: Some(false),
                     msg_count: 60,
                     last_message_at: 2000,

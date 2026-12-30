@@ -457,7 +457,7 @@ async fn read_group_config_locked<R: Runtime>(
         let (fields, _) = decode_group_fields(&row)?;
 
         let topic_rows: Vec<sqlx::sqlite::SqliteRow> = sqlx::query(
-            "SELECT topic_id, title, created_at, locked, unread, unread_count, msg_count 
+            "SELECT topic_id, title, created_at, unread, unread_count, msg_count 
              FROM topics WHERE owner_type = 'group' AND owner_id = ? AND deleted_at IS NULL AND is_archived = 0 ORDER BY updated_at DESC"
         )
         .bind(group_id)
@@ -471,7 +471,6 @@ async fn read_group_config_locked<R: Runtime>(
                 id: tr.get("topic_id"),
                 name: tr.get("title"),
                 created_at: tr.get("created_at"),
-                locked: tr.get::<i32, _>("locked") != 0,
                 unread: tr.get::<i32, _>("unread") != 0,
                 unread_count: tr.get("unread_count"),
                 msg_count: tr.get("msg_count"),
@@ -685,7 +684,6 @@ pub async fn create_group(
         id: default_topic_id.clone(),
         name: "主要群聊".to_string(),
         created_at: timestamp,
-        locked: true,
         unread: false,
         unread_count: 0,
         msg_count: 0,

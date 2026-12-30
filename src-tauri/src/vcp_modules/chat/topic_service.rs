@@ -37,7 +37,7 @@ use tauri::{ipc::Channel, AppHandle, Manager, State};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const TOPIC_LIST_QUERY: &str = "WITH topic_list AS (
-         SELECT t.topic_id, t.title, t.created_at, t.locked, t.unread, t.unread_count, t.msg_count,
+         SELECT t.topic_id, t.title, t.created_at, t.unread, t.unread_count, t.msg_count,
             MAX(
                 COALESCE(NULLIF(t.updated_at, 0), t.created_at),
                 t.last_message_updated_at,
@@ -105,7 +105,6 @@ pub struct ArchivedTopicListItemDto {
     pub updated_at: i64,
     pub msg_count: i32,
     pub remote_msg_count: Option<i64>,
-    pub locked: bool,
 }
 
 #[derive(Debug, serde::Serialize, Clone)]
@@ -133,7 +132,6 @@ fn topic_list_item_from_row(row: &SqliteRow, owner_id: &str, owner_type: &str) -
             id: row.get("topic_id"),
             name: row.get("title"),
             created_at: row.get("created_at"),
-            locked: row.get::<i32, _>("locked") != 0,
             unread: row.get::<i32, _>("unread") != 0,
             unread_count: row.get("unread_count"),
             msg_count: row.get("msg_count"),
@@ -269,7 +267,6 @@ pub async fn create_topic(
         id: id.clone(),
         name: name.clone(),
         created_at: now,
-        locked: true,
         unread: false,
         unread_count: 0,
         msg_count: 0,
@@ -280,8 +277,8 @@ pub async fn create_topic(
     let hub_tracking = is_hub_tracking_enabled_for_app(&app_handle);
     let mut tx = db_state.write_transaction("identity.topic.create").await?;
     sqlx::query(
-        "INSERT INTO topics (topic_id, owner_id, owner_type, title, created_at, updated_at, msg_count, locked, unread, unread_count)
-         VALUES (?, ?, ?, ?, ?, ?, 0, 1, 0, 0)",
+        "INSERT INTO topics (topic_id, owner_id, owner_type, title, created_at, updated_at, msg_count, unread, unread_count)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0)",
     )
     .bind(&id)
     .bind(&owner_id)
@@ -531,8 +528,8 @@ async fn create_topic_branch_in_db(
     );
 
     sqlx::query(
-        "INSERT INTO topics (topic_id, owner_id, owner_type, title, created_at, updated_at, msg_count, locked, unread, unread_count)
-         VALUES (?, ?, ?, ?, ?, ?, 0, 1, 0, 0)",
+        "INSERT INTO topics (topic_id, owner_id, owner_type, title, created_at, updated_at, msg_count, unread, unread_count)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0)",
     )
     .bind(&new_topic_id)
     .bind(&owner_id)
@@ -718,7 +715,6 @@ async fn create_topic_branch_in_db(
         id: new_topic_id,
         name: new_title,
         created_at: now,
-        locked: true,
         unread: false,
         unread_count: 0,
         msg_count: reported_count,
@@ -752,7 +748,6 @@ pub async fn delete_topic(
             "主要对话".to_string()
         },
         created_at: now,
-        locked: true,
         unread: false,
         unread_count: 0,
         msg_count: 0,
@@ -938,8 +933,8 @@ async fn delete_topic_data_inner(
         sqlx::query(
             "INSERT INTO topics (
                 topic_id, owner_id, owner_type, title, created_at, updated_at,
-                msg_count, locked, unread, unread_count
-             ) VALUES (?, ?, ?, ?, ?, ?, 0, 1, 0, 0)",
+                msg_count, unread, unread_count
+             ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0)",
         )
         .bind(&topic.id)
         .bind(&topic.owner_id)
@@ -1039,55 +1034,6 @@ pub async fn summarize_topic(
         agent_name,
     )
     .await
-}
-
-#[tauri::command]
-pub async fn toggle_topic_lock(
-    app_handle: AppHandle,
-    db_state: State<'_, DbState>,
-    owner_id: String,
-    owner_type: String,
-    topic_id: String,
-    locked: bool,
-) -> Result<Option<i64>, String> {
-    if !matches!(owner_type.as_str(), "agent" | "group") {
-        return Err(format!("Unsupported owner_type for topic lock: {owner_type}"));
-    }
-    let now = crate::vcp_modules::infra::utils::now_millis();
-    let hub_tracking = is_hub_tracking_enabled_for_app(&app_handle);
-
-    let mut tx = db_state.write_transaction("identity.topic.lock").await?;
-    let changed = sqlx::query(
-        "UPDATE topics SET locked = ?, updated_at = ?
-         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
-           AND deleted_at IS NULL AND locked IS NOT ?",
-    )
-    .bind(locked)
-    .bind(now)
-    .bind(&owner_type)
-    .bind(&owner_id)
-    .bind(&topic_id)
-    .bind(locked)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    if changed.rows_affected() == 1 {
-        let key = TopicKey::new(owner_type, owner_id, topic_id);
-        refresh_topic_activity(&mut tx, &key).await?;
-        if hub_tracking {
-            // Step 4 Q5-A: `locked` maps to desktop `marker.deleteProtected`.
-            let mut patch = Map::new();
-            patch.insert("deleteProtected".to_string(), json!(locked));
-            enqueue_topic_patch_in_tx(&mut tx, &key, patch).await?;
-        }
-    }
-    tx.commit().await.map_err(|e| e.to_string())?;
-    if changed.rows_affected() == 1 && hub_tracking {
-        notify_outbox_for_app(&app_handle);
-    }
-
-    Ok((changed.rows_affected() == 1).then_some(now))
 }
 
 #[tauri::command]
@@ -1814,7 +1760,6 @@ pub async fn archive_topic(
             "主要对话".to_string()
         },
         created_at: now,
-        locked: true,
         unread: false,
         unread_count: 0,
         msg_count: 0,
@@ -1893,8 +1838,8 @@ pub async fn archive_topic(
         sqlx::query(
             "INSERT INTO topics (
                 topic_id, owner_id, owner_type, title, created_at, updated_at,
-                msg_count, locked, unread, unread_count, is_archived, archived_at
-             ) VALUES (?, ?, ?, ?, ?, ?, 0, 1, 0, 0, 0, NULL)",
+                msg_count, unread, unread_count, is_archived, archived_at
+             ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, NULL)",
         )
         .bind(&candidate_replacement.id)
         .bind(&candidate_replacement.owner_id)
@@ -2005,9 +1950,9 @@ pub async fn unarchive_topic(
         sqlx::query(
             "INSERT INTO topics (
                 topic_id, owner_id, owner_type, title, created_at, updated_at,
-                msg_count, locked, unread, unread_count, is_archived, archived_at,
+                msg_count, unread, unread_count, is_archived, archived_at,
                 remote_msg_count, loaded_ranges_json
-             ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, NULL, ?, '[]')",
+             ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, '[]')",
         )
         .bind(&key.topic_id)
         .bind(&key.owner_id)
@@ -2027,7 +1972,7 @@ pub async fn unarchive_topic(
     }
 
     let row = sqlx::query(
-        "SELECT topic_id, title, created_at, locked, unread, unread_count, msg_count
+        "SELECT topic_id, title, created_at, unread, unread_count, msg_count
          FROM topics
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
     )
@@ -2042,7 +1987,6 @@ pub async fn unarchive_topic(
         id: row.get("topic_id"),
         name: row.get("title"),
         created_at: row.get("created_at"),
-        locked: row.get::<i32, _>("locked") != 0,
         unread: row.get::<i32, _>("unread") != 0,
         unread_count: row.get("unread_count"),
         msg_count: row.get("msg_count"),
@@ -2076,7 +2020,7 @@ pub async fn get_archived_topics(
         pending_unarchived_or_deleted_topic_ids(pool, &owner_type, &owner_id).await?;
 
     let local_rows = sqlx::query(
-        "SELECT topic_id, title, created_at, updated_at, archived_at, msg_count, remote_msg_count, locked
+        "SELECT topic_id, title, created_at, updated_at, archived_at, msg_count, remote_msg_count
          FROM topics
          WHERE owner_type = ? AND owner_id = ? AND deleted_at IS NULL AND is_archived = 1
          ORDER BY COALESCE(archived_at, updated_at, created_at) DESC, created_at DESC",
@@ -2117,7 +2061,6 @@ pub async fn get_archived_topics(
                 updated_at,
                 msg_count,
                 remote_msg_count,
-                locked: row.get::<i32, _>("locked") != 0,
             },
         );
     }
@@ -2164,15 +2107,6 @@ pub async fn get_archived_topics(
                                     .map(str::to_owned)
                             })
                             .unwrap_or_else(|| item.topic_id.clone());
-                        let locked = item
-                            .locked
-                            .or_else(|| {
-                                item.metadata
-                                    .get("marker")
-                                    .and_then(|m| m.get("deleteProtected"))
-                                    .and_then(Value::as_bool)
-                            })
-                            .unwrap_or(false);
                         merged.insert(
                             item.topic_id.clone(),
                             ArchivedTopicListItemDto {
@@ -2185,7 +2119,6 @@ pub async fn get_archived_topics(
                                 updated_at: item.updated_at,
                                 msg_count: i32::try_from(item.msg_count).unwrap_or(i32::MAX),
                                 remote_msg_count: Some(item.msg_count),
-                                locked,
                             },
                         );
                     }

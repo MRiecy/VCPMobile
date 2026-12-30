@@ -26,7 +26,6 @@ export interface ArchivedTopicListItem {
   updatedAt: number;
   msgCount: number;
   remoteMsgCount?: number | null;
-  locked: boolean;
 }
 
 export interface ArchivedTopicsResponse {
@@ -782,7 +781,6 @@ export const useTopicStore = defineStore("topic", () => {
         updatedAt: activeTopicSnapshot?.updatedAt ?? Date.now(),
         msgCount: activeTopicSnapshot?.msgCount ?? 0,
         remoteMsgCount: null,
-        locked: activeTopicSnapshot?.locked ?? true,
       };
       notificationStore.addNotification({
         type: "info",
@@ -821,7 +819,6 @@ export const useTopicStore = defineStore("topic", () => {
         unreadCount: 0,
         msgCount: 0,
         unread: false,
-        locked: true,
       };
 
       if (isCurrentOwner(ownerId, ownerType)) {
@@ -883,7 +880,6 @@ export const useTopicStore = defineStore("topic", () => {
         unreadCount: 0,
         msgCount: branchTopic.msgCount,
         unread: false,
-        locked: true,
       };
 
       if (isCurrentOwner(ownerId, ownerType)) {
@@ -1012,46 +1008,6 @@ export const useTopicStore = defineStore("topic", () => {
       return true;
     } catch (e) {
       console.error("[TopicStore] Failed to update topic title:", e);
-      throw e;
-    }
-  };
-
-  /**
-   * 切换话题锁定状态
-   */
-  const toggleTopicLock = async (
-    ownerId: string,
-    ownerType: string,
-    topicId: string,
-  ) => {
-    try {
-      if (!isCurrentOwner(ownerId, ownerType)) return;
-      const index = topics.value.findIndex((t) => t.id === topicId);
-      if (index === -1) return;
-
-      const targetLockState = !topics.value[index].locked;
-      console.log(
-        `[TopicStore] Toggling lock for ${topicId} to ${targetLockState}`,
-      );
-
-      // 调用 Rust 命令切换锁定
-      const updatedAt = await invoke<number | null>("toggle_topic_lock", {
-        ownerId,
-        ownerType,
-        topicId,
-        locked: targetLockState,
-      });
-      if (!isCurrentOwner(ownerId, ownerType)) return;
-      const currentIndex = topics.value.findIndex((t) => t.id === topicId);
-      if (currentIndex === -1) return;
-      topics.value[currentIndex] = {
-        ...topics.value[currentIndex],
-        locked: targetLockState,
-        updatedAt: updatedAt ?? topics.value[currentIndex].updatedAt,
-      };
-      reorderTopics();
-    } catch (e) {
-      console.error("[TopicStore] Failed to toggle topic lock:", e);
       throw e;
     }
   };
@@ -1241,7 +1197,6 @@ export const useTopicStore = defineStore("topic", () => {
     deleteTopic,
     updateTopicTitle,
     currentAgentId,
-    toggleTopicLock,
     setTopicUnread,
     invalidateAllTopicCaches,
     incrementTopicMsgCount,

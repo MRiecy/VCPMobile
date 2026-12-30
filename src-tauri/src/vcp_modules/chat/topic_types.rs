@@ -91,8 +91,6 @@ pub struct Topic {
     #[serde(rename = "createdAt", default)]
     pub created_at: i64,
     #[serde(default)]
-    pub locked: bool,
-    #[serde(default)]
     pub unread: bool,
     #[serde(rename = "unreadCount", default)]
     pub unread_count: i32,

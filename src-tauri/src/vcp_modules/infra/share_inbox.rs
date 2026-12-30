@@ -1477,7 +1477,7 @@ pub async fn bind_current_share(
     let (topic, now) =
         allocate_agent_topic_id(&mut tx, &agent_id, super::utils::now_millis()).await?;
     let title = format!("分享 {}", chrono::Local::now().format("%H:%M:%S"));
-    sqlx::query("INSERT INTO topics(topic_id, owner_id, owner_type, title, created_at, updated_at, msg_count, locked, unread, unread_count) VALUES(?,?,'agent',?,?,?,0,1,0,0)")
+    sqlx::query("INSERT INTO topics(topic_id, owner_id, owner_type, title, created_at, updated_at, msg_count, unread, unread_count) VALUES(?,?,'agent',?,?,?,0,0,0)")
         .bind(&topic).bind(&agent_id).bind(&title).bind(now).bind(now)
         .execute(&mut *tx).await.map_err(|e| e.to_string())?;
     let topic_key = TopicKey::new("agent", &agent_id, &topic);

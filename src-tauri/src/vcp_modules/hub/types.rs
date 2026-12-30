@@ -193,8 +193,6 @@ pub struct HubTopicDto {
     #[serde(default)]
     pub metadata: serde_json::Value,
     #[serde(default)]
-    pub locked: Option<bool>,
-    #[serde(default)]
     pub unread: Option<bool>,
     #[serde(default)]
     pub msg_count: i64,

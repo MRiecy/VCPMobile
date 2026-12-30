@@ -150,7 +150,7 @@ macro_rules! app_command_handler {
         use crate::vcp_modules::topic_service::{
             archive_topic, create_topic, create_topic_branch, delete_topic, get_archived_topic_messages, get_archived_topics, get_topics, get_topics_streamed, get_unread_counts,
             increment_topic_unread_count, regenerate_topic_response, set_topic_unread,
-            summarize_topic, toggle_topic_lock, unarchive_topic, update_topic_title,
+            summarize_topic, unarchive_topic, update_topic_title,
         };
         use crate::vcp_modules::update_manager::{
             cancel_update_download, check_for_update, get_update_status, install_update,
@@ -272,7 +272,6 @@ macro_rules! app_command_handler {
                 regenerate_topic_response,
                 set_topic_unread,
                 summarize_topic,
-                toggle_topic_lock,
                 unarchive_topic,
                 update_topic_title,
                 // ── 智能体与头像（agent_service / avatar_service）──

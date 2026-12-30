@@ -2993,11 +2993,11 @@ async fn commit_continuation_fork_in_tx(
     sqlx::query(
         "INSERT INTO topics (
             owner_type, owner_id, topic_id, title, created_at, updated_at,
-            last_message_updated_at, locked, unread, unread_count, msg_count,
+            last_message_updated_at, unread, unread_count, msg_count,
             deleted_at, remote_msg_count, remote_last_message_at, remote_revision,
             loaded_ranges_json, remote_change_seq, last_synced_seq,
             is_archived, archived_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, NULL, ?, ?, ?, ?, ?, ?, 0, NULL)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, ?, ?, ?, ?, ?, ?, 0, NULL)
          ON CONFLICT(owner_type, owner_id, topic_id) DO UPDATE SET
             title = excluded.title,
             updated_at = MAX(topics.updated_at, excluded.updated_at),
