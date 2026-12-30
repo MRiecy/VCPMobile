@@ -1379,8 +1379,8 @@ pub async fn interruptGroupTurn(
     // Check Hub-managed online group turn first.
     if let Some(hub) = app.try_state::<crate::vcp_modules::hub::HubConnectionManager>() {
         if let Some(res) = hub
-            .stream_bridge()
-            .interrupt_hub_group_turn(&app, hub.inner(), &key)
+            .live_receiver()
+            .interrupt_hub_group_turn(hub.inner(), &key)
             .await
         {
             return res;
@@ -3238,11 +3238,11 @@ pub async fn interruptRequest(
         TopicKey::new(owner_type, owner_id, topic_id),
         message_id.clone(),
     );
-    // Check Hub-managed online turn or preparing turn first.
+    // Check Hub-managed online turn or topic-wide stop first.
     if let Some(hub) = app.try_state::<crate::vcp_modules::hub::HubConnectionManager>() {
         if let Some(res) = hub
-            .stream_bridge()
-            .interrupt_hub_turn(&app, hub.inner(), &key)
+            .live_receiver()
+            .interrupt_hub_turn(hub.inner(), &key)
             .await
         {
             return res;
@@ -3352,9 +3352,9 @@ pub async fn cancel_preparing_chat_request(
     let mut cancelled_any = false;
     if let Some(hub) = app.try_state::<crate::vcp_modules::hub::HubConnectionManager>() {
         if hub
-            .stream_bridge()
-            .cancel_preparing_turns_in_topic(&app, hub.inner(), &topic, request_id.as_deref())
-            .await?
+            .live_receiver()
+            .stop_topic_if_active(hub.inner(), &topic)
+            .await
         {
             cancelled_any = true;
         }
@@ -3563,18 +3563,8 @@ async fn reconnect_chat_output_for_webview<R: Runtime>(
         (channel, replace_connection)
     };
     let (channel, replace_connection) = channel;
-    if let Some(hub) = app.try_state::<crate::vcp_modules::hub::HubConnectionManager>() {
-        if let Ok((hub_reqs, hub_turns)) = hub
-            .stream_bridge()
-            .attach_output_channel(channel.clone(), replace_connection)
-            .await
-        {
-            active_requests.extend(hub_reqs);
-            group_turns.extend(hub_turns);
-        }
-    }
     let db = app.state::<DbState>();
-    let generations = pending_generations(&db.pool).await?;
+    let mut generations = pending_generations(&db.pool).await?;
     for generation in &generations {
         keys.insert(MessageKey::new(
             TopicKey::new(
@@ -3584,6 +3574,17 @@ async fn reconnect_chat_output_for_webview<R: Runtime>(
             ),
             &generation.msg_id,
         ));
+    }
+    if let Some(hub) = app.try_state::<crate::vcp_modules::hub::HubConnectionManager>() {
+        if let Ok((hub_gens, hub_reqs, hub_turns)) = hub
+            .live_receiver()
+            .attach_output_channel(&app, channel.clone(), replace_connection)
+            .await
+        {
+            generations.extend(hub_gens);
+            active_requests.extend(hub_reqs);
+            group_turns.extend(hub_turns);
+        }
     }
     for path in offline_completed_paths(&app, None).await? {
         match open_offline_completed(path.clone()).await {

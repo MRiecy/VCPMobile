@@ -10,7 +10,7 @@ VChat Hub 在物理上划分为四个严格隔离的状态层级：
 
 1. **权威磁盘源（Desktop `AppData/`）**：`history.json`、`archived-topics/<id>/history.json`、`config.json` 与 CAS 附件目录，由桌面端 `ChatCore` 与 Electron `hostActions` 独占写入。
 2. **派生查询与水位镜像（CDS Schema `v5`，`vcp_chat_data_service`）**：`chat_data.sqlite3` + Tantivy 索引。**全系统唯一**的全局纪元、单调事务序号与话题三平面水位生产者。
-3. **无状态投影与扇出网关（`vcp_mobile_hub`）**：零磁盘持久化（不引入 `rusqlite`），仅在内存中维护 `(hubEpoch, latestSeq, retentionFloorSeq, cdsReady)` 快照、`OpIdCache`（2,048 项 / 10 分钟 TTL / `in_flight` 去重）与 `run_view_stream_supervisor`（`cds_client.rs`）维护的订阅引用计数。
+3. **无状态投影与扇出网关（`vcp_mobile_hub`）**：零磁盘持久化（不引入 `rusqlite`），仅在内存中维护 `(hubEpoch, latestSeq, retentionFloorSeq, cdsReady)` 快照、`OpIdCache`（2,048 项 / 10 分钟 TTL / `in_flight` 去重）与 `LiveHub` 持久活跃状态镜像（由单条长驻 `Scope::LiveAll` 视图消费并经独立 HTTP SSE `GET /hub/live/stream` 扇出）。
 4. **部分无空洞移动端缓存与本地优先队列（VCPMobile `0001_initial_schema.sql`）**：为每个 Hub 绑定话题（`remote_msg_count IS NOT NULL`）维护连续区间缓存（`loaded_ranges_json`）、严密隔离的未同步本地尾段（`sync_origin = 'local' AND remote_ordinal IS NULL`）、在途生成锁（`active_generations`）与因果 FIFO 外发队列（`offline_outbox`）。
 
 ### 状态变量与三平面正交代数
@@ -188,7 +188,7 @@ find_pending_bulk_topics (<1ms，排除 is_archived = 1)
 - `sort == "rank"`：以桌面 Tantivy 相关性顺序为先，追加本机未同步增量结果去重并截断至 `limit`。
 - `sort == "time"`（默认）：两路结果按 5 元组 `(timestamp DESC, owner_type DESC, owner_id DESC, topic_id DESC, msg_id DESC)` 统一降序重排去重并截断至 `limit`，与本机 SQLite 及桌面 CDS 键集游标完全同序。
 
-## 7. 离线回合回灌与实时流收敛（`offline_outbox` / `turns/append` / `HubStreamBridge`）
+## 7. 离线回合回灌与独立实时流收敛（`offline_outbox` / `turns/append` / `HubLiveReceiver`）
 
 ### 因果 FIFO 外发引擎（`hub/outbox.rs`）
 
@@ -202,7 +202,9 @@ find_pending_bulk_topics (<1ms，排除 is_archived = 1)
 - **原地升格（`promote_turn_append_in_tx`）**：回灌成功后，移动端在同一 SQLite 事务内将对应消息从 `'local'` 升格为 `sync_origin = 'hub'`、写入 `assignedOrdinals`、合入 `loaded_ranges_json`、推进 `remote_change_seq = MAX(...)`，并仅在 `topicSeq > 0` 且合并区间为单一连续尾段覆盖时推进 `last_synced_seq`。
 - **分叉边界与幂等重试**：当移动端的 `baseMsgId` 与桌面当前最后一条消息不一致（双端离线并发发言产生时间线分歧）时，**不会**触发分叉——CDS（`hub_feed.rs`）直接以 D4-A 单调时间戳钳位将该离线回合尾合入同一话题。**仅当**服务端返回 `409 topic_archived` 或 `404 topic_not_found` 时，Outbox 才调用 `execute_continuation_fork` 创建 `<原标题> · 离线续聊` 新话题：分叉 ID 由 `row.created_at` 与 `sha256(row.op_id)` 前 8 位确定性推导并优先采用桌面 `create_topic` 返回的 `topic_id`（跨 `OpIdCache` 重试完全幂等）；原话题在全部未同步消息迁出后若无存活消息，按原因分别收敛为 `is_archived = 1` 或软删清理，并将后续待回灌回合重定向至新分支。
 
-### 实时流桥接与收敛（`hub/stream_bridge.rs`）
+### 独立实时流接收器与窗口尾部合流（`hub/live_receiver.rs` & `chatWindow.ts`）
 
-- **生命周期与订阅管理**：`HubStreamBridge` 基于 `active_viewed_topic` 与 `turn_subscriptions` 引用计数维护 `/ws-hub` 话题订阅；`begin_preparing_turn` 先注册 `pending_turns` 并触发 `request_activity` 指示，拿到 `entryId` 后由 `mark_submitted` 关联，收到 `turn_snapshot`（带单调 `seq` 防回退守卫）/ `turn_delta` 后转入 `live_turns` 驱动 `AuroraBuffer`（`AURORA_TICK = 33ms` 节拍）向前端与 D5 语音管线输出流式事件。WS 断连时除向活跃流发出 `reconnecting` 外，立即清空 `active_group_rounds` 并广播 `idle` `group_turn` 事件。
-- **断线重同步与脱离 WS 落库**：WS 重连或网关背压溢出收到 `#588` `view_reset` 时，同时扫描 `live_turns` 与已提交（`submitted == true`）的 `pending_turns`——不在 `active_reply_ids` 中的孤儿立即收敛（释放 `request_activity` 与 `turn_subscriptions`、以 `OrphanReconciled` 解除 `await_hub_turn` 挂起并触发 `refresh_topic_on_demand`），存活的 `live_turns` 重置 `last_seq = 0` 以承接新快照；收到 `turn_end` 时通过 `detach_turn_end` 微秒级摘除并生成 `DetachedTurnEnd` 异步编译 AST 并调用 `apply_single_hub_message_from_turn_end`（严格校验权威 `remote_ordinal >= 0`，合入 `loaded_ranges_json` 并原子落库 `messages` 与 `render_cache`）。
+- **三通道彻底解耦**：控制写入面（`POST /hub/chat/submit` / `stop` / `withdraw`）对交互式文字聊天全部采用 **Fire-and-Ack**（入队即返回，无阻塞 `await_hub_turn`）；`/ws-hub` 仅传递目录水位（`hello` / `seq_advance` / `cds_state`）；实时流由独立后台任务 `HubLiveReceiver` 通过长驻 HTTP SSE（`GET /hub/live/stream`，`Accept-Encoding: identity`，35 秒读空闲超时 + `vcp_ws_activity` 前台/切网 `probe_epoch` 即时重连）持续接收。
+- **视口无关原生投影与断线原子收敛**：`HubLiveReceiver` 不追踪当前查看话题，直接将每个活跃回复喂给手机原生 `AuroraBuffer`（`AURORA_TICK = 33ms` 节拍）→ `RequestOutput` → `chatStreamStore.activeStreamMessages` 全局池与 D5 语音管线（`voice_service::feed_chat_event`）。每次 SSE 连上首帧 `snapshot` 原子替换 `remote_activity`、将消失的本地旧 `live_turns` 以 `replayed: true` 终态收敛并触发 `refresh_topic_on_demand`、对齐 `active_group_rounds` 并以 `force_snapshot = true` 同步所有进行中回复；`turn_end` 经 Phase 1 同步摘除后异步编译落库（严格校验权威 `remote_ordinal >= 0`），其中 `phase == "failed"` 且无落盘消息时一律发出带 `error` 的确定性终态 `StreamEvent::end`（绝不误发本地可重试 `StreamEvent::error`），确保双端停止状态 100% 收敛。WebView 重连（`attach_output_channel`）同时将活跃 Hub 回复注入 `receipt.generations` 并重放 `vcp-hub-activity`，防止占位对账误杀未落盘流。
+- **Vue 尾部合流与纯内存乐观占位**：`chatWindow.ts` 在窗口位于最新尾部（`!hasMoreNewer && !pinned && !resolvedAnchorId`）执行 `read` / `reconcile` 时，将 `chatStreamStore.getActiveTailMessages(key)` 中尚未落盘的活跃流气泡合流保留至列表尾部，根治 `vcp-hub-topic-updated` 抹杀实时流气泡的缺陷；单聊 Hub 在线发送时在 `chatStreamStore` 中展示纯内存瞬态“思考中”占位（`__hub_pending__:<userMsgId>`，绝不写入 SQLite，15 秒兜底清理），收到真实 `turn_start` 后原地无缝替换，支持占位阶段与远端桌面生成阶段一键触发话题级 `POST /hub/chat/stop`。
+- **D5 语音通话边界**：仅在 `reply_policy.is_some()` 时调用轻量只读 `wait_for_voice_turn`，监听 `voice_epoch_tx` 感知轮次结束并把 barge-in 取消转发至桌面 `withdraw`/`stop`，与交互式文字聊天彻底隔离。

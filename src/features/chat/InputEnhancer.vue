@@ -294,8 +294,14 @@ watch(isExpanded, (expanded) => {
   if (isIOS) void nextTick(refreshIOSWindowGeometry);
 });
 
-// 是否正在生成中
-const isGenerating = computed(() => streamStore.isGroupGenerating || streamStore.activeStreamingIds.size > 0);
+// 是否正在生成中（含本机活跃流、纯内存单聊思考占位及桌面中枢远端生成态）
+const isGenerating = computed(() => {
+  if (streamStore.isGroupGenerating || streamStore.activeStreamingIds.size > 0) return true;
+  const key = sessionStore.currentConversationKey;
+  if (!key) return false;
+  return streamStore.hasOptimisticHubThinking(key.ownerId, key.ownerType, key.topicId)
+    || streamStore.isTopicRemoteGenerating(key.ownerId, key.ownerType, key.topicId);
+});
 const isPreparing = computed(() => {
   const key = sessionStore.currentConversationKey;
   return !isGenerating.value && !!key && streamStore.isConversationPreparing(key.ownerId, key.ownerType, key.topicId);
@@ -434,9 +440,13 @@ const handleAction = () => {
       void streamStore.stopGroupTurn(key.ownerId, key.topicId);
       return;
     }
-    activeIds.forEach(id =>
-      streamStore.stopMessage(key.ownerId, key.ownerType, key.topicId, id as string),
-    );
+    if (activeIds.length > 0) {
+      activeIds.forEach(id =>
+        streamStore.stopMessage(key.ownerId, key.ownerType, key.topicId, id as string),
+      );
+      return;
+    }
+    void streamStore.stopTopicGeneration(key.ownerId, key.ownerType, key.topicId);
   } else {
     handleSend();
   }

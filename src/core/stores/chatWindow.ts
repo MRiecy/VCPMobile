@@ -9,6 +9,8 @@ import { useNotificationStore } from './notification';
 import { useTopicStore } from './topicListManager';
 
 export const MAX_HISTORY_MESSAGES = 500;
+const OPTIMISTIC_HUB_PLACEHOLDER_PREFIX = '__hub_pending__:';
+const isOptimisticHubPlaceholderId = (id: string) => id.startsWith(OPTIMISTIC_HUB_PLACEHOLDER_PREFIX);
 
 export interface HistoryPageResult {
   addedCount: number;
@@ -116,13 +118,20 @@ export function useChatWindow() {
   };
 
   const projectLiveMessage = (key: ConversationKey, message: ChatMessage) => {
-    noteMessageChange(key, message.id);
-    if (!canCommitConversation(key)) return;
-    const existing = currentChatHistory.value.findIndex(row => row.id === message.id);
-    if (existing !== -1) {
-      currentChatHistory.value[existing] = message;
+    const isTransient = isOptimisticHubPlaceholderId(message.id);
+    if (!canCommitConversation(key)) {
+      if (!isTransient) noteMessageChange(key, message.id);
       return;
     }
+    const existing = currentChatHistory.value.findIndex(row => row.id === message.id);
+    if (existing !== -1) {
+      if (currentChatHistory.value[existing] !== message) {
+        if (!isTransient) noteMessageChange(key, message.id);
+        currentChatHistory.value[existing] = message;
+      }
+      return;
+    }
+    if (!isTransient) noteMessageChange(key, message.id);
     const oldest = currentChatHistory.value[0];
     if (oldest && compareMessages(message, oldest) < 0) return;
     if (isDetachedFromLatest.value ||
@@ -133,6 +142,35 @@ export function useChatWindow() {
     const rows = [...currentChatHistory.value, message].sort(compareMessages);
     if (rows.length > MAX_HISTORY_MESSAGES) hasMoreHistory.value = true;
     currentChatHistory.value = rows.slice(-MAX_HISTORY_MESSAGES);
+  };
+
+  const replaceOptimisticPlaceholder = (
+    key: ConversationKey,
+    placeholderId: string,
+    replacement: ChatMessage,
+  ): boolean => {
+    if (!canCommitConversation(key)) return false;
+    const placeholderIndex = currentChatHistory.value.findIndex(row => row.id === placeholderId);
+    if (placeholderIndex === -1) return false;
+    noteMessageChange(key, replacement.id);
+    const existingRealIndex = currentChatHistory.value.findIndex(row => row.id === replacement.id);
+    if (existingRealIndex !== -1) {
+      currentChatHistory.value[existingRealIndex] = replacement;
+      currentChatHistory.value = currentChatHistory.value.filter(row => row.id !== placeholderId);
+    } else {
+      const next = [...currentChatHistory.value];
+      next[placeholderIndex] = replacement;
+      currentChatHistory.value = next;
+    }
+    return true;
+  };
+
+  const removeTransientMessage = (key: ConversationKey, messageId: string) => {
+    if (!canCommitConversation(key)) return;
+    const idx = currentChatHistory.value.findIndex(row => row.id === messageId);
+    if (idx !== -1) {
+      currentChatHistory.value = currentChatHistory.value.filter(row => row.id !== messageId);
+    }
   };
 
   const read = (operation: Operation, force = false, pinOlder = true, aroundAnchorId?: string): Promise<HistoryPageResult> => {
@@ -164,16 +202,17 @@ export function useChatWindow() {
       let mode = operation;
       do {
         const existing = ready.value ? currentChatHistory.value : [];
-        const oldest = existing[0];
-        const newest = existing[existing.length - 1];
+        const persistedExisting = existing.filter(row => !isOptimisticHubPlaceholderId(row.id));
+        const oldest = persistedExisting[0];
+        const newest = persistedExisting[persistedExisting.length - 1];
         if (mode === 'older' && !oldest) return { addedCount: 0, aborted: true };
         if (mode === 'newer' && !newest) return { addedCount: 0, aborted: true };
         if (mode === 'around' && !aroundAnchorId) return { addedCount: 0, aborted: true };
         const changes = task.changed;
-        const observedIds = existing.map(row => row.id);
+        const observedIds = persistedExisting.map(row => row.id);
         const known = force || !changes || mode === 'around' || mode === 'latest'
           ? []
-          : existing.filter(row => !changes.has(row.id)).map(row => ({
+          : persistedExisting.filter(row => !changes.has(row.id)).map(row => ({
             id: row.id,
             contentHash: row.content_hash,
             finishReason: row.finishReason,
@@ -220,14 +259,7 @@ export function useChatWindow() {
         if (page.anchorRemoved && (!ready.value || !anchorRemoved.value)) {
           notifications.addNotification({ type: 'info', title: '原消息已删除', message: '已保留此处仍存在的聊天记录。', toastOnly: true });
         }
-        currentChatHistory.value = rows;
-        hasMoreHistory.value = page.hasMoreOlder;
-        hasEvictedNewer.value = page.hasMoreNewer;
-        offlineGapBefore.value = Boolean(page.offlineGapBefore);
-        anchorRemoved.value = page.anchorRemoved;
-        replacementAnchorId.value = page.replacementAnchorId;
-        pinned.value = page.pinned;
-        activeAnchorId.value = page.anchorId !== undefined
+        const resolvedAnchorId = page.anchorId !== undefined
           ? page.anchorId
           : mode === 'around'
             ? (aroundAnchorId ?? null)
@@ -236,6 +268,32 @@ export function useChatWindow() {
               : mode === 'newer' && !page.hasMoreNewer && !page.pinned
                 ? null
                 : (session.acceptedWindow?.anchorId ?? null);
+
+        // 尾部活跃流合流不变量：窗口处于最新尾部时，将内存中的活跃流气泡（含纯内存单聊思考占位）
+        // 合并保留在 SQLite 权威列表之后，彻底防止 vcp-hub-topic-updated / reconcileWindow 抹杀正在生成的气泡。
+        let mergedRows = rows;
+        const atLatestTail = !page.hasMoreNewer && !page.pinned && !resolvedAnchorId;
+        if (atLatestTail) {
+          const activeTail = streams.getActiveTailMessages(key);
+          if (activeTail.length > 0) {
+            const presentIds = new Set(rows.map(row => row.id));
+            const missingTail = activeTail.filter(msg => !presentIds.has(msg.id));
+            if (missingTail.length > 0) {
+              mergedRows = [...rows, ...missingTail]
+                .sort(compareMessages)
+                .slice(-MAX_HISTORY_MESSAGES);
+            }
+          }
+        }
+
+        currentChatHistory.value = mergedRows;
+        hasMoreHistory.value = page.hasMoreOlder;
+        hasEvictedNewer.value = page.hasMoreNewer;
+        offlineGapBefore.value = Boolean(page.offlineGapBefore);
+        anchorRemoved.value = page.anchorRemoved;
+        replacementAnchorId.value = page.replacementAnchorId;
+        pinned.value = page.pinned;
+        activeAnchorId.value = resolvedAnchorId;
         loadedConversationKey.value = key;
         loadedWindowRevision.value = view.windowRevision;
         topics.projectWindowActivity(key.ownerId, key.ownerType, key.topicId, page.topicActivity);
@@ -329,6 +387,6 @@ export function useChatWindow() {
   };
   return { currentChatHistory, loadedConversationKey, loadedWindowRevision, isLoadingHistory, hasMoreHistory,
     hasEvictedNewer, offlineGapBefore, followingLatest, pinned, anchored, isDetachedFromLatest, anchorRemoved, replacementAnchorId, ready, canCommitConversation,
-    noteMessageChange, projectLiveMessage, ensureWindow, loadMoreHistory, loadNewerHistory, jumpToMessage, returnToLatest,
+    noteMessageChange, projectLiveMessage, replaceOptimisticPlaceholder, removeTransientMessage, ensureWindow, loadMoreHistory, loadNewerHistory, jumpToMessage, returnToLatest,
     reconcileWindow, resetHistoryForConversation };
 }

@@ -14,8 +14,8 @@ use crate::vcp_modules::hub::outbox::{
     enqueue_topic_unarchive_in_tx, enqueue_turn_append_in_tx, is_hub_tracking_enabled_for_app,
     notify_outbox_for_app, pending_unarchived_or_deleted_topic_ids, OutboxFlushError,
 };
-use crate::vcp_modules::hub::stream_bridge::{
-    await_hub_turn, build_submit_receipt, submit_chat_with_attachment_heal, HubTurnOutcome,
+use crate::vcp_modules::hub::live_receiver::{
+    build_submit_receipt, submit_chat_with_attachment_heal,
 };
 use crate::vcp_modules::hub::surface::{
     build_agent_surface_spec, build_group_surface_spec, surface_to_submit_options,
@@ -25,7 +25,6 @@ use crate::vcp_modules::hub::types::{
 };
 use crate::vcp_modules::hub::HubConnectionManager;
 use crate::vcp_modules::infra::vcp_http_endpoint::ChatRequestPurpose;
-use crate::vcp_modules::infra::vcp_ws_activity::ChatActivityGuard;
 use crate::vcp_modules::message_repository::compile_render_async;
 use crate::vcp_modules::pre_renderer::precompute_shell;
 use crate::vcp_modules::settings_manager::SettingsState;
@@ -362,7 +361,7 @@ pub async fn create_topic_branch(
     let hub_tracking = is_hub_tracking_enabled_for_app(&app_handle);
     let hub_online = if let Some(hub) = app_handle.try_state::<HubConnectionManager>() {
         if hub
-            .stream_bridge()
+            .live_receiver()
             .has_active_streams_in_topic(&source_key)
             .await
         {
@@ -770,15 +769,10 @@ pub async fn delete_topic(
         turns.cancel(&key);
     }
     if let Some(hub) = app_handle.try_state::<HubConnectionManager>() {
-        let bridge = hub.stream_bridge();
-        let _ = bridge
-            .cancel_preparing_turns_in_topic(&app_handle, hub.inner(), &key, None)
+        let _ = hub
+            .live_receiver()
+            .stop_topic_if_active(hub.inner(), &key)
             .await;
-        if key.owner_type == "group" {
-            let _ = bridge
-                .interrupt_hub_group_turn(&app_handle, hub.inner(), &key)
-                .await;
-        }
     }
     for message_key in deletion.active_messages {
         crate::vcp_modules::vcp_client::discard_deleted_generation(&app_handle, &message_key).await;
@@ -1251,7 +1245,7 @@ pub async fn regenerate_topic_response(
     .map_err(|e| e.to_string())?;
 
     // 2. 在线 VChat Hub 路径（Step 3 单聊 removeFrom / Step 4 群聊全模式单成员 remove + speakers）。
-    //    严禁在在线模式下预先本地截断或强依赖本地 VCP 直连配置。
+    //    严禁在在线模式下预先本地截断或强依赖本地 VCP 直连配置；Fire-and-Ack 入队即返回。
     if target_remote_ordinal.is_some() {
         if let Some(hub) = app_handle.try_state::<HubConnectionManager>() {
             let cancel = CancellationToken::new();
@@ -1259,21 +1253,6 @@ pub async fn regenerate_topic_response(
                 .resolve_online_chat_client(&db_state, &key, &cancel)
                 .await
             {
-                let _activity = ChatActivityGuard::acquire(&app_handle);
-                let origin_user_msg_id = preceding_user_row
-                    .as_ref()
-                    .map(|r| r.get::<String, _>("msg_id"));
-                let bridge = hub.stream_bridge();
-                let (request_id, done_rx) = bridge
-                    .begin_preparing_turn(
-                        &app_handle,
-                        key.clone(),
-                        origin_user_msg_id,
-                        Some(stream_channel.clone()),
-                        cancel.clone(),
-                    )
-                    .await;
-
                 if let Err(err) = hub
                     .outbox()
                     .flush_scope(&app_handle, hub.inner(), &key, &cancel)
@@ -1281,9 +1260,6 @@ pub async fn regenerate_topic_response(
                 {
                     match err {
                         OutboxFlushError::Cancelled => {
-                            bridge
-                                .finish_preparing(request_id, HubTurnOutcome::Cancelled)
-                                .await;
                             let msg_count: i32 = sqlx::query_scalar(
                                 "SELECT COUNT(*) FROM messages
                                  WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
@@ -1300,12 +1276,6 @@ pub async fn regenerate_topic_response(
                             }));
                         }
                         other => {
-                            bridge
-                                .finish_preparing(
-                                    request_id,
-                                    HubTurnOutcome::Failed(other.to_string()),
-                                )
-                                .await;
                             return Err(format!("重新生成前同步失败: {other}"));
                         }
                     }
@@ -1314,47 +1284,21 @@ pub async fn regenerate_topic_response(
                 let now = crate::vcp_modules::infra::utils::now_millis();
                 let submit_req = match owner_type.as_str() {
                     "agent" => {
-                        let agent_config = match crate::vcp_modules::agent_service::read_agent_config_internal(
+                        let agent_config = crate::vcp_modules::agent_service::read_agent_config_internal(
                             &app_handle,
                             &agent_state,
                             &owner_id,
                             Some(true),
                         )
-                        .await
-                        {
-                            Ok(cfg) => cfg,
-                            Err(err) => {
-                                bridge
-                                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
-                                    .await;
-                                return Err(err);
-                            }
-                        };
-                        let surface = match build_agent_surface_spec(
+                        .await?;
+                        let surface = build_agent_surface_spec(
                             &db_state,
                             &key,
                             &agent_config,
                             None,
                         )
-                        .await
-                        {
-                            Ok(s) => s,
-                            Err(err) => {
-                                bridge
-                                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
-                                    .await;
-                                return Err(err);
-                            }
-                        };
-                        let options = match surface_to_submit_options(surface) {
-                            Ok(o) => Some(o),
-                            Err(err) => {
-                                bridge
-                                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
-                                    .await;
-                                return Err(err);
-                            }
-                        };
+                        .await?;
+                        let options = Some(surface_to_submit_options(surface)?);
                         let receipt = build_submit_receipt(
                             &key,
                             "regen",
@@ -1376,31 +1320,15 @@ pub async fn regenerate_topic_response(
                         }
                     }
                     "group" => {
-                        let speaker_id = match target_agent_id.filter(|s| !s.trim().is_empty()) {
-                            Some(id) => id,
-                            None => {
-                                let msg = "该群聊回复缺少发言成员标识，无法重新生成".to_string();
-                                bridge
-                                    .finish_preparing(request_id, HubTurnOutcome::Failed(msg.clone()))
-                                    .await;
-                                return Err(msg);
-                            }
-                        };
-                        let group_config = match crate::vcp_modules::group_service::read_group_config(
+                        let speaker_id = target_agent_id
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| "该群聊回复缺少发言成员标识，无法重新生成".to_string())?;
+                        let group_config = crate::vcp_modules::group_service::read_group_config(
                             app_handle.clone(),
                             group_state.clone(),
                             owner_id.clone(),
                         )
-                        .await
-                        {
-                            Ok(cfg) => cfg,
-                            Err(err) => {
-                                bridge
-                                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
-                                    .await;
-                                return Err(err);
-                            }
-                        };
+                        .await?;
                         let mut members = Vec::new();
                         for member_id in &group_config.members {
                             if let Ok(cfg) = crate::vcp_modules::agent_service::read_agent_config_internal(
@@ -1414,32 +1342,15 @@ pub async fn regenerate_topic_response(
                                 members.push(cfg);
                             }
                         }
-                        let surface = match build_group_surface_spec(
+                        let surface = build_group_surface_spec(
                             &db_state,
                             &key,
                             &group_config,
                             &members,
                             None,
                         )
-                        .await
-                        {
-                            Ok(s) => s,
-                            Err(err) => {
-                                bridge
-                                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
-                                    .await;
-                                return Err(err);
-                            }
-                        };
-                        let options = match surface_to_submit_options(surface) {
-                            Ok(o) => Some(o),
-                            Err(err) => {
-                                bridge
-                                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
-                                    .await;
-                                return Err(err);
-                            }
-                        };
+                        .await?;
+                        let options = Some(surface_to_submit_options(surface)?);
                         let receipt = build_submit_receipt(
                             &key,
                             "group_regen",
@@ -1461,51 +1372,18 @@ pub async fn regenerate_topic_response(
                         }
                     }
                     other => {
-                        let msg = format!("Unsupported conversation owner type: {other}");
-                        bridge
-                            .finish_preparing(request_id, HubTurnOutcome::Failed(msg.clone()))
-                            .await;
-                        return Err(msg);
+                        return Err(format!("Unsupported conversation owner type: {other}"));
                     }
                 };
 
-                let submitted = match submit_chat_with_attachment_heal(
+                let submitted = submit_chat_with_attachment_heal(
                     &app_handle,
                     hub.inner(),
                     &client,
                     &submit_req,
                 )
                 .await
-                {
-                    Ok(resp) => resp,
-                    Err(err) => {
-                        let msg = format!("在线重新生成提交失败: {err}");
-                        bridge
-                            .finish_preparing(request_id, HubTurnOutcome::Failed(msg.clone()))
-                            .await;
-                        return Err(msg);
-                    }
-                };
-                bridge.mark_submitted(request_id, submitted.entry_id).await;
-
-                let outcome =
-                    await_hub_turn(&app_handle, hub.inner(), &key, request_id, done_rx, &cancel)
-                        .await;
-                let generation_result = match outcome {
-                    HubTurnOutcome::Settled {
-                        reply_id,
-                        finish_reason,
-                    } => json!({
-                        "status": "completed",
-                        "messageId": reply_id,
-                        "finishReason": finish_reason,
-                    }),
-                    HubTurnOutcome::Cancelled => json!({ "status": "cancelled" }),
-                    HubTurnOutcome::OrphanReconciled | HubTurnOutcome::Detached => {
-                        json!({ "status": "completed" })
-                    }
-                    HubTurnOutcome::Failed(err) => return Err(err),
-                };
+                .map_err(|err| format!("在线重新生成提交失败: {err}"))?;
 
                 let msg_count: i32 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM messages
@@ -1519,7 +1397,12 @@ pub async fn regenerate_topic_response(
                 .map_err(|e| e.to_string())?;
 
                 return Ok(json!({
-                    "generation": generation_result,
+                    "generation": {
+                        "status": "accepted",
+                        "entryId": submitted.entry_id,
+                        "queued": submitted.queued,
+                        "replayed": submitted.replayed,
+                    },
                     "msgCount": msg_count,
                 }));
             }
@@ -1737,7 +1620,7 @@ pub async fn archive_topic(
         }
     }
     if let Some(hub) = app_handle.try_state::<HubConnectionManager>() {
-        if hub.stream_bridge().has_active_streams_in_topic(&key).await {
+        if hub.live_receiver().has_active_streams_in_topic(&key).await {
             return Err("当前话题仍有在线流正在生成，请先停止后再归档".to_string());
         }
     }

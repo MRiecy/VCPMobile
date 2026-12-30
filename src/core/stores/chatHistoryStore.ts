@@ -301,6 +301,10 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
 
     // This receipt belongs to persistence, independently of the model request.
     commit.onCommitted?.();
+    const hubOnlineSingleChat = key.ownerType === "agent" && isHubOnline();
+    if (hubOnlineSingleChat) {
+      streamStore.beginOptimisticHubThinking(key, userMsg.id, userMsg.timestamp);
+    }
     try {
       const settings = settingsStore.settings;
       if (!settings) throw new Error("应用尚未完成初始化");
@@ -354,16 +358,29 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
           }
         }
       } else {
-        await invoke("handle_agent_chat_message", { 
+        const result = await invoke<{
+          status?: string;
+          queued?: boolean;
+          replayed?: boolean;
+        }>("handle_agent_chat_message", {
           payload: {
             agentId: key.ownerId,
             topicId: key.topicId,
             userMessage: userMsg,
-          }, 
-          streamChannel 
+          },
+          streamChannel,
         });
+        if (
+          hubOnlineSingleChat
+          && (result?.status !== "accepted" || result?.queued || result?.replayed)
+        ) {
+          streamStore.clearOptimisticHubThinking(key, userMsg.id);
+        }
       }
     } catch (e) {
+      if (hubOnlineSingleChat) {
+        streamStore.clearOptimisticHubThinking(key, userMsg.id);
+      }
       console.error("[ChatHistoryStore] Generation failed:", e);
       notificationStore.addNotification({
         type: "error",
@@ -750,6 +767,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
       topicStore.decrementTopicMsgCount(key.ownerId, key.ownerType, key.topicId, countToDelete);
     }
 
+    let hubAccepted = false;
     try {
       const streamChannel = makeStreamChannel(key);
 
@@ -760,6 +778,8 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
         targetResponseMsgId: targetMessageId,
         streamChannel
       });
+      const generation = result?.generation as { status?: string } | undefined;
+      hubAccepted = Boolean(hubOnline && generation?.status === "accepted");
       topicStore.setTopicMsgCount(key.ownerId, key.ownerType, key.topicId, result.msgCount);
     } catch (e) {
       console.error("[ChatHistoryStore] Regeneration failed:", e);
@@ -772,7 +792,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
       });
     } finally {
       releaseOperation();
-      if (canCommitConversation(key)) await refreshAfterMutation();
+      if (!hubAccepted && canCommitConversation(key)) await refreshAfterMutation();
     }
   };
 

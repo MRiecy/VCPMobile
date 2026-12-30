@@ -8,13 +8,15 @@ pub mod apply;
 pub mod attachments;
 pub mod bulk;
 pub mod client;
+pub mod live_receiver;
 pub mod manager;
 pub mod outbox;
 pub mod paginator;
-pub mod stream_bridge;
 pub mod surface;
 pub mod types;
 
+#[allow(unused_imports)] // Exposed for IPC & chat wiring
+pub use live_receiver::{HubLiveReceiver, HubVoiceTurnOutcome};
 #[allow(unused_imports)] // Exposed for IPC & chat wiring
 pub use manager::{
     hub_cancel_bulk_cache, hub_download_attachment, hub_get_bulk_progress, hub_get_cache_summary,
@@ -28,8 +30,6 @@ pub use outbox::{
 };
 #[allow(unused_imports)] // Exposed for chat_window / chat_navigation wiring
 pub use paginator::{EnsureOutcome, HubPaginator, WindowEnsureMode};
-#[allow(unused_imports)] // Exposed for stream_bridge & online chat
-pub use stream_bridge::{HubStreamBridge, HubTurnOutcome};
 #[allow(unused_imports)] // Exposed for UI / search / attachment / outbox wiring
 pub use types::{
     HubAttachmentDownloadProgress, HubAttachmentDownloadResult, HubAttachmentUploadResponse,

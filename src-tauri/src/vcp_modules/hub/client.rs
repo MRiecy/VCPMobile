@@ -19,8 +19,8 @@ use crate::vcp_modules::infra::vcp_http_endpoint::{append_url_segments, validate
 use crate::vcp_modules::topic_types::TopicKey;
 use futures_util::StreamExt;
 use reqwest::header::{
-    HeaderMap, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH,
-    CONTENT_TYPE, IF_NONE_MATCH,
+    HeaderMap, HeaderValue, ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING,
+    CONTENT_LENGTH, CONTENT_TYPE, IF_NONE_MATCH,
 };
 use reqwest::{Body as ReqwestBody, Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -311,6 +311,26 @@ impl HubClient {
             .await
             .map_err(|error| HubClientError::Transport(error.to_string()))?;
         Self::decode_json_response(resp).await
+    }
+
+    /// `GET /hub/live/stream` (long-lived authenticated HTTP SSE, uncompressed, no total timeout).
+    pub async fn live_stream(&self) -> Result<Response, HubClientError> {
+        let url = self.endpoint_url(&["hub", "live", "stream"])?;
+        let mut headers = HeaderMap::with_capacity(3);
+        headers.insert(AUTHORIZATION, self.bearer_header()?);
+        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        let resp = self
+            .http
+            .get(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(Self::classify_error_response(resp).await);
+        }
+        Ok(resp)
     }
 
     /// `GET /hub/bootstrap?tailLimit=0` (directory-only atomic snapshot).

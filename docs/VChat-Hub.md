@@ -6,19 +6,19 @@
 
 ```text
   Desktop VChat (vcp_chat_data_service Schema v5 + vcp_mobile_hub)
-        ▲                                      ▲
-        │ /ws-hub (Bearer)                     │ /hub/* (Bearer, zstd/gzip)
-        ▼                                      ▼
+        ▲                         ▲                          ▲
+        │ /ws-hub (水位信令)       │ /hub/live/stream (SSE)   │ /hub/* (HTTP RPC)
+        ▼                         ▼                          ▼
   ┌─────────────────────────────────────────────────────────────────────┐
   │ VCPMobile Rust Core (`src-tauri/src/vcp_modules/hub/`)              │
   │  HubConnectionManager (FSM, vcp_ws_activity, 头像5路并发)            │
-  │    ├── apply.rs         目录/分页/turn_end 原子落库 (hub.apply)      │
-  │    ├── bulk.rs          zstd 连续流消费 (hub.bulk, 2500行/100小话题/tx)│
-  │    ├── paginator.rs     6 模单飞按需分页                              │
-  │    ├── attachments.rs   单飞按需下载 CAS 升级 + 发后上传原语          │
-  │    ├── outbox.rs        17 种 OutboxOpType 因果队列 + turns/append   │
-  │    ├── stream_bridge.rs AuroraBuffer 33ms 桥接 + #588 view_reset     │
-  │    └── surface.rs       单聊/群聊 SurfaceSpec 视角构建               │
+  │    ├── apply.rs          目录/分页/turn_end 原子落库 (hub.apply)     │
+  │    ├── bulk.rs           zstd 连续流消费 (hub.bulk, 2500行/100小话题)│
+  │    ├── paginator.rs      6 模单飞按需分页                            │
+  │    ├── attachments.rs    单飞按需下载 CAS 升级 + 发后上传原语         │
+  │    ├── outbox.rs         17 种 OutboxOpType 因果队列 + turns/append  │
+  │    ├── live_receiver.rs  独立视口无关 SSE 接收器 + AuroraBuffer 33ms │
+  │    └── surface.rs        单聊/群聊 SurfaceSpec 视角构建              │
   │        ▼                      ▼                                     │
   │  SQLite (`0001_initial_schema.sql`) ◄───► chat_window / navigation  │
   │    ▲    ▲   (WriteCoordinator / DbWriteTransaction / WriteLease)    │
@@ -81,7 +81,7 @@ VChat Hub 使用确定性单调水位驱动跨端增量收敛，从第一性原�
 
 1. **提交先于发布（Commit-Before-Publish）**：CDS 在 `Immediate` 事务提交返回 `Ok` 后才调用 `Database::publish_seq` 向 SSE 推送 `seq_advance`，并发只读连接池（`ReadPool`）与无池化 bulk 连接绝不会看到未提交水位。
 2. **网关边缘防抖**：`vcp_mobile_hub` 的 `cds_client.rs` 对 CDS SSE `seq_advance` 执行 **80ms 尾沿防抖 / 400ms 最大合并窗口（`80ms/400ms`）**（同 epoch 取最大 `latestSeq`），并在重连时主动回查 `/v1/hub/info`；`/ws-hub` 客户端队列在流式帧与控制帧之后合并同类 `seq_advance`。
-3. **移动端收敛**：`PendingReconcile` 合并并发唤醒并在 `reconcile_lock` 内执行 `/hub/changes`；对非当前打开的脏话题，经 `1500ms`（`DIRTY_TOPIC_DEBOUNCE`）防抖后由 `autoCacheHistory` 批量追平；当前打开话题则通过单飞分页器或 `HubStreamBridge` 实时收敛。
+3. **移动端收敛**：`PendingReconcile` 合并并发唤醒并在 `reconcile_lock` 内执行 `/hub/changes`；对非当前打开的脏话题，经 `1500ms`（`DIRTY_TOPIC_DEBOUNCE`）防抖后由 `autoCacheHistory` 批量追平；实时流式更新由独立长驻的 `HubLiveReceiver` 消费 `GET /hub/live/stream` 收敛，并与 `chatWindow.ts` 尾部活跃流合流不变量协同，确保目录增量刷新绝不抹杀正在生成的气泡。
 4. **流式终态真实序号（Plan B · `GW-G4`）**：桌面 CDS `/v1/chat/view` `changes[].upsert` 在落盘时直接携带权威 0-based `ordinal`，网关（`cds_client.rs`）仅在存在非负 `ordinal` 时才附带 `turn_end.message`；移动端 `apply_single_hub_message_from_turn_end` 与 `upsert_hub_messages_in_tx` / `bulk.rs` 严格守卫 `remote_ordinal >= 0`（若意外收到负数则拒绝污染 `messages.remote_ordinal` 并回退 `since_seq` / `Latest` 刷新），确保 `messages.remote_ordinal >= 0` 与 `loaded_ranges_json` 全链路单调一致。
 
 ## 配置、迁移与本地字段保护
@@ -177,7 +177,7 @@ VCPMobile 2.0 视作全新应用从零建库，全部结构收口为单一 `0001
 ## 已落地的 Step 3–5 生产架构与实测代码边界
 
 - **统一外发箱与离线回合回灌（`hub/outbox.rs`）**：支持 17 种强类型 `OutboxOpType`（覆盖附件、消息改删/截断/隐藏、实体与头像、话题 CRUD/分支/归档与 `turn.append`），按 `scope_key` 严格 FIFO、最多 3 作用域并发，强制执行 Owner 先于 Topic 的因果序，并向 `apply.rs` / `bulk.rs` 提供细粒度保护谓词（`has_pending_owner_outbox`、`has_pending_topic_meta_outbox`、`has_pending_topic_destructive_outbox`、`pending_outbox_message_ids`），已全面取代早期 `has_pending_outbox` 占位桩。`turn.append` 遇 `422 attachment_missing` 自动触发 CAS 补传，遇 `409 topic_archived` / `404 topic_not_found` 自动执行续聊分支分叉（`execute_continuation_fork`）。
-- **在线代发、视角契约与流式桥接（`hub/surface.rs` / `hub/stream_bridge.rs`）**：在线单聊/群聊提交前先对作用域执行 `flush_scope` 屏障，再通过 `SurfaceSpec` 传递移动端专属提示词、注入规则与模型参数交由桌面 `ChatCore` 代发；`HubStreamBridge` 维护 `pending_turns` → `live_turns`（`AuroraBuffer` 33ms 节拍）、`#588` `view_reset` 孤儿收敛、`group_round` 群轮次投影以及脱离 WS 读循环的 `DetachedTurnEnd` 异步编译落库。
+- **在线代发、三通道解耦与独立实时流接收器（`hub/surface.rs` / `hub/live_receiver.rs`）**：在线单聊/群聊/重生成提交前先对作用域执行 `flush_scope` 屏障，再通过 `SurfaceSpec` 传递移动端专属提示词、注入规则与模型参数交由桌面 `ChatCore` 代发，交互式文字聊天**入队即返回（Fire-and-Ack）**（仅 D5 语音通话通过轻量只读 `wait_for_voice_turn` 感知轮次结束并转发打断）。实时流由独立后台任务 `HubLiveReceiver` 通过持久 HTTP SSE（`GET /hub/live/stream`，35 秒读空闲超时 + `vcp_ws_activity` 前台/切网即时重连）视口无关地消费，直接接入手机原生 `AuroraBuffer`（33ms 节拍）→ `RequestOutput` → `chatStreamStore.activeStreamMessages` 全局池；`snapshot` 原子收敛断线孤儿，`turn_end`（含 `phase == "failed"`）一律发确定性终态 `StreamEvent::end` 保证停止信号毫秒级收敛；Vue `chatWindow.ts` 在最新尾部执行 `SQLite ∪ activeStreamMessages` 合流保护并辅以单聊纯内存瞬态“思考中”占位（绝不写 SQLite）。
 - **跨端一致性与审计加固**：
   1. 桌面 CDS 墓碑保持静态基线（`hub_retention_floor_seq = '0'`），移动端 `HubInfoResponse` 已裁剪未消费的 `retention_floor_seq` 字段。
   2. `/ws-hub` `turn_end.message` 全链路采用权威真实 `remote_ordinal >= 0`（Plan B），移动端所有入库路径严格拒绝负序号。

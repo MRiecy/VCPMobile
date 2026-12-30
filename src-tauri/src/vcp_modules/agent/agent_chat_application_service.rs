@@ -5,9 +5,9 @@ use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::hub::outbox::{
     scope_allows_pre_submit_local_fallback, OutboxFlushError,
 };
-use crate::vcp_modules::hub::stream_bridge::{
-    await_hub_turn, build_hub_submit_message, build_submit_receipt, inspect_message_remote_state,
-    submit_chat_with_attachment_heal, HubTurnOutcome,
+use crate::vcp_modules::hub::live_receiver::{
+    build_hub_submit_message, build_submit_receipt, inspect_message_remote_state,
+    submit_chat_with_attachment_heal, HubVoiceTurnOutcome,
 };
 use crate::vcp_modules::hub::surface::{build_agent_surface_spec, surface_to_submit_options};
 use crate::vcp_modules::hub::types::{HubChatSubmitRequest, HubTopicRef};
@@ -88,7 +88,6 @@ async fn try_hub_agent_chat(
     db_state: &DbState,
     settings: &Settings,
     payload: &AgentChatPayload,
-    stream_channel: Option<Channel<StreamEvent>>,
     reply_policy: Option<Arc<VoiceReplyPolicy>>,
     cancel: &CancellationToken,
 ) -> Result<HubAgentAttempt, String> {
@@ -107,17 +106,9 @@ async fn try_hub_agent_chat(
         return Ok(HubAgentAttempt::Handled(json!({ "status": "cancelled" })));
     }
 
-    let _activity = ChatActivityGuard::acquire(app_handle);
-    let bridge = hub.stream_bridge();
-    let (request_id, done_rx) = bridge
-        .begin_preparing_turn(
-            app_handle,
-            topic_key.clone(),
-            Some(payload.user_message.id.clone()),
-            stream_channel,
-            cancel.clone(),
-        )
-        .await;
+    let _activity = reply_policy
+        .is_some()
+        .then(|| ChatActivityGuard::acquire(app_handle));
 
     // 1. Flush owner + topic Outbox barrier (uploads raw CAS attachments, flushes edits/truncations/topic.create).
     if let Err(err) = hub
@@ -127,9 +118,6 @@ async fn try_hub_agent_chat(
     {
         match err {
             OutboxFlushError::Cancelled => {
-                bridge
-                    .finish_preparing(request_id, HubTurnOutcome::Cancelled)
-                    .await;
                 return Ok(HubAgentAttempt::Handled(json!({ "status": "cancelled" })));
             }
             OutboxFlushError::Offline(msg) => {
@@ -139,9 +127,6 @@ async fn try_hub_agent_chat(
                     .await
                     .unwrap_or(false)
                     && freeze_chat_connection(settings, ChatRequestPurpose::Interactive).is_ok();
-                bridge
-                    .finish_preparing(request_id, HubTurnOutcome::Detached)
-                    .await;
                 if can_fallback {
                     log::info!(
                         "[AgentChatAppService] Hub went offline during pre-submit flush; falling back to LocalDirectBackend"
@@ -151,59 +136,26 @@ async fn try_hub_agent_chat(
                 return Err(format!("发送前同步失败: {msg}"));
             }
             other => {
-                bridge
-                    .finish_preparing(request_id, HubTurnOutcome::Failed(other.to_string()))
-                    .await;
                 return Err(format!("发送前同步失败: {other}"));
             }
         }
     }
 
     if cancel.is_cancelled() {
-        bridge
-            .finish_preparing(request_id, HubTurnOutcome::Cancelled)
-            .await;
         return Ok(HubAgentAttempt::Handled(json!({ "status": "cancelled" })));
     }
 
     // 2. Build SurfaceSpec from local AgentConfig + mobile injection rules + optional voice guidance.
     let agent_config =
-        match read_agent_config_internal(app_handle, agent_state, &payload.agent_id, Some(true))
-            .await
-        {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                bridge
-                    .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
-                    .await;
-                return Err(err);
-            }
-        };
-    let surface = match build_agent_surface_spec(
+        read_agent_config_internal(app_handle, agent_state, &payload.agent_id, Some(true)).await?;
+    let surface = build_agent_surface_spec(
         db_state,
         &topic_key,
         &agent_config,
         reply_policy.as_deref(),
     )
-    .await
-    {
-        Ok(s) => s,
-        Err(err) => {
-            bridge
-                .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
-                .await;
-            return Err(err);
-        }
-    };
-    let options = match surface_to_submit_options(surface) {
-        Ok(opt) => Some(opt),
-        Err(err) => {
-            bridge
-                .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
-                .await;
-            return Err(err);
-        }
-    };
+    .await?;
+    let options = Some(surface_to_submit_options(surface)?);
 
     // 3. Distinguish edit_resend (message already on desktop -> trigger="reply", NO duplicate message)
     //    vs brand-new user message (message=Some(...)).
@@ -237,16 +189,7 @@ async fn try_hub_agent_chat(
         }
     } else {
         let submit_msg =
-            match build_hub_submit_message(&db_state.pool, &topic_key, &payload.user_message).await
-            {
-                Ok(m) => m,
-                Err(err) => {
-                    bridge
-                        .finish_preparing(request_id, HubTurnOutcome::Failed(err.clone()))
-                        .await;
-                    return Err(err);
-                }
-            };
+            build_hub_submit_message(&db_state.pool, &topic_key, &payload.user_message).await?;
         let receipt = build_submit_receipt(
             &topic_key,
             "send",
@@ -268,40 +211,65 @@ async fn try_hub_agent_chat(
         }
     };
 
+    if reply_policy.is_some() {
+        hub.live_receiver()
+            .register_topic_origin(&topic_key, Some(payload.user_message.id.clone()))
+            .await;
+    }
+
     // 4. Submit to Desktop Hub (once dispatched, NEVER fall back to LocalDirectBackend!).
     let submit_resp =
         match submit_chat_with_attachment_heal(app_handle, hub.inner(), &client, &submit_req).await
         {
             Ok(resp) => resp,
             Err(err) => {
-                let msg = err.to_string();
-                bridge
-                    .finish_preparing(request_id, HubTurnOutcome::Failed(msg.clone()))
-                    .await;
-                return Err(msg);
+                if reply_policy.is_some() {
+                    hub.live_receiver()
+                        .register_topic_origin(&topic_key, None)
+                        .await;
+                }
+                return Err(err.to_string());
             }
         };
 
-    bridge
-        .mark_submitted(request_id, submit_resp.entry_id.clone())
-        .await;
+    // 5. Interactive text chat returns immediately (Fire-and-Ack); live deltas arrive on
+    //    the independent `GET /hub/live/stream` SSE receiver.
+    if reply_policy.is_none() {
+        return Ok(HubAgentAttempt::Handled(json!({
+            "status": "accepted",
+            "entryId": submit_resp.entry_id,
+            "queued": submit_resp.queued,
+            "replayed": submit_resp.replayed,
+        })));
+    }
 
-    // 5. Await authoritative turn settlement via /ws-hub (turn_snapshot / turn_delta / turn_end).
-    let outcome = await_hub_turn(app_handle, hub.inner(), &topic_key, request_id, done_rx, cancel).await;
+    // D5 Voice Call: wait on the lightweight read-only completion observer so voice pipeline
+    // knows when this turn finishes and forwards barge-in cancellation cleanly.
+    let outcome = hub
+        .live_receiver()
+        .wait_for_voice_turn(
+            hub.inner(),
+            &topic_key,
+            submit_resp.entry_id.as_deref(),
+            Some(payload.user_message.id.as_str()),
+            submit_resp.replayed,
+            cancel,
+        )
+        .await;
+    hub.live_receiver()
+        .register_topic_origin(&topic_key, None)
+        .await;
     match outcome {
-        HubTurnOutcome::Settled { reply_id, .. } => Ok(HubAgentAttempt::Handled(json!({
+        HubVoiceTurnOutcome::Settled => Ok(HubAgentAttempt::Handled(json!({
             "status": "sent",
-            "messageId": reply_id,
         }))),
-        HubTurnOutcome::Cancelled => Ok(HubAgentAttempt::Handled(json!({
+        HubVoiceTurnOutcome::Cancelled => Ok(HubAgentAttempt::Handled(json!({
             "status": "cancelled",
         }))),
-        HubTurnOutcome::OrphanReconciled | HubTurnOutcome::Detached => {
-            Ok(HubAgentAttempt::Handled(json!({
-                "status": "recovery_pending",
-            })))
-        }
-        HubTurnOutcome::Failed(err) => Err(err),
+        HubVoiceTurnOutcome::Detached => Ok(HubAgentAttempt::Handled(json!({
+            "status": "recovery_pending",
+        }))),
+        HubVoiceTurnOutcome::Failed(err) => Err(err),
     }
 }
 
@@ -323,7 +291,6 @@ pub async fn handle_agent_chat_message(
         &db_state,
         &settings,
         &payload,
-        Some(stream_channel.clone()),
         None,
         &cancel,
     )
@@ -436,7 +403,7 @@ pub(crate) async fn process_prepared_agent_chat_message(
                 .await
                 .is_some()
             {
-                // Release local fake-ID lease before HubStreamBridge takes ownership under authoritative replyId.
+                // Release local fake-ID lease before HubLiveReceiver receives authoritative replyId.
                 drop(request);
                 match try_hub_agent_chat(
                     &app_handle,
@@ -444,7 +411,6 @@ pub(crate) async fn process_prepared_agent_chat_message(
                     &db_state,
                     &settings,
                     &payload,
-                    stream_channel.clone(),
                     reply_policy.clone(),
                     &cancel,
                 )

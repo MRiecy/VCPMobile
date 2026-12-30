@@ -8,11 +8,11 @@ use super::apply::{
 use super::attachments::{HubAttachmentCoordinator, HubAttachmentUploadError};
 use super::bulk::run_bulk_cache;
 use super::client::{HubAvatarFetch, HubClient, HubClientError};
+use super::live_receiver::HubLiveReceiver;
 use super::outbox::{has_pending_topic_create_or_branch, OutboxEngine};
 use super::paginator::{EnsureOutcome, HubPaginator, WindowEnsureMode};
-use super::stream_bridge::HubStreamBridge;
 use super::types::{
-    is_fully_loaded, parse_loaded_ranges, AvatarFetchTarget, HubActivityItem,
+    is_fully_loaded, parse_loaded_ranges, AvatarFetchTarget,
     HubAttachmentDownloadResult, HubAttachmentUploadResponse, HubBulkProgress, HubBulkStatus,
     HubCacheSummary, HubConnectionState, HubConnectionTestResult, HubSearchRequest,
     HubSearchResponse, HubStatusSnapshot, HubWsFrame,
@@ -77,7 +77,6 @@ struct PendingReconcile {
     hub_epoch: String,
     latest_seq: i64,
     is_hello: bool,
-    resubscribe_after: bool,
     query_info_first: bool,
 }
 
@@ -98,7 +97,7 @@ struct HubManagerInner {
     paginator: Arc<HubPaginator>,
     attachments: Arc<HubAttachmentCoordinator>,
     outbox: Arc<OutboxEngine>,
-    stream_bridge: Arc<HubStreamBridge>,
+    live_receiver: Arc<HubLiveReceiver>,
     active_topic: RwLock<Option<ActiveTopicView>>,
     bulk_progress: Arc<RwLock<HubBulkProgress>>,
     bulk_cancel: Mutex<Option<CancellationToken>>,
@@ -142,7 +141,7 @@ impl HubConnectionManager {
                 paginator: Arc::new(HubPaginator::new()),
                 attachments: Arc::new(HubAttachmentCoordinator::new()),
                 outbox: Arc::new(OutboxEngine::new()),
-                stream_bridge: Arc::new(HubStreamBridge::new()),
+                live_receiver: Arc::new(HubLiveReceiver::new()),
                 active_topic: RwLock::new(None),
                 bulk_progress: Arc::new(RwLock::new(HubBulkProgress::default())),
                 bulk_cancel: Mutex::new(None),
@@ -159,6 +158,9 @@ impl HubConnectionManager {
     pub async fn start(&self, app: AppHandle, initial_config: HubConfig) {
         self.reconcile_settings(&app, initial_config).await;
         self.inner.outbox.ensure_started(app.clone(), self.clone());
+        self.inner
+            .live_receiver
+            .ensure_started(app.clone(), self.clone());
         if !self.inner.started.swap(true, Ordering::SeqCst) {
             let manager = self.clone();
             let app_clone = app.clone();
@@ -230,7 +232,7 @@ impl HubConnectionManager {
         if config.standalone_mode || !configured || connection_changed {
             self.cancel_bulk_internal().await;
             self.cancel_dirty_debounce().await;
-            let _ = app.emit("vcp-hub-activity", Vec::<HubActivityItem>::new());
+            self.inner.live_receiver.clear_all_live_state(app, true).await;
         }
         if connection_changed {
             self.inner.attachments.clear_uploaded_cache();
@@ -247,6 +249,9 @@ impl HubConnectionManager {
 
         self.emit_status(app).await;
         self.inner.outbox.ensure_started(app.clone(), self.clone());
+        self.inner
+            .live_receiver
+            .ensure_started(app.clone(), self.clone());
 
         if !self.inner.started.swap(true, Ordering::SeqCst) {
             let manager = self.clone();
@@ -265,8 +270,23 @@ impl HubConnectionManager {
         !self.inner.standalone_mode.load(Ordering::Acquire)
     }
 
-    fn current_settings_generation(&self) -> u64 {
+    pub fn current_settings_generation(&self) -> u64 {
         self.inner.settings_generation.load(Ordering::Acquire)
+    }
+
+    pub fn subscribe_state(&self) -> watch::Receiver<HubConnectionState> {
+        self.inner.state_tx.subscribe()
+    }
+
+    pub fn subscribe_config(&self) -> watch::Receiver<(u64, HubConfig)> {
+        self.inner.config_tx.subscribe()
+    }
+
+    pub async fn configured_client(&self) -> Option<HubClient> {
+        if !self.is_tracking_enabled() {
+            return None;
+        }
+        self.inner.active_client.read().await.clone()
     }
 
     fn is_generation_current(&self, expected_generation: u64) -> bool {
@@ -277,8 +297,8 @@ impl HubConnectionManager {
         self.inner.outbox.clone()
     }
 
-    pub fn stream_bridge(&self) -> Arc<HubStreamBridge> {
-        self.inner.stream_bridge.clone()
+    pub fn live_receiver(&self) -> Arc<HubLiveReceiver> {
+        self.inner.live_receiver.clone()
     }
 
     pub fn notify_outbox(&self) {
@@ -417,9 +437,7 @@ impl HubConnectionManager {
     }
 
     pub async fn set_active_topic_view(&self, view: Option<ActiveTopicView>) {
-        let viewed_key = view.as_ref().map(|v| v.key.clone());
         *self.inner.active_topic.write().await = view;
-        self.inner.stream_bridge.set_viewed_topic(viewed_key).await;
     }
 
     pub async fn active_topic_view(&self) -> Option<ActiveTopicView> {
@@ -707,8 +725,6 @@ impl HubConnectionManager {
             };
 
             let (mut ws_writer, mut ws_reader) = ws_stream.split();
-            let (ws_out_tx, mut ws_out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-            self.inner.stream_bridge.on_ws_connected(ws_out_tx).await;
             let mut heartbeat = Heartbeat::new(*activity_rx.borrow_and_update());
             let mut socket_healthy = false;
             let mut active_cfg = cfg;
@@ -738,15 +754,6 @@ impl HubConnectionManager {
                             continue 'outer;
                         }
                         heartbeat.update(next_activity);
-                    }
-                    Some(outbound_text) = ws_out_rx.recv() => {
-                        if let Err(err) = tokio::time::timeout(
-                            WS_WRITE_TIMEOUT,
-                            ws_writer.send(Message::Text(outbound_text.into())),
-                        ).await {
-                            log::warn!("[Hub] /ws-hub send timed out: {err}");
-                            break 'connected;
-                        }
                     }
                     event = heartbeat.next(&mut ws_reader) => {
                         match event {
@@ -799,8 +806,6 @@ impl HubConnectionManager {
             }
 
             let healthy = socket_healthy || heartbeat.confirmed();
-            self.inner.stream_bridge.on_ws_disconnected(&app).await;
-            let _ = app.emit("vcp-hub-activity", Vec::<HubActivityItem>::new());
             if self.is_tracking_enabled() {
                 self.set_state(
                     &app,
@@ -842,7 +847,6 @@ impl HubConnectionManager {
                         prev.latest_seq = req.latest_seq;
                     }
                     prev.is_hello |= req.is_hello;
-                    prev.resubscribe_after |= req.resubscribe_after;
                 }
                 _ => {
                     *slot = Some(req);
@@ -893,15 +897,6 @@ impl HubConnectionManager {
                                         req.is_hello,
                                     )
                                     .await;
-                                if req.resubscribe_after
-                                    && manager.is_generation_current(req.settings_generation)
-                                {
-                                    manager
-                                        .inner
-                                        .stream_bridge
-                                        .on_ws_ready_resubscribe()
-                                        .await;
-                                }
                             }
                             Ok(_) => {
                                 if manager.is_generation_current(req.settings_generation) {
@@ -939,15 +934,6 @@ impl HubConnectionManager {
                                 req.is_hello,
                             )
                             .await;
-                        if req.resubscribe_after
-                            && manager.is_generation_current(req.settings_generation)
-                        {
-                            manager
-                                .inner
-                                .stream_bridge
-                                .on_ws_ready_resubscribe()
-                                .await;
-                        }
                     }
                 }
             });
@@ -982,7 +968,6 @@ impl HubConnectionManager {
                         hub_epoch,
                         latest_seq,
                         is_hello: true,
-                        resubscribe_after: true,
                         query_info_first: false,
                     },
                 );
@@ -1000,104 +985,12 @@ impl HubConnectionManager {
                         hub_epoch,
                         latest_seq,
                         is_hello: false,
-                        resubscribe_after: false,
                         query_info_first: false,
                     },
                 );
             }
-            HubWsFrame::Activity { items } => {
-                let _ = app.emit("vcp-hub-activity", &items);
-            }
-            HubWsFrame::ViewReset {
-                topic,
-                active_reply_ids,
-            } => {
-                self.inner
-                    .stream_bridge
-                    .handle_view_reset(app, self, topic, active_reply_ids)
-                    .await;
-            }
-            HubWsFrame::TurnSnapshot {
-                topic,
-                reply_id,
-                entry_id,
-                question_id,
-                speaker,
-                phase,
-                seq,
-                content,
-            } => {
-                self.inner
-                    .stream_bridge
-                    .handle_turn_snapshot(
-                        app,
-                        topic,
-                        reply_id,
-                        entry_id,
-                        question_id,
-                        speaker,
-                        phase,
-                        seq,
-                        content,
-                    )
-                    .await;
-            }
-            HubWsFrame::TurnDelta {
-                topic,
-                reply_id,
-                speaker,
-                seq,
-                delta,
-            } => {
-                self.inner
-                    .stream_bridge
-                    .handle_turn_delta(app, topic, reply_id, speaker, seq, delta)
-                    .await;
-            }
-            HubWsFrame::TurnEnd {
-                topic,
-                reply_id,
-                entry_id,
-                question_id,
-                speaker,
-                phase,
-                error,
-                message,
-            } => {
-                // Detach active turn state synchronously (zero I/O, race-free), then offload
-                // AST compilation & SQLite persistence so the WS reader loop never stalls.
-                if let Some(detached) = self
-                    .inner
-                    .stream_bridge
-                    .detach_turn_end(
-                        app,
-                        topic,
-                        reply_id,
-                        entry_id,
-                        question_id,
-                        speaker,
-                        phase,
-                        error,
-                        message,
-                    )
-                    .await
-                {
-                    let app_c = app.clone();
-                    let hub_c = self.clone();
-                    tauri::async_runtime::spawn(async move {
-                        HubStreamBridge::finalize_detached_turn_end(app_c, hub_c, detached).await;
-                    });
-                }
-            }
-            HubWsFrame::GroupRound { topic, round } => {
-                self.inner
-                    .stream_bridge
-                    .handle_group_round(app, topic, round)
-                    .await;
-            }
             HubWsFrame::CdsState { cds_ready } => {
                 if !cds_ready {
-                    let _ = app.emit("vcp-hub-activity", Vec::<HubActivityItem>::new());
                     self.set_state(
                         app,
                         HubConnectionState::ToolBoxFallback,
@@ -1115,7 +1008,6 @@ impl HubConnectionManager {
                             hub_epoch: String::new(),
                             latest_seq: 0,
                             is_hello: true,
-                            resubscribe_after: true,
                             query_info_first: true,
                         },
                     );

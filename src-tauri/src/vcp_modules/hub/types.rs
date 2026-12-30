@@ -519,23 +519,6 @@ pub struct HubGroupRoundDto {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum HubWsClientFrame {
-    #[serde(rename_all = "camelCase")]
-    SubscribeTopic {
-        owner_type: String,
-        owner_id: String,
-        topic_id: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    UnsubscribeTopic {
-        owner_type: String,
-        owner_id: String,
-        topic_id: String,
-    },
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
 pub enum HubWsFrame {
     #[serde(rename_all = "camelCase")]
     Hello {
@@ -546,69 +529,97 @@ pub enum HubWsFrame {
     #[serde(rename_all = "camelCase")]
     SeqAdvance { hub_epoch: String, latest_seq: i64 },
     #[serde(rename_all = "camelCase")]
-    Activity {
-        #[serde(default)]
-        items: Vec<HubActivityItem>,
-    },
-    #[serde(rename_all = "camelCase")]
     CdsState { cds_ready: bool },
-    #[serde(rename_all = "camelCase")]
-    ViewReset {
-        topic: HubTopicRef,
-        #[serde(default)]
-        active_reply_ids: Vec<String>,
-    },
-    #[serde(rename_all = "camelCase")]
-    TurnSnapshot {
-        topic: HubTopicRef,
-        reply_id: String,
-        #[serde(default)]
-        entry_id: Option<String>,
-        #[serde(default)]
-        question_id: Option<String>,
-        #[serde(default)]
-        speaker: Option<String>,
-        #[serde(default)]
-        phase: String,
-        #[serde(default)]
-        seq: u64,
-        #[serde(default)]
-        content: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    TurnDelta {
-        topic: HubTopicRef,
-        reply_id: String,
-        #[serde(default)]
-        speaker: Option<String>,
-        #[serde(default)]
-        seq: u64,
-        #[serde(default)]
-        delta: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    TurnEnd {
-        topic: HubTopicRef,
-        reply_id: String,
-        #[serde(default)]
-        entry_id: Option<String>,
-        #[serde(default)]
-        question_id: Option<String>,
-        #[serde(default)]
-        speaker: Option<String>,
-        #[serde(default)]
-        phase: String,
-        #[serde(default)]
-        error: Option<String>,
-        #[serde(default)]
-        message: Option<HubMessageDto>,
-    },
-    #[serde(rename_all = "camelCase")]
-    GroupRound {
-        topic: HubTopicRef,
-        #[serde(default)]
-        round: Option<HubGroupRoundDto>,
-    },
+}
+
+// ============================================================================
+// Dedicated Live Stream HTTP SSE (`GET /hub/live/stream`) DTOs
+// ============================================================================
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubLiveTurnSnapshotDto {
+    pub topic: HubTopicRef,
+    pub reply_id: String,
+    #[serde(default)]
+    pub entry_id: Option<String>,
+    #[serde(default)]
+    pub question_id: Option<String>,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubLiveRoundEntryDto {
+    pub topic: HubTopicRef,
+    pub round: HubGroupRoundDto,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubLiveSnapshotEvent {
+    #[serde(default)]
+    pub cds_ready: bool,
+    #[serde(default)]
+    pub active_turns: Vec<HubLiveTurnSnapshotDto>,
+    #[serde(default)]
+    pub active_rounds: Vec<HubLiveRoundEntryDto>,
+    #[serde(default)]
+    pub activity: Vec<HubActivityItem>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubLiveTurnDeltaEvent {
+    pub topic: HubTopicRef,
+    pub reply_id: String,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub delta: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubLiveTurnEndEvent {
+    pub topic: HubTopicRef,
+    pub reply_id: String,
+    #[serde(default)]
+    pub entry_id: Option<String>,
+    #[serde(default)]
+    pub question_id: Option<String>,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub message: Option<HubMessageDto>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubLiveGroupRoundEvent {
+    pub topic: HubTopicRef,
+    #[serde(default)]
+    pub round: Option<HubGroupRoundDto>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubLiveActivityEvent {
+    #[serde(default)]
+    pub items: Vec<HubActivityItem>,
 }
 
 // ============================================================================
