@@ -129,24 +129,24 @@ pub async fn save_avatar_data<R: Runtime>(
             "Avatar {owner_type}/{owner_id} is tombstoned and cannot be overwritten"
         ));
     }
-    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
-    if hub_tracking && matches!(owner_type.as_str(), "agent" | "group" | "user") {
-        crate::vcp_modules::hub::outbox::enqueue_avatar_upload_in_tx(
-            &mut transaction,
-            &owner_type,
-            &owner_id,
-            &avatar_hash,
-            &mime_type,
-        )
-        .await?;
-    }
+    let hub_tracking =
+        crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(&app_handle);
+    let recorded = crate::vcp_modules::hub::ports::HubMutationPort::record_in_tx(
+        &mut transaction,
+        hub_tracking && matches!(owner_type.as_str(), "agent" | "group" | "user"),
+        crate::vcp_modules::hub::ports::HubMutation::AvatarUpload {
+            owner_type: &owner_type,
+            owner_id: &owner_id,
+            avatar_hash: &avatar_hash,
+            mime_type: &mime_type,
+        },
+    )
+    .await?;
     transaction
         .commit()
         .await
         .map_err(|error| error.to_string())?;
-    if hub_tracking && matches!(owner_type.as_str(), "agent" | "group" | "user") {
-        crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
-    }
+    crate::vcp_modules::hub::ports::HubMutationPort::notify_if_recorded(&app_handle, recorded);
     log::info!(
         "[AvatarService] Saved avatar for {} {}: hash={}, color={:?}",
         owner_type,

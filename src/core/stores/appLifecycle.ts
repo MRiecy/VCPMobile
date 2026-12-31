@@ -1,24 +1,16 @@
 import { defineStore } from 'pinia';
 import { computed, onScopeDispose, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useAssistantStore } from './assistant';
 import { useSettingsStore } from './settings';
 import { useThemeStore } from './theme';
-import {
-  useNotificationStore,
-  type HubBulkProgress,
-  type HubOutboxRejectedEvent,
-  type HubOutboxStatusDto,
-  type HubStatusSnapshot,
-  type HubTurnForkedEvent,
-  type VcpStatus,
-} from './notification';
+import { useNotificationStore, type VcpStatus } from './notification';
+import { useHubStore } from './hubStore';
 import { useChatSessionStore } from './chatSessionStore';
 import { useTopicStore } from './topicListManager';
 import { useAvatarStore } from './avatar';
-import { checkAndPromptPendingConfigRestore } from '../../features/settings/useConfigBackup';
 import { isAndroid, isIOS } from '../utils/platform';
+import type { HubActivityItem, HubStatusSnapshot } from '../hub/contracts';
 import { isNotificationAuthorized, readNotificationPermission } from '../../features/notification/nativeNotifications';
 import { selectLatestLifecycleSnapshot, type LifecycleSnapshotDto } from '../types/lifecycle';
 import { hasMissingStartupPermission, type PermissionStatusDto } from '../types/native';
@@ -39,27 +31,16 @@ interface DatabaseRecoveryNotice {
   recoveredAt: number;
 }
 
-interface SystemSnapshotDto {
+export interface SystemSnapshotDto {
   lifecycle: LifecycleSnapshotDto | null;
   core: 'initializing' | 'optimizing' | 'ready' | 'error';
   message: string;
   log: Extract<VcpStatus['status'], 'closed' | 'connecting' | 'connected' | 'error'>;
   logConfigurationError: string | null;
   hub?: HubStatusSnapshot;
+  hubActivities?: HubActivityItem[];
   databaseRecovery: DatabaseRecoveryNotice | null;
   backgroundServiceFailures: Array<'guardian' | 'helper' | 'events'>;
-}
-
-interface HubDirectoryTopicKey {
-  ownerType: 'agent' | 'group';
-  ownerId: string;
-  topicId: string;
-}
-
-interface HubDirectoryUpdatedEvent {
-  kind?: 'bootstrap' | 'changes';
-  ownersChanged?: boolean;
-  archivedTopics?: HubDirectoryTopicKey[];
 }
 
 const LOG_STATUS_MESSAGES: Record<SystemSnapshotDto['log'], string> = {
@@ -91,11 +72,25 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
   const settingsStore = useSettingsStore();
   const themeStore = useThemeStore();
   const notificationStore = useNotificationStore();
+  const hubStore = useHubStore();
   const { processPayload } = useNotificationProcessor();
   const avatarStore = useAvatarStore();
 
+  type SnapshotConsumer = (
+    snapshot: SystemSnapshotDto,
+    options: { foregroundResume: boolean },
+  ) => void;
+  let snapshotConsumer: SnapshotConsumer | null = null;
+  const registerSnapshotConsumer = (consumer: SnapshotConsumer): (() => void) => {
+    snapshotConsumer = consumer;
+    return () => {
+      if (snapshotConsumer === consumer) {
+        snapshotConsumer = null;
+      }
+    };
+  };
+
   let bootstrapPromise: Promise<void> | null = null;
-  let coreReadyUnlisten: (() => void) | null = null;
   let connectTimeoutId: ReturnType<typeof setTimeout> | null = null;
 
   const statusText = computed(() => {
@@ -134,11 +129,6 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
       clearTimeout(connectTimeoutId);
       connectTimeoutId = null;
     }
-
-    if (coreReadyUnlisten) {
-      coreReadyUnlisten();
-      coreReadyUnlisten = null;
-    }
   };
 
   const fail = (message: string) => {
@@ -153,146 +143,29 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
 
 
 
-  let disposed = false;
-  const hubUnlisteners: UnlistenFn[] = [];
-  const registerHubListener = <T>(eventName: string, handler: (payload: T) => void) => {
-    void listen<T>(eventName, ({ payload }) => {
-      if (!disposed) handler(payload);
-    }).then((unlisten) => {
-      if (disposed) unlisten();
-      else hubUnlisteners.push(unlisten);
-    }).catch(() => {});
-  };
 
-  const refreshHubOutboxStatus = async () => {
-    if (notificationStore.hubStatus.standaloneMode) return;
-    try {
-      const status = await invoke<HubOutboxStatusDto>('hub_get_outbox_status');
-      if (!disposed) notificationStore.updateHubOutboxStatus(status);
-    } catch (err) {
-      console.warn('[Lifecycle] Hub outbox status refresh failed:', err);
-    }
-  };
 
-  let hubStatusEpoch = 0;
-  registerHubListener<HubStatusSnapshot>('vcp-hub-status-changed', (payload) => {
-    hubStatusEpoch += 1;
-    const previous = notificationStore.hubStatus;
-    const leftStandalone = !payload.standaloneMode && previous.standaloneMode;
-    const becameOnline = !payload.standaloneMode
-      && payload.state === 'online'
-      && payload.cdsReady
-      && !(!previous.standaloneMode && previous.state === 'online' && previous.cdsReady);
-    notificationStore.updateHubStatus(payload);
-    if (leftStandalone || becameOnline) {
-      void refreshHubOutboxStatus();
-    }
-    if (becameOnline && state.value === 'READY') {
-      const sessionStore = useChatSessionStore();
-      const topicStore = useTopicStore();
-      const selected = sessionStore.currentSelectedItem;
-      if (selected?.id && (selected.type === 'agent' || selected.type === 'group')) {
-        void topicStore.loadArchivedTopics(selected.id, selected.type).catch(() => {});
-      }
-    }
-  });
 
-  registerHubListener<HubBulkProgress>('vcp-hub-bulk-progress', (payload) => {
-    notificationStore.updateHubBulkProgress(payload);
-  });
 
-  registerHubListener<HubOutboxStatusDto>('vcp-hub-outbox-changed', (payload) => {
-    notificationStore.updateHubOutboxStatus(payload);
-  });
 
-  registerHubListener<HubOutboxRejectedEvent>('vcp-hub-outbox-rejected', (payload) => {
-    console.warn('[Lifecycle] Hub outbox rejected:', payload);
-    notificationStore.addNotification({
-      id: 'vcp_hub_outbox_rejected',
-      type: 'warning',
-      title: '同步冲突已刷新',
-      message: '桌面端状态已变更，已自动刷新',
-      toastOnly: true,
-      duration: 4500,
-    });
-    void refreshHubOutboxStatus();
-  });
-
-  registerHubListener<HubTurnForkedEvent>('vcp-hub-turn-forked', (payload) => {
-    if (!payload) return;
-    const reasonLabel = payload.reason === 'topic_archived' ? '原话题已在桌面归档' : '原话题已在桌面移除';
-    notificationStore.addNotification({
-      id: `vcp_hub_turn_forked_${payload.newTopicId}`,
-      type: 'info',
-      title: '离线续聊已另建话题',
-      message: `${reasonLabel}，${payload.migratedCount} 条离线消息已保存至「${payload.title}」`,
-      toastOnly: true,
-      duration: 5000,
-    });
-    if (state.value !== 'READY') return;
-    const sessionStore = useChatSessionStore();
-    const topicStore = useTopicStore();
-    const selected = sessionStore.currentSelectedItem;
-    if (selected?.id === payload.ownerId && selected.type === payload.ownerType) {
-      void topicStore
-        .loadTopicList(payload.ownerId, payload.ownerType)
-        .catch((err) => console.warn('[Lifecycle] Hub turn fork topic refresh failed:', err));
-    }
-  });
-
-  registerHubListener<HubDirectoryUpdatedEvent>('vcp-hub-directory-updated', (payload) => {
-    if (state.value !== 'READY') return;
-    const sessionStore = useChatSessionStore();
-    const topicStore = useTopicStore();
-    if (payload?.kind === 'bootstrap' || payload?.ownersChanged) {
-      void assistantStore
-        .fetchAgentsAndGroups()
-        .then(() => {
-          sessionStore.reconcileCurrentConversation();
-          return checkAndPromptPendingConfigRestore();
-        })
-        .catch((err) => console.warn('[Lifecycle] Hub directory owner refresh failed:', err));
-    } else {
-      void assistantStore
-        .refreshUnreadCounts()
-        .catch((err) => console.warn('[Lifecycle] Hub directory unread refresh failed:', err));
-    }
-    const selected = sessionStore.currentSelectedItem;
-    if (selected?.id && (selected.type === 'agent' || selected.type === 'group')) {
-      void topicStore
-        .loadTopicList(selected.id, selected.type)
-        .catch((err) => console.warn('[Lifecycle] Hub directory topic refresh failed:', err));
-      if (payload?.archivedTopics?.length) {
-        void topicStore
-          .handleArchivedTopicsEvent(selected.id, selected.type, payload.archivedTopics)
-          .catch((err) => console.warn('[Lifecycle] Hub archived topic sync failed:', err));
-      }
-    }
-  });
-
-  registerHubListener<unknown>('vcp-hub-avatars-updated', () => {
-    void avatarStore
-      .preloadMetadata()
-      .catch((err) => console.warn('[Lifecycle] Hub avatar metadata refresh failed:', err));
-  });
-
-  // 全局监听 VCPLog 连接状态变化
+  // 全局监听 VCPLog 连接状态变化（仅单机模式与目录相关；Hub 模式下目录由 hubBridge 精准驱动）
   const unwatchVcpStatus = watch(
     () => notificationStore.vcpStatus.status,
     async (newStatus, oldStatus) => {
-      if (newStatus === 'connected' && oldStatus !== 'connected' && state.value === 'READY') {
+      if (
+        newStatus === 'connected'
+        && oldStatus !== 'connected'
+        && state.value === 'READY'
+        && hubStore.isStandalone
+      ) {
         await assistantStore.fetchAgentsAndGroups();
       }
     }
   );
 
   onScopeDispose(() => {
-    disposed = true;
     unwatchVcpStatus();
-    for (const unlisten of hubUnlisteners) {
-      unlisten();
-    }
-    hubUnlisteners.length = 0;
+    snapshotConsumer = null;
   });
 
   const startPreloading = async () => {
@@ -426,9 +299,10 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
   };
 
   let logStatusRead = 0;
-  const hydrateSystemStatus = async () => {
+  const hydrateSystemStatus = async (
+    options: { foregroundResume?: boolean } = {},
+  ): Promise<SystemSnapshotDto | null> => {
     const read = ++logStatusRead;
-    const hubRead = ++hubStatusEpoch;
     const previousLogStatus = notificationStore.vcpStatus;
     try {
       console.log('[Lifecycle] Fetching system status snapshot...');
@@ -483,16 +357,25 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
         });
       }
 
-      if (snapshot.hub && hubRead === hubStatusEpoch) {
-        notificationStore.updateHubStatus(snapshot.hub);
-        if (!snapshot.hub.standaloneMode) {
-          void refreshHubOutboxStatus();
+      if (snapshotConsumer) {
+        snapshotConsumer(snapshot, { foregroundResume: Boolean(options.foregroundResume) });
+      } else {
+        if (snapshot.hub) {
+          const diff = hubStore.applyStatusSnapshot(snapshot.hub);
+          if (diff.applied && !snapshot.hub.standaloneMode) {
+            void hubStore.refreshOutboxStatus();
+          }
+        }
+        if (snapshot.hubActivities !== undefined) {
+          hubStore.applyRemoteActivities(snapshot.hubActivities);
         }
       }
 
       console.log('[Lifecycle] Snapshot hydrated:', JSON.stringify(snapshot));
+      return snapshot;
     } catch (e) {
       console.error('[Lifecycle] Failed to hydrate status snapshot:', e);
+      return null;
     }
   };
 
@@ -601,6 +484,7 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
     coreStatus: computed(() => notificationStore.vcpCoreStatus),
     bootstrap,
     continueFromPermissionGuide: () => bootstrap(true),
-    hydrateSystemStatus
+    hydrateSystemStatus,
+    registerSnapshotConsumer,
   };
 });

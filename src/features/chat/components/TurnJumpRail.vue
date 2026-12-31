@@ -24,15 +24,22 @@ const IDLE_FADE_MS = 2500;
 const CANCEL_DRIFT_LEFT_PX = 72;
 const WAVE_RADIUS = 2.8;
 
-const props = defineProps<{
-  turns: TopicTurnIndexItem[];
-  totalTurns: number;
-  truncated: boolean;
-  activeTurnIndex: number;
-  scrollActivityToken: number;
-  footerHeight: number;
-  disabled?: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    turns: TopicTurnIndexItem[];
+    totalTurns: number;
+    truncated: boolean;
+    fullySynced?: boolean;
+    activeTurnIndex: number;
+    scrollActivityToken: number;
+    footerHeight: number;
+    disabled?: boolean;
+  }>(),
+  {
+    fullySynced: true,
+    disabled: false,
+  },
+);
 
 const emit = defineEmits<{
   (event: "jump", turn: TopicTurnIndexItem): void;
@@ -545,11 +552,17 @@ onUnmounted(() => {
         >
           {{ previewTurn.replyPreview }}
         </p>
-        <div class="flex items-center justify-between mt-2 pt-1.5 border-t border-black/5 dark:border-white/5 font-mono text-[10px]">
+        <div class="flex items-center justify-between gap-2 mt-2 pt-1.5 border-t border-black/5 dark:border-white/5 font-mono text-[10px]">
           <span :class="isCancelled ? 'text-red-500 font-semibold' : 'text-[var(--primary-text)] opacity-60'">
-            {{ isCancelled ? "松手取消" : `${previewTurn.turnIndex} of ${totalTurns}` }}
+            {{
+              isCancelled
+                ? "松手取消"
+                : props.fullySynced
+                  ? `${previewTurn.turnIndex} of ${totalTurns}`
+                  : `${previewTurn.turnIndex} of ${totalTurns} · 部分缓存`
+            }}
           </span>
-          <span class="text-[var(--primary-text)] opacity-50">
+          <span class="text-[var(--primary-text)] opacity-50 shrink-0">
             {{ formatTurnTime(previewTurn.timestamp) }}
           </span>
         </div>
@@ -561,6 +574,7 @@ onUnmounted(() => {
       :turns="turns"
       :total-turns="totalTurns"
       :truncated="truncated"
+      :fully-synced="props.fullySynced"
       :active-turn-index="activeTurnIndex"
       @select="(turn) => emit('jump', turn)"
     />

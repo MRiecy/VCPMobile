@@ -3,7 +3,9 @@ import { ref, nextTick, onScopeDispose, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useNotificationStore } from "./notification";
+import { useHubStore } from "./hubStore";
 import { useChatSessionStore } from "./chatSessionStore";
+import { HUB_COMMANDS, type HubAttachmentFailedEvent } from "../hub/contracts";
 import { isAndroid, isIOS } from "../utils/platform";
 import { cancelFileOperation, pickFile, pickFiles } from "../utils/nativeFilePicker";
 import type { PickedFile } from "tauri-plugin-vcp-mobile";
@@ -30,7 +32,7 @@ export const useAttachmentStore = defineStore("attachment", () => {
   // 附件向 VChat 中枢上传的实时状态，按小写 SHA-256 哈希索引
   const hubUploads = ref<Record<string, HubAttachmentUploadStatusEvent>>({});
   const inflightHubDownloads = new Map<string, Promise<HubAttachmentDownloadResult>>();
-  const notificationStore = useNotificationStore();
+  const hubStore = useHubStore();
   let disposed = false;
 
   const clearHubDownloadState = (hash: string) => {
@@ -72,67 +74,53 @@ export const useAttachmentStore = defineStore("attachment", () => {
     }
   });
 
-  const hubDownloadProgressListener = listen<HubAttachmentDownloadProgress>(
-    "vcp-hub-attachment-download-progress",
-    (event) => {
-      const payload = event.payload;
-      if (!payload?.hash) return;
-      const key = payload.hash.trim().toLowerCase();
-      // Ignore late/reordered progress events once the download promise has settled
-      // so a failed or finished attachment can never stay stuck in downloading state.
-      if (!inflightHubDownloads.has(key)) return;
-      hubDownloads.value = {
-        ...hubDownloads.value,
+  const clearAllHubUploads = () => {
+    hubUploads.value = {};
+  };
+
+  const handleHubDownloadProgress = (payload: HubAttachmentDownloadProgress) => {
+    if (disposed || !payload?.hash) return;
+    const key = payload.hash.trim().toLowerCase();
+    // Ignore late/reordered progress events once the download promise has settled
+    // so a failed or finished attachment can never stay stuck in downloading state.
+    if (!inflightHubDownloads.has(key)) return;
+    hubDownloads.value = {
+      ...hubDownloads.value,
+      [key]: {
+        ...payload,
+        hash: key,
+      },
+    };
+  };
+
+  const handleHubDownloadFailed = (payload: HubAttachmentFailedEvent) => {
+    if (disposed || !payload?.hash) return;
+    clearHubDownloadState(payload.hash);
+  };
+
+  const handleHubAttachmentReady = (payload: HubAttachmentDownloadResult) => {
+    if (disposed || !payload?.hash) return;
+    clearHubDownloadState(payload.hash);
+  };
+
+  const handleHubUploadStatus = (payload: HubAttachmentUploadStatusEvent) => {
+    if (disposed || !payload?.hash || hubStore.isStandalone) return;
+    const key = payload.hash.trim().toLowerCase();
+    if (!key) return;
+    if (payload.status === "uploaded") {
+      clearHubUploadState(key);
+      return;
+    }
+    if (payload.status === "uploading" || payload.status === "error") {
+      hubUploads.value = {
+        ...hubUploads.value,
         [key]: {
           ...payload,
           hash: key,
         },
       };
-    },
-  );
-
-  const hubAttachmentReadyListener = listen<HubAttachmentDownloadResult>(
-    "vcp-hub-attachment-ready",
-    (event) => {
-      if (!disposed && event.payload?.hash) {
-        clearHubDownloadState(event.payload.hash);
-      }
-    },
-  );
-
-  const hubUploadStatusListener = listen<HubAttachmentUploadStatusEvent>(
-    "vcp-hub-attachment-upload-status",
-    (event) => {
-      if (disposed) return;
-      const payload = event.payload;
-      if (!payload?.hash || notificationStore.hubStatus.standaloneMode) return;
-      const key = payload.hash.trim().toLowerCase();
-      if (!key) return;
-      if (payload.status === "uploaded") {
-        clearHubUploadState(key);
-        return;
-      }
-      if (payload.status === "uploading" || payload.status === "error") {
-        hubUploads.value = {
-          ...hubUploads.value,
-          [key]: {
-            ...payload,
-            hash: key,
-          },
-        };
-      }
-    },
-  );
-
-  const stopStandaloneUploadWatch = watch(
-    () => notificationStore.hubStatus.standaloneMode,
-    (standalone) => {
-      if (standalone) {
-        hubUploads.value = {};
-      }
-    },
-    { flush: "sync" },
-  );
+    }
+  };
 
   /**
    * 按需从 VChat 中枢下载 `desktop_only` 附件并升级为本机 CAS `ready`。
@@ -159,7 +147,7 @@ export const useAttachmentStore = defineStore("attachment", () => {
       },
     };
 
-    const task = invoke<HubAttachmentDownloadResult>("hub_download_attachment", {
+    const task = invoke<HubAttachmentDownloadResult>(HUB_COMMANDS.DOWNLOAD_ATTACHMENT, {
       hash,
       originalName: att.name || hash,
       mimeType: att.type || null,
@@ -525,15 +513,11 @@ export const useAttachmentStore = defineStore("attachment", () => {
 
   onScopeDispose(() => {
     disposed = true;
-    stopStandaloneUploadWatch();
     clearStaged();
     hubDownloads.value = {};
     hubUploads.value = {};
     inflightHubDownloads.clear();
     void progressListener.then((unlisten) => unlisten()).catch(console.warn);
-    void hubDownloadProgressListener.then((unlisten) => unlisten()).catch(console.warn);
-    void hubAttachmentReadyListener.then((unlisten) => unlisten()).catch(console.warn);
-    void hubUploadStatusListener.then((unlisten) => unlisten()).catch(console.warn);
   });
 
   return {
@@ -541,6 +525,11 @@ export const useAttachmentStore = defineStore("attachment", () => {
     hubDownloads,
     hubUploads,
     clearHubUploadState,
+    clearAllHubUploads,
+    handleHubDownloadProgress,
+    handleHubDownloadFailed,
+    handleHubAttachmentReady,
+    handleHubUploadStatus,
     handleAttachment,
     attachStagedFile,
     downloadHubAttachment,

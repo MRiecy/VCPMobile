@@ -73,10 +73,11 @@ describe("globalSearchStore", () => {
   });
 
 
-  it("paginates with keyset cursor from the last result", async () => {
+  it("paginates with keyset cursor and guards against online-to-offline degradation", async () => {
     const pages = [
       makeResponse(makePage(1000, 50), "hub"),
       makeResponse(makePage(900, 20), "local_fallback"),
+      makeResponse(makePage(900, 20), "hub"),
     ];
     let index = 0;
     mockInvoke("search_messages_fts", () => pages[index++]);
@@ -88,16 +89,26 @@ describe("globalSearchStore", () => {
     expect(store.searchSource).toBe("hub");
     expect(store.limited).toBe(true);
 
+    // Online -> offline degradation during loadMore must preserve hub source & pagination retry.
     await store.loadMore();
     const secondCall = invokeMock.mock.calls[1][1] as { filter: Record<string, unknown> };
     expect(secondCall.filter.beforeTimestamp).toBe(1049);
     expect(secondCall.filter.beforeMessageId).toBe("m1049");
+    expect(store.results).toHaveLength(50);
+    expect(store.searchSource).toBe("hub");
+    expect(store.limited).toBe(true);
+    expect(store.loadMoreError).toBeTruthy();
+
+    // Retry after hub reconnect appends the next hub page cleanly.
+    await store.loadMore();
     expect(store.results).toHaveLength(70);
-    expect(store.searchSource).toBe("local_fallback");
+    expect(store.searchSource).toBe("hub");
     expect(store.limited).toBe(false);
+    expect(store.loadMoreError).toBeNull();
 
     store.reset();
     expect(store.searchSource).toBeNull();
+    expect(store.loadMoreError).toBeNull();
   });
 
   it("releases a stale load-more request when a new search starts", async () => {

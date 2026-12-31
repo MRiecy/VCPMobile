@@ -168,6 +168,15 @@ pub struct StreamEvent {
     pub blocks: Option<Vec<ContentBlock>>, // 持久化后的预渲染块 (仅 type="end" 时有效)
     pub timestamp: Option<u64>, // ⚡ 新增物理落笔时间戳
     pub topic_updated_at: Option<i64>, // durable message bubble 后的话题列表权威时间
+    /// Hub durable remote metadata (populated on Hub live `end` events to avoid redundant window reloads).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_ordinal: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
     /// Orders delivery consumers independently of the Aurora AST frame sequence.
     pub consumer_revision: u64,
 }
@@ -1377,14 +1386,8 @@ pub async fn interruptGroupTurn(
     );
     let key = TopicKey::new(owner_type, owner_id, topic_id);
     // Check Hub-managed online group turn first.
-    if let Some(hub) = app.try_state::<crate::vcp_modules::hub::HubConnectionManager>() {
-        if let Some(res) = hub
-            .live_receiver()
-            .interrupt_hub_group_turn(hub.inner(), &key)
-            .await
-        {
-            return res;
-        }
+    if let Some(res) = crate::vcp_modules::hub::ports::HubChatPort::interrupt_group_turn(&app, &key).await {
+        return res;
     }
     let origin = state
         .active
@@ -3239,14 +3242,8 @@ pub async fn interruptRequest(
         message_id.clone(),
     );
     // Check Hub-managed online turn or topic-wide stop first.
-    if let Some(hub) = app.try_state::<crate::vcp_modules::hub::HubConnectionManager>() {
-        if let Some(res) = hub
-            .live_receiver()
-            .interrupt_hub_turn(hub.inner(), &key)
-            .await
-        {
-            return res;
-        }
+    if let Some(res) = crate::vcp_modules::hub::ports::HubChatPort::interrupt_turn(&app, &key).await {
+        return res;
     }
     let origin = state.0.get(&key).and_then(|entry| {
         entry
@@ -3350,14 +3347,8 @@ pub async fn cancel_preparing_chat_request(
 ) -> Result<Value, String> {
     let topic = TopicKey::new(owner_type, owner_id, topic_id);
     let mut cancelled_any = false;
-    if let Some(hub) = app.try_state::<crate::vcp_modules::hub::HubConnectionManager>() {
-        if hub
-            .live_receiver()
-            .stop_topic_if_active(hub.inner(), &topic)
-            .await
-        {
-            cancelled_any = true;
-        }
+    if crate::vcp_modules::hub::ports::HubChatPort::stop_topic_if_active(&app, &topic).await {
+        cancelled_any = true;
     }
     let req_uuid = request_id
         .as_deref()
@@ -3575,16 +3566,17 @@ async fn reconnect_chat_output_for_webview<R: Runtime>(
             &generation.msg_id,
         ));
     }
-    if let Some(hub) = app.try_state::<crate::vcp_modules::hub::HubConnectionManager>() {
-        if let Ok((hub_gens, hub_reqs, hub_turns)) = hub
-            .live_receiver()
-            .attach_output_channel(&app, channel.clone(), replace_connection)
-            .await
-        {
-            generations.extend(hub_gens);
-            active_requests.extend(hub_reqs);
-            group_turns.extend(hub_turns);
-        }
+    if let Ok((hub_gens, hub_reqs, hub_turns)) =
+        crate::vcp_modules::hub::ports::HubChatPort::attach_output_channel(
+            &app,
+            channel.clone(),
+            replace_connection,
+        )
+        .await
+    {
+        generations.extend(hub_gens);
+        active_requests.extend(hub_reqs);
+        group_turns.extend(hub_turns);
     }
     for path in offline_completed_paths(&app, None).await? {
         match open_offline_completed(path.clone()).await {

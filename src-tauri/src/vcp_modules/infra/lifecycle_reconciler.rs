@@ -87,5 +87,6 @@ pub async fn reconcile_hub_connection(app_handle: &AppHandle) {
             return;
         }
     };
-    crate::vcp_modules::hub::start_hub_manager(app_handle, settings.hub.clone()).await;
+    crate::vcp_modules::hub::ports::HubControlPort::apply_config(app_handle, settings.hub.clone())
+        .await;
 }

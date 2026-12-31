@@ -10,6 +10,7 @@ import { useAttachmentStore } from '../../../core/stores/attachmentStore';
 import { useChatHistoryStore } from '../../../core/stores/chatHistoryStore';
 import { useChatSessionStore } from '../../../core/stores/chatSessionStore';
 import { useOverlayStore } from '../../../core/stores/overlay';
+import { useHubStore } from '../../../core/stores/hubStore';
 import { useNotificationStore } from '../../../core/stores/notification';
 import { isAndroid, isIOS } from '../../../core/utils/platform';
 import type {
@@ -60,6 +61,7 @@ const nativeBusy = ref(false);
 const unsupportedPreviewPath = ref('');
 
 const overlayStore = useOverlayStore();
+const hubStore = useHubStore();
 const notificationStore = useNotificationStore();
 const attachmentStore = useAttachmentStore();
 const sessionStore = useChatSessionStore();
@@ -70,11 +72,7 @@ onUnmounted(() => {
   disposed = true;
 });
 
-const hubDownloadMode = computed<HubAttachmentDownloadMode>(() => {
-  const hub = notificationStore.hubStatus;
-  if (hub.standaloneMode || !hub.configured) return 'disabled';
-  return hub.state === 'online' && hub.cdsReady ? 'online' : 'offline';
-});
+const hubDownloadMode = computed<HubAttachmentDownloadMode>(() => hubStore.downloadMode);
 
 const getDownloadState = (att: Attachment): HubAttachmentDownloadProgress | null => {
   if (att.status !== 'desktop_only' || !att.hash) return null;
@@ -82,7 +80,7 @@ const getDownloadState = (att: Attachment): HubAttachmentDownloadProgress | null
 };
 
 const getUploadState = (att: Attachment): HubAttachmentUploadStatusEvent | null => {
-  if (!att.hash || notificationStore.hubStatus.standaloneMode) return null;
+  if (!att.hash || hubStore.isStandalone) return null;
   return attachmentStore.hubUploads[att.hash.trim().toLowerCase()] ?? null;
 };
 

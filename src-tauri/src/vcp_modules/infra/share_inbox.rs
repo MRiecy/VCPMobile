@@ -1482,15 +1482,18 @@ pub async fn bind_current_share(
         .execute(&mut *tx).await.map_err(|e| e.to_string())?;
     let topic_key = TopicKey::new("agent", &agent_id, &topic);
     refresh_topic_activity(&mut tx, &topic_key).await?;
-    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app);
-    if hub_tracking {
-        crate::vcp_modules::hub::outbox::enqueue_topic_create_in_tx(&mut tx, &topic_key, &title)
-            .await?;
-    }
+    let hub_tracking = crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(&app);
+    let recorded = crate::vcp_modules::hub::ports::HubMutationPort::record_in_tx(
+        &mut tx,
+        hub_tracking,
+        crate::vcp_modules::hub::ports::HubMutation::TopicCreate {
+            key: &topic_key,
+            title: &title,
+        },
+    )
+    .await?;
     tx.commit().await.map_err(|e| e.to_string())?;
-    if hub_tracking {
-        crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app);
-    }
+    crate::vcp_modules::hub::ports::HubMutationPort::notify_if_recorded(&app, recorded);
     // Consume the share immediately once the topic is committed; no draft is persisted.
     source.state = "consumed".into();
     source.error = None;

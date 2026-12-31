@@ -210,6 +210,10 @@ async fn reconcile_current_runtime_settings(app_handle: AppHandle, generation: u
             .await;
     }
     if changes & 4 != 0 {
-        crate::vcp_modules::hub::reconcile_hub_settings(&app_handle, settings.hub.clone()).await;
+        crate::vcp_modules::hub::ports::HubControlPort::apply_config(
+            &app_handle,
+            settings.hub.clone(),
+        )
+        .await;
     }
 }

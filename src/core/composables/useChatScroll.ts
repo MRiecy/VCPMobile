@@ -94,6 +94,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
   let loadRequestGeneration = 0;
   let layoutChangeGeneration = 0;
   let isLayoutChanging = false;
+  let jumpGuardCount = 0;
   let isUserDetaching = false;
   let isTouching = false;
   let pendingScrollSample = false;
@@ -373,11 +374,40 @@ export function useChatScroll(options: UseChatScrollOptions) {
     }
   };
 
+  /**
+   * 跨窗口跳转保护锁：在 jumpToMessage -> nextTick -> scrollToMessage 之间
+   * 暂停 ResizeObserver 对旧 readingAnchor 的回拉与自动续载调度，防止抢滚。
+   */
+  const beginJumpGuard = (): (() => void) => {
+    jumpGuardCount += 1;
+    readingAnchor = null;
+    loadRequestGeneration += 1;
+    if (loadMoreDebounceId) {
+      clearTimeout(loadMoreDebounceId);
+      loadMoreDebounceId = null;
+    }
+    if (scrollRafId) {
+      cancelAnimationFrame(scrollRafId);
+      scrollRafId = null;
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      jumpGuardCount = Math.max(0, jumpGuardCount - 1);
+      const list = messageListRef.value;
+      if (list) {
+        lastScrollHeight = list.scrollHeight;
+        lastClientHeight = list.clientHeight;
+      }
+    };
+  };
+
   // --- 内容变化处理（ResizeObserver 的布局稳定信号）---
   const handleContentChange = () => {
     const list = messageListRef.value;
     if (!list) return;
-    if (isLayoutChanging) {
+    if (isLayoutChanging || jumpGuardCount > 0) {
       lastScrollHeight = list.scrollHeight;
       lastClientHeight = list.clientHeight;
       return;
@@ -436,7 +466,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
     const target = list.querySelector(".messages-inner-container") || list;
 
     resizeObserver = new ResizeObserver(() => {
-      if (isLayoutChanging) {
+      if (isLayoutChanging || jumpGuardCount > 0) {
         lastScrollHeight = list.scrollHeight;
         lastClientHeight = list.clientHeight;
         return;
@@ -723,6 +753,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
     loadRequestGeneration += 1;
     layoutChangeGeneration += 1;
     isLayoutChanging = false;
+    jumpGuardCount = 0;
     cancelLayoutFrames();
     clearProgrammaticScroll();
     scrollScene.value = "initial";
@@ -773,6 +804,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
     activeViewportMessageId: readonly(activeViewportMessageId),
     scrollToBottom,
     scrollToMessage,
+    beginJumpGuard,
     preserveViewportAcrossLayoutChange,
     reset,
     dispose,

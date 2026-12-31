@@ -1,12 +1,8 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
-import { invoke } from '@tauri-apps/api/core';
 import type { ConnectionFields } from '../editing/fieldSets';
 import type { SettingsSaveResult } from '../editing/useSettingsEditSession';
-import {
-  useNotificationStore,
-  type HubBulkProgress,
-} from '../../../core/stores/notification';
+import { useHubStore } from '../../../core/stores/hubStore';
 import SettingsTextField from '../../../components/settings/SettingsTextField.vue';
 import SettingsActionButton from '../../../components/settings/SettingsActionButton.vue';
 import SettingsActionWithStatus from '../../../components/settings/SettingsActionWithStatus.vue';
@@ -25,20 +21,7 @@ const emit = defineEmits<{
   (e: 'blur'): void;
 }>();
 
-interface HubConnectionTestResult {
-  ok: boolean;
-  healthOk: boolean;
-  infoOk: boolean;
-  protocolVersion: number | null;
-  cdsReady: boolean | null;
-  hubEpoch: string | null;
-  latestSeq: number | null;
-  capabilities: string[];
-  latencyMs: number;
-  message: string;
-}
-
-const notificationStore = useNotificationStore();
+const hubStore = useHubStore();
 
 const testStatus = ref<{
   type: 'success' | 'error' | 'loading' | null;
@@ -51,14 +34,11 @@ const bulkActionError = ref('');
 let disposed = false;
 let testGeneration = 0;
 
-const hubStatus = computed(() => notificationStore.hubStatus);
-const bulkProgress = computed(() => hubStatus.value.bulk);
+const bulkProgress = computed(() => hubStore.bulkProgress);
 const isStandalone = computed(() => props.settings['hub.standaloneMode']);
 const hubControlsDisabled = computed(() => Boolean(props.disabled) || isStandalone.value);
-const isBulkRunning = computed(() => bulkProgress.value.status === 'running');
-const isHubOnline = computed(
-  () => !hubStatus.value.standaloneMode && hubStatus.value.state === 'online' && hubStatus.value.cdsReady,
-);
+const isBulkRunning = computed(() => hubStore.isBulkRunning);
+const isHubOnline = computed(() => hubStore.isOnline);
 
 const derivedEndpoints = computed<{ httpUrl: string; wsUrl: string } | { error: string } | null>(() => {
   const raw = props.settings['hub.url'].trim();
@@ -82,33 +62,11 @@ const derivedEndpoints = computed<{ httpUrl: string; wsUrl: string } | { error: 
   }
 });
 
-const bulkProgressLine = computed(() => {
-  const p = bulkProgress.value;
-  if (p.status === 'running') {
-    return `${p.completedTopics}/${p.totalTopics} 话题 · ${p.syncedMessages} 条`;
-  }
-  if (p.status === 'completed') {
-    return `已完成 · ${p.completedTopics}/${p.totalTopics} 话题 · ${p.syncedMessages} 条`;
-  }
-  if (p.status === 'cancelled') {
-    return `已取消（支持断点续传） · ${p.completedTopics}/${p.totalTopics} 话题 · ${p.syncedMessages} 条`;
-  }
-  if (p.status === 'error') {
-    return `缓存中断：${p.lastError || '未知错误'}`;
-  }
-  return '';
-});
+const bulkProgressLine = computed(() => hubStore.bulkProgressText);
 
 const hydrateBulkProgress = async () => {
   if (disposed || !props.active) return;
-  try {
-    const progress = await invoke<HubBulkProgress>('hub_get_bulk_progress');
-    if (!disposed && progress) {
-      notificationStore.updateHubBulkProgress(progress);
-    }
-  } catch {
-    // Non-fatal: status events continue driving live progress.
-  }
+  await hubStore.refreshBulkProgress();
 };
 
 watch(
@@ -155,10 +113,7 @@ const testHubConnection = async () => {
     }
     const url = props.settings['hub.url'].trim();
     const token = props.settings['hub.token'].trim();
-    const result = await invoke<HubConnectionTestResult>('hub_test_connection', {
-      url,
-      token,
-    });
+    const result = await hubStore.testConnection(url, token);
     if (disposed || !props.active || generation !== testGeneration) return;
     testStatus.value = {
       type: result.ok ? 'success' : 'error',
@@ -176,8 +131,7 @@ const toggleBulkCache = async () => {
   bulkActionError.value = '';
   try {
     if (isBulkRunning.value) {
-      const progress = await invoke<HubBulkProgress>('hub_cancel_bulk_cache');
-      if (!disposed) notificationStore.updateHubBulkProgress(progress);
+      await hubStore.cancelBulkCache();
       return;
     }
     const saved = await props.commit();
@@ -186,8 +140,7 @@ const toggleBulkCache = async () => {
       bulkActionError.value = saved.error;
       return;
     }
-    const progress = await invoke<HubBulkProgress>('hub_start_bulk_cache');
-    if (!disposed) notificationStore.updateHubBulkProgress(progress);
+    await hubStore.startBulkCache();
   } catch (error) {
     if (!disposed) bulkActionError.value = String(error);
   } finally {

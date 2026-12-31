@@ -7,6 +7,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useSidebarSwipe } from "./core/composables/useSidebarSwipe";
 import { useThemeStore } from "./core/stores/theme";
 import { useAppLifecycleStore } from "./core/stores/appLifecycle";
+import { useHubBridge } from "./core/hub/hubBridge";
 import { isAndroid, isIOS } from "./core/utils/platform";
 import { useLayoutStore } from "./core/stores/layout";
 import { useOverlayStore } from "./core/stores/overlay";
@@ -48,6 +49,7 @@ import ShareAgentSelector from "./features/chat/components/ShareAgentSelector.vu
 
 const themeStore = useThemeStore();
 const lifecycleStore = useAppLifecycleStore();
+const hubBridge = useHubBridge();
 const notificationStore = useNotificationStore();
 const layoutStore = useLayoutStore();
 const overlayStore = useOverlayStore();
@@ -521,6 +523,12 @@ onMounted(async () => {
   }
   unlistenLog = stopLogListener;
 
+  await hubBridge.mount();
+  if (appUnmounted) {
+    hubBridge.unmount();
+    return;
+  }
+
   // 2. 异步执行重度核心资源加载 (启动引导)
   await bootstrapApp();
   if (appUnmounted) return;
@@ -546,6 +554,7 @@ onUnmounted(() => {
   stopNotificationReadyWatch?.();
   stopNotificationReadyWatch = null;
   if (unlistenLog) unlistenLog();
+  hubBridge.unmount();
   stopRouterHistory?.();
   window.removeEventListener("vcp-exit-requested", handleExitRequest);
   window.removeEventListener("vcp-hardware-back", handleExitRequest);

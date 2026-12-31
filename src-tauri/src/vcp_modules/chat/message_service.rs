@@ -2,7 +2,7 @@ use crate::vcp_modules::chat_manager::{Attachment, ChatMessage, LiveReferenceMet
 use crate::vcp_modules::content_parser::ContentBlock;
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::file_manager::resolve_attachment_cas_file;
-use crate::vcp_modules::hub::types::{parse_loaded_ranges, tail_range};
+use crate::vcp_modules::hub::ports::{HubMutation, HubMutationPort, HubReadPort};
 use crate::vcp_modules::message_repository::{
     compile_and_serialize_render_async, compute_message_fingerprint, deserialize_render_async,
     resolve_message_updated_at, serialize_render_async, write_render_cache_cas, MessageRepository,
@@ -16,7 +16,7 @@ use sqlx::Row;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
 
-pub(super) const NULL_REMOTE_ORDINAL_SORT_KEY: i64 = i64::MAX;
+pub(crate) const NULL_REMOTE_ORDINAL_SORT_KEY: i64 = i64::MAX;
 
 pub(super) const ROW_SELECT: &str =
     "SELECT m.msg_id, m.role, COALESCE(m.name, a.name) as name, m.agent_id, m.content, m.timestamp, m.updated_at, m.is_group_message, m.group_id, m.finish_reason, m.remote_ordinal, m.sync_origin, r.render_content, r.content_hash AS cache_content_hash, r.renderer_schema_version, m.content_hash
@@ -607,32 +607,15 @@ async fn resolve_context_segment_clamp(
     pool: &sqlx::SqlitePool,
     key: &TopicKey,
 ) -> Result<ContextSegmentClamp, String> {
-    let topic_meta: Option<(Option<i64>, String, i64)> = sqlx::query_as(
-        "SELECT remote_msg_count, loaded_ranges_json, last_synced_seq
-         FROM topics
-         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
-    )
-    .bind(&key.owner_type)
-    .bind(&key.owner_id)
-    .bind(&key.topic_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    Ok(match topic_meta {
-        Some((Some(remote_count), ranges_json, last_synced_seq)) if remote_count > 0 => {
-            let ranges = parse_loaded_ranges(&ranges_json);
-            if let Some(tail) = tail_range(&ranges) {
-                if tail.hi() + 1 >= remote_count || last_synced_seq > 0 {
-                    ContextSegmentClamp::TailRange(tail.lo(), tail.hi())
-                } else {
-                    ContextSegmentClamp::LocalOnly
-                }
-            } else {
-                ContextSegmentClamp::None
-            }
-        }
-        _ => ContextSegmentClamp::None,
+    let Some(record) = HubReadPort::read_topic_cache_record(pool, key).await? else {
+        return Ok(ContextSegmentClamp::None);
+    };
+    if record.state.remote_count() <= 0 {
+        return Ok(ContextSegmentClamp::None);
+    }
+    Ok(match record.state.tail_range() {
+        Some(tail) => ContextSegmentClamp::TailRange(tail.lo, tail.hi),
+        None => ContextSegmentClamp::LocalOnly,
     })
 }
 
@@ -1040,21 +1023,29 @@ fn collect_post_send_upload_targets(
 
 async fn enqueue_message_attachment_uploads_in_tx(
     tx: &mut sqlx::SqliteConnection,
+    hub_tracking: bool,
     key: &TopicKey,
     message: &ChatMessage,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    if !hub_tracking {
+        return Ok(false);
+    }
+    let mut recorded = false;
     let targets = collect_post_send_upload_targets(message);
     for target in targets {
-        crate::vcp_modules::hub::outbox::enqueue_attachment_upload_in_tx(
+        recorded |= HubMutationPort::record_in_tx(
             tx,
-            key,
-            &target.hash,
-            &target.name,
-            target.mime_type.as_deref(),
+            true,
+            HubMutation::AttachmentUpload {
+                key,
+                hash: &target.hash,
+                name: &target.name,
+                mime_type: target.mime_type.as_deref(),
+            },
         )
         .await?;
     }
-    Ok(())
+    Ok(recorded)
 }
 
 pub async fn append_single_message<R: tauri::Runtime>(
@@ -1078,7 +1069,7 @@ pub async fn append_single_message<R: tauri::Runtime>(
         };
 
     let key = TopicKey::new(owner_type, owner_id, &topic_id);
-    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
+    let hub_tracking = HubMutationPort::is_tracking_enabled(&app_handle);
     let db_state = app_handle.state::<DbState>();
     let mut tx = db_state.write_transaction("message.append").await?;
     let activity =
@@ -1087,14 +1078,11 @@ pub async fn append_single_message<R: tauri::Runtime>(
         Some(activity) => activity,
         None => load_topic_activity(&mut tx, &key).await?,
     };
-    if hub_tracking {
-        enqueue_message_attachment_uploads_in_tx(&mut tx, &key, &message).await?;
-    }
+    let recorded =
+        enqueue_message_attachment_uploads_in_tx(&mut tx, hub_tracking, &key, &message).await?;
 
     tx.commit().await.map_err(|e| e.to_string())?;
-    if hub_tracking {
-        crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
-    }
+    HubMutationPort::notify_if_recorded(&app_handle, recorded);
     Ok(MessageWriteResultDto {
         blocks,
         topic_updated_at: activity.updated_at,
@@ -1112,7 +1100,7 @@ pub async fn edit_resend_message<R: tauri::Runtime>(
     normalize_attachments_from_local_cas(app_handle, &db_state.pool, &mut message).await?;
     let (blocks, render_bytes) =
         compile_and_serialize_render_async(message.content.clone()).await?;
-    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(app_handle);
+    let hub_tracking = HubMutationPort::is_tracking_enabled(app_handle);
     let mut tx = db_state.write_transaction("message.edit_resend").await?;
     let existing_remote_ordinal: Option<i64> = sqlx::query_scalar(
         "SELECT remote_ordinal FROM messages
@@ -1135,16 +1123,9 @@ pub async fn edit_resend_message<R: tauri::Runtime>(
         deletion.msg_count = activity.msg_count;
         deletion.topic_updated_at = activity.updated_at;
     }
+    let mut recorded =
+        enqueue_message_attachment_uploads_in_tx(&mut tx, hub_tracking, key, &message).await?;
     if hub_tracking {
-        enqueue_message_attachment_uploads_in_tx(&mut tx, key, &message).await?;
-        if !deletion.deleted_ids.is_empty() {
-            crate::vcp_modules::hub::outbox::prune_pending_turn_append_in_tx(
-                &mut tx,
-                key,
-                &deletion.deleted_ids,
-            )
-            .await?;
-        }
         if existing_remote_ordinal.is_some() {
             let updated_at: i64 = sqlx::query_scalar(
                 "SELECT updated_at FROM messages
@@ -1158,27 +1139,32 @@ pub async fn edit_resend_message<R: tauri::Runtime>(
             .await
             .map_err(|e| e.to_string())?
             .unwrap_or_else(crate::vcp_modules::infra::utils::now_millis);
-            crate::vcp_modules::hub::outbox::enqueue_message_patch_in_tx(
+            recorded |= HubMutationPort::record_in_tx(
                 &mut tx,
-                key,
-                &message.id,
-                &message.content,
-                updated_at,
-            )
-            .await?;
-            crate::vcp_modules::hub::outbox::enqueue_messages_truncate_after_in_tx(
-                &mut tx,
-                key,
-                &message.id,
-                &deletion.deleted_ids,
+                true,
+                HubMutation::MessagePatch {
+                    key,
+                    msg_id: &message.id,
+                    content: &message.content,
+                    updated_at,
+                },
             )
             .await?;
         }
+        recorded |= HubMutationPort::record_in_tx(
+            &mut tx,
+            true,
+            HubMutation::MessagesTruncateAfter {
+                key,
+                anchor_msg_id: &message.id,
+                anchor_is_remote: existing_remote_ordinal.is_some(),
+                deleted_ids: &deletion.deleted_ids,
+            },
+        )
+        .await?;
     }
     tx.commit().await.map_err(|error| error.to_string())?;
-    if hub_tracking {
-        crate::vcp_modules::hub::outbox::notify_outbox_for_app(app_handle);
-    }
+    HubMutationPort::notify_if_recorded(app_handle, recorded);
     Ok((
         MessageWriteResultDto {
             blocks,
@@ -1292,7 +1278,7 @@ pub async fn patch_single_message<R: tauri::Runtime>(
         };
 
     let key = TopicKey::new(owner_type, owner_id, &topic_id);
-    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
+    let hub_tracking = HubMutationPort::is_tracking_enabled(&app_handle);
     let db_state = app_handle.state::<DbState>();
     let mut tx = db_state.write_transaction("message.patch").await?;
     let existing_remote_ordinal: Option<i64> = sqlx::query_scalar(
@@ -1316,36 +1302,36 @@ pub async fn patch_single_message<R: tauri::Runtime>(
         Some(activity) => activity,
         None => load_topic_activity(&mut tx, &key).await?,
     };
-    if hub_tracking {
-        enqueue_message_attachment_uploads_in_tx(&mut tx, &key, &message).await?;
-        if existing_remote_ordinal.is_some() {
-            let updated_at: i64 = sqlx::query_scalar(
-                "SELECT updated_at FROM messages
-                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?",
-            )
-            .bind(&key.owner_type)
-            .bind(&key.owner_id)
-            .bind(&key.topic_id)
-            .bind(&message.id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_else(crate::vcp_modules::infra::utils::now_millis);
-            crate::vcp_modules::hub::outbox::enqueue_message_patch_in_tx(
-                &mut tx,
-                &key,
-                &message.id,
-                &message.content,
+    let mut recorded =
+        enqueue_message_attachment_uploads_in_tx(&mut tx, hub_tracking, &key, &message).await?;
+    if hub_tracking && existing_remote_ordinal.is_some() {
+        let updated_at: i64 = sqlx::query_scalar(
+            "SELECT updated_at FROM messages
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?",
+        )
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .bind(&message.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(crate::vcp_modules::infra::utils::now_millis);
+        recorded |= HubMutationPort::record_in_tx(
+            &mut tx,
+            true,
+            HubMutation::MessagePatch {
+                key: &key,
+                msg_id: &message.id,
+                content: &message.content,
                 updated_at,
-            )
-            .await?;
-        }
+            },
+        )
+        .await?;
     }
 
     tx.commit().await.map_err(|e| e.to_string())?;
-    if hub_tracking {
-        crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
-    }
+    HubMutationPort::notify_if_recorded(&app_handle, recorded);
     Ok(MessageWriteResultDto {
         blocks,
         topic_updated_at: activity.updated_at,
@@ -1537,24 +1523,16 @@ pub async fn delete_messages_with_outbox(
 
     // FTS 由 after_messages_logical_delete 触发器在同一事务中清理。
     let activity = refresh_topic_activity(&mut tx, key).await?;
-    if hub_enabled {
-        if !deleted_ids.is_empty() {
-            crate::vcp_modules::hub::outbox::prune_pending_turn_append_in_tx(
-                &mut tx,
-                key,
-                &deleted_ids,
-            )
-            .await?;
-        }
-        if !remote_deleted_ids.is_empty() {
-            crate::vcp_modules::hub::outbox::enqueue_message_delete_in_tx(
-                &mut tx,
-                key,
-                &remote_deleted_ids,
-            )
-            .await?;
-        }
-    }
+    HubMutationPort::record_in_tx(
+        &mut tx,
+        hub_enabled,
+        HubMutation::MessageDelete {
+            key,
+            all_deleted_ids: &deleted_ids,
+            remote_deleted_ids: &remote_deleted_ids,
+        },
+    )
+    .await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(MessageDeletionResult {
         deleted_ids,
@@ -1590,25 +1568,17 @@ pub async fn truncate_history_after_message_with_outbox(
         false
     };
     let result = truncate_history_after_message_in_tx(&mut tx, key, anchor_message_id).await?;
-    if hub_tracking {
-        if !result.deleted_ids.is_empty() {
-            crate::vcp_modules::hub::outbox::prune_pending_turn_append_in_tx(
-                &mut tx,
-                key,
-                &result.deleted_ids,
-            )
-            .await?;
-        }
-        if anchor_is_remote {
-            crate::vcp_modules::hub::outbox::enqueue_messages_truncate_after_in_tx(
-                &mut tx,
-                key,
-                anchor_message_id,
-                &result.deleted_ids,
-            )
-            .await?;
-        }
-    }
+    HubMutationPort::record_in_tx(
+        &mut tx,
+        hub_tracking,
+        HubMutation::MessagesTruncateAfter {
+            key,
+            anchor_msg_id: anchor_message_id,
+            anchor_is_remote,
+            deleted_ids: &result.deleted_ids,
+        },
+    )
+    .await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(result)
 }
@@ -2215,7 +2185,7 @@ pub async fn delete_message_attachment(
     use crate::vcp_modules::db_manager::DbState;
     use tauri::Manager;
     let db_state = app_handle.state::<DbState>();
-    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
+    let hub_tracking = HubMutationPort::is_tracking_enabled(&app_handle);
     let now = crate::vcp_modules::infra::utils::now_millis();
     let key = MessageKey::new(TopicKey::new(owner_type, owner_id, topic_id), message_id);
     let res = delete_message_attachment_in_db(
@@ -2228,9 +2198,7 @@ pub async fn delete_message_attachment(
         hub_tracking,
     )
     .await?;
-    if hub_tracking {
-        crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
-    }
+    HubMutationPort::notify_if_recorded(&app_handle, hub_tracking);
     Ok(res)
 }
 
@@ -2337,16 +2305,17 @@ async fn delete_message_attachment_in_db(
     }
 
     let activity = refresh_topic_activity(&mut tx, key).await?;
-    if hub_enabled && remote_ordinal.is_some() {
-        crate::vcp_modules::hub::outbox::enqueue_attachment_delete_in_tx(
-            &mut tx,
+    HubMutationPort::record_in_tx(
+        &mut tx,
+        hub_enabled && remote_ordinal.is_some(),
+        HubMutation::AttachmentDelete {
             key,
-            message_id,
+            msg_id: message_id,
             hash,
             attachment_order,
-        )
-        .await?;
-    }
+        },
+    )
+    .await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(activity)
 }
@@ -2366,7 +2335,7 @@ pub async fn set_message_attachment_hidden(
     use crate::vcp_modules::db_manager::DbState;
     use tauri::Manager;
     let db_state = app_handle.state::<DbState>();
-    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
+    let hub_tracking = HubMutationPort::is_tracking_enabled(&app_handle);
     let key = MessageKey::new(TopicKey::new(owner_type, owner_id, topic_id), message_id);
     let res = set_message_attachment_hidden_in_db(
         &db_state,
@@ -2378,9 +2347,7 @@ pub async fn set_message_attachment_hidden(
         hub_tracking,
     )
     .await?;
-    if hub_tracking {
-        crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
-    }
+    HubMutationPort::notify_if_recorded(&app_handle, hub_tracking);
     Ok(res)
 }
 
@@ -2447,17 +2414,18 @@ async fn set_message_attachment_hidden_in_db(
         .await
         .map_err(|e| e.to_string())?
         .flatten();
-        if remote_ordinal.is_some() {
-            crate::vcp_modules::hub::outbox::enqueue_attachment_set_hidden_in_tx(
-                &mut tx,
+        HubMutationPort::record_in_tx(
+            &mut tx,
+            remote_ordinal.is_some(),
+            HubMutation::AttachmentSetHidden {
                 key,
-                message_id,
+                msg_id: message_id,
                 hash,
                 attachment_order,
                 hidden,
-            )
-            .await?;
-        }
+            },
+        )
+        .await?;
     }
     let activity = load_topic_activity(&mut tx, key).await?;
     tx.commit().await.map_err(|e| e.to_string())?;

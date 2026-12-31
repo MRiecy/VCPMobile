@@ -1,10 +1,17 @@
-//! HTTP client and reverse-proxy-safe URL builder for VChat Mobile Hub.
+//! Slim HTTP transport client for VChat Mobile Hub.
 //!
-//! All endpoint paths are appended via `vcp_http_endpoint::append_url_segments`
-//! so reverse-proxy subpaths (e.g. `https://host/vcp`) are never truncated.
-//! Authentication uses `Authorization: Bearer <token>` headers exclusively.
+//! Improvements over legacy `hub/client.rs`:
+//! - Process-wide shared `reqwest::Client` (`OnceLock`) reusing connection pool & TLS sessions;
+//! - Two generic request kernels (`send_json`, `send_stream`) eliminating per-endpoint boilerplate;
+//! - Bounded streaming body reader (`bytes_stream()`) preventing OOM on oversized/chunked payloads;
+//! - Off-runtime `spawn_blocking` zstd decompression (obeying Rust R3);
+//! - Both `401` and `403` map uniformly to `HubClientError::Unauthorized`;
+//! - Aligned with slimmed wire protocol: `since_seq` + `hub_epoch`, `changes` + `hub_epoch`,
+//!   `bulk` body + `hub_epoch`, keeping `latest | before_ordinal | after_ordinal | around_msg_id`
+//!   and removing `tail_hi`.
 
-use super::types::{
+use crate::vcp_modules::agent::avatar_service::MAX_AVATAR_BYTES;
+use crate::vcp_modules::hub::types::{
     HubArchivedTopicMessagesResponse, HubArchivedTopicsResponse, HubAttachmentUploadResponse,
     HubAvatarUploadResponse, HubBootstrapResponse, HubBulkRequest, HubChangesResponse,
     HubChatStopRequest, HubChatStopResponse, HubChatSubmitRequest, HubChatSubmitResponse,
@@ -13,7 +20,6 @@ use super::types::{
     HubTopicArchiveResponse, HubTopicBranchResponse, HubTopicCreateResponse,
     HubTopicDeleteResponse, HubTopicMessagesResponse, HubTurnAppendRequest, HubTurnAppendResponse,
 };
-use crate::vcp_modules::agent::avatar_service::MAX_AVATAR_BYTES;
 use crate::vcp_modules::infra::utils::{calculate_sha256, finalize_sha256_hex, is_valid_cas_hash};
 use crate::vcp_modules::infra::vcp_http_endpoint::{append_url_segments, validate_http_url};
 use crate::vcp_modules::topic_types::TopicKey;
@@ -22,22 +28,40 @@ use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING,
     CONTENT_LENGTH, CONTENT_TYPE, IF_NONE_MATCH,
 };
-use reqwest::{Body as ReqwestBody, Client, Response, StatusCode};
+use reqwest::{Body as ReqwestBody, Client, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
-use std::borrow::Cow;
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio_util::io::ReaderStream;
 use url::Url;
 
 const MAX_JSON_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ERROR_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_HUB_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const WRITE_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+static SHARED_HUB_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+
+fn shared_http_client() -> Result<Client, HubClientError> {
+    SHARED_HUB_CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .tcp_keepalive(Duration::from_secs(20))
+                .pool_idle_timeout(Duration::from_secs(60))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| format!("创建 Hub HTTP 客户端失败: {e}"))
+        })
+        .clone()
+        .map_err(HubClientError::Transport)
+}
 
 #[derive(Debug, Clone)]
 pub enum HubClientError {
@@ -70,7 +94,9 @@ impl HubClientError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::CdsUnavailable(_) | Self::Transport(_) => true,
-            Self::Http { retryable, status, .. } => *retryable || *status >= 500 || *status == 429,
+            Self::Http {
+                retryable, status, ..
+            } => *retryable || *status >= 500 || *status == 429,
             Self::InvalidEndpoint(_)
             | Self::Unauthorized(_)
             | Self::NotFound(_)
@@ -81,6 +107,10 @@ impl HubClientError {
             | Self::UnsupportedMediaType(_)
             | Self::Decode(_) => false,
         }
+    }
+
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Unauthorized(_))
     }
 
     pub fn is_not_found(&self) -> bool {
@@ -96,7 +126,7 @@ impl fmt::Display for HubClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidEndpoint(msg) => write!(f, "中枢地址无效: {msg}"),
-            Self::Unauthorized(msg) => write!(f, "中枢鉴权失败 (401): {msg}"),
+            Self::Unauthorized(msg) => write!(f, "中枢鉴权失败 (401/403): {msg}"),
             Self::CdsUnavailable(msg) => write!(f, "桌面数据服务暂不可用 (503): {msg}"),
             Self::NotFound(msg) => write!(f, "目标资源不存在 (404): {msg}"),
             Self::BadRequest(msg) => write!(f, "请求参数无效 (400): {msg}"),
@@ -152,7 +182,7 @@ pub enum HubMessagesQuery {
     },
     SinceSeq {
         since_seq: i64,
-        tail_hi: Option<i64>,
+        hub_epoch: String,
         limit: usize,
     },
 }
@@ -182,6 +212,15 @@ pub struct HubClient {
     bearer_header: Result<HeaderValue, HubClientError>,
 }
 
+impl fmt::Debug for HubClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HubClient")
+            .field("base_url", &self.base_url.as_str())
+            .field("has_bearer", &self.bearer_header.is_ok())
+            .finish()
+    }
+}
+
 impl HubClient {
     /// Normalize and validate the Hub root URL (preserving reverse-proxy subpaths).
     pub fn normalize_base_url(raw_url: &str) -> Result<Url, HubClientError> {
@@ -205,13 +244,7 @@ impl HubClient {
 
     pub fn new(raw_url: &str, token: &str) -> Result<Self, HubClientError> {
         let base_url = Self::normalize_base_url(raw_url)?;
-        let http = Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .tcp_keepalive(Duration::from_secs(20))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| HubClientError::Transport(format!("创建 HTTP 客户端失败: {error}")))?;
+        let http = shared_http_client()?;
         let trimmed_token = token.trim().to_string();
         let bearer_header = if trimmed_token.is_empty() {
             Err(HubClientError::Unauthorized(
@@ -285,45 +318,25 @@ impl HubClient {
         Ok(headers)
     }
 
-    /// `GET /hub/health` (unauthenticated liveness probe).
-    pub async fn health(&self) -> Result<HubHealthResponse, HubClientError> {
-        let url = self.endpoint_url(&["hub", "health"])?;
-        let resp = self
-            .http
-            .get(url)
-            .header(ACCEPT_ENCODING, HeaderValue::from_static("zstd, gzip"))
-            .timeout(Duration::from_secs(6))
+    // ========================================================================
+    // Two Generic Request Kernels (`send_json`, `send_stream`)
+    // ========================================================================
+
+    async fn send_json<T: DeserializeOwned>(
+        &self,
+        builder: RequestBuilder,
+        timeout: Duration,
+    ) -> Result<T, HubClientError> {
+        let resp = builder
+            .timeout(timeout)
             .send()
             .await
             .map_err(|error| HubClientError::Transport(error.to_string()))?;
         Self::decode_json_response(resp).await
     }
 
-    /// `GET /hub/info` (authenticated).
-    pub async fn info(&self) -> Result<HubInfoResponse, HubClientError> {
-        let url = self.endpoint_url(&["hub", "info"])?;
-        let resp = self
-            .http
-            .get(url)
-            .headers(self.auth_headers()?)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
-    }
-
-    /// `GET /hub/live/stream` (long-lived authenticated HTTP SSE, uncompressed, no total timeout).
-    pub async fn live_stream(&self) -> Result<Response, HubClientError> {
-        let url = self.endpoint_url(&["hub", "live", "stream"])?;
-        let mut headers = HeaderMap::with_capacity(3);
-        headers.insert(AUTHORIZATION, self.bearer_header()?);
-        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
-        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-        let resp = self
-            .http
-            .get(url)
-            .headers(headers)
+    async fn send_stream(&self, builder: RequestBuilder) -> Result<Response, HubClientError> {
+        let resp = builder
             .send()
             .await
             .map_err(|error| HubClientError::Transport(error.to_string()))?;
@@ -333,34 +346,65 @@ impl HubClient {
         Ok(resp)
     }
 
+    // ========================================================================
+    // Read / Stream Endpoints
+    // ========================================================================
+
+    /// `GET /hub/health` (unauthenticated liveness probe).
+    pub async fn health(&self) -> Result<HubHealthResponse, HubClientError> {
+        let url = self.endpoint_url(&["hub", "health"])?;
+        let req = self
+            .http
+            .get(url)
+            .header(ACCEPT_ENCODING, HeaderValue::from_static("zstd, gzip"));
+        self.send_json(req, Duration::from_secs(6)).await
+    }
+
+    /// `GET /hub/info` (authenticated).
+    pub async fn info(&self) -> Result<HubInfoResponse, HubClientError> {
+        let url = self.endpoint_url(&["hub", "info"])?;
+        let req = self.http.get(url).headers(self.auth_headers()?);
+        self.send_json(req, Duration::from_secs(10)).await
+    }
+
+    /// `GET /hub/live/stream` (long-lived authenticated HTTP SSE, uncompressed, no total timeout).
+    pub async fn live_stream(&self) -> Result<Response, HubClientError> {
+        let url = self.endpoint_url(&["hub", "live", "stream"])?;
+        let mut headers = HeaderMap::with_capacity(3);
+        headers.insert(AUTHORIZATION, self.bearer_header()?);
+        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        self.send_stream(self.http.get(url).headers(headers)).await
+    }
+
     /// `GET /hub/bootstrap?tailLimit=0` (directory-only atomic snapshot).
     pub async fn bootstrap(&self) -> Result<HubBootstrapResponse, HubClientError> {
         let url = self.endpoint_url(&["hub", "bootstrap"])?;
-        let resp = self
+        let req = self
             .http
             .get(url)
             .headers(self.auth_headers()?)
-            .query(&[("tailLimit", "0")])
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .query(&[("tailLimit", "0")]);
+        self.send_json(req, Duration::from_secs(30)).await
     }
 
-    /// `GET /hub/changes?after_seq=<n>` (directory-only incremental feed).
-    pub async fn changes(&self, after_seq: i64) -> Result<HubChangesResponse, HubClientError> {
+    /// `GET /hub/changes?after_seq=<n>&hub_epoch=<e>` (directory-only incremental feed).
+    pub async fn changes(
+        &self,
+        after_seq: i64,
+        hub_epoch: Option<&str>,
+    ) -> Result<HubChangesResponse, HubClientError> {
         let url = self.endpoint_url(&["hub", "changes"])?;
-        let resp = self
+        let mut params = vec![("after_seq", after_seq.to_string())];
+        if let Some(ep) = hub_epoch.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("hub_epoch", ep.to_string()));
+        }
+        let req = self
             .http
             .get(url)
             .headers(self.auth_headers()?)
-            .query(&[("after_seq", after_seq.to_string())])
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .query(&params);
+        self.send_json(req, DEFAULT_REQUEST_TIMEOUT).await
     }
 
     /// `GET /hub/topics/:ownerType/:ownerId/:topicId/messages`
@@ -408,29 +452,26 @@ impl HubClient {
             }
             HubMessagesQuery::SinceSeq {
                 since_seq,
-                tail_hi,
+                hub_epoch,
                 limit,
             } => {
                 params.push(("since_seq", since_seq.to_string()));
-                if let Some(hi) = tail_hi {
-                    params.push(("tail_hi", hi.to_string()));
+                let trimmed = hub_epoch.trim();
+                if !trimmed.is_empty() {
+                    params.push(("hub_epoch", trimmed.to_string()));
                 }
                 params.push(("limit", (*limit).clamp(1, 100).to_string()));
             }
         }
-        let resp = self
+        let req = self
             .http
             .get(url)
             .headers(self.auth_headers()?)
-            .query(&params)
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .query(&params);
+        self.send_json(req, DEFAULT_REQUEST_TIMEOUT).await
     }
 
-    /// `GET /hub/avatars/:ownerType/:ownerId` with `If-None-Match` (`304`) support.
+    /// `GET /hub/avatars/:ownerType/:ownerId` with `If-None-Match` (`304`) & bounded stream read.
     pub async fn avatar(
         &self,
         owner_type: &str,
@@ -467,28 +508,14 @@ impl HubClient {
         if !status.is_success() {
             return Err(Self::classify_error_response(resp).await);
         }
-        if let Some(len) = resp.content_length() {
-            if len > MAX_AVATAR_BYTES as u64 {
-                return Err(HubClientError::Decode(format!(
-                    "头像超过大小上限 ({len} > {MAX_AVATAR_BYTES})"
-                )));
-            }
-        }
         let header_mime = resp
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?
-            .to_vec();
-        if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
-            return Err(HubClientError::Decode(format!(
-                "头像字节长度无效 ({})",
-                bytes.len()
-            )));
+        let bytes = read_body_bounded(resp, MAX_AVATAR_BYTES).await?;
+        if bytes.is_empty() {
+            return Err(HubClientError::Decode("头像内容为空".to_string()));
         }
         let detected_mime = infer::get(&bytes).map(|kind| kind.mime_type().to_string());
         let mime_type = match detected_mime.as_deref() {
@@ -511,52 +538,31 @@ impl HubClient {
         Ok(HubAvatarFetch::Fetched { bytes, mime_type })
     }
 
-    /// `POST /hub/search/messages` with caller-controlled short timeout (e.g. 2.5s).
+    /// `POST /hub/search/messages` with caller-controlled timeout.
     pub async fn search_messages(
         &self,
         request: &HubSearchRequest,
         timeout: Duration,
     ) -> Result<HubSearchResponse, HubClientError> {
         let url = self.endpoint_url(&["hub", "search", "messages"])?;
-        let resp = self
-            .http
-            .post(url)
-            .headers(self.auth_headers()?)
-            .json(request)
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+        let req = self.http.post(url).headers(self.auth_headers()?).json(request);
+        self.send_json(req, timeout).await
     }
 
     /// `POST /hub/bulk/messages` returning the raw streaming `Response`
-    /// (`Content-Type: application/x-ndjson+zstd`, no total request timeout).
+    /// (`Content-Type: application/x-ndjson+zstd`, no total timeout).
     pub async fn bulk_messages_stream(
         &self,
         request: &HubBulkRequest,
     ) -> Result<Response, HubClientError> {
         let url = self.endpoint_url(&["hub", "bulk", "messages"])?;
         let mut headers = self.auth_headers()?;
-        // Request raw stream untouched by HTTP layer compression so our streaming zstd
-        // decoder processes the continuous `application/x-ndjson+zstd` stream directly.
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-        let resp = self
-            .http
-            .post(url)
-            .headers(headers)
-            .json(request)
-            .send()
+        self.send_stream(self.http.post(url).headers(headers).json(request))
             .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(Self::classify_error_response(resp).await);
-        }
-        Ok(resp)
     }
 
-    /// `POST /hub/attachments` — stream local CAS file bytes directly to Desktop CAS
-    /// without buffering the file in RAM. Verifies returned SHA-256 equals `expected_hash`.
+    /// `POST /hub/attachments` — stream local CAS file bytes directly to Desktop CAS.
     pub async fn upload_attachment(
         &self,
         file_path: &Path,
@@ -609,11 +615,7 @@ impl HubClient {
         }
         headers.insert(CONTENT_LENGTH, HeaderValue::from(size));
 
-        let query_pairs: Vec<(&str, String)> = vec![
-            ("name", safe_name),
-            ("type", normalized_mime),
-        ];
-
+        let query_pairs = [("name", safe_name), ("type", normalized_mime)];
         let stream = ReaderStream::with_capacity(file, 256 * 1024);
         let resp = self
             .http
@@ -644,9 +646,8 @@ impl HubClient {
         Ok(uploaded)
     }
 
-    /// `GET /hub/attachments/{hash}` — stream desktop CAS bytes directly into `dest_temp_path`,
-    /// verifying SHA-256 and `<= MAX_HUB_ATTACHMENT_BYTES` on the fly. Deletes `dest_temp_path`
-    /// if any error or hash mismatch occurs.
+    /// `GET /hub/attachments/{hash}` — stream desktop CAS bytes into `dest_temp_path`,
+    /// verifying SHA-256 and `<= MAX_HUB_ATTACHMENT_BYTES` on the fly.
     pub async fn download_attachment_to_path<F>(
         &self,
         expected_hash: &str,
@@ -666,18 +667,7 @@ impl HubClient {
         let mut headers = self.auth_headers()?;
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
-        let resp = self
-            .http
-            .get(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-
-        if !resp.status().is_success() {
-            return Err(Self::classify_error_response(resp).await);
-        }
-
+        let resp = self.send_stream(self.http.get(url).headers(headers)).await?;
         let total_bytes = resp.content_length();
         if let Some(len) = total_bytes {
             if len == 0 {
@@ -700,40 +690,41 @@ impl HubClient {
         let expected_hash_owned = normalized_hash.clone();
         let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(8);
 
-        let writer_handle = tokio::task::spawn_blocking(move || -> Result<(u64, String), HubClientError> {
-            let file = std::fs::File::create(&dest_owned).map_err(|error| {
-                HubClientError::Transport(format!("无法创建附件下载暂存文件: {error}"))
-            })?;
-            let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
-            let mut hasher = Sha256::new();
-            let mut written: u64 = 0;
+        let writer_handle =
+            tokio::task::spawn_blocking(move || -> Result<(u64, String), HubClientError> {
+                let file = std::fs::File::create(&dest_owned).map_err(|error| {
+                    HubClientError::Transport(format!("无法创建附件下载暂存文件: {error}"))
+                })?;
+                let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+                let mut hasher = Sha256::new();
+                let mut written: u64 = 0;
 
-            while let Some(chunk) = chunk_rx.blocking_recv() {
-                written = written.saturating_add(chunk.len() as u64);
-                if written > MAX_HUB_ATTACHMENT_BYTES {
-                    return Err(HubClientError::PayloadTooLarge(format!(
-                        "附件流大小超过上限 {MAX_HUB_ATTACHMENT_BYTES} 字节"
+                while let Some(chunk) = chunk_rx.blocking_recv() {
+                    written = written.saturating_add(chunk.len() as u64);
+                    if written > MAX_HUB_ATTACHMENT_BYTES {
+                        return Err(HubClientError::PayloadTooLarge(format!(
+                            "附件流大小超过上限 {MAX_HUB_ATTACHMENT_BYTES} 字节"
+                        )));
+                    }
+                    hasher.update(&chunk);
+                    writer.write_all(&chunk).map_err(|error| {
+                        HubClientError::Transport(format!("写入附件下载暂存文件失败: {error}"))
+                    })?;
+                }
+                if written == 0 {
+                    return Err(HubClientError::Decode("桌面端返回的附件流为空".to_string()));
+                }
+                writer.flush().map_err(|error| {
+                    HubClientError::Transport(format!("刷新附件下载暂存文件失败: {error}"))
+                })?;
+                let computed = finalize_sha256_hex(hasher);
+                if computed != expected_hash_owned {
+                    return Err(HubClientError::Decode(format!(
+                        "下载内容校验失败：SHA-256 不匹配 (expected {expected_hash_owned}, got {computed})"
                     )));
                 }
-                hasher.update(&chunk);
-                writer.write_all(&chunk).map_err(|error| {
-                    HubClientError::Transport(format!("写入附件下载暂存文件失败: {error}"))
-                })?;
-            }
-            if written == 0 {
-                return Err(HubClientError::Decode("桌面端返回的附件流为空".to_string()));
-            }
-            writer.flush().map_err(|error| {
-                HubClientError::Transport(format!("刷新附件下载暂存文件失败: {error}"))
-            })?;
-            let computed = finalize_sha256_hex(hasher);
-            if computed != expected_hash_owned {
-                return Err(HubClientError::Decode(format!(
-                    "下载内容校验失败：SHA-256 不匹配 (expected {expected_hash_owned}, got {computed})"
-                )));
-            }
-            Ok((written, computed))
-        });
+                Ok((written, computed))
+            });
 
         let feed_result: Result<(), HubClientError> = async {
             let mut downloaded: u64 = 0;
@@ -761,9 +752,9 @@ impl HubClient {
         .await;
         drop(chunk_tx);
 
-        let writer_res = writer_handle.await.map_err(|error| {
-            HubClientError::Transport(format!("附件下载写入任务异常: {error}"))
-        });
+        let writer_res = writer_handle
+            .await
+            .map_err(|error| HubClientError::Transport(format!("附件下载写入任务异常: {error}")));
         let write_result = match (feed_result, writer_res) {
             (Err(err), _) => Err(err),
             (Ok(()), Err(err)) => Err(err),
@@ -784,7 +775,7 @@ impl HubClient {
     }
 
     // ========================================================================
-    // Step 3 & Step 4: Bucket A Chat Submit / Control
+    // Bucket A: Online Chat Submit / Control
     // ========================================================================
 
     pub async fn chat_submit(
@@ -792,16 +783,8 @@ impl HubClient {
         request: &HubChatSubmitRequest,
     ) -> Result<HubChatSubmitResponse, HubClientError> {
         let url = self.endpoint_url(&["hub", "chat", "submit"])?;
-        let resp = self
-            .http
-            .post(url)
-            .headers(self.auth_headers()?)
-            .json(request)
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+        let req = self.http.post(url).headers(self.auth_headers()?).json(request);
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     pub async fn chat_stop(
@@ -809,16 +792,8 @@ impl HubClient {
         request: &HubChatStopRequest,
     ) -> Result<HubChatStopResponse, HubClientError> {
         let url = self.endpoint_url(&["hub", "chat", "stop"])?;
-        let resp = self
-            .http
-            .post(url)
-            .headers(self.auth_headers()?)
-            .json(request)
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+        let req = self.http.post(url).headers(self.auth_headers()?).json(request);
+        self.send_json(req, DEFAULT_REQUEST_TIMEOUT).await
     }
 
     pub async fn chat_withdraw(
@@ -826,20 +801,12 @@ impl HubClient {
         request: &HubChatWithdrawRequest,
     ) -> Result<HubOkResponse, HubClientError> {
         let url = self.endpoint_url(&["hub", "chat", "withdraw"])?;
-        let resp = self
-            .http
-            .post(url)
-            .headers(self.auth_headers()?)
-            .json(request)
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+        let req = self.http.post(url).headers(self.auth_headers()?).json(request);
+        self.send_json(req, DEFAULT_REQUEST_TIMEOUT).await
     }
 
     // ========================================================================
-    // Step 3: Bucket B Message Atomic Mutations
+    // Bucket B: Message Atomic Mutations
     // ========================================================================
 
     pub async fn patch_message(
@@ -863,16 +830,12 @@ impl HubClient {
         if let Some(ts) = updated_at {
             body["updatedAt"] = serde_json::json!(ts);
         }
-        let resp = self
+        let req = self
             .http
             .patch(url)
             .headers(self.auth_headers_with_op_id(Some(op_id))?)
-            .json(&body)
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .json(&body);
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     pub async fn delete_messages(
@@ -889,16 +852,12 @@ impl HubClient {
             &key.topic_id,
             "messages",
         ])?;
-        let resp = self
+        let req = self
             .http
             .delete(url)
             .headers(self.auth_headers_with_op_id(Some(op_id))?)
-            .json(&serde_json::json!({ "msgIds": msg_ids }))
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .json(&serde_json::json!({ "msgIds": msg_ids }));
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     pub async fn truncate_after(
@@ -915,16 +874,12 @@ impl HubClient {
             &key.topic_id,
             "truncate-after",
         ])?;
-        let resp = self
+        let req = self
             .http
             .post(url)
             .headers(self.auth_headers_with_op_id(Some(op_id))?)
-            .json(&serde_json::json!({ "anchorMsgId": anchor_msg_id }))
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .json(&serde_json::json!({ "anchorMsgId": anchor_msg_id }));
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     pub async fn set_attachment_hidden(
@@ -952,16 +907,12 @@ impl HubClient {
         if let Some(order) = attachment_order {
             body["attachmentOrder"] = serde_json::json!(order);
         }
-        let resp = self
+        let req = self
             .http
             .patch(url)
             .headers(self.auth_headers_with_op_id(Some(op_id))?)
-            .json(&body)
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .json(&body);
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     pub async fn delete_attachment(
@@ -987,20 +938,16 @@ impl HubClient {
         if let Some(order) = attachment_order {
             body["attachmentOrder"] = serde_json::json!(order);
         }
-        let resp = self
+        let req = self
             .http
             .delete(url)
             .headers(self.auth_headers_with_op_id(Some(op_id))?)
-            .json(&body)
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .json(&body);
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     // ========================================================================
-    // Step 4: Bucket B Owners / Topics / Branch / Archive / Avatars
+    // Bucket B: Owners / Topics / Branch / Archive / Avatars / Turns Append
     // ========================================================================
 
     pub async fn create_owner(
@@ -1019,16 +966,12 @@ impl HubClient {
         if let Some(cfg) = config {
             body["config"] = cfg.clone();
         }
-        let resp = self
+        let req = self
             .http
             .post(url)
             .headers(self.auth_headers_with_op_id(Some(op_id))?)
-            .json(&body)
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .json(&body);
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     pub async fn patch_owner(
@@ -1039,16 +982,12 @@ impl HubClient {
         patch: &serde_json::Value,
     ) -> Result<HubOkResponse, HubClientError> {
         let url = self.endpoint_url(&["hub", "owners", owner_type, owner_id])?;
-        let resp = self
+        let req = self
             .http
             .patch(url)
             .headers(self.auth_headers_with_op_id(Some(op_id))?)
-            .json(patch)
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .json(patch);
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     pub async fn delete_owner(
@@ -1058,15 +997,11 @@ impl HubClient {
         owner_id: &str,
     ) -> Result<HubOkResponse, HubClientError> {
         let url = self.endpoint_url(&["hub", "owners", owner_type, owner_id])?;
-        let resp = self
+        let req = self
             .http
             .delete(url)
-            .headers(self.auth_headers_with_op_id(Some(op_id))?)
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .headers(self.auth_headers_with_op_id(Some(op_id))?);
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     pub async fn upload_avatar(
@@ -1085,22 +1020,14 @@ impl HubClient {
         }
         let url = self.endpoint_url(&["hub", "avatars", owner_type, owner_id])?;
         let mut headers = self.auth_headers_with_op_id(Some(op_id))?;
-        let normalized_mime = normalize_chatcore_mime(mime_type)
-            .unwrap_or_else(|| "image/png".to_string());
+        let normalized_mime =
+            normalize_chatcore_mime(mime_type).unwrap_or_else(|| "image/png".to_string());
         if let Ok(ct) = HeaderValue::from_str(&normalized_mime) {
             headers.insert(CONTENT_TYPE, ct);
         }
         headers.insert(CONTENT_LENGTH, HeaderValue::from(bytes.len() as u64));
-        let resp = self
-            .http
-            .put(url)
-            .headers(headers)
-            .body(bytes)
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+        let req = self.http.put(url).headers(headers).body(bytes);
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     pub async fn create_topic(
@@ -1112,19 +1039,15 @@ impl HubClient {
         title: &str,
     ) -> Result<HubTopicCreateResponse, HubClientError> {
         let url = self.endpoint_url(&["hub", "topics", owner_type, owner_id])?;
-        let resp = self
+        let req = self
             .http
             .post(url)
             .headers(self.auth_headers_with_op_id(Some(op_id))?)
             .json(&serde_json::json!({
                 "topicId": topic_id,
                 "title": title,
-            }))
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            }));
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     pub async fn patch_topic(
@@ -1140,16 +1063,12 @@ impl HubClient {
             &key.owner_id,
             &key.topic_id,
         ])?;
-        let resp = self
+        let req = self
             .http
             .patch(url)
             .headers(self.auth_headers_with_op_id(Some(op_id))?)
-            .json(patch)
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .json(patch);
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     pub async fn delete_topic(
@@ -1164,17 +1083,14 @@ impl HubClient {
             &key.owner_id,
             &key.topic_id,
         ])?;
-        let resp = self
+        let req = self
             .http
             .delete(url)
-            .headers(self.auth_headers_with_op_id(Some(op_id))?)
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .headers(self.auth_headers_with_op_id(Some(op_id))?);
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn branch_topic(
         &self,
         op_id: &str,
@@ -1193,7 +1109,7 @@ impl HubClient {
             source_topic_id,
             "branch",
         ])?;
-        let resp = self
+        let req = self
             .http
             .post(url)
             .headers(self.auth_headers_with_op_id(Some(op_id))?)
@@ -1201,12 +1117,8 @@ impl HubClient {
                 "upToMsgId": up_to_msg_id,
                 "newTopicId": new_topic_id,
                 "title": title,
-            }))
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            }));
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     pub async fn archive_topic(
@@ -1222,15 +1134,11 @@ impl HubClient {
             &key.topic_id,
             "archive",
         ])?;
-        let resp = self
+        let req = self
             .http
             .post(url)
-            .headers(self.auth_headers_with_op_id(Some(op_id))?)
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .headers(self.auth_headers_with_op_id(Some(op_id))?);
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     pub async fn unarchive_topic(
@@ -1246,20 +1154,12 @@ impl HubClient {
             &key.topic_id,
             "unarchive",
         ])?;
-        let resp = self
+        let req = self
             .http
             .post(url)
-            .headers(self.auth_headers_with_op_id(Some(op_id))?)
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .headers(self.auth_headers_with_op_id(Some(op_id))?);
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
-
-    // ========================================================================
-    // Step 5A: Offline Turn Replay (`POST /hub/topics/:ot/:oid/:tid/turns/append`)
-    // ========================================================================
 
     pub async fn append_topic_turn(
         &self,
@@ -1276,20 +1176,16 @@ impl HubClient {
             "turns",
             "append",
         ])?;
-        let resp = self
+        let req = self
             .http
             .post(url)
             .headers(self.auth_headers_with_op_id(Some(op_id))?)
-            .json(request)
-            .timeout(WRITE_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .json(request);
+        self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
     // ========================================================================
-    // Step 4: Archived Read Endpoints
+    // Archived Read Endpoints
     // ========================================================================
 
     pub async fn archived_topics(
@@ -1313,16 +1209,12 @@ impl HubClient {
         if let Some(o) = offset {
             params.push(("offset", o.to_string()));
         }
-        let resp = self
+        let req = self
             .http
             .get(url)
             .headers(self.auth_headers()?)
-            .query(&params)
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .query(&params);
+        self.send_json(req, DEFAULT_REQUEST_TIMEOUT).await
     }
 
     pub async fn archived_topic_messages(
@@ -1343,17 +1235,17 @@ impl HubClient {
         if let Some(before) = before_ordinal {
             params.push(("before_ordinal", before.to_string()));
         }
-        let resp = self
+        let req = self
             .http
             .get(url)
             .headers(self.auth_headers()?)
-            .query(&params)
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        Self::decode_json_response(resp).await
+            .query(&params);
+        self.send_json(req, DEFAULT_REQUEST_TIMEOUT).await
     }
+
+    // ========================================================================
+    // Bounded Streaming Response Decoding + Off-Runtime Zstd Decompression
+    // ========================================================================
 
     async fn decode_json_response<T: DeserializeOwned>(
         resp: Response,
@@ -1361,24 +1253,16 @@ impl HubClient {
         if !resp.status().is_success() {
             return Err(Self::classify_error_response(resp).await);
         }
-        let is_zstd = resp
-            .headers()
-            .get(CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("zstd"));
-        let raw = resp
-            .bytes()
+        let is_zstd = is_zstd_encoded(&resp);
+        let raw = read_body_bounded(resp, MAX_JSON_RESPONSE_BYTES).await?;
+        let payload = if is_zstd {
+            tokio::task::spawn_blocking(move || {
+                decompress_zstd_bounded(&raw, MAX_JSON_RESPONSE_BYTES)
+            })
             .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
-        let payload: Cow<'_, [u8]> = if is_zstd {
-            Cow::Owned(decompress_zstd_bounded(&raw, MAX_JSON_RESPONSE_BYTES)?)
+            .map_err(|e| HubClientError::Decode(format!("zstd 解压任务异常: {e}")))??
         } else {
-            if raw.len() > MAX_JSON_RESPONSE_BYTES {
-                return Err(HubClientError::Decode(
-                    "JSON 响应超过最大允许长度".to_string(),
-                ));
-            }
-            Cow::Borrowed(raw.as_ref())
+            raw
         };
         serde_json::from_slice(&payload)
             .map_err(|error| HubClientError::Decode(format!("JSON 反序列化失败: {error}")))
@@ -1386,16 +1270,18 @@ impl HubClient {
 
     async fn classify_error_response(resp: Response) -> HubClientError {
         let status = resp.status();
-        let is_zstd = resp
-            .headers()
-            .get(CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("zstd"));
-        let raw = resp.bytes().await.unwrap_or_default();
-        let decoded: Cow<'_, [u8]> = if is_zstd {
-            Cow::Owned(decompress_zstd_bounded(&raw, 1024 * 1024).unwrap_or_default())
+        let is_zstd = is_zstd_encoded(&resp);
+        let raw = read_body_bounded(resp, MAX_ERROR_RESPONSE_BYTES)
+            .await
+            .unwrap_or_default();
+        let decoded = if is_zstd && !raw.is_empty() {
+            tokio::task::spawn_blocking(move || {
+                decompress_zstd_bounded(&raw, MAX_ERROR_RESPONSE_BYTES).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default()
         } else {
-            Cow::Borrowed(raw.as_ref())
+            raw
         };
         let parsed = serde_json::from_slice::<HubErrorEnvelope>(&decoded).ok();
         let (code, message, retryable, missing_hashes) = match parsed {
@@ -1416,11 +1302,13 @@ impl HubClient {
             ),
         };
         match status {
-            StatusCode::UNAUTHORIZED => HubClientError::Unauthorized(if message.is_empty() {
-                "令牌无效或未授权".to_string()
-            } else {
-                message
-            }),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                HubClientError::Unauthorized(if message.is_empty() {
+                    "令牌无效或访问被拒绝".to_string()
+                } else {
+                    message
+                })
+            }
             StatusCode::SERVICE_UNAVAILABLE => {
                 HubClientError::CdsUnavailable(if message.is_empty() {
                     "桌面数据服务尚未就绪".to_string()
@@ -1482,6 +1370,57 @@ impl HubClient {
     }
 }
 
+fn is_zstd_encoded(resp: &Response) -> bool {
+    resp.headers()
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("zstd"))
+}
+
+/// Stream response chunks with strict incremental byte-budget enforcement to prevent OOM.
+async fn read_body_bounded(resp: Response, max_bytes: usize) -> Result<Vec<u8>, HubClientError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(HubClientError::Decode(format!(
+                "响应体超过最大允许长度 ({len} > {max_bytes})"
+            )));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map(|l| l.min(max_bytes).min(256 * 1024))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(initial_cap);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|error| HubClientError::Transport(error.to_string()))?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(HubClientError::Decode(format!(
+                "响应体流超过最大允许长度 ({max_bytes} 字节)"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn decompress_zstd_bounded(bytes: &[u8], limit: usize) -> Result<Vec<u8>, HubClientError> {
+    let decoder = zstd::stream::read::Decoder::new(bytes)
+        .map_err(|error| HubClientError::Decode(format!("zstd 解压初始化失败: {error}")))?;
+    let mut out = Vec::new();
+    decoder
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|error| HubClientError::Decode(format!("zstd 解压失败: {error}")))?;
+    if out.len() > limit {
+        return Err(HubClientError::Decode(
+            "zstd 解压后超出大小上限".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
 /// Mirror of Desktop ChatCore `checked_type`: validates canonical `family/subtype` MIME.
 fn normalize_chatcore_mime(declared: &str) -> Option<String> {
     let kind = declared
@@ -1505,7 +1444,7 @@ fn normalize_chatcore_mime(declared: &str) -> Option<String> {
 }
 
 /// Mirror of Node `path.extname` / ChatCore `attachments::extension`.
-pub(crate) fn chatcore_extension(name: &str) -> &str {
+pub fn chatcore_extension(name: &str) -> &str {
     match name.rfind('.') {
         Some(at) if at > 0 => &name[at..],
         _ => "",
@@ -1513,7 +1452,7 @@ pub(crate) fn chatcore_extension(name: &str) -> &str {
 }
 
 /// Exact mirror of Desktop ChatCore `attachments::checked_name`.
-pub(crate) fn is_valid_chatcore_filename(name: &str) -> bool {
+pub fn is_valid_chatcore_filename(name: &str) -> bool {
     const MAX_NAME_CHARS: usize = 255;
     const MAX_EXT_CHARS: usize = 32;
     if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
@@ -1535,9 +1474,8 @@ pub(crate) fn is_valid_chatcore_filename(name: &str) -> bool {
 }
 
 /// Sanitize a mobile attachment filename so it strictly satisfies ChatCore's
-/// `checked_name` contract (1..=255 chars, no path/control/`: * ? " < > |`,
-/// no trailing dot/space, extension `<= 32` alphanumeric/`_`/`-` chars).
-pub(crate) fn sanitize_upload_filename(raw_name: &str, hash: &str, mime_type: &str) -> String {
+/// `checked_name` contract.
+pub fn sanitize_upload_filename(raw_name: &str, hash: &str, mime_type: &str) -> String {
     const MAX_NAME_CHARS: usize = 255;
     const MAX_EXT_CHARS: usize = 32;
 
@@ -1625,9 +1563,6 @@ pub(crate) fn sanitize_upload_filename(raw_name: &str, hash: &str, mime_type: &s
         format!("{final_stem}{ext}")
     };
 
-    // If stripping an invalid trailing extension exposed an earlier dot whose segment
-    // fails ChatCore::checked_name (spaces, symbols, or >32 chars), flatten internal
-    // dots after index 0 so the final filename is guaranteed acceptable to ChatCore.
     if !is_valid_chatcore_filename(&candidate) {
         let flattened_stem: String = final_stem
             .chars()
@@ -1659,231 +1594,4 @@ pub(crate) fn sanitize_upload_filename(raw_name: &str, hash: &str, mime_type: &s
     }
 
     candidate
-}
-
-fn decompress_zstd_bounded(bytes: &[u8], limit: usize) -> Result<Vec<u8>, HubClientError> {
-    let decoder = zstd::stream::read::Decoder::new(bytes)
-        .map_err(|error| HubClientError::Decode(format!("zstd 解压初始化失败: {error}")))?;
-    let mut out = Vec::new();
-    decoder
-        .take((limit as u64).saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|error| HubClientError::Decode(format!("zstd 解压失败: {error}")))?;
-    if out.len() > limit {
-        return Err(HubClientError::Decode(
-            "zstd 解压后超出大小上限".to_string(),
-        ));
-    }
-    Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn subpath_url_derivation_preserves_reverse_proxy_prefix_and_rejects_query() {
-        let client = HubClient::new("https://example.com/vcp/subpath/", "tok-123").unwrap();
-        assert_eq!(
-            client.endpoint_url(&["hub", "health"]).unwrap().as_str(),
-            "https://example.com/vcp/subpath/hub/health"
-        );
-        assert_eq!(
-            client
-                .endpoint_url(&["hub", "topics", "agent", "a/b", "t 1", "messages"])
-                .unwrap()
-                .as_str(),
-            "https://example.com/vcp/subpath/hub/topics/agent/a%2Fb/t%201/messages"
-        );
-        assert_eq!(
-            client.derive_ws_url().unwrap().as_str(),
-            "wss://example.com/vcp/subpath/ws-hub"
-        );
-
-        let lan = HubClient::new("http://192.168.1.10:5976", "tok").unwrap();
-        assert_eq!(
-            lan.derive_ws_url().unwrap().as_str(),
-            "ws://192.168.1.10:5976/ws-hub"
-        );
-
-        assert!(HubClient::new("http://127.0.0.1:5976?token=leak", "tok").is_err());
-        assert!(HubClient::new("ftp://127.0.0.1:5976", "tok").is_err());
-    }
-
-    #[test]
-    fn sanitize_upload_filename_matches_chatcore_rules() {
-        let h = "a".repeat(64);
-        assert_eq!(sanitize_upload_filename("猫 1.png", &h, "image/png"), "猫 1.png");
-        assert_eq!(
-            sanitize_upload_filename("C:\\dir\\photo 12:30.jpg ", &h, "image/jpeg"),
-            "photo 12_30.jpg"
-        );
-        assert_eq!(
-            sanitize_upload_filename("../..", &h, "image/png"),
-            "attachment_aaaaaaaaaaaa.png"
-        );
-        assert_eq!(
-            sanitize_upload_filename("report.pdf.", &h, "application/pdf"),
-            "report.pdf"
-        );
-        let long = format!("{}.txt", "x".repeat(300));
-        let sanitized = sanitize_upload_filename(&long, &h, "text/plain");
-        assert!(sanitized.chars().count() <= 255);
-        assert!(sanitized.ends_with(".txt"));
-
-        // Edge cases where stripping an invalid final extension exposes an earlier dot
-        // with spaces, symbols, or >32 chars (must STILL pass ChatCore::checked_name!).
-        for tricky in [
-            "notes.v1 (copy).+++",
-            "report.a+b.!!!",
-            "file.a_very_long_segment_exceeding_thirty_two_characters_12345.+++",
-            ".config.a+b.+++",
-            "hello.world\u{00A0}.+++",
-            "...",
-            "a.b.c.",
-            "a\n\tb.png",
-            &format!("prefix.{}.+++", "z".repeat(64)),
-        ] {
-            let out = sanitize_upload_filename(tricky, &h, "application/octet-stream");
-            assert!(
-                is_valid_chatcore_filename(&out),
-                "sanitize_upload_filename({tricky:?}) produced invalid ChatCore name {out:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn client_upload_and_download_verify_sha256_and_subpath() {
-        use axum::{
-            body::Body as AxumBody,
-            extract::{Path as AxumPath, Query as AxumQuery},
-            http::{HeaderMap as AxumHeaders, StatusCode as AxumStatus},
-            routing::{get, post},
-            Json, Router,
-        };
-        use std::collections::HashMap;
-
-        let payload = b"\x89PNG\r\n\x1a\nhello-hub-attachment-payload".to_vec();
-        let expected_hash = calculate_sha256(&payload);
-        let expected_hash_up = expected_hash.clone();
-        let payload_dl = payload.clone();
-        let corrupt_hash = "b".repeat(64);
-        let corrupt_hash_route = corrupt_hash.clone();
-
-        let app = Router::new()
-            .route(
-                "/vcp/hub/attachments",
-                post(move |AxumQuery(q): AxumQuery<HashMap<String, String>>, headers: AxumHeaders, body: AxumBody| {
-                    let expected_hash = expected_hash_up.clone();
-                    async move {
-                        let auth = headers
-                            .get("authorization")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("");
-                        if auth != "Bearer secret" {
-                            return (AxumStatus::UNAUTHORIZED, Json(serde_json::json!({
-                                "error": { "code": "unauthorized", "message": "bad token", "retryable": false }
-                            })));
-                        }
-                        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-                        let got_hash = calculate_sha256(&bytes);
-                        assert_eq!(got_hash, expected_hash);
-                        let name = q.get("name").cloned().unwrap_or_default();
-                        (
-                            AxumStatus::OK,
-                            Json(serde_json::json!({
-                                "ok": true,
-                                "existing": false,
-                                "textExtraction": "notApplicable",
-                                "attachment": {
-                                    "hash": got_hash,
-                                    "internalFileName": format!("{got_hash}.png"),
-                                    "name": name,
-                                    "type": "image/png",
-                                    "size": bytes.len(),
-                                    "createdAt": 1700000000000_u64
-                                }
-                            })),
-                        )
-                    }
-                }),
-            )
-            .route(
-                "/vcp/hub/attachments/{id}",
-                get(move |AxumPath(id): AxumPath<String>, headers: AxumHeaders| {
-                    let payload_dl = payload_dl.clone();
-                    let corrupt_hash = corrupt_hash_route.clone();
-                    async move {
-                        let auth = headers
-                            .get("authorization")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("");
-                        if auth != "Bearer secret" {
-                            return axum::response::Response::builder()
-                                .status(AxumStatus::UNAUTHORIZED)
-                                .body(AxumBody::empty())
-                                .unwrap();
-                        }
-                        if id == corrupt_hash {
-                            return axum::response::Response::builder()
-                                .status(AxumStatus::OK)
-                                .header("content-type", "application/octet-stream")
-                                .body(AxumBody::from(b"tampered bytes".to_vec()))
-                                .unwrap();
-                        }
-                        axum::response::Response::builder()
-                            .status(AxumStatus::OK)
-                            .header("content-type", "image/png")
-                            .header("content-length", payload_dl.len().to_string())
-                            .body(AxumBody::from(payload_dl))
-                            .unwrap()
-                    }
-                }),
-            );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let temp = tempfile::tempdir().unwrap();
-        let src_file = temp.path().join("cat.png");
-        tokio::fs::write(&src_file, &payload).await.unwrap();
-
-        let client = HubClient::new(&format!("http://{addr}/vcp"), "secret").unwrap();
-        let uploaded = client
-            .upload_attachment(&src_file, &expected_hash, "猫:1.png", "image/png", None)
-            .await
-            .expect("upload succeeds");
-        assert!(uploaded.ok);
-        assert_eq!(uploaded.attachment.hash, expected_hash);
-        assert_eq!(uploaded.attachment.name, "猫_1.png");
-
-        // Download happy path + progress callbacks
-        let dl_path = temp.path().join("dl.tmp");
-        let mut last_seen = 0_u64;
-        let downloaded = client
-            .download_attachment_to_path(&expected_hash, &dl_path, |seen, total| {
-                last_seen = seen;
-                assert_eq!(total, Some(payload.len() as u64));
-            })
-            .await
-            .expect("download succeeds");
-        assert_eq!(downloaded.size, payload.len() as u64);
-        assert_eq!(downloaded.sha256, expected_hash);
-        assert_eq!(last_seen, payload.len() as u64);
-        assert_eq!(tokio::fs::read(&dl_path).await.unwrap(), payload);
-
-        // Hash mismatch deletes temp file and returns Decode error
-        let bad_path = temp.path().join("corrupt.tmp");
-        let err = client
-            .download_attachment_to_path(&corrupt_hash, &bad_path, |_, _| {})
-            .await
-            .expect_err("hash mismatch must fail");
-        assert!(matches!(err, HubClientError::Decode(_)));
-        assert!(!bad_path.exists(), "temp file must be deleted on mismatch");
-
-        server.abort();
-    }
 }

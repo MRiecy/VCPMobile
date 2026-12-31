@@ -48,7 +48,7 @@ pub fn run() {
             app.manage(vcp_modules::agent_service::AgentConfigState::new());
             app.manage(vcp_modules::group_service::GroupManagerState::new());
             app.manage(vcp_modules::settings_manager::SettingsState::new());
-            app.manage(vcp_modules::hub::HubConnectionManager::new());
+            app.manage(vcp_modules::hub::HubRuntime::new());
             app.manage(
                 DiaryServiceState::new()
                     .map_err(|error| std::io::Error::other(error.command_string()))?,

@@ -204,40 +204,15 @@ export interface AttachmentRegisterProgressDto {
   stableId: string;
 }
 
-export type HubAttachmentDownloadMode = "online" | "offline" | "disabled";
-
-export interface HubAttachmentDownloadProgress {
-  hash: string;
-  phase: "downloading" | "processing" | string;
-  downloadedBytes: number;
-  totalBytes: number | null;
-  progress: number | null;
-}
-
-export interface HubAttachmentDownloadResult {
-  hash: string;
-  internalPath: string;
-  src: string;
-  mimeType: string;
-  size: number;
-  thumbnailPath: string | null;
-  status: "ready" | string;
-}
-
-export interface HubAttachmentUploadStatusEvent {
-  hash: string;
-  status: "uploading" | "uploaded" | "error";
-  existing?: boolean | null;
-  error?: string | null;
-}
-
-export interface HubActivityItem {
-  ownerType: "agent" | "group";
-  ownerId: string;
-  topicId: string;
-  speaker?: string | null;
-  phase: string;
-}
+export type {
+  HubActivityEvent,
+  HubActivityItem,
+  HubAttachmentDownloadMode,
+  HubAttachmentDownloadProgress,
+  HubAttachmentDownloadResult,
+  HubAttachmentFailedEvent,
+  HubAttachmentUploadStatusEvent,
+} from "../hub/contracts";
 
 export interface LiveReferenceMeta {
   refOrder?: number;
@@ -465,6 +440,8 @@ export interface StreamContextDto {
   requestId?: string;
   /** A persisted or offline-recovered terminal result, not a new live completion. */
   replayed?: boolean;
+  /** Local SSE disconnect detach: clear active state without writing a 24h terminal tombstone. */
+  detached?: boolean;
   [key: string]: unknown;
 }
 
@@ -482,6 +459,10 @@ export interface StreamEventDto {
   timestamp: number | null;
   topicUpdatedAt: number | null;
   consumerRevision: number;
+  remoteOrdinal?: number | null;
+  syncOrigin?: "local" | "hub" | string | null;
+  contentHash?: string | null;
+  updatedAt?: number | null;
 }
 
 export interface MessageWriteResultDto {
@@ -548,7 +529,14 @@ export type GroupChatResultDto =
   | { status: "accepted" | "completed" | "cancelled" | "stopping" | "discarded" | "recovery_pending" }
   | { status: "no_ai_response"; reason: "invite_only" | "no_speakers" };
 
+export interface AgentChatResultDto {
+  status?: string;
+  queued?: boolean;
+  replayed?: boolean;
+  reason?: string;
+}
+
 export interface RegenerateTopicResultDto {
-  generation: unknown;
+  generation: AgentChatResultDto | GroupChatResultDto | null;
   msgCount: number;
 }

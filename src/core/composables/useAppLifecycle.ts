@@ -1,6 +1,7 @@
 import { onMounted, onUnmounted, ref, watch } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useAppLifecycleStore } from '../stores/appLifecycle';
+import { useHubBridge } from '../hub/hubBridge';
 import { useChatStreamStore } from '../stores/chatStreamStore';
 import { useRagObserverStore } from '../stores/ragObserver';
 import type { LifecycleSnapshotDto } from '../types/lifecycle';
@@ -8,6 +9,7 @@ import { createVoiceHistorySync } from '../../features/chat/voice/voiceHistorySy
 
 export function useAppLifecycle() {
   const lifecycleStore = useAppLifecycleStore();
+  const hubBridge = useHubBridge();
   const streamStore = useChatStreamStore();
   const infoStore = useRagObserverStore();
   const voiceHistory = createVoiceHistorySync();
@@ -63,7 +65,7 @@ export function useAppLifecycle() {
       const woke = visible !== previousVisible || (phase === 'active' && epoch !== previousEpoch
         && lifecycleStore.lifecycleSnapshot?.transitionEpoch === epoch);
       if (woke) {
-        void lifecycleStore.hydrateSystemStatus();
+        void hubBridge.reconcileOnForeground();
         void infoStore.refresh();
       }
       // A snapshot read on visibility may be the first authoritative active phase.

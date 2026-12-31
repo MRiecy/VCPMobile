@@ -4,13 +4,19 @@ import { X } from "@lucide/vue";
 import { useModalHistory } from "../../../core/composables/useModalHistory";
 import { formatTurnTime, type TopicTurnIndexItem } from "../composables/useTopicTurnIndex";
 
-const props = defineProps<{
-  modelValue: boolean;
-  turns: TopicTurnIndexItem[];
-  totalTurns: number;
-  truncated: boolean;
-  activeTurnIndex: number;
-}>();
+const props = withDefaults(
+  defineProps<{
+    modelValue: boolean;
+    turns: TopicTurnIndexItem[];
+    totalTurns: number;
+    truncated: boolean;
+    fullySynced?: boolean;
+    activeTurnIndex: number;
+  }>(),
+  {
+    fullySynced: true,
+  },
+);
 
 const emit = defineEmits<{
   (event: "update:modelValue", value: boolean): void;
@@ -92,6 +98,13 @@ const handleSelect = (turn: TopicTurnIndexItem) => {
             <span v-if="truncated" class="font-mono text-[10px] opacity-50 text-[var(--primary-text)] truncate">
               仅显示最近 {{ turns.length }} 轮
             </span>
+            <span
+              v-if="!props.fullySynced"
+              data-testid="turn-directory-partial-badge"
+              class="font-mono text-[10px] px-1.5 py-0.5 rounded border border-amber-500/35 text-amber-600 dark:text-amber-400 shrink-0"
+            >
+              部分缓存
+            </span>
           </div>
           <button
             type="button"
@@ -101,6 +114,14 @@ const handleSelect = (turn: TopicTurnIndexItem) => {
           >
             <X :size="17" />
           </button>
+        </div>
+
+        <div
+          v-if="!props.fullySynced"
+          data-testid="turn-directory-partial-hint"
+          class="shrink-0 px-3 py-1.5 border-b border-black/8 dark:border-white/8 border-l-2 border-l-amber-500 font-mono text-[10px] text-[var(--secondary-text)]"
+        >
+          离线仅展示本机已缓存轮次，连接 VChat 中枢后自动补全完整目录
         </div>
 
         <div ref="listRef" class="flex-1 min-h-0 overflow-y-auto divide-y divide-black/5 dark:divide-white/5">

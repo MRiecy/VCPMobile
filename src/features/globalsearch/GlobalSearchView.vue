@@ -8,12 +8,18 @@
  * Rust 接受目标窗口后关闭搜索页，ChatView 负责定位锚点。
  */
 import { computed, nextTick, ref, watch } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
 import { ArrowLeft, ArrowUpDown, ChevronDown, Clock, Search, SlidersHorizontal, X } from '@lucide/vue';
 import SlidePage from '../../components/ui/SlidePage.vue';
 import { useOverlayStore } from '../../core/stores/overlay';
 import { useChatSessionStore } from '../../core/stores/chatSessionStore';
 import { useAssistantStore } from '../../core/stores/assistant';
-import { useTopicStore } from '../../core/stores/topicListManager';
+import {
+  useTopicStore,
+  type ArchivedTopicListItem,
+  type ArchivedTopicsResponse,
+} from '../../core/stores/topicListManager';
+import { useHubStore } from '../../core/stores/hubStore';
 import { useNotificationStore } from '../../core/stores/notification';
 import { useGlobalSearchStore } from './globalSearchStore';
 import {
@@ -39,10 +45,12 @@ const overlayStore = useOverlayStore();
 const sessionStore = useChatSessionStore();
 const assistantStore = useAssistantStore();
 const topicStore = useTopicStore();
+const hubStore = useHubStore();
 const notificationStore = useNotificationStore();
 
 const searchInput = ref<HTMLInputElement | null>(null);
 const filterOpen = ref(false);
+const jumpingKey = ref<string | null>(null);
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 // ---------- 生命周期 ----------
@@ -55,6 +63,7 @@ watch(
         debounceTimer = null;
       }
       filterOpen.value = false;
+      jumpingKey.value = null;
       store.reset();
       return;
     }
@@ -242,7 +251,7 @@ const activeFilterCount = computed(
 const searchSourceLabel = computed(() => {
   if (!store.hasSearched || !store.searchSource) return '';
   if (store.searchSource === 'hub') return '中枢全库';
-  if (!notificationStore.hubStatus.standaloneMode && notificationStore.hubStatus.configured) return '仅本机缓存';
+  if (hubStore.isHubMode && hubStore.status.configured) return '仅本机缓存';
   return '';
 });
 
@@ -282,20 +291,66 @@ const fmtTime = (ts: number): string => {
 };
 
 // ---------- 跳转定位闭环 ----------
+const resultItemKey = (item: FtsSearchResultItem) =>
+  `${item.ownerType}:${item.ownerId}:${item.topicId}:${item.msgId}`;
+
+const findArchivedTopicForResult = async (
+  item: FtsSearchResultItem,
+): Promise<ArchivedTopicListItem | null> => {
+  const localMatch = topicStore.archivedTopics.find(
+    (candidate) =>
+      candidate.ownerType === item.ownerType
+      && candidate.ownerId === item.ownerId
+      && candidate.id === item.topicId,
+  );
+  if (localMatch) return localMatch;
+
+  try {
+    const response = await invoke<ArchivedTopicsResponse>('get_archived_topics', {
+      ownerId: item.ownerId,
+      ownerType: item.ownerType,
+      limit: 200,
+      offset: 0,
+    });
+    return response.items.find((candidate) => candidate.id === item.topicId) ?? null;
+  } catch {
+    return null;
+  }
+};
+
 const jumpToResult = async (item: FtsSearchResultItem) => {
+  if (jumpingKey.value !== null) return;
+  const key = resultItemKey(item);
+  jumpingKey.value = key;
   const intent = sessionStore.beginNavigation();
   try {
     const result = await sessionStore.selectTopicById(item.ownerId, item.ownerType, item.topicId, intent, item.msgId);
     if (!sessionStore.isNavigationCurrent(intent)) return;
-    if (result === 'accepted') emit('close');
-    else if (result === 'missing') {
-      notificationStore.addNotification({
-        type: 'warning',
-        title: '全局搜索',
-        message: '目标消息已不存在或无法定位',
-        toastOnly: true,
-      });
-    } else sessionStore.notifyNavigationResult(result);
+    if (result === 'accepted') {
+      emit('close');
+    } else if (result === 'missing') {
+      const archivedTopic = await findArchivedTopicForResult(item);
+      if (!sessionStore.isNavigationCurrent(intent)) return;
+      if (archivedTopic) {
+        notificationStore.addNotification({
+          type: 'info',
+          title: '该话题已归档',
+          message: `「${archivedTopic.name}」已在桌面归档，已切换为只读预览`,
+          toastOnly: true,
+        });
+        void topicStore.openArchivedPreview(archivedTopic);
+        emit('close');
+      } else {
+        notificationStore.addNotification({
+          type: 'warning',
+          title: '全局搜索',
+          message: '目标消息已不存在或所属话题已删除',
+          toastOnly: true,
+        });
+      }
+    } else {
+      sessionStore.notifyNavigationResult(result);
+    }
   } catch (e) {
     if (!sessionStore.isNavigationCurrent(intent)) return;
     console.error('[GlobalSearch] Jump failed:', e);
@@ -305,6 +360,10 @@ const jumpToResult = async (item: FtsSearchResultItem) => {
       message: `跳转失败: ${String(e)}`,
       toastOnly: true,
     });
+  } finally {
+    if (jumpingKey.value === key) {
+      jumpingKey.value = null;
+    }
   }
 };
 </script>
@@ -476,9 +535,10 @@ const jumpToResult = async (item: FtsSearchResultItem) => {
           </p>
           <button
             v-for="item in store.results"
-            :key="`${item.ownerType}:${item.ownerId}:${item.topicId}:${item.msgId}`"
+            :key="resultItemKey(item)"
             type="button"
             class="gs-item"
+            :disabled="jumpingKey !== null"
             @click="jumpToResult(item)"
           >
             <div class="gs-item-top">
@@ -498,6 +558,9 @@ const jumpToResult = async (item: FtsSearchResultItem) => {
             </div>
           </button>
 
+          <p v-if="store.loadMoreError" class="gs-limit-hint gs-state-error">
+            {{ store.loadMoreError }}
+          </p>
           <button
             v-if="store.limited && store.sort === 'time'"
             type="button"
@@ -505,7 +568,7 @@ const jumpToResult = async (item: FtsSearchResultItem) => {
             :disabled="store.loadingMore"
             @click="store.loadMore()"
           >
-            {{ store.loadingMore ? '加载中…' : '加载更多' }}
+            {{ store.loadingMore ? '加载中…' : store.loadMoreError ? '重试加载更多' : '加载更多' }}
           </button>
           <p v-if="store.limited && store.sort === 'rank'" class="gs-limit-hint">
             相关度排序仅展示前 {{ store.results.length }} 条，请缩小范围或细化关键词

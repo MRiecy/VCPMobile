@@ -203,12 +203,10 @@ pub async fn save_agent_config(
         let _lock = mutex.lock().await;
         let db = app_handle.state::<DbState>();
         let hub_tracking =
-            crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
+            crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(&app_handle);
         let enqueued =
             agent_repository::save_agent_edit(&db, &agent, &baseline, hub_tracking).await?;
-        if enqueued {
-            crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
-        }
+        crate::vcp_modules::hub::ports::HubMutationPort::notify_if_recorded(&app_handle, enqueued);
         state.caches.remove(&agent.id);
         let mut canonical =
             read_agent_config_locked(&app_handle, &state, &agent.id, Some(false)).await?;
@@ -315,7 +313,7 @@ pub async fn update_agent_config<R: Runtime>(
         let draft: AgentConfig =
             serde_json::from_value(value).map_err(|error| error.to_string())?;
         let hub_tracking =
-            crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
+            crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(&app_handle);
         let enqueued = agent_repository::save_agent_edit(
             &app_handle.state::<DbState>(),
             &draft,
@@ -323,9 +321,7 @@ pub async fn update_agent_config<R: Runtime>(
             hub_tracking,
         )
         .await?;
-        if enqueued {
-            crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
-        }
+        crate::vcp_modules::hub::ports::HubMutationPort::notify_if_recorded(&app_handle, enqueued);
         state.caches.remove(&agent_id);
         let mut canonical =
             read_agent_config_locked(&app_handle, &state, &agent_id, Some(false)).await?;
@@ -489,16 +485,20 @@ pub async fn delete_agent_internal<R: Runtime>(
         .map_err(|e| e.to_string())?;
     }
 
-    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(app_handle);
-    if hub_tracking {
-        crate::vcp_modules::hub::outbox::enqueue_owner_delete_in_tx(&mut tx, "agent", agent_id)
-            .await?;
-    }
+    let hub_tracking =
+        crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(app_handle);
+    let recorded = crate::vcp_modules::hub::ports::HubMutationPort::record_in_tx(
+        &mut tx,
+        hub_tracking,
+        crate::vcp_modules::hub::ports::HubMutation::OwnerDelete {
+            owner_type: "agent",
+            owner_id: agent_id,
+        },
+    )
+    .await?;
 
     tx.commit().await.map_err(|e| e.to_string())?;
-    if hub_tracking {
-        crate::vcp_modules::hub::outbox::notify_outbox_for_app(app_handle);
-    }
+    crate::vcp_modules::hub::ports::HubMutationPort::notify_if_recorded(app_handle, recorded);
     state.caches.remove(agent_id);
     if !affected_group_ids.is_empty() {
         if let Some(group_state) = app_handle.try_state::<GroupManagerState>() {
@@ -590,7 +590,9 @@ pub async fn create_agent(
         refresh_topic_activity(&mut tx, &key).await?;
     }
 
-    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
+    let hub_tracking =
+        crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(&app_handle);
+    let mut recorded = false;
     if hub_tracking {
         let initial_topics: Vec<serde_json::Value> = config
             .topics
@@ -603,32 +605,40 @@ pub async fn create_agent(
                 })
             })
             .collect();
-        crate::vcp_modules::hub::outbox::enqueue_owner_create_in_tx(
+        recorded |= crate::vcp_modules::hub::ports::HubMutationPort::record_in_tx(
             &mut tx,
-            "agent",
-            &agent_id,
-            &config.name,
-            serde_json::json!({
-                "systemPrompt": config.system_prompt,
-                "model": config.model,
-                "temperature": config.temperature,
-                "contextTokenLimit": config.context_token_limit,
-                "maxOutputTokens": config.max_output_tokens,
-                "streamOutput": config.stream_output,
-                "topics": initial_topics,
-            }),
+            true,
+            crate::vcp_modules::hub::ports::HubMutation::OwnerCreate {
+                owner_type: "agent",
+                owner_id: &agent_id,
+                name: &config.name,
+                config: serde_json::json!({
+                    "systemPrompt": config.system_prompt,
+                    "model": config.model,
+                    "temperature": config.temperature,
+                    "contextTokenLimit": config.context_token_limit,
+                    "maxOutputTokens": config.max_output_tokens,
+                    "streamOutput": config.stream_output,
+                    "topics": initial_topics,
+                }),
+            },
         )
         .await?;
         for topic in &config.topics {
             let key = TopicKey::new("agent", &agent_id, &topic.id);
-            crate::vcp_modules::hub::outbox::enqueue_topic_create_in_tx(&mut tx, &key, &topic.name)
-                .await?;
+            recorded |= crate::vcp_modules::hub::ports::HubMutationPort::record_in_tx(
+                &mut tx,
+                true,
+                crate::vcp_modules::hub::ports::HubMutation::TopicCreate {
+                    key: &key,
+                    title: &topic.name,
+                },
+            )
+            .await?;
         }
     }
     tx.commit().await.map_err(|e| e.to_string())?;
-    if hub_tracking {
-        crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
-    }
+    crate::vcp_modules::hub::ports::HubMutationPort::notify_if_recorded(&app_handle, recorded);
     state.insert_cache_if_current(agent_id.clone(), config.clone(), cache_generation);
 
     Ok(config)

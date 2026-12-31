@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS hub_sync_state (
     value TEXT NOT NULL
 );
 
--- 话题表（含 Hub 远端计数、版本、连续缓存区间与追平水位）
+-- 话题表（含 Hub 远端计数、规范化水位版本与 2 态缓存区间）
 CREATE TABLE IF NOT EXISTS topics (
     owner_type TEXT NOT NULL,
     owner_id TEXT NOT NULL,
@@ -98,10 +98,14 @@ CREATE TABLE IF NOT EXISTS topics (
     deleted_at BIGINT,
     remote_msg_count INTEGER,
     remote_last_message_at BIGINT NOT NULL DEFAULT 0,
-    remote_revision TEXT,
-    loaded_ranges_json TEXT NOT NULL DEFAULT '[]',
+    remote_epoch TEXT NOT NULL DEFAULT '',
+    remote_reset_seq INTEGER NOT NULL DEFAULT 0,
     remote_change_seq INTEGER NOT NULL DEFAULT 0,
     last_synced_seq INTEGER NOT NULL DEFAULT 0,
+    tail_lo INTEGER,
+    tail_seq INTEGER NOT NULL DEFAULT 0,
+    around_lo INTEGER,
+    around_hi INTEGER,
     is_archived INTEGER NOT NULL DEFAULT 0,
     archived_at BIGINT,
     PRIMARY KEY (owner_type, owner_id, topic_id)
@@ -148,7 +152,11 @@ CREATE TABLE IF NOT EXISTS messages (
     deleted_at BIGINT,
     sync_origin TEXT NOT NULL DEFAULT 'local' CHECK (sync_origin IN ('local', 'hub')),
     remote_ordinal INTEGER,
-    PRIMARY KEY (owner_type, owner_id, topic_id, msg_id)
+    PRIMARY KEY (owner_type, owner_id, topic_id, msg_id),
+    CHECK (
+        (sync_origin = 'local' AND remote_ordinal IS NULL)
+        OR (sync_origin = 'hub' AND remote_ordinal IS NOT NULL AND remote_ordinal >= 0)
+    )
 );
 
 -- 消息富文本渲染缓存（随消息级联删除）
@@ -310,6 +318,15 @@ BEGIN
     DELETE FROM messages_fts WHERE rowid = new.rowid;
 END;
 
+CREATE TRIGGER IF NOT EXISTS after_messages_logical_restore
+AFTER UPDATE OF deleted_at ON messages
+WHEN old.deleted_at IS NOT NULL AND new.deleted_at IS NULL
+BEGIN
+    DELETE FROM messages_fts WHERE rowid = new.rowid;
+    INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id)
+    VALUES (new.rowid, new.msg_id, new.topic_id, new.content, new.owner_type, new.owner_id);
+END;
+
 -- ============================================================================
 -- 5. 查询索引
 -- ============================================================================
@@ -323,9 +340,20 @@ CREATE INDEX IF NOT EXISTS idx_emoticon_category
 CREATE INDEX IF NOT EXISTS idx_messages_topic_time
     ON messages(owner_type, owner_id, topic_id, timestamp DESC, msg_id DESC);
 
-CREATE INDEX IF NOT EXISTS idx_messages_topic_remote_ordinal
-    ON messages(owner_type, owner_id, topic_id, remote_ordinal)
+CREATE INDEX IF NOT EXISTS idx_messages_window_order
+    ON messages(
+        owner_type,
+        owner_id,
+        topic_id,
+        COALESCE(remote_ordinal, 9223372036854775807),
+        timestamp,
+        msg_id
+    )
     WHERE deleted_at IS NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_topic_remote_ordinal_unique
+    ON messages(owner_type, owner_id, topic_id, remote_ordinal)
+    WHERE deleted_at IS NULL AND remote_ordinal IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_group_members_agent
     ON group_members(agent_id);

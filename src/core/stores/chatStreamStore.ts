@@ -1,14 +1,14 @@
 import { defineStore } from "pinia";
-import { ref, computed, reactive, watch, onScopeDispose } from "vue";
-import { invoke, type Channel } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { ref, computed, reactive, onScopeDispose } from "vue";
+import { invoke, Channel } from "@tauri-apps/api/core";
 
 import { useChatSessionStore, type ConversationKey, type ConversationOwnerType } from "./chatSessionStore";
 import { useAssistantStore } from "./assistant";
 import { useAvatarStore } from "./avatar";
 import { useTopicStore } from "./topicListManager";
-import { useChatHistoryStore } from "./chatHistoryStore";
+import { useHubStore } from "./hubStore";
 import { useNotificationStore } from "./notification";
+import { HUB_PENDING_PLACEHOLDER_PREFIX } from "../hub/contracts";
 import { useChatPreferencesStore } from "../../features/chat/preferences/store";
 import { triggerMessageHaptic } from "../utils/nativeHaptics";
 import type {
@@ -22,7 +22,6 @@ import type {
   MessageShell,
   InterruptRequestDto,
   GroupTurnSnapshotDto,
-  HubActivityItem,
   ReconnectChatStreamsDto,
   StreamBlock,
   StreamEventDto,
@@ -35,7 +34,17 @@ interface StreamTerminalTombstone {
   terminalAt: number;
 }
 
-type TopicIdentity = Pick<ConversationKey, "ownerType" | "ownerId" | "topicId">;
+export type StreamTopicIdentity = Pick<ConversationKey, "ownerType" | "ownerId" | "topicId">;
+type TopicIdentity = StreamTopicIdentity;
+
+export interface StreamWindowBridge {
+  findMessage: (topic: TopicIdentity, messageId: string) => ChatMessage | undefined;
+  noteMessageChange: (topic: TopicIdentity, messageId: string) => void;
+  projectLiveMessage: (topic: TopicIdentity, message: ChatMessage) => void;
+  onStreamFinished: (topic: TopicIdentity, messageId: string) => void;
+  reconcileWindow: () => Promise<void>;
+}
+
 type PlaceholderKey = TopicIdentity & { messageId: string };
 type PlaceholderResult = PlaceholderKey & { state: "pending" | "unresolved" | "committed" | "missing" };
 
@@ -84,8 +93,6 @@ function buildTailSnapshotOp(block: StreamBlock | null, mode: TailRenderMode): T
 }
 
 export const useChatStreamStore = defineStore("chatStream", () => {
-  const streamingMessageKey = ref<string | null>(null);
-
   const conversationMapKey = (
     ownerId: string,
     ownerType: ConversationOwnerType,
@@ -123,12 +130,13 @@ export const useChatStreamStore = defineStore("chatStream", () => {
   const groupConsumerRevisions = new Map<string, number>();
   const activeRequests = reactive(new Map<string, Set<string>>());
   const requestConsumerRevisions = new Map<string, number>();
-  const hubRemoteActivities = ref<HubActivityItem[]>([]);
-  const OPTIMISTIC_HUB_PLACEHOLDER_PREFIX = "__hub_pending__:";
   const OPTIMISTIC_HUB_TIMEOUT_MS = 15_000;
   interface OptimisticHubPlaceholder {
     id: string;
-    userMsgId: string;
+    triggerMsgId: string;
+    anchorUserMsgId: string | null;
+    baselineAssistantIds: Set<string>;
+    startedAt: number;
     message: ChatMessage;
     timer: ReturnType<typeof setTimeout>;
   }
@@ -142,75 +150,29 @@ export const useChatStreamStore = defineStore("chatStream", () => {
   let receiptEventConversations: Set<string> | null = null;
   let receiptEventMessages: Set<string> | null = null;
   let receiptRequestKeys: Set<string> | null = null;
-  let hubActivityUnlisten: UnlistenFn | null = null;
+  let windowBridge: StreamWindowBridge | null = null;
   let disposed = false;
 
-  const notificationStore = useNotificationStore();
+  const hubStore = useHubStore();
 
-  void listen<HubActivityItem[]>("vcp-hub-activity", ({ payload }) => {
-    if (disposed) return;
-    if (notificationStore.hubStatus.standaloneMode || notificationStore.hubStatus.state === "disabled") {
-      hubRemoteActivities.value = [];
-      return;
-    }
-    if (!Array.isArray(payload)) {
-      hubRemoteActivities.value = [];
-      return;
-    }
-    hubRemoteActivities.value = payload.filter(
-      (item): item is HubActivityItem =>
-        Boolean(item)
-        && (item.ownerType === "agent" || item.ownerType === "group")
-        && typeof item.ownerId === "string"
-        && item.ownerId.length > 0
-        && typeof item.topicId === "string"
-        && item.topicId.length > 0,
-    );
-  })
-    .then((unlisten) => {
-      if (disposed) unlisten();
-      else hubActivityUnlisten = unlisten;
-    })
-    .catch(() => {});
+  const bindWindowBridge = (bridge: StreamWindowBridge): (() => void) => {
+    windowBridge = bridge;
+    return () => {
+      if (windowBridge === bridge) {
+        windowBridge = null;
+      }
+    };
+  };
 
   const clearAllOptimisticHubPlaceholders = () => {
-    const history = useChatHistoryStore();
-    const loaded = history.loadedConversationKey;
-    for (const [convKey, entry] of optimisticHubPlaceholders.entries()) {
+    for (const entry of optimisticHubPlaceholders.values()) {
       clearTimeout(entry.timer);
-      if (loaded && conversationMapKey(loaded.ownerId, loaded.ownerType, loaded.topicId) === convKey) {
-        history.removeTransientMessage(loaded, entry.id);
-      }
     }
     optimisticHubPlaceholders.clear();
   };
 
-  const stopHubActivityWatch = watch(
-    () => [notificationStore.hubStatus.standaloneMode, notificationStore.hubStatus.state] as const,
-    ([standaloneMode, state]) => {
-      if (standaloneMode || (state !== "online" && state !== "reconciling")) {
-        hubRemoteActivities.value = [];
-        clearAllOptimisticHubPlaceholders();
-      }
-    },
-    { flush: "sync" },
-  );
-
-  const remoteBusyTopicKeys = computed(() => {
-    const keys = new Set<string>();
-    for (const item of hubRemoteActivities.value) {
-      keys.add(conversationMapKey(item.ownerId, item.ownerType, item.topicId));
-    }
-    return keys;
-  });
-
-  const remoteBusyOwnerKeys = computed(() => {
-    const keys = new Set<string>();
-    for (const item of hubRemoteActivities.value) {
-      keys.add(`${item.ownerType}:${item.ownerId}`);
-    }
-    return keys;
-  });
+  const remoteBusyTopicKeys = computed(() => hubStore.remoteBusyTopicKeys);
+  const remoteBusyOwnerKeys = computed(() => hubStore.remoteBusyOwnerKeys);
 
   function isStreamDebugEnabled(): boolean {
     return Boolean(import.meta.env.DEV && (window as any).__VCP_STREAM_DEBUG__);
@@ -888,14 +850,6 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     };
   }
 
-  const activeStreamSets = computed(() => {
-    const sets: Record<string, Set<string>> = {};
-    for (const [key, streams] of Object.entries(sessionActiveStreams.value)) {
-      sets[key] = new Set(streams);
-    }
-    return sets;
-  });
-
   const activeStreamKeySet = computed(() => {
     const keys = new Set<string>();
     for (const [conversationKey, streams] of Object.entries(
@@ -916,19 +870,6 @@ export const useChatStreamStore = defineStore("chatStream", () => {
   ): boolean {
     return activeStreamKeySet.value.has(
       streamMessageMapKey(ownerId, ownerType, topicId, messageId),
-    );
-  }
-
-  function isMessageActiveInSession(
-    ownerId: string,
-    ownerType: ConversationOwnerType,
-    topicId: string,
-    messageId: string,
-  ): boolean {
-    return (
-      activeStreamSets.value[conversationMapKey(ownerId, ownerType, topicId)]?.has(
-        messageId,
-      ) ?? false
     );
   }
 
@@ -1041,24 +982,29 @@ export const useChatStreamStore = defineStore("chatStream", () => {
 
   function beginOptimisticHubThinking(
     key: TopicIdentity,
-    userMsgId: string,
-    userMsgTimestamp?: number,
+    triggerMsgId: string,
+    triggerTimestamp?: number,
+    options?: {
+      anchorUserMsgId?: string | null;
+      baselineAssistantIds?: Iterable<string>;
+    },
   ): void {
-    if (disposed || key.ownerType !== "agent" || !userMsgId) return;
+    if (disposed || key.ownerType !== "agent" || !triggerMsgId) return;
     const convKey = conversationMapKey(key.ownerId, key.ownerType, key.topicId);
     // If desktop already opened a live stream for this topic, do not add a duplicate placeholder.
     if ((sessionActiveStreams.value[convKey]?.length ?? 0) > 0) return;
 
     clearOptimisticHubThinking(key);
 
-    const agent = useAssistantStore().agents.find(a => a.id === key.ownerId);
-    const placeholderId = `${OPTIMISTIC_HUB_PLACEHOLDER_PREFIX}${userMsgId}`;
+    const agent = assistantStore.agents.find(a => a.id === key.ownerId);
+    const placeholderId = `${HUB_PENDING_PLACEHOLDER_PREFIX}${triggerMsgId}`;
+    const startedAt = Date.now();
     const placeholder = reactive<ChatMessage>({
       id: placeholderId,
       role: "assistant",
       name: agent?.name,
       content: "",
-      timestamp: Math.max(Date.now(), (userMsgTimestamp ?? 0) + 1),
+      timestamp: Math.max(startedAt, (triggerTimestamp ?? 0) + 1),
       isThinking: true,
       agentId: key.ownerId,
       isGroupMessage: false,
@@ -1070,70 +1016,56 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     });
 
     const timer = setTimeout(() => {
-      clearOptimisticHubThinking(key, userMsgId);
+      clearOptimisticHubThinking(key, triggerMsgId);
     }, OPTIMISTIC_HUB_TIMEOUT_MS);
 
     optimisticHubPlaceholders.set(convKey, {
       id: placeholderId,
-      userMsgId,
+      triggerMsgId,
+      anchorUserMsgId: options?.anchorUserMsgId ?? triggerMsgId,
+      baselineAssistantIds: new Set(options?.baselineAssistantIds ?? []),
+      startedAt,
       message: placeholder,
       timer,
     });
-
-    const history = useChatHistoryStore();
-    const loaded = history.loadedConversationKey;
-    if (
-      loaded
-      && loaded.ownerId === key.ownerId
-      && loaded.ownerType === key.ownerType
-      && loaded.topicId === key.topicId
-      && sessionStore.isConversationCurrent(loaded)
-    ) {
-      history.projectLiveMessage(loaded, placeholder);
-    }
   }
 
-  function clearOptimisticHubThinking(key: TopicIdentity, userMsgId?: string): void {
+  function clearOptimisticHubThinking(key: TopicIdentity, triggerMsgId?: string): void {
     const convKey = conversationMapKey(key.ownerId, key.ownerType, key.topicId);
     const existing = optimisticHubPlaceholders.get(convKey);
     if (!existing) return;
-    if (userMsgId && existing.userMsgId !== userMsgId) return;
+    if (triggerMsgId && existing.triggerMsgId !== triggerMsgId) return;
     clearTimeout(existing.timer);
     optimisticHubPlaceholders.delete(convKey);
-    const history = useChatHistoryStore();
-    const loaded = history.loadedConversationKey;
-    if (
-      loaded
-      && loaded.ownerId === key.ownerId
-      && loaded.ownerType === key.ownerType
-      && loaded.topicId === key.topicId
-      && sessionStore.isConversationCurrent(loaded)
-    ) {
-      history.removeTransientMessage(loaded, existing.id);
-    }
   }
 
-  function adoptOptimisticHubPlaceholder(
+  /**
+   * When reconcileWindow returns persisted SQLite rows, immediately drop any
+   * optimistic Hub placeholder whose real assistant reply has already landed
+   * (prevents up-to-15s ghost placeholder when vcp-hub-topic-updated beats Channel end).
+   */
+  function reconcileOptimisticHubPlaceholder(
     key: TopicIdentity,
-    realMessage: ChatMessage,
-  ): boolean {
+    persistedRows: ChatMessage[],
+  ): void {
     const convKey = conversationMapKey(key.ownerId, key.ownerType, key.topicId);
     const existing = optimisticHubPlaceholders.get(convKey);
-    if (!existing) return false;
-    clearTimeout(existing.timer);
-    optimisticHubPlaceholders.delete(convKey);
-    const history = useChatHistoryStore();
-    const loaded = history.loadedConversationKey;
-    if (
-      loaded
-      && loaded.ownerId === key.ownerId
-      && loaded.ownerType === key.ownerType
-      && loaded.topicId === key.topicId
-      && sessionStore.isConversationCurrent(loaded)
-    ) {
-      return history.replaceOptimisticPlaceholder(loaded, existing.id, realMessage);
+    if (!existing) return;
+
+    const anchorIdx = existing.anchorUserMsgId
+      ? persistedRows.findIndex(row => row.id === existing.anchorUserMsgId)
+      : -1;
+    const scanStart = anchorIdx !== -1 ? anchorIdx + 1 : 0;
+
+    for (let i = scanStart; i < persistedRows.length; i++) {
+      const row = persistedRows[i];
+      if (row.role !== "assistant") continue;
+      if (existing.baselineAssistantIds.has(row.id)) continue;
+      if (anchorIdx !== -1 || row.timestamp >= existing.startedAt - 5_000) {
+        clearOptimisticHubThinking(key);
+        return;
+      }
     }
-    return false;
   }
 
   function getActiveTailMessages(key: TopicIdentity): ChatMessage[] {
@@ -1205,7 +1137,7 @@ export const useChatStreamStore = defineStore("chatStream", () => {
       sessionStore.currentSelectedItem.type,
       sessionStore.currentTopicId,
     );
-    return activeStreamSets.value[key] || new Set<string>();
+    return new Set(sessionActiveStreams.value[key] ?? []);
   });
 
   const isGroupGenerating = computed(() => {
@@ -1318,7 +1250,6 @@ export const useChatStreamStore = defineStore("chatStream", () => {
   ) => {
     const messageKey = streamMessageMapKey(ownerId, ownerType, topicId, messageId);
     recordStreamTerminalTombstone(messageKey);
-    if (streamingMessageKey.value === messageKey) streamingMessageKey.value = null;
     removeSessionStream(ownerId, ownerType, topicId, messageId, true);
   };
 
@@ -1433,21 +1364,44 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     if (event.consumerRevision > currentRevision) {
       clearRAFUpdate(messageKey, false);
     }
+
+    const topicIdentity: TopicIdentity = { ownerId, ownerType, topicId };
+    const isDetachedEnd =
+      type === "end" && (event.finishReason === "detached" || ctx.detached === true);
+
+    if (isDetachedEnd) {
+      // Local SSE disconnect detach: NEVER write 24h tombstone and NEVER mark durable finishReason.
+      // Only release local active state so SSE reconnect can resume the exact same reply_id seamlessly.
+      clearOptimisticHubThinking(topicIdentity);
+      clearRAFUpdate(messageKey, true);
+      const detachedMsg = activeStreamMessages.get(messageKey)
+        ?? windowBridge?.findMessage(topicIdentity, actualMessageId);
+      if (detachedMsg) {
+        detachedMsg.isThinking = false;
+        detachedMsg.isReconnecting = false;
+        detachedMsg.streamRecoveryState = undefined;
+        detachedMsg.isStopping = false;
+      }
+      removeSessionStream(ownerId, ownerType, topicId, actualMessageId, true);
+      return;
+    }
+
     streamConsumerRevisions.set(messageKey, event.consumerRevision);
     if (type === "end") recordStreamTerminalTombstone(messageKey);
     if (type === "end" || type === "thinking") {
-      useChatHistoryStore().noteMessageChange({ ownerId, ownerType, topicId }, actualMessageId);
+      windowBridge?.noteMessageChange(topicIdentity, actualMessageId);
+    }
+
+    // Clear optimistic Hub placeholder BEFORE projecting any real stream event (including fast `end`)
+    // so the placeholder and real bubble can never coexist in a single render frame.
+    if (type === "thinking" || type === "aurora" || type === "end") {
+      clearOptimisticHubThinking(topicIdentity);
     }
 
     let msg = activeStreamMessages.get(messageKey);
     if (!msg) {
-      const history = useChatHistoryStore();
-      const loaded = history.loadedConversationKey;
-      if (loaded && loaded.ownerId === ownerId && loaded.ownerType === ownerType
-        && loaded.topicId === topicId && sessionStore.isConversationCurrent(loaded)) {
-        msg = history.currentChatHistory.find(message => message.id === actualMessageId);
-        if (msg) activeStreamMessages.set(messageKey, msg);
-      }
+      msg = windowBridge?.findMessage(topicIdentity, actualMessageId);
+      if (msg) activeStreamMessages.set(messageKey, msg);
     }
     const consumerRevision = streamConsumerRevisions.get(messageKey);
     const ownsConsumer = () => !disposed
@@ -1474,11 +1428,6 @@ export const useChatStreamStore = defineStore("chatStream", () => {
       activeStreamMessages.set(messageKey, msg!);
     }
 
-    const adoptedPlaceholder =
-      (type === "thinking" || type === "aurora")
-        ? adoptOptimisticHubPlaceholder({ ownerId, ownerType, topicId }, msg!)
-        : false;
-
     if (isNewStream) {
       // thinking follows admission of a new reply. A snapshot, terminal replay
       // or reattached request may be new to this WebView only.
@@ -1491,10 +1440,12 @@ export const useChatStreamStore = defineStore("chatStream", () => {
       }
     }
 
-    if (!adoptedPlaceholder && (isNewStream || type === "thinking" || type === "aurora" || type === "end")) {
+    if (isNewStream || type === "thinking" || type === "aurora" || type === "end") {
       // 回调：通知 UI 列表插入或兜底恢复活跃流消息（projectLiveMessage 在对象已存在时零成本短路）
       if (callbacks?.onMessageCreated) {
         callbacks.onMessageCreated(msg!, topicId);
+      } else {
+        windowBridge?.projectLiveMessage(topicIdentity, msg!);
       }
     }
 
@@ -1504,9 +1455,6 @@ export const useChatStreamStore = defineStore("chatStream", () => {
       msg!.isReconnecting = false;
       msg!.streamRecoveryState = undefined;
       addSessionStream(ownerId, ownerType, topicId, actualMessageId);
-      if (!streamingMessageKey.value) {
-        streamingMessageKey.value = messageKey;
-      }
     } else if (type === "reconnecting" || type === "connected" || type === "stopping") {
       msg!.isThinking = false;
       msg!.isReconnecting = type === "reconnecting";
@@ -1685,9 +1633,6 @@ export const useChatStreamStore = defineStore("chatStream", () => {
 
       if (finishReason) msg!.finishReason = finishReason;
 
-      if (streamingMessageKey.value === messageKey)
-        streamingMessageKey.value = null;
-
       if (msg) {
         msg!.isThinking = false;
         msg!.isReconnecting = false;
@@ -1696,6 +1641,18 @@ export const useChatStreamStore = defineStore("chatStream", () => {
         if (event.timestamp) {
           msg!.timestamp = event.timestamp;
         }
+        if (event.remoteOrdinal !== undefined && event.remoteOrdinal !== null) {
+          msg!.remoteOrdinal = event.remoteOrdinal;
+        }
+        if (event.syncOrigin === "local" || event.syncOrigin === "hub") {
+          msg!.syncOrigin = event.syncOrigin;
+        }
+        if (typeof event.contentHash === "string" && event.contentHash.length > 0) {
+          msg!.content_hash = event.contentHash;
+        }
+        if (typeof event.updatedAt === "number" && Number.isFinite(event.updatedAt)) {
+          msg!.updatedAt = event.updatedAt;
+        }
 
         // 定义闭环终结函数，保证在 blocks 赋值完成后才移除活动流状态
         const finalizeStream = (blocks?: ContentBlock[]) => {
@@ -1703,7 +1660,13 @@ export const useChatStreamStore = defineStore("chatStream", () => {
           // 解析失败时保留已有展示；只有完整结果到达才释放旧尾部。
           if (blocks) replaceRenderProjection(msg!, blocks);
           removeSessionStream(ownerId, ownerType, topicId, actualMessageId);
-          if (!ctx.replayed) callbacks?.onStreamFinished?.(actualMessageId, topicId);
+          if (!ctx.replayed) {
+            if (callbacks?.onStreamFinished) {
+              callbacks.onStreamFinished(actualMessageId, topicId);
+            } else {
+              windowBridge?.onStreamFinished(topicIdentity, actualMessageId);
+            }
+          }
           if (playCompletionFeedback && chatPreferences.messageHapticsEnabled) triggerMessageHaptic('complete');
         };
 
@@ -1851,10 +1814,7 @@ export const useChatStreamStore = defineStore("chatStream", () => {
 
   onScopeDispose(() => {
     disposed = true;
-    stopHubActivityWatch();
-    hubActivityUnlisten?.();
-    hubActivityUnlisten = null;
-    hubRemoteActivities.value = [];
+    windowBridge = null;
     for (const entry of optimisticHubPlaceholders.values()) {
       clearTimeout(entry.timer);
     }
@@ -1886,10 +1846,11 @@ export const useChatStreamStore = defineStore("chatStream", () => {
 
   const createOutputChannel = (): Channel<StreamEventDto> => {
     const epoch = ++connectionEpoch;
-    const channel = useChatHistoryStore().makeStreamChannel(null);
-    const handleEvent = channel.onmessage;
+    const channel = new Channel<StreamEventDto>();
     channel.onmessage = event => {
-      if (!disposed && epoch === connectionEpoch) handleEvent(event);
+      if (!disposed && epoch === connectionEpoch) {
+        void processStreamEvent(event);
+      }
     };
     reconnectChannel = channel;
     return channel;
@@ -1997,7 +1958,9 @@ export const useChatStreamStore = defineStore("chatStream", () => {
         // A whole group turn can start and finish while this consumer is away.
         // Reconcile the observed window even when no earlier request ID is known.
         try {
-          await useChatHistoryStore().reconcileWindow();
+          if (windowBridge) {
+            await windowBridge.reconcileWindow();
+          }
           if (!disposed) await resolvePreviousPlaceholders(previousActiveKeys, eventMessages);
         } catch (error) {
           if (!disposed) useNotificationStore().addNotification({
@@ -2031,13 +1994,10 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     preserveEventState: boolean,
   ): void {
     const { ownerId, topicId, msgId } = generation;
+    const topicIdentity: TopicIdentity = { ownerId, ownerType, topicId };
     const messageKey = streamMessageMapKey(ownerId, ownerType, topicId, msgId);
-    const history = useChatHistoryStore();
-    const loaded = history.loadedConversationKey;
-    const isLoaded = loaded?.ownerId === ownerId && loaded.ownerType === ownerType
-      && loaded.topicId === topicId && sessionStore.isConversationCurrent(loaded);
     let message = activeStreamMessages.get(messageKey);
-    if (!message && isLoaded) message = history.currentChatHistory.find(item => item.id === msgId);
+    if (!message) message = windowBridge?.findMessage(topicIdentity, msgId);
     if (!message) {
       message = reactive<ChatMessage>({
         id: msgId,
@@ -2056,7 +2016,7 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     if (generation.createdAt > 0) message.timestamp = generation.createdAt;
     message.shell = computeShell({ role: message.role, agentId: message.agentId, name: message.name ?? undefined });
     activeStreamMessages.set(messageKey, message);
-    if (isLoaded) history.projectLiveMessage(loaded, message);
+    windowBridge?.projectLiveMessage(topicIdentity, message);
     // 只有没有事件状态的冷占位才表示等待接管；已有消息状态由生产者继续控制。
     if (!preserveEventState && !streamConsumerRevisions.has(messageKey)) {
       message.isReconnecting = !generation.stopRequested;
@@ -2067,13 +2027,11 @@ export const useChatStreamStore = defineStore("chatStream", () => {
   }
 
   return {
-    streamingMessageKey,
     sessionActiveStreams,
     activeStreamMessages,
     activeStreamingIds,
     activeStreamKeySet,
     isMessageActive,
-    isMessageActiveInSession,
     getActiveStreamMessage,
     isGroupGenerating,
     currentGroupTurn,
@@ -2081,14 +2039,16 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     isConversationBusy,
     isConversationPreparing,
     isOwnerBusy,
-    hubRemoteActivities,
     generatingTopicKeys,
     isTopicGenerating,
     isTopicRemoteGenerating,
     hasOptimisticHubThinking,
     beginOptimisticHubThinking,
     clearOptimisticHubThinking,
+    clearAllOptimisticHubPlaceholders,
+    reconcileOptimisticHubPlaceholder,
     getActiveTailMessages,
+    bindWindowBridge,
     generatingOwnerKeys,
     isOwnerGenerating,
     activityInventoryKnown,

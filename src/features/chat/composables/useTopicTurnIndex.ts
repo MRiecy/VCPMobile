@@ -1,6 +1,5 @@
 import { computed, nextTick, onScopeDispose, ref, watch, type Ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useChatSessionStore, type ConversationKey } from "../../../core/stores/chatSessionStore";
 import { useChatHistoryStore } from "../../../core/stores/chatHistoryStore";
 import { useNotificationStore } from "../../../core/stores/notification";
@@ -44,6 +43,7 @@ export function formatTurnTime(timestamp: number, now = Date.now()): string {
 export function useTopicTurnIndex(options: {
   activeViewportMessageId: Readonly<Ref<string | null>>;
   scrollToMessage: (msgId: string, scrollOptions?: ScrollToMessageOptions) => boolean;
+  beginJumpGuard?: () => () => void;
 }) {
   const sessionStore = useChatSessionStore();
   const historyStore = useChatHistoryStore();
@@ -57,21 +57,11 @@ export function useTopicTurnIndex(options: {
 
   let fetchGeneration = 0;
   let jumpGeneration = 0;
-  let refreshTimer: number | null = null;
-  let unlistenHubTopic: UnlistenFn | null = null;
   let disposed = false;
-
-  const clearRefreshTimer = () => {
-    if (refreshTimer !== null) {
-      window.clearTimeout(refreshTimer);
-      refreshTimer = null;
-    }
-  };
 
   const resetIndex = () => {
     fetchGeneration += 1;
     jumpGeneration += 1;
-    clearRefreshTimer();
     turns.value = [];
     totalTurns.value = 0;
     truncated.value = false;
@@ -105,42 +95,17 @@ export function useTopicTurnIndex(options: {
     }
   };
 
-  const scheduleRefresh = (key: ConversationKey, delayMs = 250) => {
-    clearRefreshTimer();
-    refreshTimer = window.setTimeout(() => {
-      refreshTimer = null;
-      if (!disposed && historyStore.ready && sessionStore.isConversationCurrent(key)) {
-        void fetchTurnIndex(key);
-      }
-    }, delayMs);
-  };
-
-  void listen<{
-    ownerType: string;
-    ownerId: string;
-    topicId: string;
-  }>("vcp-hub-topic-updated", ({ payload }) => {
-    if (disposed || !payload) return;
-    const key = sessionStore.currentConversationKey;
-    if (
-      !key
-      || !historyStore.ready
-      || key.ownerType !== payload.ownerType
-      || key.ownerId !== payload.ownerId
-      || key.topicId !== payload.topicId
-    ) {
-      return;
-    }
-    scheduleRefresh(key, 60);
-  }).then((unlisten) => {
-    if (disposed) unlisten();
-    else unlistenHubTopic = unlisten;
-  }).catch(() => {});
-
+  // 零 listen / 零双防抖：仅订阅 chatWindow 的单调窗口提交版本号与会话身份。
   watch(
-    [() => sessionStore.currentConversationKey, () => historyStore.ready],
-    ([key, ready], previous) => {
+    [
+      () => sessionStore.currentConversationKey,
+      () => historyStore.ready,
+      () => historyStore.windowCommitVersion,
+    ],
+    ([key, ready, commitVersion], previous) => {
       const prevKey = previous?.[0] ?? null;
+      const prevReady = previous?.[1] ?? false;
+      const prevCommitVersion = previous?.[2];
       const conversationChanged =
         prevKey?.ownerId !== key?.ownerId
         || prevKey?.ownerType !== key?.ownerType
@@ -150,24 +115,15 @@ export function useTopicTurnIndex(options: {
       if (!key || conversationChanged) {
         resetIndex();
       }
-      if (key && ready && (conversationChanged || !previous?.[1])) {
+      if (
+        key
+        && ready
+        && (conversationChanged || !prevReady || commitVersion !== prevCommitVersion)
+      ) {
         void fetchTurnIndex(key);
       }
     },
     { immediate: true },
-  );
-
-  watch(
-    [
-      () => sessionStore.currentTopic?.msgCount,
-      () => sessionStore.currentTopic?.updatedAt,
-      () => notificationStore.hubStatus.state,
-    ],
-    () => {
-      const key = sessionStore.currentConversationKey;
-      if (!key || !historyStore.ready) return;
-      scheduleRefresh(key);
-    },
   );
 
   const resolveIndexByMsgId = (list: TopicTurnIndexItem[], msgId: string): number => {
@@ -210,7 +166,7 @@ export function useTopicTurnIndex(options: {
       if (visibleIdx !== -1) return visibleIdx;
     }
 
-    const anchorId = sessionStore.acceptedWindow?.anchorId;
+    const anchorId = historyStore.activeAnchorId;
     if (anchorId) {
       const anchorIdx = resolveIndexByMsgId(list, anchorId);
       if (anchorIdx !== -1) return anchorIdx;
@@ -234,6 +190,7 @@ export function useTopicTurnIndex(options: {
       }
     }
 
+    const releaseJumpGuard = options.beginJumpGuard?.();
     try {
       const result = await historyStore.jumpToMessage(turn.msgId);
       if (
@@ -258,14 +215,13 @@ export function useTopicTurnIndex(options: {
         message: error instanceof Error ? error.message : String(error),
         toastOnly: true,
       });
+    } finally {
+      releaseJumpGuard?.();
     }
   };
 
   onScopeDispose(() => {
     disposed = true;
-    clearRefreshTimer();
-    unlistenHubTopic?.();
-    unlistenHubTopic = null;
   });
 
   return {

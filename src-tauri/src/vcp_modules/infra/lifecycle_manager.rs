@@ -126,6 +126,13 @@ pub async fn bootstrap(app: &AppHandle) -> Result<(), String> {
     };
     crate::vcp_modules::boot_trace::boot_mark(&handle, "rs:read_settings_done");
 
+    // Seed initial Hub config synchronously BEFORE `CoreStatus::Ready` so `standaloneMode`
+    // is authoritative before any UI write or Outbox tracking check can occur.
+    crate::vcp_modules::hub::ports::HubControlPort::seed_initial_config(
+        &handle,
+        settings.hub.clone(),
+    );
+
     // Tool authorization is an offline policy and must be ready before any catalog read or
     // network reconciliation. Distributed being disabled must not hide persisted grants or
     // migration warnings from the plugin center.
@@ -374,6 +381,8 @@ pub struct SystemSnapshot {
     #[serde(rename = "logConfigurationError")]
     pub log_configuration_error: Option<String>,
     pub hub: crate::vcp_modules::hub::HubStatusSnapshot,
+    #[serde(rename = "hubActivities")]
+    pub hub_activities: Vec<crate::vcp_modules::hub::HubActivityItem>,
     pub lifecycle: Option<crate::vcp_modules::infra::lifecycle_state::LifecycleSnapshot>,
     #[serde(rename = "databaseRecovery")]
     pub database_recovery:
@@ -411,7 +420,8 @@ pub async fn get_system_snapshot(
         None
     };
 
-    let hub = crate::vcp_modules::hub::get_hub_status_snapshot(&app).await;
+    let hub = crate::vcp_modules::hub::ports::HubControlPort::status_snapshot(&app);
+    let hub_activities = crate::vcp_modules::hub::ports::HubControlPort::activities_snapshot(&app);
 
     Ok(SystemSnapshot {
         core,
@@ -419,6 +429,7 @@ pub async fn get_system_snapshot(
         log,
         log_configuration_error,
         hub,
+        hub_activities,
         lifecycle: state
             .lifecycle_snapshot
             .read()

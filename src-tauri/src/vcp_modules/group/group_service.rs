@@ -758,7 +758,9 @@ pub async fn create_group(
         refresh_topic_activity(&mut tx, &key).await?;
     }
 
-    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(&app_handle);
+    let hub_tracking =
+        crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(&app_handle);
+    let mut recorded = false;
     if hub_tracking {
         let mut create_config = group_config_to_hub_json(&config);
         if let Some(obj) = create_config.as_object_mut() {
@@ -779,24 +781,32 @@ pub async fn create_group(
                 ),
             );
         }
-        crate::vcp_modules::hub::outbox::enqueue_owner_create_in_tx(
+        recorded |= crate::vcp_modules::hub::ports::HubMutationPort::record_in_tx(
             &mut tx,
-            "group",
-            &group_id,
-            &config.name,
-            create_config,
+            true,
+            crate::vcp_modules::hub::ports::HubMutation::OwnerCreate {
+                owner_type: "group",
+                owner_id: &group_id,
+                name: &config.name,
+                config: create_config,
+            },
         )
         .await?;
         for topic in &config.topics {
             let key = TopicKey::new("group", &group_id, &topic.id);
-            crate::vcp_modules::hub::outbox::enqueue_topic_create_in_tx(&mut tx, &key, &topic.name)
-                .await?;
+            recorded |= crate::vcp_modules::hub::ports::HubMutationPort::record_in_tx(
+                &mut tx,
+                true,
+                crate::vcp_modules::hub::ports::HubMutation::TopicCreate {
+                    key: &key,
+                    title: &topic.name,
+                },
+            )
+            .await?;
         }
     }
     tx.commit().await.map_err(|e| e.to_string())?;
-    if hub_tracking {
-        crate::vcp_modules::hub::outbox::notify_outbox_for_app(&app_handle);
-    }
+    crate::vcp_modules::hub::ports::HubMutationPort::notify_if_recorded(&app_handle, recorded);
     state.insert_cache_if_current(group_id, config.clone(), cache_generation);
     Ok(config)
 }
@@ -826,7 +836,8 @@ async fn internal_write_group_config<R: Runtime>(
 ) -> Result<GroupConfig, String> {
     let cache_generation = state.current_cache_generation();
     let db_state = app_handle.state::<DbState>();
-    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(app_handle);
+    let hub_tracking =
+        crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(app_handle);
 
     let now = crate::vcp_modules::infra::utils::now_millis();
 
@@ -1077,11 +1088,14 @@ async fn internal_write_group_config<R: Runtime>(
                 );
             }
             if !patch_obj.is_empty() {
-                crate::vcp_modules::hub::outbox::enqueue_owner_patch_in_tx(
+                crate::vcp_modules::hub::ports::HubMutationPort::record_in_tx(
                     &mut tx,
-                    "group",
-                    group_id,
-                    patch_obj,
+                    true,
+                    crate::vcp_modules::hub::ports::HubMutation::OwnerPatch {
+                        owner_type: "group",
+                        owner_id: group_id,
+                        patch: patch_obj,
+                    },
                 )
                 .await?;
             }
@@ -1089,9 +1103,10 @@ async fn internal_write_group_config<R: Runtime>(
     }
 
     tx.commit().await.map_err(|e| e.to_string())?;
-    if any_changed && hub_tracking {
-        crate::vcp_modules::hub::outbox::notify_outbox_for_app(app_handle);
-    }
+    crate::vcp_modules::hub::ports::HubMutationPort::notify_if_recorded(
+        app_handle,
+        any_changed && hub_tracking,
+    );
     state.insert_cache_if_current(
         group_id.to_string(),
         canonical_config.clone(),
@@ -1236,16 +1251,20 @@ pub async fn delete_group_internal<R: Runtime>(
         .await
         .map_err(|e| e.to_string())?;
 
-    let hub_tracking = crate::vcp_modules::hub::outbox::is_hub_tracking_enabled_for_app(app_handle);
-    if hub_tracking {
-        crate::vcp_modules::hub::outbox::enqueue_owner_delete_in_tx(&mut tx, "group", group_id)
-            .await?;
-    }
+    let hub_tracking =
+        crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(app_handle);
+    let recorded = crate::vcp_modules::hub::ports::HubMutationPort::record_in_tx(
+        &mut tx,
+        hub_tracking,
+        crate::vcp_modules::hub::ports::HubMutation::OwnerDelete {
+            owner_type: "group",
+            owner_id: group_id,
+        },
+    )
+    .await?;
 
     tx.commit().await.map_err(|e| e.to_string())?;
-    if hub_tracking {
-        crate::vcp_modules::hub::outbox::notify_outbox_for_app(app_handle);
-    }
+    crate::vcp_modules::hub::ports::HubMutationPort::notify_if_recorded(app_handle, recorded);
     if let Some(turns) = app_handle.try_state::<crate::vcp_modules::vcp_client::ActiveGroupTurns>()
     {
         turns.cancel_owner("group", group_id);

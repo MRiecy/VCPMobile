@@ -1,4 +1,4 @@
-//! VChat Hub wire DTOs, loaded-range math, and status/progress snapshots.
+//! VChat Hub wire DTOs and status/progress snapshots.
 //!
 //! External `/hub/*` and `/ws-hub` field names are aligned with
 //! `rust_mobile_hub` (`Step 1` protocolVersion = 1).
@@ -7,117 +7,6 @@ use crate::vcp_modules::topic_types::TopicKey;
 use serde::{Deserialize, Serialize};
 
 pub const HUB_PROTOCOL_VERSION: u32 = 1;
-
-/// Continuous inclusive remote ordinal interval `[lo, hi]`.
-/// Serialized in `topics.loaded_ranges_json` as `[[lo, hi], ...]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct LoadedRange(pub i64, pub i64);
-
-impl LoadedRange {
-    #[inline]
-    pub const fn lo(self) -> i64 {
-        self.0
-    }
-
-    #[inline]
-    pub const fn hi(self) -> i64 {
-        self.1
-    }
-
-    #[inline]
-    pub const fn contains(self, ordinal: i64) -> bool {
-        ordinal >= self.0 && ordinal <= self.1
-    }
-}
-
-/// Parse `topics.loaded_ranges_json`, discarding malformed intervals and normalizing
-/// adjacent/overlapping segments (`next.lo <= cur.hi + 1`).
-pub fn parse_loaded_ranges(raw: &str) -> Vec<LoadedRange> {
-    let parsed: Vec<LoadedRange> = serde_json::from_str(raw).unwrap_or_default();
-    merge_loaded_ranges(parsed, None)
-}
-
-pub fn serialize_loaded_ranges(ranges: &[LoadedRange]) -> String {
-    serde_json::to_string(ranges).unwrap_or_else(|_| "[]".to_string())
-}
-
-/// Merge ranges strictly when `next.lo <= cur.hi + 1` (never bridges holes).
-pub fn merge_loaded_ranges(
-    mut ranges: Vec<LoadedRange>,
-    added: Option<LoadedRange>,
-) -> Vec<LoadedRange> {
-    if let Some(range) = added {
-        ranges.push(range);
-    }
-    ranges.retain(|r| r.0 >= 0 && r.1 >= r.0);
-    if ranges.is_empty() {
-        return ranges;
-    }
-    ranges.sort_unstable_by_key(|r| (r.0, r.1));
-    let mut merged: Vec<LoadedRange> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        if let Some(last) = merged.last_mut() {
-            if range.0 <= last.1.saturating_add(1) {
-                last.1 = last.1.max(range.1);
-                continue;
-            }
-        }
-        merged.push(range);
-    }
-    merged
-}
-
-/// Clamp loaded ranges against a new `remote_msg_count` without integer underflow.
-/// When `remote_msg_count <= 0`, returns an empty vec (`"[]"`).
-pub fn clamp_loaded_ranges(ranges: Vec<LoadedRange>, remote_msg_count: i64) -> Vec<LoadedRange> {
-    if remote_msg_count <= 0 {
-        return Vec::new();
-    }
-    let max_ordinal = remote_msg_count - 1;
-    let clamped = ranges
-        .into_iter()
-        .filter_map(|r| {
-            if r.0 < 0 || r.0 >= remote_msg_count {
-                return None;
-            }
-            let hi = r.1.min(max_ordinal);
-            (r.0 <= hi).then_some(LoadedRange(r.0, hi))
-        })
-        .collect();
-    merge_loaded_ranges(clamped, None)
-}
-
-pub fn is_fully_loaded(ranges: &[LoadedRange], remote_msg_count: i64) -> bool {
-    if remote_msg_count <= 0 {
-        return true;
-    }
-    ranges.len() == 1 && ranges[0].0 == 0 && ranges[0].1 >= remote_msg_count - 1
-}
-
-pub fn ranges_contain(ranges: &[LoadedRange], ordinal: i64) -> bool {
-    ranges.iter().any(|r| r.contains(ordinal))
-}
-
-pub fn segment_containing(ranges: &[LoadedRange], ordinal: i64) -> Option<LoadedRange> {
-    ranges.iter().copied().find(|r| r.contains(ordinal))
-}
-
-pub fn tail_range(ranges: &[LoadedRange]) -> Option<LoadedRange> {
-    ranges.last().copied()
-}
-
-/// Returns the last cached range ONLY if it represents an actual synced tail
-/// (either reaches `remote_msg_count - 1` or `last_synced_seq > 0`). An `Around`-only
-/// mid-history island (`last_synced_seq == 0 && hi + 1 < remote_count`) returns `None`.
-pub fn synced_tail_range(
-    loaded_ranges: &[LoadedRange],
-    remote_msg_count: Option<i64>,
-    last_synced_seq: i64,
-) -> Option<LoadedRange> {
-    let tail = loaded_ranges.last().copied()?;
-    let remote_count = remote_msg_count.unwrap_or(0).max(0);
-    (remote_count <= 0 || tail.hi() + 1 >= remote_count || last_synced_seq > 0).then_some(tail)
-}
 
 // ============================================================================
 // External `/hub/*` & `/ws-hub` Wire DTOs
@@ -203,9 +92,9 @@ pub struct HubTopicDto {
     #[serde(default)]
     pub message_change_seq: i64,
     #[serde(default)]
-    pub history_reset_seq: i64,
+    pub hub_epoch: String,
     #[serde(default)]
-    pub history_revision: String,
+    pub history_reset_seq: i64,
     #[serde(default)]
     pub is_archived: bool,
     #[serde(default)]
@@ -330,9 +219,9 @@ pub struct HubMessageDto {
 #[serde(rename_all = "camelCase")]
 pub struct HubTopicMessagesResponse {
     #[serde(default)]
-    pub history_reset_seq: i64,
+    pub hub_epoch: String,
     #[serde(default)]
-    pub history_revision: String,
+    pub history_reset_seq: i64,
     #[serde(default)]
     pub remote_msg_count: i64,
     #[serde(default)]
@@ -349,10 +238,6 @@ pub struct HubTopicMessagesResponse {
     pub history_reset: bool,
     #[serde(default)]
     pub too_many_changes: bool,
-    #[serde(default)]
-    pub tail_contiguous: Option<bool>,
-    #[serde(default)]
-    pub tail_end_ordinal: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -433,6 +318,8 @@ pub struct HubBulkTopicTarget {
 #[serde(rename_all = "camelCase")]
 pub struct HubBulkRequest {
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_epoch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topics: Option<Vec<HubBulkTopicTarget>>,
 }
@@ -447,6 +334,14 @@ pub enum HubBulkFrame {
         topic_id: String,
         #[serde(default)]
         incremental: bool,
+        #[serde(default)]
+        hub_epoch: String,
+        #[serde(default)]
+        history_reset_seq: i64,
+        #[serde(default)]
+        topic_seq: i64,
+        #[serde(default)]
+        remote_msg_count: i64,
     },
     Message(HubMessageDto),
     #[serde(rename_all = "camelCase")]
@@ -457,11 +352,13 @@ pub enum HubBulkFrame {
         #[serde(default)]
         incremental: bool,
         #[serde(default)]
+        hub_epoch: String,
+        #[serde(default)]
+        history_reset_seq: i64,
+        #[serde(default)]
         range_start: Option<i64>,
         #[serde(default)]
         range_end: Option<i64>,
-        #[serde(default)]
-        history_revision: String,
         #[serde(default)]
         remote_msg_count: i64,
         #[serde(default)]
@@ -611,6 +508,14 @@ pub struct HubLiveTurnEndEvent {
     pub error: Option<String>,
     #[serde(default)]
     pub message: Option<HubMessageDto>,
+    #[serde(default)]
+    pub hub_epoch: Option<String>,
+    #[serde(default)]
+    pub history_reset_seq: Option<i64>,
+    #[serde(default)]
+    pub topic_seq: Option<i64>,
+    #[serde(default)]
+    pub remote_msg_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -670,6 +575,8 @@ pub struct HubBulkProgress {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct HubStatusSnapshot {
+    #[serde(default)]
+    pub status_revision: u64,
     pub standalone_mode: bool,
     pub configured: bool,
     pub state: HubConnectionState,
@@ -1089,6 +996,10 @@ pub struct HubTurnAppendResponse {
     #[serde(default)]
     pub revision: String,
     #[serde(default)]
+    pub hub_epoch: String,
+    #[serde(default)]
+    pub history_reset_seq: i64,
+    #[serde(default)]
     pub remote_msg_count: i64,
     #[serde(default)]
     pub topic_seq: i64,
@@ -1113,41 +1024,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loaded_ranges_merge_only_adjacent_and_clamp_without_underflow() {
-        // Adjacent merges; gaps remain distinct
-        let merged = merge_loaded_ranges(
-            vec![LoadedRange(10, 19), LoadedRange(0, 9), LoadedRange(21, 30)],
-            None,
-        );
-        assert_eq!(merged, vec![LoadedRange(0, 19), LoadedRange(21, 30)]);
-
-        // Adding [20, 20] bridges the single-ordinal gap cleanly
-        let bridged = merge_loaded_ranges(merged, Some(LoadedRange(20, 20)));
-        assert_eq!(bridged, vec![LoadedRange(0, 30)]);
-        assert!(is_fully_loaded(&bridged, 31));
-        assert!(!is_fully_loaded(&bridged, 32));
-
-        // Zero count never underflows
-        assert_eq!(clamp_loaded_ranges(bridged.clone(), 0), Vec::new());
-        assert_eq!(clamp_loaded_ranges(bridged.clone(), -5), Vec::new());
-        assert!(is_fully_loaded(&[], 0));
-
-        // Shrink trims tail and drops out-of-range segments
-        let shrunk = clamp_loaded_ranges(vec![LoadedRange(0, 10), LoadedRange(15, 25)], 12);
-        assert_eq!(shrunk, vec![LoadedRange(0, 10)]);
-        let shrunk_mid = clamp_loaded_ranges(vec![LoadedRange(0, 10), LoadedRange(12, 25)], 15);
-        assert_eq!(shrunk_mid, vec![LoadedRange(0, 10), LoadedRange(12, 14)]);
-    }
-
-    #[test]
     fn bulk_frame_and_ws_frame_match_locked_wire_contract() {
-        let start_json = r#"{"type":"topic_start","ownerType":"agent","ownerId":"a1","topicId":"t1","historyResetSeq":2,"historyRevision":"ep1:2","remoteMsgCount":5,"topicSeq":42}"#;
+        let start_json = r#"{"type":"topic_start","ownerType":"agent","ownerId":"a1","topicId":"t1","hubEpoch":"ep1","historyResetSeq":2,"remoteMsgCount":5,"topicSeq":42}"#;
         let msg_json = r#"{"type":"message","id":"m1","role":"assistant","name":"Bot","speakerAgentId":null,"isGroupMessage":false,"groupId":null,"content":"hello","timestamp":1000,"updatedAt":1001,"finishReason":"stop","remoteOrdinal":0,"contentHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","attachments":[{"hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","name":"a.png","type":"image/png","size":123,"createdAt":1000,"hiddenInContext":true}],"liveReferences":[{"name":"spec.md","sourcePath":"proj:spec.md","liveSource":"workspace","hiddenInContext":false}]}"#;
-        let end_json = r#"{"type":"topic_end","ownerType":"agent","ownerId":"a1","topicId":"t1","count":1,"rangeStart":0,"rangeEnd":4,"historyResetSeq":2,"historyRevision":"ep1:2","remoteMsgCount":5,"topicSeq":42}"#;
+        let end_json = r#"{"type":"topic_end","ownerType":"agent","ownerId":"a1","topicId":"t1","count":1,"rangeStart":0,"rangeEnd":4,"hubEpoch":"ep1","historyResetSeq":2,"remoteMsgCount":5,"topicSeq":42}"#;
 
         match serde_json::from_str::<HubBulkFrame>(start_json).expect("topic_start") {
-            HubBulkFrame::TopicStart { topic_id, .. } => {
+            HubBulkFrame::TopicStart {
+                topic_id,
+                hub_epoch,
+                history_reset_seq,
+                topic_seq,
+                remote_msg_count,
+                ..
+            } => {
                 assert_eq!(topic_id, "t1");
+                assert_eq!(hub_epoch, "ep1");
+                assert_eq!(history_reset_seq, 2);
+                assert_eq!(topic_seq, 42);
+                assert_eq!(remote_msg_count, 5);
             }
             other => panic!("expected TopicStart, got {other:?}"),
         }
@@ -1164,14 +1059,20 @@ mod tests {
         }
         match serde_json::from_str::<HubBulkFrame>(end_json).expect("topic_end") {
             HubBulkFrame::TopicEnd {
+                hub_epoch,
+                history_reset_seq,
                 range_start,
                 range_end,
                 topic_seq,
+                remote_msg_count,
                 ..
             } => {
+                assert_eq!(hub_epoch, "ep1");
+                assert_eq!(history_reset_seq, 2);
                 assert_eq!(range_start, Some(0));
                 assert_eq!(range_end, Some(4));
                 assert_eq!(topic_seq, 42);
+                assert_eq!(remote_msg_count, 5);
             }
             other => panic!("expected TopicEnd, got {other:?}"),
         }

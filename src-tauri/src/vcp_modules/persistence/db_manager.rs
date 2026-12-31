@@ -474,7 +474,7 @@ async fn archive_corrupt_db(db_path: &Path) -> Result<PathBuf, String> {
 pub(crate) const V2_INITIAL_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0001_initial_schema.sql");
 
-async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), String> {
+pub(crate) async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), String> {
     // sqlx 内置迁移引擎：底层用 sqlite3_exec()，每份迁移单事务原子提交
     sqlx::migrate!("./migrations")
         .run(pool)
@@ -912,7 +912,7 @@ fn merge_hub_and_local_search_results(
 #[tauri::command]
 pub async fn search_messages_fts(
     db_state: tauri::State<'_, DbState>,
-    hub_state: tauri::State<'_, crate::vcp_modules::hub::HubConnectionManager>,
+    hub_state: tauri::State<'_, crate::vcp_modules::hub::HubRuntime>,
     filter: FtsSearchFilter,
 ) -> Result<GlobalSearchResponse, String> {
     let (non_empty, _long_terms, _short_terms, sort_by_rank, limit_val) =
@@ -924,7 +924,7 @@ pub async fn search_messages_fts(
         });
     }
 
-    if !hub_state.is_online().await {
+    if !crate::vcp_modules::hub::ports::HubReadPort::is_online_runtime(&hub_state) {
         let items = search_messages_fts_local(&db_state.pool, &filter, false).await?;
         return Ok(GlobalSearchResponse {
             items,
@@ -967,7 +967,11 @@ pub async fn search_messages_fts(
     };
 
     let (hub_res, local_delta_res) = tokio::join!(
-        hub_state.search_messages_remote(&hub_req, std::time::Duration::from_millis(2500)),
+        crate::vcp_modules::hub::ports::HubReadPort::search_messages_remote(
+            &hub_state,
+            &hub_req,
+            std::time::Duration::from_millis(2500),
+        ),
         search_messages_fts_local(&db_state.pool, &filter, true),
     );
 
@@ -1044,6 +1048,12 @@ mod tests {
 
         for (table, column) in [
             ("topics", "remote_msg_count"),
+            ("topics", "remote_epoch"),
+            ("topics", "remote_reset_seq"),
+            ("topics", "tail_lo"),
+            ("topics", "tail_seq"),
+            ("topics", "around_lo"),
+            ("topics", "around_hi"),
             ("messages", "sync_origin"),
             ("messages", "remote_ordinal"),
             ("message_attachments", "hidden_in_context"),
@@ -1060,16 +1070,19 @@ mod tests {
             assert!(exists, "fresh install must define {table}.{column}");
         }
 
-        let hub_ordinal_idx: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_topic_remote_ordinal')",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("inspect hub remote_ordinal index");
-        assert!(
-            hub_ordinal_idx,
-            "fresh install must create idx_messages_topic_remote_ordinal"
-        );
+        for index_name in [
+            "idx_messages_topic_remote_ordinal_unique",
+            "idx_messages_window_order",
+        ] {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?)",
+            )
+            .bind(index_name)
+            .fetch_one(&pool)
+            .await
+            .expect("inspect hub message index");
+            assert!(exists, "fresh install must create {index_name}");
+        }
 
         for name in [
             "messages",

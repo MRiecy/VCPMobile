@@ -5,8 +5,11 @@ import AttachmentCard from '@/features/chat/attachment/AttachmentCard.vue';
 import AttachmentPreview from '@/features/chat/attachment/AttachmentPreview.vue';
 import { useAttachmentStore } from '@/core/stores/attachmentStore';
 import { useChatSessionStore } from '@/core/stores/chatSessionStore';
-import { useChatWindow } from '@/core/stores/chatWindow';
-import { useNotificationStore, type HubStatusSnapshot } from '@/core/stores/notification';
+import { useChatHistoryStore } from '@/core/stores/chatHistoryStore';
+import { useHubStore } from '@/core/stores/hubStore';
+import { useHubBridge } from '@/core/hub/hubBridge';
+import { useNotificationStore } from '@/core/stores/notification';
+import type { HubStatusSnapshot } from '@/core/hub/contracts';
 import type { Attachment, ChatMessage, HubAttachmentDownloadResult } from '@/core/types/chat';
 import { emitTauriEvent, invokeMock, mockInvoke } from '@/tests/mocks/tauri';
 import { installWindow, mockWindowRead } from '@/tests/helpers/chatWindow';
@@ -42,6 +45,7 @@ const makeHubStatus = (overrides: Partial<HubStatusSnapshot> = {}): HubStatusSna
   cdsReady: true,
   hubEpoch: 'ep-1',
   lastAppliedSeq: 10,
+  statusRevision: 1,
   lastError: null,
   bulk: {
     status: 'idle',
@@ -126,8 +130,9 @@ describe('Step 2 VChat Hub on-demand attachment download & UI states', () => {
   it('shows a non-intrusive offline hint toast instead of invoking download when Hub is offline', async () => {
     const pinia = createPinia();
     setActivePinia(pinia);
+    const hubStore = useHubStore();
     const notificationStore = useNotificationStore();
-    notificationStore.updateHubStatus(makeHubStatus({ state: 'fallback', cdsReady: false }));
+    hubStore.applyStatusSnapshot(makeHubStatus({ state: 'fallback', cdsReady: false }));
 
     const wrapper = mount(AttachmentPreview, {
       props: { attachments: [makeDesktopAttachment()] },
@@ -149,8 +154,11 @@ describe('Step 2 VChat Hub on-demand attachment download & UI states', () => {
   it('downloads on tap when online, deduplicates concurrent taps, shows progress, opens viewer, and handles failure cleanly', async () => {
     const pinia = createPinia();
     setActivePinia(pinia);
+    const hubStore = useHubStore();
     const notificationStore = useNotificationStore();
-    notificationStore.updateHubStatus(makeHubStatus());
+    const hubBridge = useHubBridge();
+    await hubBridge.mount();
+    hubStore.applyStatusSnapshot(makeHubStatus());
     const session = useChatSessionStore();
     installWindow(session, { id: 'a1', name: 'Agent', type: 'agent' }, 't1');
 
@@ -237,12 +245,13 @@ describe('Step 2 VChat Hub on-demand attachment download & UI states', () => {
       });
     });
     errWrapper.unmount();
+    hubBridge.unmount();
   });
 
   it('does not pop open AttachmentViewer if user switched conversations while download was in flight', async () => {
     const pinia = createPinia();
     setActivePinia(pinia);
-    useNotificationStore().updateHubStatus(makeHubStatus());
+    useHubStore().applyStatusSnapshot(makeHubStatus());
     const session = useChatSessionStore();
     installWindow(session, { id: 'a1', name: 'Agent', type: 'agent' }, 't1');
 
@@ -284,7 +293,9 @@ describe('Step 2 VChat Hub on-demand attachment download & UI states', () => {
     wrapper.unmount();
   });
 
-  it('promotes all visible message attachments sharing the downloaded hash via chatWindow listener', async () => {
+  it('promotes all visible message attachments sharing the downloaded hash via hubBridge', async () => {
+    const hubBridge = useHubBridge();
+    await hubBridge.mount();
     const session = useChatSessionStore();
     const item = { id: 'a1', name: 'Agent', type: 'agent' as const };
     installWindow(session, item, 't1');
@@ -310,8 +321,8 @@ describe('Step 2 VChat Hub on-demand attachment download & UI states', () => {
     ];
     mockWindowRead(messages);
 
-    const chatWindow = useChatWindow();
-    await chatWindow.ensureWindow();
+    const historyStore = useChatHistoryStore();
+    await historyStore.ensureWindow();
     await flushPromises();
 
     emitTauriEvent('vcp-hub-attachment-ready', {
@@ -325,20 +336,23 @@ describe('Step 2 VChat Hub on-demand attachment download & UI states', () => {
     });
     await flushPromises();
 
-    expect(chatWindow.currentChatHistory.value[0].attachments?.[0]).toMatchObject({
+    expect(historyStore.currentChatHistory[0].attachments?.[0]).toMatchObject({
       status: 'ready',
       internalPath: `/cas/${HASH}.png`,
       src: `file:///cas/${HASH}.png`,
       thumbnailPath: `/thumbs/${HASH}_thumb.webp`,
     });
-    expect(chatWindow.currentChatHistory.value[1].attachments?.[0].status).toBe('ready');
-    expect(chatWindow.currentChatHistory.value[1].attachments?.[1].status).toBe('desktop_only');
+    expect(historyStore.currentChatHistory[1].attachments?.[0].status).toBe('ready');
+    expect(historyStore.currentChatHistory[1].attachments?.[1].status).toBe('desktop_only');
+    hubBridge.unmount();
   });
 
   it('ignores late progress events after failure and never hijacks viewer when user opens another attachment', async () => {
     const pinia = createPinia();
     setActivePinia(pinia);
-    useNotificationStore().updateHubStatus(makeHubStatus());
+    const hubBridge = useHubBridge();
+    await hubBridge.mount();
+    useHubStore().applyStatusSnapshot(makeHubStatus());
     const session = useChatSessionStore();
     installWindow(session, { id: 'a1', name: 'Agent', type: 'agent' }, 't1');
 
@@ -411,5 +425,6 @@ describe('Step 2 VChat Hub on-demand attachment download & UI states', () => {
     // Viewer stays on already-local.png instead of being hijacked by spec.png
     expect(viewer.attributes('data-name')).toBe('already-local.png');
     wrapper.unmount();
+    hubBridge.unmount();
   });
 });

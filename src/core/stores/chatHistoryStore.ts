@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { ref, watch } from "vue";
+import { onScopeDispose, ref, watch } from "vue";
 import { useChatWindow } from "./chatWindow";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { useChatSessionStore } from "./chatSessionStore";
@@ -9,6 +9,7 @@ import { useAssistantStore } from "./assistant";
 import { useSettingsStore } from "./settings";
 import { SETTINGS_DEFAULTS } from "../config/generated/defaults";
 import { useTopicStore } from "./topicListManager";
+import { useHubStore } from "./hubStore";
 import { useNotificationStore } from "./notification";
 import { useOverlayStore } from "./overlay";
 import { clearMessageCache } from "../utils/astRenderer";
@@ -19,6 +20,7 @@ import { useChatPreferencesStore } from "../../features/chat/preferences/store";
 import { useBubbleNarration } from "../../features/chat/voice/useBubbleNarration";
 
 import type {
+  AgentChatResultDto,
   ChatMessage,
   ContentBlock,
   GroupChatResultDto,
@@ -71,14 +73,17 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
   const assistantStore = useAssistantStore();
   const settingsStore = useSettingsStore();
   const topicStore = useTopicStore();
+  const hubStore = useHubStore();
   const notificationStore = useNotificationStore();
   const overlayStore = useOverlayStore();
   const chatPreferences = useChatPreferencesStore();
 
-  const isHubOnline = () => {
-    const hub = notificationStore.hubStatus;
-    return !hub.standaloneMode && hub.state === "online" && hub.cdsReady;
-  };
+  const isHubOnline = () => hubStore.isOnline;
+
+  const collectBaselineAssistantIds = () =>
+    currentChatHistory.value
+      .filter(msg => msg.role === "assistant")
+      .map(msg => msg.id);
 
   const errorMessage = (error: unknown) =>
     error instanceof Error ? error.message : String(error);
@@ -186,7 +191,8 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
           if (target && canCommitEvent()) projectLiveMessage(target, msg);
         },
         onStreamFinished: () => {
-          if (canCommitEvent()) {
+          if (target && canCommitEvent()) {
+            window.notifyStreamFinalized(target);
             summarizeTopic();
           }
         },
@@ -194,6 +200,41 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
     };
     return streamChannel;
   };
+
+  // Register unidirectional window bridge so chatStreamStore never imports useChatHistoryStore.
+  const unbindWindowBridge = streamStore.bindWindowBridge({
+    findMessage: (topic, messageId) => window.findMessage(topic, messageId),
+    noteMessageChange: (topic, messageId) => noteMessageChange(topic, messageId),
+    projectLiveMessage: (topic, message) => {
+      const loaded = window.loadedConversationKey.value;
+      if (
+        loaded
+        && loaded.ownerId === topic.ownerId
+        && loaded.ownerType === topic.ownerType
+        && loaded.topicId === topic.topicId
+        && canCommitConversation(loaded)
+      ) {
+        projectLiveMessage(loaded, message);
+      }
+    },
+    onStreamFinished: (topic) => {
+      const loaded = window.loadedConversationKey.value;
+      if (
+        loaded
+        && loaded.ownerId === topic.ownerId
+        && loaded.ownerType === topic.ownerType
+        && loaded.topicId === topic.topicId
+        && canCommitConversation(loaded)
+      ) {
+        window.notifyStreamFinalized(loaded);
+        void summarizeTopic();
+      }
+    },
+    reconcileWindow: () => reconcileWindow(),
+  });
+  onScopeDispose(() => {
+    unbindWindowBridge();
+  });
 
   /**
    * 同一次邀约由 Rust 的同一个群轮 owner 顺序执行，停止会覆盖剩余成员。
@@ -303,7 +344,10 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
     commit.onCommitted?.();
     const hubOnlineSingleChat = key.ownerType === "agent" && isHubOnline();
     if (hubOnlineSingleChat) {
-      streamStore.beginOptimisticHubThinking(key, userMsg.id, userMsg.timestamp);
+      streamStore.beginOptimisticHubThinking(key, userMsg.id, userMsg.timestamp, {
+        anchorUserMsgId: userMsg.id,
+        baselineAssistantIds: collectBaselineAssistantIds(),
+      });
     }
     try {
       const settings = settingsStore.settings;
@@ -358,11 +402,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
           }
         }
       } else {
-        const result = await invoke<{
-          status?: string;
-          queued?: boolean;
-          replayed?: boolean;
-        }>("handle_agent_chat_message", {
+        const result = await invoke<AgentChatResultDto>("handle_agent_chat_message", {
           payload: {
             agentId: key.ownerId,
             topicId: key.topicId,
@@ -372,7 +412,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
         });
         if (
           hubOnlineSingleChat
-          && (result?.status !== "accepted" || result?.queued || result?.replayed)
+          && (result?.status !== "accepted" || result?.replayed)
         ) {
           streamStore.clearOptimisticHubThinking(key, userMsg.id);
         }
@@ -457,11 +497,10 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
             persisted.topicUpdatedAt,
           );
           if (canCommitConversation(key)) {
-            const currentIndex = currentChatHistory.value.findIndex(message => message.id === originalId);
-            if (currentIndex !== -1) {
-              currentChatHistory.value[currentIndex] = { ...targetMsg, blocks: persisted.blocks };
-              currentChatHistory.value = currentChatHistory.value.slice(0, currentIndex + 1);
-            }
+            window.replaceMessageAndTruncateAfter(key, originalId, {
+              ...targetMsg,
+              blocks: persisted.blocks,
+            });
           }
           if (editingMessage.value === intent) editingMessage.value = null;
           await triggerGeneration(targetMsg, key, {
@@ -519,9 +558,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
       });
       if (topicUpdatedAt === null) {
         if (canCommitConversation(key)) {
-          currentChatHistory.value = currentChatHistory.value.filter(
-            message => message.id !== userMsg.id,
-          );
+          window.removeMessage(key, userMsg.id);
         }
         topicStore.decrementTopicMsgCount(key.ownerId, key.ownerType, key.topicId);
       }
@@ -564,8 +601,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
       noteMessageChange(key, messageId);
       streamStore.retireStreamProjection(key.ownerId, key.ownerType, key.topicId, messageId);
       if (canCommitConversation(key)) {
-        const currentIndex = currentChatHistory.value.findIndex(message => message.id === messageId);
-        if (currentIndex !== -1) currentChatHistory.value.splice(currentIndex, 1);
+        window.removeMessage(key, messageId);
       }
       topicStore.setTopicMsgCount(
         key.ownerId,
@@ -620,15 +656,18 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
 
     // 2. 更新本地状态，以便在界面上实时隐藏该附件
     if (!canCommitConversation(key)) return;
-    const targetIndex = currentChatHistory.value.findIndex(m => m.id === messageId);
-    if (targetIndex !== -1) {
-      const msg = currentChatHistory.value[targetIndex];
-      if (msg.attachments) {
-        msg.attachments = msg.attachments.filter((att, index) =>
-          (att.attachmentOrder ?? index) !== attachmentOrder || att.hash !== hash
-        );
-      }
-    }
+    window.updateMessage(
+      key,
+      messageId,
+      (msg) => {
+        if (msg.attachments) {
+          msg.attachments = msg.attachments.filter((att, index) =>
+            (att.attachmentOrder ?? index) !== attachmentOrder || att.hash !== hash
+          );
+        }
+      },
+      true,
+    );
   };
 
   const toggleAttachmentHidden = async (
@@ -701,14 +740,16 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
       );
       if (canCommitConversation(key)) {
         clearMessageCache(messageId);
-        const currentIndex = currentChatHistory.value.findIndex(message => message.id === messageId);
-        if (currentIndex !== -1) {
-          currentChatHistory.value[currentIndex] = {
-            ...currentChatHistory.value[currentIndex],
+        window.updateMessage(
+          key,
+          messageId,
+          (existing) => ({
+            ...existing,
             content: newContent,
             blocks: persisted.blocks,
-          };
-        }
+          }),
+          true,
+        );
       }
     } catch (e) {
       console.error("[updateMessageContent] patch_single_message failed:", e);
@@ -763,8 +804,23 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
     }
     if (didOptimisticTruncate) {
       const countToDelete = currentChatHistory.value.length - (lastUserMsgIndex + 1);
-      currentChatHistory.value = currentChatHistory.value.slice(0, lastUserMsgIndex + 1);
+      window.truncateAfterIndex(key, lastUserMsgIndex);
       topicStore.decrementTopicMsgCount(key.ownerId, key.ownerType, key.topicId, countToDelete);
+    }
+
+    const hubOnlineSingleChat = hubOnline && key.ownerType === "agent";
+    if (hubOnlineSingleChat) {
+      const anchorUserMsg = lastUserMsgIndex >= 0 ? currentChatHistory.value[lastUserMsgIndex] : null;
+      const targetMsg = currentChatHistory.value[targetIndex];
+      streamStore.beginOptimisticHubThinking(
+        key,
+        targetMessageId,
+        targetMsg?.timestamp ?? anchorUserMsg?.timestamp,
+        {
+          anchorUserMsgId: anchorUserMsg?.id ?? null,
+          baselineAssistantIds: collectBaselineAssistantIds(),
+        },
+      );
     }
 
     let hubAccepted = false;
@@ -778,10 +834,17 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
         targetResponseMsgId: targetMessageId,
         streamChannel
       });
-      const generation = result?.generation as { status?: string } | undefined;
+      const generation = result?.generation;
+      const replayed = Boolean(generation && "replayed" in generation && generation.replayed);
       hubAccepted = Boolean(hubOnline && generation?.status === "accepted");
+      if (hubOnlineSingleChat && (!hubAccepted || replayed)) {
+        streamStore.clearOptimisticHubThinking(key, targetMessageId);
+      }
       topicStore.setTopicMsgCount(key.ownerId, key.ownerType, key.topicId, result.msgCount);
     } catch (e) {
+      if (hubOnlineSingleChat) {
+        streamStore.clearOptimisticHubThinking(key, targetMessageId);
+      }
       console.error("[ChatHistoryStore] Regeneration failed:", e);
       notificationStore.addNotification({
         type: "error",
@@ -819,8 +882,9 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
         messageId,
       });
       if (canCommitConversation(key)) {
-        const current = currentChatHistory.value.find(message => message.id === messageId);
-        if (current) current.content = content;
+        window.updateMessage(key, messageId, (current) => {
+          current.content = content;
+        });
       }
       return content;
     } catch (e) {
@@ -930,13 +994,10 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
       });
       if (!canCommitConversation(key)) return;
       clearMessageCache(messageId);
-      const currentIndex = currentChatHistory.value.findIndex(message => message.id === messageId);
-      if (currentIndex !== -1) {
-        currentChatHistory.value[currentIndex] = {
-          ...currentChatHistory.value[currentIndex],
-          blocks: compiledBlocks,
-        };
-      }
+      window.updateMessage(key, messageId, (existing) => ({
+        ...existing,
+        blocks: compiledBlocks,
+      }));
     } catch (e) {
       console.error("[reRenderMessage] re_render_message failed:", e);
       throw e;

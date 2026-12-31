@@ -314,14 +314,16 @@ pub(crate) async fn save_agent_edit(
             );
         }
         if !patch.is_empty() {
-            crate::vcp_modules::hub::outbox::enqueue_owner_patch_in_tx(
+            enqueued = crate::vcp_modules::hub::ports::HubMutationPort::record_in_tx(
                 &mut tx,
-                "agent",
-                &current.id,
-                patch,
+                true,
+                crate::vcp_modules::hub::ports::HubMutation::OwnerPatch {
+                    owner_type: "agent",
+                    owner_id: &current.id,
+                    patch,
+                },
             )
             .await?;
-            enqueued = true;
         }
     }
 

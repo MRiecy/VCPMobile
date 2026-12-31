@@ -1,5 +1,5 @@
 //! Mobile perspective (`SurfaceSpec`) builder for online VChat Hub single-chat
-//! and group-chat submissions (Step 3 + Step 4 Q2-A).
+//! and group-chat submissions.
 //!
 //! Never carries secrets, API keys, or tokens — `ChatCore` persists `submit.options`
 //! into session records under a 64 KiB cap.
@@ -84,14 +84,8 @@ pub async fn build_agent_surface_spec(
     };
     let system_prompt = raw_prompt.replace("{{AgentName}}", &agent_config.name);
 
-    let mut injection_rules = build_surface_injection_rules(
-        &db.pool,
-        topic,
-        &agent_config.name,
-        "agent",
-        db,
-    )
-    .await?;
+    let mut injection_rules =
+        build_surface_injection_rules(&db.pool, topic, &agent_config.name, "agent", db).await?;
     append_voice_guidance_rule(&mut injection_rules, reply_policy);
 
     let model_params = SurfaceModelParams {
@@ -117,7 +111,7 @@ pub async fn build_agent_surface_spec(
     })
 }
 
-/// Build the group-chat `SurfaceSpec` (`submit.options.surface`, Step 4 Q2-A).
+/// Build the group-chat `SurfaceSpec` (`submit.options.surface`).
 pub async fn build_group_surface_spec(
     db: &DbState,
     topic: &TopicKey,
@@ -125,14 +119,8 @@ pub async fn build_group_surface_spec(
     members: &[AgentConfig],
     reply_policy: Option<&VoiceReplyPolicy>,
 ) -> Result<SurfaceSpec, String> {
-    let mut injection_rules = build_surface_injection_rules(
-        &db.pool,
-        topic,
-        &group_config.name,
-        "group",
-        db,
-    )
-    .await?;
+    let mut injection_rules =
+        build_surface_injection_rules(&db.pool, topic, &group_config.name, "group", db).await?;
     append_voice_guidance_rule(&mut injection_rules, reply_policy);
 
     let mut member_prompts = HashMap::new();
@@ -161,6 +149,7 @@ pub async fn build_group_surface_spec(
 }
 
 pub fn surface_to_submit_options(surface: SurfaceSpec) -> Result<Value, String> {
-    let val = serde_json::to_value(surface).map_err(|e| format!("序列化 SurfaceSpec 失败: {e}"))?;
+    let val =
+        serde_json::to_value(surface).map_err(|e| format!("序列化 SurfaceSpec 失败: {e}"))?;
     Ok(json!({ "surface": val }))
 }

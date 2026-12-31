@@ -4,8 +4,7 @@ use super::chat_focus::{
 use super::topic_service::{TopicSortMode, TOPIC_LIST_QUERY};
 use super::voice_service::{self, VoiceCallState};
 use crate::vcp_modules::db_manager::DbState;
-use crate::vcp_modules::hub::{ActiveTopicView, HubConnectionManager};
-use crate::vcp_modules::infra::file_manager;
+use crate::vcp_modules::hub::ports::{ActiveTopicView, HubReadPort};
 use crate::vcp_modules::topic_types::{OwnerKey, TopicKey};
 use serde::Serialize;
 use sqlx::{SqliteConnection, SqlitePool};
@@ -127,29 +126,15 @@ async fn resolve_target<R: Runtime>(
     // the SQLite read snapshot so search-to-message jumps never falsely return Missing.
     if let (Some(app), Some(anchor), DeleteScope::Topic(topic)) = (app, selection.anchor_id, scope)
     {
-        if let (Some(hub), Some(db)) = (
-            app.try_state::<HubConnectionManager>(),
-            app.try_state::<DbState>(),
-        ) {
-            if let Some(client) = hub.online_client().await {
-                let attachments_root = file_manager::get_attachments_root_dir(app).ok();
-                if let Err(err) = hub
-                    .paginator()
-                    .ensure_anchor_hydrated(
-                        db.inner(),
-                        &client,
-                        attachments_root.as_deref(),
-                        topic,
-                        anchor,
-                    )
-                    .await
-                {
-                    log::warn!(
-                        "[ChatNavigation] Hub anchor hydration failed for {}/{}: {err}",
-                        topic.topic_id,
-                        anchor
-                    );
-                }
+        if let Some(db) = app.try_state::<DbState>() {
+            if let Err(err) =
+                HubReadPort::ensure_anchor_hydrated(app, db.inner(), topic, anchor).await
+            {
+                log::warn!(
+                    "[ChatNavigation] Hub anchor hydration failed for {}/{}: {err}",
+                    topic.topic_id,
+                    anchor
+                );
             }
         }
     }
@@ -224,9 +209,6 @@ async fn sync_hub_active_topic_view<R: Runtime>(app: &AppHandle<R>, result: &Nav
     let NavigationResult::Accepted { focus } = result else {
         return;
     };
-    let Some(hub) = app.try_state::<HubConnectionManager>() else {
-        return;
-    };
     let view = match &focus.target {
         FocusTarget::Topic {
             owner_type,
@@ -239,7 +221,7 @@ async fn sync_hub_active_topic_view<R: Runtime>(app: &AppHandle<R>, result: &Nav
         }),
         FocusTarget::Welcome | FocusTarget::Owner { .. } => None,
     };
-    hub.set_active_topic_view(view).await;
+    HubReadPort::set_active_topic_view(app, view).await;
 }
 
 async fn navigate<R: Runtime>(

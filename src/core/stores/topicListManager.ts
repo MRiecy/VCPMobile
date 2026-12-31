@@ -122,6 +122,7 @@ export const useTopicStore = defineStore("topic", () => {
   const currentAgentId = ref<string | null>(null);
   const currentOwnerType = ref<string | null>(null);
   let loadGeneration = 0;
+  let silentRefreshGeneration = 0;
   let archivedLoadGeneration = 0;
   let archivedPreviewGeneration = 0;
   let activeLoadKey: string | null = null;
@@ -157,30 +158,6 @@ export const useTopicStore = defineStore("topic", () => {
       () => undefined,
     );
     return queued;
-  };
-
-  // --- 事件监听 (Event Listeners) ---
-  // 注意：topic-index-updated 事件当前在 Rust 侧未被 emit，已移除死代码
-
-  /**
-   * 使所有话题列表缓存失效
-   * 同步完成后调用，确保下次切到任意 Agent/Group 时重新加载最新话题
-   */
-  const invalidateAllTopicCaches = () => {
-    // 使所有在途 Channel 失去提交资格；它们可以自然结束，但不能再污染新列表。
-    loadGeneration += 1;
-    archivedLoadGeneration += 1;
-    archivedPreviewGeneration += 1;
-    activeLoadKey = null;
-    activeLoadPromise = null;
-    loading.value = false;
-    topics.value = [];
-    archivedLoading.value = false;
-    archivedTopics.value = [];
-    archivedTotal.value = 0;
-    archivedPreview.value = null;
-    // 当前 owner 身份保留，由调用方显式 reload，避免依赖不会再次触发的 selection watch。
-    console.log("[TopicStore] All topic caches invalidated");
   };
 
   // --- 计算属性 (Getters) ---
@@ -336,25 +313,32 @@ export const useTopicStore = defineStore("topic", () => {
   const loadTopicList = (
     ownerId: string,
     owner_type: ConversationOwnerType,
+    options: { force?: boolean } = {},
   ): Promise<void> => {
     if (!ownerId) return Promise.resolve();
 
+    const force = Boolean(options.force);
     const requestedSortMode = effectiveSortMode.value;
     const key = ownerKey(ownerId, owner_type, requestedSortMode);
-    if (activeLoadKey === key && activeLoadPromise) {
+    if (!force && activeLoadKey === key && activeLoadPromise) {
       return activeLoadPromise;
     }
 
     const ownerChanged = !isCurrentOwner(ownerId, owner_type);
     const generation = ++loadGeneration;
+    silentRefreshGeneration += 1;
     currentAgentId.value = ownerId;
     currentOwnerType.value = owner_type;
     console.log(`[TopicStore] Loading topics for ${owner_type}: ${ownerId}`);
     loading.value = true;
     topics.value = [];
-    if (ownerChanged) {
+    if (ownerChanged || force) {
       archivedTopics.value = [];
       archivedTotal.value = 0;
+      if (force) {
+        archivedPreviewGeneration += 1;
+        archivedPreview.value = null;
+      }
     }
     void loadArchivedTopics(ownerId, owner_type).catch(() => {});
 
@@ -431,6 +415,92 @@ export const useTopicStore = defineStore("topic", () => {
     activeLoadKey = key;
     activeLoadPromise = request;
     return request;
+  };
+
+  /**
+   * 静默原地差分刷新当前 owner 的话题列表。
+   * 绝不清空 topics.value 或置 loading=true，避免侧栏闪菊花、强行滚顶与顶栏标题闪烁。
+   */
+  const refreshTopicListSilent = async (
+    ownerId: string,
+    ownerType: ConversationOwnerType,
+  ): Promise<void> => {
+    if (!ownerId || !isCurrentOwner(ownerId, ownerType)) return;
+
+    const baseGeneration = loadGeneration;
+    const silentGen = ++silentRefreshGeneration;
+    const requestedSortMode = effectiveSortMode.value;
+    const incoming = new Map<string, Topic>();
+
+    try {
+      const channel = new Channel<TopicDto[]>();
+      channel.onmessage = (chunk) => {
+        if (
+          baseGeneration !== loadGeneration
+          || silentGen !== silentRefreshGeneration
+          || !isCurrentOwner(ownerId, ownerType)
+        ) {
+          return;
+        }
+        for (const t of chunk) {
+          incoming.set(t.id, {
+            ...t,
+            ownerId,
+            ownerType,
+            name: t.name || t.id,
+            updatedAt: normalizeTopicTimestamp(t.updatedAt, t.createdAt),
+            unreadCount: t.unreadCount ?? 0,
+            msgCount: t.msgCount ?? 0,
+          });
+        }
+      };
+
+      await invoke("get_topics_streamed", {
+        ownerId,
+        ownerType,
+        sortMode: requestedSortMode,
+        onChunk: channel,
+      });
+
+      if (
+        baseGeneration !== loadGeneration
+        || silentGen !== silentRefreshGeneration
+        || !isCurrentOwner(ownerId, ownerType)
+      ) {
+        return;
+      }
+
+      const orderedIncoming = orderTopics([...incoming.values()], requestedSortMode);
+      const existingById = new Map(topics.value.map((topic) => [topic.id, topic]));
+      let changed = orderedIncoming.length !== topics.value.length;
+
+      const merged = orderedIncoming.map((nextTopic, index) => {
+        const prev = existingById.get(nextTopic.id);
+        const sameFields = Boolean(
+          prev
+          && prev.name === nextTopic.name
+          && prev.createdAt === nextTopic.createdAt
+          && prev.updatedAt === nextTopic.updatedAt
+          && prev.msgCount === nextTopic.msgCount
+          && prev.unread === nextTopic.unread
+          && prev.unreadCount === nextTopic.unreadCount,
+        );
+        const resolved = sameFields && prev ? prev : nextTopic;
+        if (!changed && topics.value[index] !== resolved) {
+          changed = true;
+        }
+        return resolved;
+      });
+
+      if (changed) {
+        topics.value = merged;
+      }
+      pruneMissingPinsForOwner(ownerId, ownerType, new Set(incoming.keys()));
+    } catch (error) {
+      if (baseGeneration === loadGeneration && silentGen === silentRefreshGeneration) {
+        console.warn("[TopicStore] Silent topic refresh failed:", error);
+      }
+    }
   };
 
   const setSortMode = (mode: TopicSortMode) => {
@@ -1185,6 +1255,7 @@ export const useTopicStore = defineStore("topic", () => {
     setTopicUpdatedAt,
     projectWindowActivity,
     loadTopicList,
+    refreshTopicListSilent,
     loadArchivedTopics,
     archiveTopic,
     unarchiveTopic,
@@ -1198,7 +1269,6 @@ export const useTopicStore = defineStore("topic", () => {
     updateTopicTitle,
     currentAgentId,
     setTopicUnread,
-    invalidateAllTopicCaches,
     incrementTopicMsgCount,
     incrementTopicUnreadCount,
     decrementTopicMsgCount,

@@ -27,14 +27,12 @@ export function useDataReload() {
     ]);
     sessionStore.reconcileCurrentConversation();
 
-    // 3. 清理话题列表缓存
-    topicStore.invalidateAllTopicCaches();
-
-    // 4. 当前 owner 的列表必须显式重载；selection watch 的依赖没有变化，不会自行触发。
+    // 3. 强制重载当前 owner 的话题列表；selection watch 的依赖没有变化，不会自行触发。
     if (sessionStore.currentSelectedItem) {
       await topicStore.loadTopicList(
         sessionStore.currentSelectedItem.id,
         sessionStore.currentSelectedItem.type,
+        { force: true },
       );
     }
 

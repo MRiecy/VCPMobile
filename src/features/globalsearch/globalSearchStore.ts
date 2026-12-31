@@ -48,6 +48,7 @@ export const useGlobalSearchStore = defineStore('globalSearch', () => {
   const searching = ref(false);
   const loadingMore = ref(false);
   const error = ref<string | null>(null);
+  const loadMoreError = ref<string | null>(null);
   /** 结果可能达到上限（最后一页满页） */
   const limited = ref(false);
   /** 是否已执行过至少一次搜索（区分初始空态与无结果空态） */
@@ -127,6 +128,7 @@ export const useGlobalSearchStore = defineStore('globalSearch', () => {
   const search = async () => {
     const g = ++generation;
     error.value = null;
+    loadMoreError.value = null;
     loadingMore.value = false;
     if (!canSearch.value) {
       results.value = [];
@@ -173,11 +175,17 @@ export const useGlobalSearchStore = defineStore('globalSearch', () => {
     if (!last) return;
     const g = generation;
     loadingMore.value = true;
+    loadMoreError.value = null;
     try {
       const response = await invoke<GlobalSearchResponse>('search_messages_fts', {
         filter: buildFilter(last),
       });
       if (g !== generation) return;
+      // 防止在线->离线退化时静默截断分页并覆写整页 searchSource（保留已加载的中枢结果与重试能力）。
+      if (searchSource.value === 'hub' && response.source !== 'hub') {
+        loadMoreError.value = 'VChat 中枢连接已断开，无法继续加载中枢结果；重连后可重试，或重新搜索本机缓存';
+        return;
+      }
       const items = response.items;
       const additions = items.filter(
         (item) =>
@@ -190,11 +198,13 @@ export const useGlobalSearchStore = defineStore('globalSearch', () => {
           ),
       );
       results.value = [...results.value, ...additions];
-      searchSource.value = response.source;
+      if (!searchSource.value) {
+        searchSource.value = response.source;
+      }
       limited.value = items.length >= SEARCH_PAGE_SIZE;
     } catch (e) {
       if (g !== generation) return;
-      error.value = String(e);
+      loadMoreError.value = String(e);
     } finally {
       if (g === generation) loadingMore.value = false;
     }
@@ -221,6 +231,7 @@ export const useGlobalSearchStore = defineStore('globalSearch', () => {
     searching.value = false;
     loadingMore.value = false;
     error.value = null;
+    loadMoreError.value = null;
     limited.value = false;
     hasSearched.value = false;
   };
@@ -230,7 +241,7 @@ export const useGlobalSearchStore = defineStore('globalSearch', () => {
     query, scope, scopeTopicId, scopeTopicTitle,
     scopeOwnerId, scopeOwnerType, scopeOwnerLabel,
     speakerAgentId, role, timeRange, customStartDate, customEndDate, sort,
-    results, searchSource, searching, loadingMore, error, limited, hasSearched,
+    results, searchSource, searching, loadingMore, error, loadMoreError, limited, hasSearched,
     canSearch,
     // actions
     search, loadMore, reset,

@@ -12,6 +12,7 @@ import { useChatHistoryStore } from "../../core/stores/chatHistoryStore";
 import { useChatSessionStore } from "../../core/stores/chatSessionStore";
 import { useChatStreamStore } from "../../core/stores/chatStreamStore";
 import { useChatPreferencesStore } from "./preferences/store";
+import { useHubStore } from "../../core/stores/hubStore";
 import { useNotificationStore } from "../../core/stores/notification";
 import { useMessageEvents } from "../../core/composables/useMessageEvents";
 import { useEmoticonFixer } from "../../core/composables/useEmoticonFixer";
@@ -72,6 +73,7 @@ const props = defineProps<{
 }>();
 
 const overlayStore = useOverlayStore();
+const hubStore = useHubStore();
 const notificationStore = useNotificationStore();
 const historyStore = useChatHistoryStore();
 const sessionStore = useChatSessionStore();
@@ -163,19 +165,7 @@ const isMessageInActiveStream = computed(() => {
 });
 
 // UI 层面：消息是否在当前视口中显示流式状态
-const isStreaming = computed(() => {
-  if (shell.value?.isUser) return false;
-
-  const key = sessionStore.currentConversationKey;
-  if (!key) return false;
-
-  return streamStore.isMessageActiveInSession(
-    key.ownerId,
-    key.ownerType,
-    key.topicId,
-    props.message.id,
-  );
-});
+const isStreaming = computed(() => !shell.value?.isUser && isMessageInActiveStream.value);
 
 function isLegacyToolDefaultExpanded(block: ContentBlock): boolean {
   const expansion = chatPreferences.toolExpansion;
@@ -1038,7 +1028,7 @@ const showMessageContextMenu = async () => {
           const key = messageKey.conversation;
           await bubbleNarration.startBubbleNarration(messageKey, getFullText, () =>
             historyStore.isMessageActionCurrent(messageKey)
-            && !streamStore.isMessageActiveInSession(key.ownerId, key.ownerType, key.topicId, messageKey.messageId),
+            && !streamStore.isMessageActive(key.ownerId, key.ownerType, key.topicId, messageKey.messageId),
           );
         },
       });
@@ -1131,7 +1121,7 @@ const showMessageContextMenu = async () => {
 const showPendingSyncLabel = computed(
   () =>
     !props.readOnly
-    && !notificationStore.hubStatus.standaloneMode
+    && !hubStore.isStandalone
     && props.message.syncOrigin === "local"
     && props.message.remoteOrdinal == null
     && !isStreaming.value,

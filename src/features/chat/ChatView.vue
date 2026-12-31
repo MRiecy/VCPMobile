@@ -8,6 +8,7 @@ import { useChatPreferencesStore } from "./preferences/store";
 import { useOverlayStore } from "../../core/stores/overlay";
 import { useAppLifecycleStore } from "../../core/stores/appLifecycle";
 import { useLayoutStore } from "../../core/stores/layout";
+import { useHubStore } from "../../core/stores/hubStore";
 import { useNotificationStore } from "../../core/stores/notification";
 import MessageRenderer from "./MessageRenderer.vue";
 import InputEnhancer from "./InputEnhancer.vue";
@@ -37,6 +38,7 @@ const themeStore = useThemeStore();
 const chatPreferences = useChatPreferencesStore();
 const lifecycleStore = useAppLifecycleStore();
 const layoutStore = useLayoutStore();
+const hubStore = useHubStore();
 const notificationStore = useNotificationStore();
 const overlayStore = useOverlayStore();
 const voiceCall = useVoiceCallStore();
@@ -98,6 +100,7 @@ const {
   activeViewportMessageId,
   scrollToBottom,
   scrollToMessage,
+  beginJumpGuard,
   preserveViewportAcrossLayoutChange,
   reset: resetChatScroll,
   dispose: disposeChatScroll,
@@ -123,13 +126,11 @@ const {
   fullySynced: topicTurnsFullySynced,
   activeTurnIndex,
   jumpToTurn,
-} = useTopicTurnIndex({ activeViewportMessageId, scrollToMessage });
+} = useTopicTurnIndex({ activeViewportMessageId, scrollToMessage, beginJumpGuard });
 
-const isJumpRailWaitingForSync = computed(() => {
-  const hub = notificationStore.hubStatus;
-  const hubOnline = !hub.standaloneMode && hub.state === "online" && hub.cdsReady;
-  return hubOnline && !topicTurnsFullySynced.value;
-});
+const isJumpRailWaitingForSync = computed(
+  () => hubStore.isOnline && !topicTurnsFullySynced.value,
+);
 
 const isPresentationMenuOpen = computed(
   () => overlayStore.contextMenuConfig?.title === "消息呈现",
@@ -544,6 +545,7 @@ onUnmounted(() => {
       :turns="topicTurns"
       :total-turns="topicTotalTurns"
       :truncated="topicTurnsTruncated"
+      :fully-synced="topicTurnsFullySynced"
       :active-turn-index="activeTurnIndex"
       :scroll-activity-token="scrollActivityToken"
       :footer-height="footerHeight"

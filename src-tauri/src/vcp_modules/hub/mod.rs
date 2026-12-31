@@ -1,62 +1,41 @@
-//! VChat Private Cloud Hub client subsystem (Step 1 read-only sync, streaming
-//! bulk cache, continuous-range paginator, `/ws-hub` connection FSM,
-//! Step 2 post-send attachment upload + on-demand download,
-//! Step 3 Unified Outbox + online single-chat + SurfaceSpec, and
-//! Step 4 online group-chat / JEV + entities / archive / branch).
+//! VChat Private Cloud Hub client subsystem (layered watermark architecture:
+//! Layer 1: `state` / `shield` / `events`;
+//! Layer 2: `storage` / `transport`;
+//! Layer 3a: `sync` (`TopicSyncScheduler`, `HubPaginator`, `BulkStream`);
+//! Layer 3b: `runtime` / `live` / `outbox`;
+//! Layer 4: `ports` / `commands`).
 
-pub mod apply;
-pub mod attachments;
-pub mod bulk;
-pub mod client;
-pub mod live_receiver;
-pub mod manager;
+pub mod commands;
+pub mod events;
+pub mod live;
 pub mod outbox;
-pub mod paginator;
-pub mod surface;
+pub mod ports;
+pub mod runtime;
+pub mod shield;
+pub mod state;
+pub mod storage;
+pub mod sync;
+pub mod transport;
 pub mod types;
 
-#[allow(unused_imports)] // Exposed for IPC & chat wiring
-pub use live_receiver::{HubLiveReceiver, HubVoiceTurnOutcome};
-#[allow(unused_imports)] // Exposed for IPC & chat wiring
-pub use manager::{
-    hub_cancel_bulk_cache, hub_download_attachment, hub_get_bulk_progress, hub_get_cache_summary,
-    hub_get_status, hub_start_bulk_cache, hub_sync_now, hub_test_connection, ActiveTopicView,
-    HubConnectionManager,
-};
 #[allow(unused_imports)] // Exposed for IPC commands.rs
-pub use outbox::{
-    hub_clear_rejected_outbox, hub_get_outbox_status, hub_retry_rejected_outbox, OutboxEngine,
-    OutboxFlushError, OutboxOpType,
+pub use commands::{
+    hub_cancel_bulk_cache, hub_clear_rejected_outbox, hub_download_attachment,
+    hub_get_bulk_progress, hub_get_cache_summary, hub_get_outbox_status,
+    hub_retry_rejected_outbox, hub_start_bulk_cache, hub_sync_now, hub_test_connection,
 };
-#[allow(unused_imports)] // Exposed for chat_window / chat_navigation wiring
-pub use paginator::{EnsureOutcome, HubPaginator, WindowEnsureMode};
-#[allow(unused_imports)] // Exposed for UI / search / attachment / outbox wiring
+#[allow(unused_imports)] // Public facade ports for external VCP modules
+pub use ports::{
+    ActiveTopicView, EnsureOutcome, HubChatAction, HubChatPort, HubChatSubmitOutcome,
+    HubControlPort, HubMutation, HubMutationPort, HubReadPort, OrdinalRange, TopicCacheState,
+    TopicDbColumns, WindowReadIntent,
+};
+pub use runtime::HubRuntime;
+#[allow(unused_imports)] // Exposed for UI / lifecycle / search / attachment / outbox DTOs
 pub use types::{
-    HubAttachmentDownloadProgress, HubAttachmentDownloadResult, HubAttachmentUploadResponse,
-    HubAttachmentUploadTarget, HubBulkProgress, HubBulkStatus, HubCacheSummary, HubConnectionState,
-    HubConnectionTestResult, HubOutboxItemDto, HubOutboxRejectedEvent, HubOutboxStatusDto,
-    HubSearchCursor, HubSearchItem, HubSearchRequest, HubSearchResponse, HubStatusSnapshot,
-    HubTurnForkedEvent, LoadedRange,
+    HubActivityItem, HubAttachmentDownloadProgress, HubAttachmentDownloadResult,
+    HubAttachmentUploadResponse, HubAttachmentUploadTarget, HubBulkProgress, HubBulkStatus,
+    HubCacheSummary, HubConnectionState, HubConnectionTestResult, HubMessageDto, HubOutboxItemDto,
+    HubOutboxRejectedEvent, HubOutboxStatusDto, HubSearchCursor, HubSearchItem, HubSearchRequest,
+    HubSearchResponse, HubStatusSnapshot, HubTurnForkedEvent,
 };
-
-use crate::vcp_modules::infra::settings_manager::HubConfig;
-use tauri::{AppHandle, Manager};
-
-pub async fn reconcile_hub_settings(app: &AppHandle, config: HubConfig) {
-    if let Some(manager) = app.try_state::<HubConnectionManager>() {
-        manager.reconcile_settings(app, config).await;
-    }
-}
-
-pub async fn start_hub_manager(app: &AppHandle, config: HubConfig) {
-    if let Some(manager) = app.try_state::<HubConnectionManager>() {
-        manager.start(app.clone(), config).await;
-    }
-}
-
-pub async fn get_hub_status_snapshot(app: &AppHandle) -> HubStatusSnapshot {
-    match app.try_state::<HubConnectionManager>() {
-        Some(manager) => manager.snapshot().await,
-        None => HubStatusSnapshot::default(),
-    }
-}

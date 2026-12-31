@@ -9,13 +9,12 @@ use super::{
     voice_service::VoiceCallState,
 };
 use crate::vcp_modules::db_manager::DbState;
-use crate::vcp_modules::hub::types::{
-    parse_loaded_ranges, segment_containing, synced_tail_range, LoadedRange,
+use crate::vcp_modules::hub::ports::{
+    ActiveTopicView, EnsureOutcome, HubReadPort, OrdinalRange, TopicCacheState, TopicDbColumns,
+    WindowReadIntent,
 };
-use crate::vcp_modules::hub::{ActiveTopicView, HubConnectionManager, WindowEnsureMode};
-use crate::vcp_modules::infra::file_manager;
 use serde::{Deserialize, Serialize};
-use sqlx::{sqlite::SqliteRow, FromRow, QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool};
+use sqlx::{sqlite::SqliteRow, FromRow, QueryBuilder, Row, Sqlite, SqliteConnection};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
@@ -155,7 +154,7 @@ struct WindowActivity {
 #[derive(Clone, Copy, Debug)]
 enum SegmentClamp {
     Range {
-        range: LoadedRange,
+        range: OrdinalRange,
         include_local: bool,
     },
     LocalOnly,
@@ -193,9 +192,9 @@ async fn select_members(
                 include_local: true,
             } => {
                 q.push(" AND ((remote_ordinal BETWEEN ")
-                    .push_bind(range.lo())
+                    .push_bind(range.lo)
                     .push(" AND ")
-                    .push_bind(range.hi())
+                    .push_bind(range.hi)
                     .push(") OR (sync_origin = 'local' AND remote_ordinal IS NULL))");
             }
             SegmentClamp::Range {
@@ -203,9 +202,9 @@ async fn select_members(
                 include_local: false,
             } => {
                 q.push(" AND (remote_ordinal BETWEEN ")
-                    .push_bind(range.lo())
+                    .push_bind(range.lo)
                     .push(" AND ")
-                    .push_bind(range.hi())
+                    .push_bind(range.hi)
                     .push(")");
             }
             SegmentClamp::LocalOnly => {
@@ -304,20 +303,6 @@ enum WindowRead<'a> {
     Reconcile { follow_latest: bool },
 }
 
-fn make_range_clamp(
-    range: LoadedRange,
-    loaded_ranges: &[LoadedRange],
-    remote_msg_count: Option<i64>,
-    last_synced_seq: i64,
-) -> SegmentClamp {
-    let include_local =
-        synced_tail_range(loaded_ranges, remote_msg_count, last_synced_seq) == Some(range);
-    SegmentClamp::Range {
-        range,
-        include_local,
-    }
-}
-
 async fn select_window(
     conn: &mut SqliteConnection,
     key: &TopicKey,
@@ -329,7 +314,8 @@ async fn select_window(
 ) -> Result<WindowData, String> {
     let row = sqlx::query(
         "SELECT msg_count, updated_at, last_message_updated_at, created_at, unread, unread_count,
-                remote_msg_count, loaded_ranges_json, last_synced_seq
+                remote_msg_count, remote_epoch, remote_reset_seq, last_synced_seq,
+                tail_lo, tail_seq, around_lo, around_hi
          FROM topics
          WHERE owner_type=? AND owner_id=? AND topic_id=? AND deleted_at IS NULL",
     )
@@ -351,12 +337,19 @@ async fn select_window(
         unread_count: row.get("unread_count"),
     };
     let remote_msg_count: Option<i64> = row.try_get("remote_msg_count").ok().flatten();
-    let loaded_ranges_json: String = row
-        .try_get::<String, _>("loaded_ranges_json")
-        .unwrap_or_else(|_| "[]".to_string());
-    let last_synced_seq: i64 = row.try_get("last_synced_seq").unwrap_or(0);
-    let loaded_ranges = parse_loaded_ranges(&loaded_ranges_json);
-    let is_hub_topic = remote_msg_count.is_some();
+    let cache_state: Option<TopicCacheState> = remote_msg_count.map(|count| {
+        TopicCacheState::from_db(TopicDbColumns {
+            remote_msg_count: count,
+            remote_epoch: row.try_get("remote_epoch").unwrap_or_default(),
+            remote_reset_seq: row.try_get("remote_reset_seq").unwrap_or(0),
+            last_synced_seq: row.try_get("last_synced_seq").unwrap_or(0),
+            tail_lo: row.try_get("tail_lo").ok().flatten(),
+            tail_seq: row.try_get("tail_seq").unwrap_or(0),
+            around_lo: row.try_get("around_lo").ok().flatten(),
+            around_hi: row.try_get("around_hi").ok().flatten(),
+        })
+    });
+    let is_hub_topic = cache_state.is_some();
 
     let mut effective_anchor: Option<String> = match read {
         WindowRead::Around { anchor_id } => Some(anchor_id.to_owned()),
@@ -396,21 +389,27 @@ async fn select_window(
             || matches!(read, WindowRead::Older { pin: true, .. })
     };
 
-    // Always resolve Older/Newer cursors from SQLite in the current read transaction
-    // (never trust cached remote_ordinal/timestamp from `previous.members`).
-    let older_cursor_row = match read {
-        WindowRead::Older { before, .. } => lookup_message_cursor(&mut *conn, key, &before.id).await?,
+    // Always resolve Older/Newer cursors from live SQLite rows in the current read transaction
+    // (never trust cached remote_ordinal/timestamp from `previous.members`, and invalidate
+    // soft-deleted cursors).
+    let older_cursor_live = match read {
+        WindowRead::Older { before, .. } => lookup_message_cursor(&mut *conn, key, &before.id)
+            .await?
+            .filter(|(_, _, del)| del.is_none()),
         _ => None,
     };
-    let newer_cursor_row = match read {
-        WindowRead::Newer { after } => lookup_message_cursor(&mut *conn, key, &after.id).await?,
+    let newer_cursor_live = match read {
+        WindowRead::Newer { after } => lookup_message_cursor(&mut *conn, key, &after.id)
+            .await?
+            .filter(|(_, _, del)| del.is_none()),
         _ => None,
     };
 
-    // For Hub topics, if the cursor row vanished (e.g. after `historyReset`),
-    // immediately fall back to `Selection::Latest` instead of comparing against i64::MAX.
+    // For Hub topics, if the cursor row vanished or was soft-deleted (e.g. after `historyReset`
+    // or remote delete/truncate), immediately fall back to `Selection::Latest` instead of paging
+    // against a dead cursor or comparing against i64::MAX.
     let stale_paging_cursor = is_hub_topic
-        && ((older && older_cursor_row.is_none()) || (is_newer && newer_cursor_row.is_none()));
+        && ((older && older_cursor_live.is_none()) || (is_newer && newer_cursor_live.is_none()));
 
     let prev_existing_unclamped = if !is_latest && !is_around && !stale_paging_cursor {
         if let Some(prev) = previous {
@@ -430,50 +429,56 @@ async fn select_window(
         Vec::new()
     };
 
-    let tail_clamp = if !is_hub_topic || loaded_ranges.is_empty() {
-        None
-    } else if let Some(tail) = synced_tail_range(&loaded_ranges, remote_msg_count, last_synced_seq) {
-        Some(SegmentClamp::Range {
-            range: tail,
-            include_local: true,
-        })
-    } else {
-        // Topic only has mid-history search islands (`last_synced_seq == 0` and tail not reached):
-        // unanchored tail view must stay LocalOnly so `'local'` rows never glue onto a mid-history island.
-        Some(SegmentClamp::LocalOnly)
+    // Never disable `SegmentClamp` for a Hub topic even when its remote cache is empty:
+    // keeping `LocalOnly` prevents exposing unaligned/orphaned remote rows or gluing `'local'`
+    // rows onto a mid-history search island.
+    let tail_clamp = match cache_state.as_ref() {
+        None => None,
+        Some(state) => match state.tail_range() {
+            Some(tail) => Some(SegmentClamp::Range {
+                range: tail,
+                include_local: true,
+            }),
+            None => Some(SegmentClamp::LocalOnly),
+        },
     };
 
-    let mut active_clamp = if !is_hub_topic || loaded_ranges.is_empty() {
-        None
-    } else if is_latest || stale_paging_cursor {
-        tail_clamp
-    } else {
-        let seg_ord = match read {
-            WindowRead::Around { .. } => anchor.and_then(|(ord, _, _)| ord),
-            WindowRead::Older { .. } => older_cursor_row.and_then(|(ord, _, _)| ord),
-            WindowRead::Newer { .. } => newer_cursor_row.and_then(|(ord, _, _)| ord),
-            WindowRead::Open | WindowRead::Reconcile { .. } => {
-                if pinned || effective_anchor.is_some() {
-                    anchor.and_then(|(ord, _, _)| ord).or_else(|| {
-                        prev_existing_unclamped
-                            .iter()
-                            .find_map(|m| m.remote_ordinal)
+    let mut active_clamp = match cache_state.as_ref() {
+        None => None,
+        Some(state) => {
+            if is_latest || stale_paging_cursor {
+                tail_clamp
+            } else {
+                let live_anchor_ord = anchor
+                    .filter(|(_, _, del)| del.is_none())
+                    .and_then(|(ord, _, _)| ord);
+                let seg_ord = match read {
+                    WindowRead::Around { .. } => live_anchor_ord,
+                    WindowRead::Older { .. } => older_cursor_live.and_then(|(ord, _, _)| ord),
+                    WindowRead::Newer { .. } => newer_cursor_live.and_then(|(ord, _, _)| ord),
+                    WindowRead::Open | WindowRead::Reconcile { .. } => {
+                        if pinned || effective_anchor.is_some() {
+                            live_anchor_ord.or_else(|| {
+                                prev_existing_unclamped
+                                    .iter()
+                                    .find_map(|m| m.remote_ordinal)
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    WindowRead::Latest => None,
+                };
+                if let Some((seg, is_tail)) = seg_ord.and_then(|ord| state.segment_containing(ord))
+                {
+                    Some(SegmentClamp::Range {
+                        range: seg,
+                        include_local: is_tail,
                     })
                 } else {
-                    None
+                    tail_clamp
                 }
             }
-            WindowRead::Latest => None,
-        };
-        if let Some(seg) = seg_ord.and_then(|ord| segment_containing(&loaded_ranges, ord)) {
-            Some(make_range_clamp(
-                seg,
-                &loaded_ranges,
-                remote_msg_count,
-                last_synced_seq,
-            ))
-        } else {
-            tail_clamp
         }
     };
 
@@ -485,7 +490,7 @@ async fn select_window(
             .await
             .map_err(|e| e.to_string())?
     } else if is_around {
-        if let (Some(id), Some((ord, ts, _))) = (effective_anchor.as_deref(), anchor) {
+        if let (Some(id), Some((ord, ts, None))) = (effective_anchor.as_deref(), anchor) {
             let sort_ord = ord.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY);
             let mut left = select_members(
                 conn,
@@ -541,35 +546,42 @@ async fn select_window(
         } else {
             // Reconcile::From uses current SQLite `existing`, never stale `previous.members`.
             // On Hub topics, pick the first row with `remote_ordinal.is_some()` or fall back
-            // to `Selection::Latest` so `>= i64::MAX` never masks restored `'hub'` rows.
+            // to `Selection::Latest` with `limit` (NOT `CAPACITY + 1`) so all-local views
+            // cleanly adopt hydrated remote history without blowing past the page size.
             let from_row = if is_hub_topic {
                 existing.iter().find(|m| m.remote_ordinal.is_some())
             } else {
                 existing.first()
             };
-            let range = match from_row {
-                Some(first) => Selection::From(
-                    first.remote_ordinal.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY),
-                    first.timestamp,
-                    &first.id,
-                ),
-                None => Selection::Latest,
-            };
-            let mut candidates = select_members(conn, key, active_clamp, range, CAPACITY + 1)
-                .await
-                .map_err(|e| e.to_string())?;
-            if candidates.len() > CAPACITY {
-                candidates.remove(0);
-                let ids: HashSet<_> = existing.iter().map(|m| m.id.as_str()).collect();
-                if !follow_latest || !candidates.iter().any(|m| ids.contains(m.id.as_str())) {
-                    pinned = true;
-                    candidates = existing;
+            match from_row {
+                Some(first) => {
+                    let range = Selection::From(
+                        first.remote_ordinal.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY),
+                        first.timestamp,
+                        &first.id,
+                    );
+                    let mut candidates =
+                        select_members(conn, key, active_clamp, range, CAPACITY + 1)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    if candidates.len() > CAPACITY {
+                        candidates.remove(0);
+                        let ids: HashSet<_> = existing.iter().map(|m| m.id.as_str()).collect();
+                        if !follow_latest || !candidates.iter().any(|m| ids.contains(m.id.as_str()))
+                        {
+                            pinned = true;
+                            candidates = existing;
+                        }
+                    }
+                    candidates
                 }
+                None => select_members(conn, key, active_clamp, Selection::Latest, limit)
+                    .await
+                    .map_err(|e| e.to_string())?,
             }
-            candidates
         }
     } else if let Some(id) = effective_anchor.as_deref() {
-        if let Some((ord, ts, _)) = anchor {
+        if let Some((ord, ts, None)) = anchor {
             let sort_ord = ord.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY);
             let mut left = select_members(
                 conn,
@@ -593,7 +605,7 @@ async fn select_window(
             );
             left
         } else {
-            // Anchor disappeared (e.g. historyReset before open); fall back to Latest.
+            // Anchor disappeared (e.g. historyReset or soft-delete before open); fall back to Latest.
             pinned = false;
             effective_anchor = None;
             active_clamp = tail_clamp;
@@ -609,7 +621,7 @@ async fn select_window(
 
     if !stale_paging_cursor {
         if let WindowRead::Older { before, .. } = read {
-            let (ord, ts) = match older_cursor_row {
+            let (ord, ts) = match older_cursor_live {
                 Some((ord, ts, _)) => (ord.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY), ts),
                 None => (NULL_REMOTE_ORDINAL_SORT_KEY, before.timestamp),
             };
@@ -632,7 +644,7 @@ async fn select_window(
             members = page;
         }
         if let WindowRead::Newer { after } = read {
-            let (ord, ts) = match newer_cursor_row {
+            let (ord, ts) = match newer_cursor_live {
                 Some((ord, ts, _)) => (ord.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY), ts),
                 None => (NULL_REMOTE_ORDINAL_SORT_KEY, after.timestamp),
             };
@@ -689,8 +701,8 @@ async fn select_window(
 
     let (has_older, has_newer, offline_gap_before) = match (active_clamp, remote_msg_count) {
         (Some(SegmentClamp::Range { range, .. }), Some(remote_count)) if remote_count > 0 => {
-            let remote_has_older = range.lo() > 0;
-            let remote_has_newer = range.hi() + 1 < remote_count;
+            let remote_has_older = range.lo > 0;
+            let remote_has_newer = range.hi + 1 < remote_count;
             if hub_online {
                 (
                     local_has_older || remote_has_older,
@@ -713,7 +725,7 @@ async fn select_window(
 
     let at_true_tail = match (active_clamp, remote_msg_count) {
         (Some(SegmentClamp::Range { range, .. }), Some(remote_count)) if remote_count > 0 => {
-            range.hi() + 1 >= remote_count
+            range.hi + 1 >= remote_count
         }
         _ => true,
     };
@@ -802,170 +814,6 @@ async fn changed_rows(
     Ok((rows, attachments, live_refs))
 }
 
-async fn build_hub_ensure_mode(
-    pool: &SqlitePool,
-    key: &TopicKey,
-    retained: Option<&RetainedWindow>,
-    anchor_id: Option<&str>,
-    read: WindowRead<'_>,
-    limit: usize,
-) -> Option<WindowEnsureMode> {
-    match read {
-        WindowRead::Open => {
-            if let Some(prev) = retained {
-                if prev.members.is_empty() {
-                    Some(WindowEnsureMode::Open {
-                        anchor_id: prev.anchor.clone().or_else(|| anchor_id.map(str::to_owned)),
-                        limit,
-                    })
-                } else {
-                    Some(WindowEnsureMode::Reconcile {
-                        follow_latest: !prev.pinned && prev.anchor.is_none(),
-                        pinned: prev.pinned,
-                        anchor_id: prev.anchor.clone(),
-                        limit,
-                    })
-                }
-            } else {
-                Some(WindowEnsureMode::Open {
-                    anchor_id: anchor_id.map(str::to_owned),
-                    limit,
-                })
-            }
-        }
-        WindowRead::Latest => Some(WindowEnsureMode::Latest { limit }),
-        WindowRead::Around { anchor_id } => Some(WindowEnsureMode::Around {
-            anchor_id: anchor_id.to_owned(),
-            before: BEFORE_ANCHOR,
-            after: AFTER_ANCHOR,
-        }),
-        WindowRead::Reconcile { follow_latest } => Some(WindowEnsureMode::Reconcile {
-            follow_latest,
-            pinned: retained.is_some_and(|p| p.pinned),
-            anchor_id: retained
-                .and_then(|p| p.anchor.clone())
-                .or_else(|| anchor_id.map(str::to_owned)),
-            limit,
-        }),
-        WindowRead::Older { before, .. } => {
-            let mut conn = pool.acquire().await.ok()?;
-            let topic_row = sqlx::query(
-                "SELECT remote_msg_count, loaded_ranges_json, last_synced_seq FROM topics
-                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
-            )
-            .bind(&key.owner_type)
-            .bind(&key.owner_id)
-            .bind(&key.topic_id)
-            .fetch_optional(&mut *conn)
-            .await
-            .ok()??;
-            let remote_count: i64 = topic_row.try_get::<Option<i64>, _>("remote_msg_count").ok()??;
-            if remote_count <= 0 {
-                return None;
-            }
-            let ranges_json: String = topic_row
-                .try_get("loaded_ranges_json")
-                .unwrap_or_else(|_| "[]".to_string());
-            let last_synced_seq: i64 = topic_row.try_get("last_synced_seq").unwrap_or(0);
-            let ranges = parse_loaded_ranges(&ranges_json);
-            if ranges.is_empty() {
-                return Some(WindowEnsureMode::Latest { limit });
-            }
-            let cursor = lookup_message_cursor(&mut *conn, key, &before.id)
-                .await
-                .ok()?;
-            let Some((ord_opt, ts, _)) = cursor else {
-                return Some(WindowEnsureMode::Latest { limit });
-            };
-            let Some(seg) = ord_opt
-                .and_then(|ord| segment_containing(&ranges, ord))
-                .or_else(|| synced_tail_range(&ranges, Some(remote_count), last_synced_seq))
-            else {
-                return Some(WindowEnsureMode::Latest { limit });
-            };
-            let clamp = make_range_clamp(seg, &ranges, Some(remote_count), last_synced_seq);
-            let local_before = select_members(
-                &mut *conn,
-                key,
-                Some(clamp),
-                Selection::Before(
-                    ord_opt.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY),
-                    ts,
-                    &before.id,
-                ),
-                limit,
-            )
-            .await
-            .ok()?;
-            if local_before.len() >= limit || seg.lo() <= 0 {
-                return None;
-            }
-            Some(WindowEnsureMode::Older {
-                before_ordinal: Some(seg.lo()),
-                limit,
-            })
-        }
-        WindowRead::Newer { after } => {
-            let mut conn = pool.acquire().await.ok()?;
-            let topic_row = sqlx::query(
-                "SELECT remote_msg_count, loaded_ranges_json, last_synced_seq FROM topics
-                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
-            )
-            .bind(&key.owner_type)
-            .bind(&key.owner_id)
-            .bind(&key.topic_id)
-            .fetch_optional(&mut *conn)
-            .await
-            .ok()??;
-            let remote_count: i64 = topic_row.try_get::<Option<i64>, _>("remote_msg_count").ok()??;
-            if remote_count <= 0 {
-                return None;
-            }
-            let ranges_json: String = topic_row
-                .try_get("loaded_ranges_json")
-                .unwrap_or_else(|_| "[]".to_string());
-            let last_synced_seq: i64 = topic_row.try_get("last_synced_seq").unwrap_or(0);
-            let ranges = parse_loaded_ranges(&ranges_json);
-            if ranges.is_empty() {
-                return Some(WindowEnsureMode::Latest { limit });
-            }
-            let cursor = lookup_message_cursor(&mut *conn, key, &after.id)
-                .await
-                .ok()?;
-            let Some((ord_opt, ts, _)) = cursor else {
-                return Some(WindowEnsureMode::Latest { limit });
-            };
-            let Some(seg) = ord_opt
-                .and_then(|ord| segment_containing(&ranges, ord))
-                .or_else(|| synced_tail_range(&ranges, Some(remote_count), last_synced_seq))
-            else {
-                return Some(WindowEnsureMode::Latest { limit });
-            };
-            let clamp = make_range_clamp(seg, &ranges, Some(remote_count), last_synced_seq);
-            let local_after = select_members(
-                &mut *conn,
-                key,
-                Some(clamp),
-                Selection::After(
-                    ord_opt.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY),
-                    ts,
-                    &after.id,
-                ),
-                limit,
-            )
-            .await
-            .ok()?;
-            if local_after.len() >= limit || seg.hi() + 1 >= remote_count {
-                return None;
-            }
-            Some(WindowEnsureMode::Newer {
-                after_ordinal: Some(seg.hi()),
-                limit,
-            })
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn window_projection(
     app: AppHandle<impl tauri::Runtime>,
@@ -983,41 +831,65 @@ async fn window_projection(
     let (ticket, retained, anchor_id) = calls.start_window_read(document_id, &id)?;
     let db = app.state::<DbState>();
 
-    // Hook Hub continuous-range paginator AFTER `start_window_read` and BEFORE
+    // Hook Hub paginator via HubReadPort AFTER `start_window_read` and BEFORE
     // opening the SQLite snapshot transaction (never hold DB tx across HTTP).
-    let mut hub_online = false;
-    if let Some(hub) = app.try_state::<HubConnectionManager>() {
-        if let Some(client) = hub.online_client().await {
-            hub_online = true;
-            if let Some(mode) = build_hub_ensure_mode(
-                &db.pool,
-                &id.key,
-                retained.as_deref(),
-                anchor_id.as_deref(),
-                read,
-                limit,
-            )
-            .await
-            {
-                let attachments_root = file_manager::get_attachments_root_dir(&app).ok();
-                if let Err(err) = hub
-                    .paginator()
-                    .ensure_window_ready(
-                        db.inner(),
-                        &client,
-                        attachments_root.as_deref(),
-                        &id.key,
-                        mode,
-                    )
-                    .await
-                {
-                    log::warn!(
-                        "[ChatWindow] Hub pagination failed for {}, using local cache: {err}",
-                        id.key.topic_id
-                    );
-                    hub_online = hub.is_online().await;
+    let intent = match read {
+        WindowRead::Open => {
+            if let Some(prev) = retained.as_deref() {
+                WindowReadIntent::Open {
+                    has_retained_members: !prev.members.is_empty(),
+                    pinned: prev.pinned,
+                    anchor_id: prev.anchor.clone().or_else(|| anchor_id.clone()),
+                    limit,
+                }
+            } else {
+                WindowReadIntent::Open {
+                    has_retained_members: false,
+                    pinned: false,
+                    anchor_id: anchor_id.clone(),
+                    limit,
                 }
             }
+        }
+        WindowRead::Latest => WindowReadIntent::Latest { limit },
+        WindowRead::Older { before, .. } => WindowReadIntent::Older {
+            before_msg_id: before.id.clone(),
+            limit,
+        },
+        WindowRead::Newer { after } => WindowReadIntent::Newer {
+            after_msg_id: after.id.clone(),
+            limit,
+        },
+        WindowRead::Around { anchor_id } => WindowReadIntent::Around {
+            anchor_id: anchor_id.to_owned(),
+            before: BEFORE_ANCHOR,
+            after: AFTER_ANCHOR,
+        },
+        WindowRead::Reconcile { follow_latest } => WindowReadIntent::Reconcile {
+            follow_latest,
+            pinned: retained.as_deref().is_some_and(|p| p.pinned),
+            anchor_id: retained
+                .as_deref()
+                .and_then(|p| p.anchor.clone())
+                .or_else(|| anchor_id.clone()),
+            limit,
+        },
+    };
+    let (hub_online, ensure_res) =
+        HubReadPort::ensure_window_ready(&app, db.inner(), &id.key, intent).await;
+    match ensure_res {
+        Ok(EnsureOutcome::StaleRetriesExhausted) => {
+            log::debug!(
+                "[ChatWindow] Hub pagination exhausted stale-gen retries for {}, serving local cache",
+                id.key.topic_id
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            log::warn!(
+                "[ChatWindow] Hub pagination failed for {}, using local cache: {err}",
+                id.key.topic_id
+            );
         }
     }
 
@@ -1096,14 +968,15 @@ async fn window_projection(
             anchor: window.anchor.clone(),
         },
     )?;
-    if let Some(hub) = app.try_state::<HubConnectionManager>() {
-        hub.set_active_topic_view(Some(ActiveTopicView {
+    HubReadPort::set_active_topic_view(
+        &app,
+        Some(ActiveTopicView {
             key: topic_key_for_hub,
             pinned: hub_pinned,
             anchor_id: hub_anchor,
-        }))
-        .await;
-    }
+        }),
+    )
+    .await;
     Ok(ChatWindowProjection {
         member_ids,
         messages,

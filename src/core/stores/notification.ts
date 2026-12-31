@@ -26,110 +26,6 @@ export interface VcpStatus {
   source: string;
 }
 
-export type HubConnectionState = 'disabled' | 'online' | 'reconciling' | 'fallback';
-export type HubBulkStatus = 'idle' | 'running' | 'completed' | 'cancelled' | 'error';
-
-export interface HubBulkProgress {
-  status: HubBulkStatus;
-  completedTopics: number;
-  totalTopics: number;
-  syncedMessages: number;
-  currentTopicId: string | null;
-  lastError: string | null;
-}
-
-export interface HubStatusSnapshot {
-  standaloneMode: boolean;
-  configured: boolean;
-  state: HubConnectionState;
-  cdsReady: boolean;
-  hubEpoch: string | null;
-  lastAppliedSeq: number;
-  lastError: string | null;
-  bulk: HubBulkProgress;
-}
-
-export interface HubCacheSummary {
-  totalActiveTopics: number;
-  fullyCachedTopics: number;
-  pendingTopics: number;
-  cachedMessages: number;
-}
-
-export interface HubTurnForkedEvent {
-  ownerType: 'agent' | 'group';
-  ownerId: string;
-  sourceTopicId: string;
-  newTopicId: string;
-  title: string;
-  migratedCount: number;
-  reason: 'topic_archived' | 'topic_not_found';
-}
-
-export interface HubOutboxItemDto {
-  opId: string;
-  scopeKey: string;
-  opType: string;
-  ownerType: string;
-  ownerId: string;
-  topicId: string;
-  targetId: string;
-  status: string;
-  retryCount: number;
-  lastError?: string | null;
-  createdAt: number;
-  updatedAt: number;
-}
-
-export interface HubOutboxStatusDto {
-  pendingCount: number;
-  inflightCount: number;
-  retryWaitCount: number;
-  rejectedCount: number;
-  deadLetterCount: number;
-  rejectedItems: HubOutboxItemDto[];
-}
-
-export interface HubOutboxRejectedEvent {
-  opId: string;
-  opType: string;
-  scopeKey: string;
-  ownerType: string;
-  ownerId: string;
-  topicId: string;
-  targetId: string;
-  message: string;
-}
-
-const createDefaultHubOutboxStatus = (): HubOutboxStatusDto => ({
-  pendingCount: 0,
-  inflightCount: 0,
-  retryWaitCount: 0,
-  rejectedCount: 0,
-  deadLetterCount: 0,
-  rejectedItems: [],
-});
-
-const createDefaultHubBulkProgress = (): HubBulkProgress => ({
-  status: 'idle',
-  completedTopics: 0,
-  totalTopics: 0,
-  syncedMessages: 0,
-  currentTopicId: null,
-  lastError: null,
-});
-
-const createDefaultHubStatus = (): HubStatusSnapshot => ({
-  standaloneMode: false,
-  configured: false,
-  state: 'fallback',
-  cdsReady: false,
-  hubEpoch: null,
-  lastAppliedSeq: 0,
-  lastError: null,
-  bulk: createDefaultHubBulkProgress(),
-});
-
 export const useNotificationStore = defineStore('notification', () => {
   const historyList = ref<VcpNotification[]>([]);
   const activeToasts = ref<VcpNotification[]>([]);
@@ -148,9 +44,6 @@ export const useNotificationStore = defineStore('notification', () => {
     source: 'Core'
   });
 
-  const hubStatus = ref<HubStatusSnapshot>(createDefaultHubStatus());
-  const hubOutboxStatus = ref<HubOutboxStatusDto>(createDefaultHubOutboxStatus());
-
   const updateStatus = (payload: VcpStatus) => {
     vcpStatus.value = payload;
   };
@@ -161,34 +54,6 @@ export const useNotificationStore = defineStore('notification', () => {
     if ((current === 'ready' || current === 'error') &&
         (payload.status === 'initializing' || payload.status === 'optimizing')) return;
     vcpCoreStatus.value = payload;
-  };
-
-  const updateHubStatus = (payload: HubStatusSnapshot) => {
-    hubStatus.value = {
-      ...payload,
-      bulk: payload.bulk ? { ...payload.bulk } : hubStatus.value.bulk,
-    };
-    if (payload.standaloneMode) {
-      hubOutboxStatus.value = createDefaultHubOutboxStatus();
-    }
-  };
-
-  const updateHubBulkProgress = (progress: HubBulkProgress) => {
-    hubStatus.value = {
-      ...hubStatus.value,
-      bulk: { ...progress },
-    };
-  };
-
-  const updateHubOutboxStatus = (payload: HubOutboxStatusDto) => {
-    hubOutboxStatus.value = {
-      pendingCount: payload.pendingCount ?? 0,
-      inflightCount: payload.inflightCount ?? 0,
-      retryWaitCount: payload.retryWaitCount ?? 0,
-      rejectedCount: payload.rejectedCount ?? 0,
-      deadLetterCount: payload.deadLetterCount ?? 0,
-      rejectedItems: Array.isArray(payload.rejectedItems) ? [...payload.rejectedItems] : [],
-    };
   };
 
   const toastTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -364,13 +229,8 @@ export const useNotificationStore = defineStore('notification', () => {
     isDrawerOpen,
     vcpStatus,
     vcpCoreStatus,
-    hubStatus,
-    hubOutboxStatus,
     updateStatus,
     updateCoreStatus,
-    updateHubStatus,
-    updateHubBulkProgress,
-    updateHubOutboxStatus,
     addNotification,
     clearHistory,
     removeHistoryItem,

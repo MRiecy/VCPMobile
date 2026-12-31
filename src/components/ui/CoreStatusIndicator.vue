@@ -1,17 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
-import { invoke } from '@tauri-apps/api/core';
 import {
   ChevronRight,
   Cloud,
-  Cpu,
+  Radio,
   RefreshCw,
   RotateCcw,
+  Server,
   Settings,
   Trash2,
 } from '@lucide/vue';
 import VcpSheet from './VcpSheet.vue';
-import { useNotificationStore, type HubOutboxStatusDto } from '../../core/stores/notification';
+import { useHubStore } from '../../core/stores/hubStore';
+import { useNotificationStore } from '../../core/stores/notification';
 import { useSettingsStore } from '../../core/stores/settings';
 import { useOverlayStore } from '../../core/stores/overlay';
 
@@ -19,6 +20,7 @@ const props = defineProps<{
   errorTooltip?: string;
 }>();
 
+const hubStore = useHubStore();
 const notificationStore = useNotificationStore();
 const settingsStore = useSettingsStore();
 const overlayStore = useOverlayStore();
@@ -27,35 +29,21 @@ const sheetOpen = ref(false);
 const outboxBusy = ref(false);
 const actionError = ref('');
 
-const hubStatus = computed(() => notificationStore.hubStatus);
-const outboxStatus = computed(() => notificationStore.hubOutboxStatus);
+const hubStatus = computed(() => hubStore.status);
+const outboxStatus = computed(() => hubStore.outboxStatus);
 const coreStatus = computed(() => notificationStore.vcpCoreStatus);
 const logStatus = computed(() => notificationStore.vcpStatus);
 const hasToolBoxUrl = computed(() => Boolean(settingsStore.settings?.server.url?.trim()));
-const isHubMode = computed(() => !hubStatus.value.standaloneMode);
+const isHubMode = computed(() => hubStore.isHubMode);
 
-const outboxActiveCount = computed(
-  () =>
-    outboxStatus.value.pendingCount
-    + outboxStatus.value.inflightCount
-    + outboxStatus.value.retryWaitCount,
-);
-const outboxFailedCount = computed(
-  () => outboxStatus.value.rejectedCount + outboxStatus.value.deadLetterCount,
-);
-const outboxTotalCount = computed(() => outboxActiveCount.value + outboxFailedCount.value);
+const outboxActiveCount = computed(() => hubStore.outboxPendingCount);
+const outboxFailedCount = computed(() => hubStore.outboxFailedCount);
+const outboxTotalCount = computed(() => hubStore.outboxTotalCount);
 
 const outboxPillBadge = computed<{ count: number; isError: boolean } | null>(() => {
   if (!isHubMode.value || outboxTotalCount.value === 0) return null;
   if (outboxFailedCount.value > 0) return { count: outboxFailedCount.value, isError: true };
   return { count: outboxActiveCount.value, isError: false };
-});
-
-const outboxMetaText = computed(() => {
-  const parts: string[] = [];
-  if (outboxActiveCount.value > 0) parts.push(`PENDING ${outboxActiveCount.value}`);
-  if (outboxFailedCount.value > 0) parts.push(`REJECTED ${outboxFailedCount.value}`);
-  return parts.join(' · ');
 });
 
 const statusConfig = computed(() => {
@@ -66,35 +54,20 @@ const statusConfig = computed(() => {
       return {
         dot: 'bg-red-500',
         ring: 'ring-red-500/20',
-        badge: 'bg-red-500/12 text-red-600 dark:text-red-400',
         text: 'CORE ERROR',
       };
     }
-    if (hubStatus.value.state === 'online' && hubStatus.value.cdsReady) {
+    if (hubStore.isOnline) {
       return {
         dot: 'bg-emerald-500',
         ring: 'ring-emerald-500/20',
-        badge: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400',
         text: 'HUB ONLINE',
       };
     }
-    if (
-      hubStatus.value.state === 'reconciling'
-      || core === 'initializing'
-      || core === 'connecting'
-      || core === 'optimizing'
-    ) {
-      return {
-        dot: 'bg-amber-500',
-        ring: 'ring-amber-500/20',
-        badge: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
-        text: 'SYNCING',
-      };
-    }
+    // 兼并瞬态 reconciling/connecting：离线轮询重连时不再在本地/同步中之间闪烁
     return {
       dot: 'bg-zinc-400 dark:bg-zinc-500',
       ring: 'ring-zinc-400/20',
-      badge: 'bg-black/6 dark:bg-white/10 text-[var(--secondary-text)]',
       text: hasToolBoxUrl.value ? 'LOCAL' : 'OFFLINE',
     };
   }
@@ -103,7 +76,6 @@ const statusConfig = computed(() => {
     return {
       dot: 'bg-red-500',
       ring: 'ring-red-500/20',
-      badge: 'bg-red-500/12 text-red-600 dark:text-red-400',
       text: 'CORE ERROR',
     };
   }
@@ -112,172 +84,111 @@ const statusConfig = computed(() => {
     return {
       dot: 'bg-red-500',
       ring: 'ring-red-500/20',
-      badge: 'bg-red-500/12 text-red-600 dark:text-red-400',
       text: 'LOG OFFLINE',
     };
   }
 
-  switch (core) {
-    case 'ready':
-      return {
-        dot: 'bg-emerald-500',
-        ring: 'ring-emerald-500/20',
-        badge: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400',
-        text: 'CORE ACTIVE',
-      };
-    case 'initializing':
-    case 'connecting':
-    case 'optimizing':
-      return {
-        dot: 'bg-amber-500',
-        ring: 'ring-amber-500/20',
-        badge: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
-        text: 'BOOTING',
-      };
-    default:
-      return {
-        dot: 'bg-zinc-400 dark:bg-zinc-500',
-        ring: 'ring-zinc-400/20',
-        badge: 'bg-black/6 dark:bg-white/10 text-[var(--secondary-text)]',
-        text: 'OFFLINE',
-      };
-  }
-});
-
-const sheetSubtitle = computed(() => {
-  if (!isHubMode.value) {
-    return coreStatus.value.message || 'STANDALONE DIRECT ENGINE';
-  }
-  const hub = hubStatus.value;
-  if (!hub.configured) {
-    return 'HUB UNCONFIGURED';
-  }
-  const parts = [`SEQ #${hub.lastAppliedSeq}`];
-  if (hub.hubEpoch) {
-    parts.push(`EPOCH ${hub.hubEpoch.slice(0, 8)}`);
-  }
-  return parts.join(' · ');
-});
-
-const hubChannelSummary = computed(() => {
-  const hub = hubStatus.value;
-  if (hub.standaloneMode) {
-    return {
-      dot: 'bg-zinc-400 dark:bg-zinc-500',
-      accent: '',
-      tag: 'DISABLED',
-      tagClass: 'bg-black/6 dark:bg-white/10 text-[var(--secondary-text)]',
-      detail: '已停用 VChat 中枢连接与离线写队列',
-      meta: '',
-    };
-  }
-  if (hub.state === 'online' && hub.cdsReady) {
+  if (core === 'ready') {
     return {
       dot: 'bg-emerald-500',
-      accent: 'bg-emerald-500',
-      tag: 'ONLINE',
-      tagClass: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400',
-      detail: '实时目录、流式推送与同步通道均已就绪',
-      meta: `CDS READY · SEQ #${hub.lastAppliedSeq}`,
+      ring: 'ring-emerald-500/20',
+      text: 'CORE ACTIVE',
     };
   }
-  if (hub.state === 'reconciling') {
+
+  return {
+    dot: 'bg-zinc-400 dark:bg-zinc-500',
+    ring: 'ring-zinc-400/20',
+    text: 'OFFLINE',
+  };
+});
+
+const hubRow = computed(() => {
+  const hub = hubStatus.value;
+  if (hubStore.isOnline) {
     return {
-      dot: 'bg-amber-500',
-      accent: 'bg-amber-500',
-      tag: 'SYNCING',
-      tagClass: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
-      detail: '正在与桌面中枢追平目录与变更水位',
-      meta: `SEQ #${hub.lastAppliedSeq}`,
+      dot: 'bg-emerald-500',
+      statusText: 'ONLINE',
+      statusClass: 'text-emerald-600 dark:text-emerald-400',
+      note: '',
+      isError: false,
     };
   }
   if (!hub.configured) {
     return {
       dot: 'bg-zinc-400 dark:bg-zinc-500',
-      accent: '',
-      tag: 'UNCONFIGURED',
-      tagClass: 'bg-black/6 dark:bg-white/10 text-[var(--secondary-text)]',
-      detail: '尚未配置中枢地址或访问令牌',
-      meta: '',
+      statusText: 'UNCONFIGURED',
+      statusClass: 'text-[var(--secondary-text)]',
+      note: '尚未配置中枢地址或令牌',
+      isError: false,
     };
   }
   return {
     dot: 'bg-zinc-400 dark:bg-zinc-500',
-    accent: '',
-    tag: hub.cdsReady ? 'FALLBACK' : 'OFFLINE',
-    tagClass: 'bg-black/6 dark:bg-white/10 text-[var(--secondary-text)]',
-    detail: hub.lastError || '等待中枢重连，已自动回退本地通道',
-    meta: hub.lastAppliedSeq > 0 ? `LAST SEQ #${hub.lastAppliedSeq}` : '',
+    statusText: 'OFFLINE',
+    statusClass: 'text-[var(--secondary-text)]',
+    note: hub.lastError || '',
+    isError: Boolean(hub.lastError),
   };
 });
 
-const localChannelSummary = computed(() => {
+const directRow = computed(() => {
   const core = coreStatus.value.status;
-  const log = logStatus.value.status;
-  const logText = log === 'connected'
-    ? 'VCPLog 已连接'
-    : log === 'connecting'
-      ? 'VCPLog 重连中'
-      : 'VCPLog 未连接';
-
   if (core === 'error') {
     return {
       dot: 'bg-red-500',
-      accent: 'bg-red-500',
-      tag: 'ERROR',
-      tagClass: 'bg-red-500/12 text-red-600 dark:text-red-400',
-      detail: coreStatus.value.message || '本地核心引擎异常',
-      meta: logText,
+      statusText: 'ERROR',
+      statusClass: 'text-red-600 dark:text-red-400',
+      note: coreStatus.value.message || '本地核心引擎异常',
+      isError: true,
+    };
+  }
+  if (core === 'ready' && hasToolBoxUrl.value) {
+    return {
+      dot: 'bg-emerald-500',
+      statusText: 'READY',
+      statusClass: 'text-emerald-600 dark:text-emerald-400',
+      note: '',
+      isError: false,
     };
   }
   if (core === 'ready') {
-    const directReady = log === 'connected' || hasToolBoxUrl.value;
     return {
-      dot: directReady ? 'bg-emerald-500' : 'bg-zinc-400 dark:bg-zinc-500',
-      accent: directReady ? 'bg-emerald-500' : '',
-      tag: directReady ? 'READY' : 'CACHED',
-      tagClass: directReady
-        ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
-        : 'bg-black/6 dark:bg-white/10 text-[var(--secondary-text)]',
-      detail: hasToolBoxUrl.value ? '本地核心就绪，ToolBox 直连通道可用' : '本地核心就绪，当前仅使用离线缓存',
-      meta: logText,
+      dot: 'bg-zinc-400 dark:bg-zinc-500',
+      statusText: 'CACHED',
+      statusClass: 'text-[var(--secondary-text)]',
+      note: '未配置服务器地址',
+      isError: false,
     };
   }
   return {
-    dot: 'bg-amber-500',
-    accent: 'bg-amber-500',
-    tag: 'BOOTING',
-    tagClass: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
-    detail: coreStatus.value.message || '本地核心引擎正在初始化',
-    meta: logText,
+    dot: 'bg-zinc-400 dark:bg-zinc-500',
+    statusText: 'OFFLINE',
+    statusClass: 'text-[var(--secondary-text)]',
+    note: '',
+    isError: false,
   };
 });
 
-const bulkRunning = computed(() => hubStatus.value.bulk?.status === 'running');
-const bulkPercent = computed(() => {
-  const bulk = hubStatus.value.bulk;
-  if (!bulk || bulk.totalTopics <= 0) return 0;
-  return Math.min(100, Math.round((bulk.completedTopics / bulk.totalTopics) * 100));
+const logRow = computed(() => {
+  // 兼并瞬态 connecting，避免离线重连闪烁
+  const connected = logStatus.value.status === 'connected';
+  return {
+    dot: connected ? 'bg-emerald-500' : 'bg-zinc-400 dark:bg-zinc-500',
+    statusText: connected ? 'CONNECTED' : 'OFFLINE',
+    statusClass: connected
+      ? 'text-emerald-600 dark:text-emerald-400'
+      : 'text-[var(--secondary-text)]',
+  };
 });
-const bulkSummaryText = computed(() => {
-  const bulk = hubStatus.value.bulk;
-  if (!bulk || bulk.status !== 'running') return '';
-  return `全量缓存中 ${bulk.completedTopics}/${bulk.totalTopics} 话题 · ${bulk.syncedMessages} 条`;
-});
+
+const bulkRunning = computed(() => hubStore.isBulkRunning);
+const bulkPercent = computed(() => hubStore.bulkProgressPercent);
+const bulkSummaryText = computed(() => (hubStore.isBulkRunning ? hubStore.bulkProgressText : ''));
 
 const triggerTooltip = computed(
   () => props.errorTooltip || coreStatus.value.message || statusConfig.value.text,
 );
-
-const refreshOutboxStatus = async () => {
-  if (!isHubMode.value) return;
-  try {
-    const next = await invoke<HubOutboxStatusDto>('hub_get_outbox_status');
-    notificationStore.updateHubOutboxStatus(next);
-  } catch (err) {
-    console.warn('[CoreStatusIndicator] Failed to read outbox status:', err);
-  }
-};
 
 const openSyncCenter = () => {
   sheetOpen.value = false;
@@ -298,8 +209,7 @@ const handleRetryOutbox = async () => {
   outboxBusy.value = true;
   actionError.value = '';
   try {
-    const next = await invoke<HubOutboxStatusDto>('hub_retry_rejected_outbox', {});
-    notificationStore.updateHubOutboxStatus(next);
+    await hubStore.retryRejectedOutbox();
   } catch (err) {
     actionError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -312,8 +222,7 @@ const handleClearOutbox = async () => {
   outboxBusy.value = true;
   actionError.value = '';
   try {
-    const next = await invoke<HubOutboxStatusDto>('hub_clear_rejected_outbox', {});
-    notificationStore.updateHubOutboxStatus(next);
+    await hubStore.clearRejectedOutbox();
   } catch (err) {
     actionError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -325,7 +234,7 @@ watch(sheetOpen, (open) => {
   if (open) {
     actionError.value = '';
     if (isHubMode.value) {
-      void refreshOutboxStatus();
+      void hubStore.refreshOutboxStatus();
     }
   }
 });
@@ -376,153 +285,105 @@ watch(sheetOpen, (open) => {
     <VcpSheet
       v-model="sheetOpen"
       title="连接状态"
-      :eyebrow="isHubMode ? 'DUAL-CHANNEL' : 'STANDALONE'"
-      :subtitle="sheetSubtitle"
+      :subtitle="!isHubMode ? '单机模式' : undefined"
       modal-id-prefix="ConnectionStatusSheet"
     >
-      <template #header-meta>
-        <span
-          class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md font-mono text-[10px] font-bold tracking-tight shrink-0"
-          :class="statusConfig.badge"
-        >
-          <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="statusConfig.dot" aria-hidden="true" />
-          <span>{{ statusConfig.text }}</span>
-        </span>
-      </template>
-
-      <div data-testid="dual-channel-status-card" class="space-y-4 py-1 select-none">
+      <div data-testid="dual-channel-status-card" class="select-none">
         <p
           v-if="actionError"
           role="alert"
-          class="relative pl-3 pr-2 py-2 bg-red-500/8 text-[11px] font-mono text-red-600 dark:text-red-400 break-words"
+          class="mb-2 relative pl-3 pr-2 py-2 bg-red-500/8 text-[11px] font-mono text-red-600 dark:text-red-400 break-words"
         >
           <span class="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-red-500" aria-hidden="true" />
           {{ actionError }}
         </p>
 
-        <!-- 1. 双通道状态 -->
-        <section aria-labelledby="connection-channels-heading">
-          <div class="flex items-center justify-between px-2 pb-1.5">
-            <h3
-              id="connection-channels-heading"
-              class="font-mono text-[10px] font-bold uppercase tracking-[0.14em] text-[var(--secondary-text)]"
-            >
-              Channels
-            </h3>
-          </div>
-
-          <div class="divide-y divide-black/6 dark:divide-white/8 border-y border-black/8 dark:border-white/8">
-            <!-- VChat 中枢通道 -->
-            <div class="relative px-3 py-3 flex items-start gap-3">
-              <span
-                v-if="hubChannelSummary.accent"
-                class="absolute left-0 top-2 bottom-2 w-[2px] rounded-r"
-                :class="hubChannelSummary.accent"
-                aria-hidden="true"
-              />
-              <Cloud :size="17" class="shrink-0 mt-0.5 opacity-70" aria-hidden="true" />
-              <div class="min-w-0 flex-1 space-y-1">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="text-[13px] font-semibold text-[var(--primary-text)]">VChat 中枢</span>
-                  <span
-                    class="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded font-mono text-[10px] font-bold tracking-tight shrink-0"
-                    :class="hubChannelSummary.tagClass"
-                  >
-                    <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="hubChannelSummary.dot" aria-hidden="true" />
-                    <span>{{ hubChannelSummary.tag }}</span>
-                  </span>
-                </div>
-                <p class="text-[11px] text-[var(--secondary-text)] leading-snug break-words">
-                  {{ hubChannelSummary.detail }}
-                </p>
-                <p
-                  v-if="hubChannelSummary.meta"
-                  class="font-mono text-[10px] text-[var(--secondary-text)] opacity-75 tabular-nums truncate"
-                >
-                  {{ hubChannelSummary.meta }}
-                </p>
-
-                <div v-if="bulkRunning" class="pt-1 space-y-1">
-                  <div class="h-0.5 w-full bg-black/10 dark:bg-white/10 overflow-hidden rounded-full">
-                    <div
-                      class="h-full bg-[var(--highlight-text)] transition-[width] duration-200"
-                      :style="{ width: `${bulkPercent}%` }"
-                    />
-                  </div>
-                  <p class="font-mono text-[10px] text-[var(--highlight-text)] tabular-nums truncate">
-                    {{ bulkSummaryText }}
-                  </p>
-                </div>
+        <!-- 极简线性状态表：常态单行零废话，仅异常或全量同步时展开附注 -->
+        <div class="divide-y divide-black/6 dark:divide-white/8">
+          <!-- VChat Hub（仅 Hub 模式显示） -->
+          <div v-if="isHubMode" class="px-2 py-3 space-y-1.5">
+            <div class="flex items-center justify-between gap-3">
+              <div class="flex items-center gap-2.5 min-w-0">
+                <Cloud :size="16" class="shrink-0 opacity-60" aria-hidden="true" />
+                <span class="text-[13px] font-medium text-[var(--primary-text)] truncate">VChat Hub</span>
+              </div>
+              <div class="w-24 shrink-0 flex items-center justify-start gap-1.5 font-mono text-[11px] font-semibold tracking-tight" :class="hubRow.statusClass">
+                <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="hubRow.dot" aria-hidden="true" />
+                <span class="truncate">{{ hubRow.statusText }}</span>
               </div>
             </div>
 
-            <!-- 本地引擎与直连通道 -->
-            <div class="relative px-3 py-3 flex items-start gap-3">
-              <span
-                v-if="localChannelSummary.accent"
-                class="absolute left-0 top-2 bottom-2 w-[2px] rounded-r"
-                :class="localChannelSummary.accent"
-                aria-hidden="true"
-              />
-              <Cpu :size="17" class="shrink-0 mt-0.5 opacity-70" aria-hidden="true" />
-              <div class="min-w-0 flex-1 space-y-1">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="text-[13px] font-semibold text-[var(--primary-text)]">本地引擎与直连</span>
-                  <span
-                    class="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded font-mono text-[10px] font-bold tracking-tight shrink-0"
-                    :class="localChannelSummary.tagClass"
-                  >
-                    <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="localChannelSummary.dot" aria-hidden="true" />
-                    <span>{{ localChannelSummary.tag }}</span>
-                  </span>
-                </div>
-                <p class="text-[11px] text-[var(--secondary-text)] leading-snug break-words">
-                  {{ localChannelSummary.detail }}
-                </p>
-                <p class="font-mono text-[10px] text-[var(--secondary-text)] opacity-75 truncate">
-                  {{ localChannelSummary.meta }}
-                </p>
+            <div v-if="bulkRunning" class="pl-[26px] space-y-1">
+              <div class="h-0.5 w-full bg-black/10 dark:bg-white/10 overflow-hidden rounded-full">
+                <div
+                  class="h-full bg-[var(--highlight-text)] transition-[width] duration-200"
+                  :style="{ width: `${bulkPercent}%` }"
+                />
+              </div>
+              <p class="font-mono text-[10px] text-[var(--highlight-text)] tabular-nums truncate">
+                {{ bulkSummaryText }}
+              </p>
+            </div>
+            <p
+              v-else-if="hubRow.note"
+              class="pl-[26px] text-[11px] leading-snug break-words"
+              :class="hubRow.isError ? 'font-mono text-red-500/85 dark:text-red-400/85' : 'text-[var(--secondary-text)] opacity-75'"
+            >
+              {{ hubRow.note }}
+            </p>
+          </div>
+
+          <!-- VCPToolBox -->
+          <div class="px-2 py-3 space-y-1">
+            <div class="flex items-center justify-between gap-3">
+              <div class="flex items-center gap-2.5 min-w-0">
+                <Server :size="16" class="shrink-0 opacity-60" aria-hidden="true" />
+                <span class="text-[13px] font-medium text-[var(--primary-text)] truncate">VCPToolBox</span>
+              </div>
+              <div class="w-24 shrink-0 flex items-center justify-start gap-1.5 font-mono text-[11px] font-semibold tracking-tight" :class="directRow.statusClass">
+                <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="directRow.dot" aria-hidden="true" />
+                <span class="truncate">{{ directRow.statusText }}</span>
+              </div>
+            </div>
+            <p
+              v-if="directRow.note"
+              class="pl-[26px] text-[11px] leading-snug break-words"
+              :class="directRow.isError ? 'font-mono text-red-500 dark:text-red-400' : 'text-[var(--secondary-text)] opacity-75'"
+            >
+              {{ directRow.note }}
+            </p>
+          </div>
+
+          <!-- VCPLog 日志通道 -->
+          <div class="px-2 py-3">
+            <div class="flex items-center justify-between gap-3">
+              <div class="flex items-center gap-2.5 min-w-0">
+                <Radio :size="16" class="shrink-0 opacity-60" aria-hidden="true" />
+                <span class="text-[13px] font-medium text-[var(--primary-text)] truncate">VCPLog</span>
+              </div>
+              <div class="w-24 shrink-0 flex items-center justify-start gap-1.5 font-mono text-[11px] font-semibold tracking-tight" :class="logRow.statusClass">
+                <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="logRow.dot" aria-hidden="true" />
+                <span class="truncate">{{ logRow.statusText }}</span>
               </div>
             </div>
           </div>
-        </section>
 
-        <!-- 2. 离线写队列（仅在 Hub 模式存在待发或冲突变更时出现） -->
-        <section
-          v-if="isHubMode && outboxTotalCount > 0"
-          data-testid="hub-outbox-row"
-          aria-labelledby="connection-outbox-heading"
-        >
-          <div class="flex items-center justify-between px-2 pb-1.5 gap-2">
-            <h3
-              id="connection-outbox-heading"
-              class="font-mono text-[10px] font-bold uppercase tracking-[0.14em] text-[var(--secondary-text)]"
-            >
-              Outbox Queue
-            </h3>
-            <span
-              class="font-mono text-[10px] font-bold tabular-nums"
-              :class="outboxFailedCount > 0 ? 'text-red-500 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'"
-            >
-              {{ outboxMetaText }}
-            </span>
-          </div>
-
-          <div class="divide-y divide-black/6 dark:divide-white/8 border-y border-black/8 dark:border-white/8">
-            <div class="px-3 py-2.5 flex items-center justify-between gap-2">
-              <div class="text-[12px] text-[var(--secondary-text)] tabular-nums">
-                <span v-if="outboxActiveCount > 0">待同步 {{ outboxActiveCount }} 项</span>
-                <span v-if="outboxActiveCount > 0 && outboxFailedCount > 0" class="mx-1.5 opacity-40">·</span>
+          <!-- 待同步写队列（仅在 Hub 模式存在待发或冲突变更时出现） -->
+          <div v-if="isHubMode && outboxTotalCount > 0" data-testid="hub-outbox-row" class="px-2 py-3 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <div class="text-[12.5px] font-medium text-[var(--primary-text)] tabular-nums">
+                <span v-if="outboxActiveCount > 0" class="text-[var(--secondary-text)]">待同步 {{ outboxActiveCount }}</span>
+                <span v-if="outboxActiveCount > 0 && outboxFailedCount > 0" class="mx-1.5 opacity-35">·</span>
                 <span v-if="outboxFailedCount > 0" class="text-red-500 dark:text-red-400 font-semibold">
-                  冲突 {{ outboxFailedCount }} 项
+                  冲突 {{ outboxFailedCount }}
                 </span>
               </div>
 
-              <div v-if="outboxFailedCount > 0" class="flex items-center gap-2 shrink-0">
+              <div v-if="outboxFailedCount > 0" class="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   :disabled="outboxBusy"
-                  class="min-h-9 px-2.5 rounded-lg border border-black/12 dark:border-white/15 bg-black/4 dark:bg-white/6 text-[11px] font-semibold text-[var(--primary-text)] inline-flex items-center gap-1 active:opacity-65 disabled:opacity-40 cursor-pointer"
+                  class="min-h-8 px-2.5 rounded-lg border border-black/12 dark:border-white/15 bg-black/4 dark:bg-white/6 text-[11px] font-semibold text-[var(--primary-text)] inline-flex items-center gap-1 active:opacity-65 disabled:opacity-40 cursor-pointer"
                   @click="handleRetryOutbox"
                 >
                   <RotateCcw :size="12" aria-hidden="true" />
@@ -531,7 +392,7 @@ watch(sheetOpen, (open) => {
                 <button
                   type="button"
                   :disabled="outboxBusy"
-                  class="min-h-9 px-2.5 rounded-lg border border-black/10 dark:border-white/12 bg-transparent text-[11px] font-semibold text-[var(--secondary-text)] inline-flex items-center gap-1 active:opacity-65 disabled:opacity-40 cursor-pointer"
+                  class="min-h-8 px-2.5 rounded-lg border border-black/10 dark:border-white/12 bg-transparent text-[11px] font-semibold text-[var(--secondary-text)] inline-flex items-center gap-1 active:opacity-65 disabled:opacity-40 cursor-pointer"
                   @click="handleClearOutbox"
                 >
                   <Trash2 :size="12" aria-hidden="true" />
@@ -543,12 +404,12 @@ watch(sheetOpen, (open) => {
             <div
               v-if="outboxStatus.rejectedItems.length > 0"
               data-testid="hub-outbox-rejected-list"
-              class="max-h-36 overflow-y-auto divide-y divide-black/6 dark:divide-white/8"
+              class="max-h-32 overflow-y-auto divide-y divide-black/6 dark:divide-white/8 border-t border-black/6 dark:border-white/8 pt-1"
             >
               <div
                 v-for="item in outboxStatus.rejectedItems"
                 :key="item.opId"
-                class="relative pl-3.5 pr-3 py-2 font-mono text-[10.5px] leading-snug"
+                class="relative pl-3 py-1.5 font-mono text-[10.5px] leading-snug"
               >
                 <span class="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-red-500/80" aria-hidden="true" />
                 <div class="truncate font-semibold text-red-500 dark:text-red-400">{{ item.opType }}</div>
@@ -558,7 +419,7 @@ watch(sheetOpen, (open) => {
               </div>
             </div>
           </div>
-        </section>
+        </div>
       </div>
 
       <template #footer>
