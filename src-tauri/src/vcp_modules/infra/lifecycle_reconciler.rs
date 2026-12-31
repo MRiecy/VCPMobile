@@ -76,3 +76,16 @@ pub async fn reconcile_distributed_node(app_handle: &AppHandle, force_reconnect:
         _ => {}
     }
 }
+
+/// 统一读取最新 Hub 配置并调和 VChat Hub 连接管理器（须由调用方持有 `lock_runtime_reconcile`）
+pub async fn reconcile_hub_connection(app_handle: &AppHandle) {
+    let settings_state = app_handle.state::<SettingsState>();
+    let settings = match read_config(app_handle.clone(), settings_state).await {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("[Lifecycle] Failed to read settings for Hub reconcile: {e}");
+            return;
+        }
+    };
+    crate::vcp_modules::hub::start_hub_manager(app_handle, settings.hub.clone()).await;
+}

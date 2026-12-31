@@ -157,15 +157,13 @@ pub async fn bootstrap(app: &AppHandle) -> Result<(), String> {
     }
     crate::vcp_modules::boot_trace::boot_mark(&handle, "rs:distributed_reconcile_done");
 
-    // 启动 VChat Hub 连接管理器（非阻塞，读取最新 settings 防止覆盖并发配置变更）
+    // 启动 VChat Hub 连接管理器（与分布式/VCPLog 共用统一 lifecycle_reconciler 入口与 settings 串行锁）
     {
         let h = handle.clone();
         tokio::spawn(async move {
             let settings_state = h.state::<SettingsState>();
             let _runtime_guard = settings_state.lock_runtime_reconcile().await;
-            if let Ok(latest) = read_config(h.clone(), h.state()).await {
-                crate::vcp_modules::hub::start_hub_manager(&h, latest.hub.clone()).await;
-            }
+            crate::vcp_modules::infra::lifecycle_reconciler::reconcile_hub_connection(&h).await;
         });
     }
 

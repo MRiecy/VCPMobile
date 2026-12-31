@@ -13,7 +13,8 @@
 //!        crash resumability & ~100ms throttled progress events).
 
 use super::apply::{
-    normalized_message_hash, resolve_cas_attachments_for_batch, ResolvedCasAttachment,
+    is_forward_revision_reset, is_stale_revision, normalized_message_hash,
+    resolve_cas_attachments_for_batch, ResolvedCasAttachment,
 };
 use super::client::HubClient;
 use super::outbox::current_destructive_outbox_epoch;
@@ -1068,15 +1069,34 @@ fn rusqlite_pending_outbox_message_ids(
     tx: &Transaction<'_>,
     key: &TopicKey,
 ) -> Result<HashSet<String>, String> {
+    rusqlite_collect_pending_outbox_message_ids(tx, key, true)
+}
+
+fn rusqlite_pending_outbox_non_delete_message_ids(
+    tx: &Transaction<'_>,
+    key: &TopicKey,
+) -> Result<HashSet<String>, String> {
+    rusqlite_collect_pending_outbox_message_ids(tx, key, false)
+}
+
+fn rusqlite_collect_pending_outbox_message_ids(
+    tx: &Transaction<'_>,
+    key: &TopicKey,
+    include_delete: bool,
+) -> Result<HashSet<String>, String> {
     let scope = format!("topic:{}:{}:{}", key.owner_type, key.owner_id, key.topic_id);
-    let mut stmt = tx
-        .prepare_cached(
-            "SELECT op_type, target_id, payload_json FROM offline_outbox
-             WHERE scope_key = ?1
-               AND op_type IN ('message.patch', 'message.delete', 'attachment.set_hidden', 'attachment.delete', 'turn.append')
-               AND status IN ('pending', 'inflight', 'retry_wait')",
-        )
-        .map_err(|e| e.to_string())?;
+    let sql = if include_delete {
+        "SELECT op_type, target_id, payload_json FROM offline_outbox
+         WHERE scope_key = ?1
+           AND op_type IN ('message.patch', 'message.delete', 'attachment.set_hidden', 'attachment.delete', 'turn.append')
+           AND status IN ('pending', 'inflight', 'retry_wait')"
+    } else {
+        "SELECT op_type, target_id, payload_json FROM offline_outbox
+         WHERE scope_key = ?1
+           AND op_type IN ('message.patch', 'attachment.set_hidden', 'attachment.delete', 'turn.append')
+           AND status IN ('pending', 'inflight', 'retry_wait')"
+    };
+    let mut stmt = tx.prepare_cached(sql).map_err(|e| e.to_string())?;
     let mut rows = stmt.query([&scope]).map_err(|e| e.to_string())?;
     let mut ids = HashSet::new();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
@@ -1140,11 +1160,11 @@ fn rusqlite_delete_hub_messages_by_ids(
     if msg_ids.is_empty() {
         return Ok(());
     }
-    let pending_msg_ids = rusqlite_pending_outbox_message_ids(tx, key)?;
+    let non_delete_shield = rusqlite_pending_outbox_non_delete_message_ids(tx, key)?;
     let filtered: Vec<&str> = msg_ids
         .iter()
         .map(String::as_str)
-        .filter(|id| !id.is_empty() && !pending_msg_ids.contains(*id))
+        .filter(|id| !id.is_empty() && !non_delete_shield.contains(*id))
         .collect();
     if filtered.is_empty() {
         return Ok(());
@@ -1176,6 +1196,36 @@ fn rusqlite_delete_hub_messages_by_ids(
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+fn rusqlite_prune_remote_messages_past_count(
+    tx: &Transaction<'_>,
+    key: &TopicKey,
+    remote_count: i64,
+) -> Result<(), String> {
+    let mut stmt = tx
+        .prepare_cached(
+            "SELECT msg_id FROM messages
+             WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3
+               AND NOT (sync_origin = 'local' AND remote_ordinal IS NULL)
+               AND remote_ordinal >= ?4",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt
+        .query(rusqlite::params![
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id,
+            remote_count.max(0)
+        ])
+        .map_err(|e| e.to_string())?;
+    let mut stale_ids = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        stale_ids.push(row.get::<_, String>(0).map_err(|e| e.to_string())?);
+    }
+    drop(rows);
+    drop(stmt);
+    rusqlite_delete_hub_messages_by_ids(tx, key, &stale_ids)
 }
 
 fn rusqlite_prune_remote_messages_not_in(
@@ -1240,34 +1290,50 @@ fn rusqlite_finish_topic(
     drop(topic_stmt);
 
     let destructive_shielded = rusqlite_has_pending_destructive_outbox(tx, key)?;
+    if destructive_shielded {
+        // Never advance ranges or last_synced_seq while a local truncate/delete/branch is pending.
+        return Ok(None);
+    }
+
+    // Monotonic freshness guard: ignore stale in-flight bulk frames (older revision or
+    // older topic_seq under the same revision) so pre-delete streams cannot resurrect rows.
+    let forward_rev_reset = is_forward_revision_reset(Some(&prev_revision), history_revision);
+    let stale_rev = is_stale_revision(Some(&prev_revision), history_revision);
+    let stale_seq = !forward_rev_reset
+        && prev_synced_seq > 0
+        && topic_seq > 0
+        && topic_seq < prev_synced_seq;
+    if stale_rev || stale_seq {
+        return Ok(None);
+    }
+
     let remote_count = remote_msg_count.max(0);
 
     // Zero-flicker atomic reconciliation:
     // - Upsert incoming messages in-place (preserves hot `render_cache` for unchanged rows).
-    // - Incremental mode: delete only `deleted_ids`.
+    // - Incremental mode: delete `deleted_ids` and enforce `remote_ordinal < remote_count`.
     // - Full snapshot mode (0 -> N or historyReset): prune only stale remote rows absent from
     //   the snapshot inside this same commit transaction (never blanking the topic at TopicStart).
-    if !destructive_shielded {
-        if !messages.is_empty() {
-            rusqlite_upsert_hub_messages(tx, key, messages, cas_map)?;
+    if !messages.is_empty() {
+        rusqlite_upsert_hub_messages(tx, key, messages, cas_map)?;
+    }
+    if remote_count == 0 {
+        rusqlite_purge_remote_messages(tx, key)?;
+    } else if incremental {
+        if !deleted_ids.is_empty() {
+            rusqlite_delete_hub_messages_by_ids(tx, key, deleted_ids)?;
         }
-        if remote_count == 0 {
-            rusqlite_purge_remote_messages(tx, key)?;
-        } else if incremental {
-            if !deleted_ids.is_empty() {
-                rusqlite_delete_hub_messages_by_ids(tx, key, deleted_ids)?;
-            }
-        } else if let Some(ids) = snapshot_msg_ids {
-            let keep: HashSet<&str> = ids.iter().map(String::as_str).collect();
-            rusqlite_prune_remote_messages_not_in(tx, key, &keep)?;
-        } else {
-            let keep: HashSet<&str> = messages
-                .iter()
-                .filter(|m| !m.id.is_empty())
-                .map(|m| m.id.as_str())
-                .collect();
-            rusqlite_prune_remote_messages_not_in(tx, key, &keep)?;
-        }
+        rusqlite_prune_remote_messages_past_count(tx, key, remote_count)?;
+    } else if let Some(ids) = snapshot_msg_ids {
+        let keep: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        rusqlite_prune_remote_messages_not_in(tx, key, &keep)?;
+    } else {
+        let keep: HashSet<&str> = messages
+            .iter()
+            .filter(|m| !m.id.is_empty())
+            .map(|m| m.id.as_str())
+            .collect();
+        rusqlite_prune_remote_messages_not_in(tx, key, &keep)?;
     }
 
     let next_ranges = if remote_count == 0 {
@@ -1316,8 +1382,7 @@ fn rusqlite_finish_topic(
     .map_err(|e| e.to_string())?;
 
     rusqlite_recompute_topic_activity(tx, key)?;
-    let history_reset =
-        !incremental && !history_revision.is_empty() && !prev_revision.is_empty() && prev_revision != history_revision;
+    let history_reset = !incremental && forward_rev_reset;
     Ok(Some(history_reset))
 }
 

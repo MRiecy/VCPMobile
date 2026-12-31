@@ -10,7 +10,7 @@
 use super::outbox::{
     current_destructive_outbox_epoch, has_pending_avatar_outbox, has_pending_owner_outbox,
     has_pending_topic_destructive_outbox, has_pending_topic_meta_outbox,
-    pending_outbox_message_ids,
+    pending_outbox_message_ids, pending_outbox_non_delete_message_ids,
 };
 use super::types::{
     clamp_loaded_ranges, is_fully_loaded, merge_loaded_ranges, parse_loaded_ranges, ranges_contain,
@@ -145,6 +145,172 @@ async fn set_hub_sync_state_kv(
     .await
     .map_err(|e| format!("更新 hub_sync_state({key}) 失败: {e}"))?;
     Ok(())
+}
+
+/// Parse `"<hub_epoch>:<history_reset_seq>"` into its components.
+pub(crate) fn parse_history_revision(rev: &str) -> Option<(&str, i64)> {
+    let trimmed = rev.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (epoch, seq_str) = trimmed.rsplit_once(':')?;
+    if epoch.is_empty() {
+        return None;
+    }
+    let seq = seq_str.parse::<i64>().ok()?;
+    Some((epoch, seq.max(0)))
+}
+
+/// Returns `true` when `incoming_rev` is strictly OLDER than `local_rev` within the
+/// same `hub_epoch` (e.g. a stale pre-delete in-flight HTTP response).
+pub(crate) fn is_stale_revision(local_rev: Option<&str>, incoming_rev: &str) -> bool {
+    let Some((local_epoch, local_seq)) = local_rev.and_then(parse_history_revision) else {
+        return false;
+    };
+    let Some((in_epoch, in_seq)) = parse_history_revision(incoming_rev) else {
+        return false;
+    };
+    local_epoch == in_epoch && in_seq < local_seq
+}
+
+/// Returns `true` when `incoming_rev` represents a strictly newer `history_reset_seq`
+/// (or a different `hub_epoch`) relative to a non-empty `local_rev`.
+pub(crate) fn is_forward_revision_reset(local_rev: Option<&str>, incoming_rev: &str) -> bool {
+    let Some(local) = local_rev.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let incoming = incoming_rev.trim();
+    if incoming.is_empty() || local == incoming {
+        return false;
+    }
+    match (parse_history_revision(local), parse_history_revision(incoming)) {
+        (Some((local_epoch, local_seq)), Some((in_epoch, in_seq))) => {
+            local_epoch != in_epoch || in_seq > local_seq
+        }
+        _ => true,
+    }
+}
+
+/// Physically prune stale remote (`hub`) rows that are mathematically impossible or absent
+/// from an authoritative remote page (`Latest` / `Older` / `Newer` / `Around`), while strictly
+/// preserving unsynced local messages, `active_generations`, and non-delete pending Outbox rows.
+async fn prune_stale_hub_messages_in_range_in_tx(
+    tx: &mut SqliteConnection,
+    key: &TopicKey,
+    remote_count: i64,
+    auth_range: Option<(i64, Option<i64>)>,
+    keep_ids: &HashSet<&str>,
+) -> Result<usize, String> {
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "SELECT msg_id, remote_ordinal FROM messages
+         WHERE owner_type = ",
+    );
+    query
+        .push_bind(&key.owner_type)
+        .push(" AND owner_id = ")
+        .push_bind(&key.owner_id)
+        .push(" AND topic_id = ")
+        .push_bind(&key.topic_id)
+        .push(" AND NOT (sync_origin = 'local' AND remote_ordinal IS NULL)")
+        .push(" AND (remote_ordinal >= ")
+        .push_bind(remote_count.max(0));
+
+    if let Some((lo, hi_opt)) = auth_range {
+        match hi_opt {
+            Some(hi) => {
+                query
+                    .push(" OR (remote_ordinal >= ")
+                    .push_bind(lo)
+                    .push(" AND remote_ordinal <= ")
+                    .push_bind(hi)
+                    .push(")");
+            }
+            None => {
+                query.push(" OR remote_ordinal >= ").push_bind(lo);
+            }
+        }
+    }
+    query.push(")");
+
+    let rows = query
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let non_delete_shield = pending_outbox_non_delete_message_ids(tx, key).await?;
+    let mut stale_ids: Vec<String> = Vec::new();
+    for row in rows {
+        let id: String = row.try_get("msg_id").map_err(|e| e.to_string())?;
+        let ord: Option<i64> = row.try_get("remote_ordinal").map_err(|e| e.to_string())?;
+        if non_delete_shield.contains(id.as_str()) {
+            continue;
+        }
+        let past_end = ord.is_some_and(|o| o >= remote_count.max(0));
+        if past_end || !keep_ids.contains(id.as_str()) {
+            stale_ids.push(id);
+        }
+    }
+    if stale_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut deleted = 0usize;
+    for chunk in stale_ids.chunks(400) {
+        for table in ["render_cache", "message_attachments", "message_live_references"] {
+            let mut q = QueryBuilder::<Sqlite>::new(format!(
+                "DELETE FROM {table} WHERE owner_type = "
+            ));
+            q.push_bind(&key.owner_type)
+                .push(" AND owner_id = ")
+                .push_bind(&key.owner_id)
+                .push(" AND topic_id = ")
+                .push_bind(&key.topic_id)
+                .push(" AND msg_id IN (SELECT msg_id FROM messages WHERE owner_type = ")
+                .push_bind(&key.owner_type)
+                .push(" AND owner_id = ")
+                .push_bind(&key.owner_id)
+                .push(" AND topic_id = ")
+                .push_bind(&key.topic_id)
+                .push(" AND NOT (sync_origin = 'local' AND remote_ordinal IS NULL)")
+                .push(" AND NOT EXISTS (SELECT 1 FROM active_generations ag WHERE ag.owner_type = messages.owner_type AND ag.owner_id = messages.owner_id AND ag.topic_id = messages.topic_id AND ag.msg_id = messages.msg_id)")
+                .push(" AND msg_id IN (");
+            let mut sep = q.separated(",");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            sep.push_unseparated("))");
+            q.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut dq = QueryBuilder::<Sqlite>::new("DELETE FROM messages WHERE owner_type = ");
+        dq.push_bind(&key.owner_type)
+            .push(" AND owner_id = ")
+            .push_bind(&key.owner_id)
+            .push(" AND topic_id = ")
+            .push_bind(&key.topic_id)
+            .push(" AND NOT (sync_origin = 'local' AND remote_ordinal IS NULL)")
+            .push(" AND NOT EXISTS (SELECT 1 FROM active_generations ag WHERE ag.owner_type = messages.owner_type AND ag.owner_id = messages.owner_id AND ag.topic_id = messages.topic_id AND ag.msg_id = messages.msg_id)")
+            .push(" AND msg_id IN (");
+        let mut dsep = dq.separated(",");
+        for id in chunk {
+            dsep.push_bind(id);
+        }
+        dsep.push_unseparated(")");
+        let res = dq
+            .build()
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        deleted += res.rows_affected() as usize;
+    }
+    Ok(deleted)
 }
 
 /// Physically delete `'hub'` cached messages in a topic while strictly
@@ -1572,12 +1738,19 @@ pub async fn apply_changes(
             let prev_ranges_json: String =
                 row.try_get("loaded_ranges_json").map_err(|e| e.to_string())?;
 
-            let has_loaded_ranges = !parse_loaded_ranges(&prev_ranges_json).is_empty();
-            let revision_changed = prev_revision.as_deref().is_some_and(|r| {
-                !r.is_empty() && !meta.remote_revision.is_empty() && r != meta.remote_revision
-            });
+            let prev_ranges = parse_loaded_ranges(&prev_ranges_json);
+            let has_loaded_ranges = !prev_ranges.is_empty();
+            let revision_changed =
+                is_forward_revision_reset(prev_revision.as_deref(), &meta.remote_revision);
+            let unanchored_reset = prev_revision
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+                && has_loaded_ranges
+                && topic.history_reset_seq > 0;
             let reset_by_seq = prev_synced_seq > 0 && topic.history_reset_seq > prev_synced_seq;
-            let reset_by_rev = (prev_synced_seq > 0 || has_loaded_ranges) && revision_changed;
+            let reset_by_rev =
+                ((prev_synced_seq > 0 || has_loaded_ranges) && revision_changed) || unanchored_reset;
 
             // Recovery rule: previously soft-deleted, archived, or unbound (remote_msg_count IS NULL).
             if deleted_at.is_some() || was_archived != 0 || prev_remote_msg_count.is_none() {
@@ -1592,7 +1765,8 @@ pub async fn apply_changes(
                 purge_remote_messages_in_topic(&mut tx, &key, false).await?;
             } else {
                 next_last_synced_seq = prev_synced_seq;
-                next_loaded_ranges_json = prev_ranges_json;
+                next_loaded_ranges_json =
+                    serialize_loaded_ranges(&clamp_loaded_ranges(prev_ranges, meta.remote_msg_count));
             }
         } else {
             reset_ranges = true;
@@ -2437,11 +2611,47 @@ pub async fn apply_topic_messages_page(
         .map_err(|e| e.to_string())?;
     let local_ranges = parse_loaded_ranges(&local_ranges_json);
 
+    // 0. Destructive Outbox shield: never advance watermarks or ranges while a local
+    // truncate/delete/branch is still pending (prevents losing remote deltas in that seq window).
+    if has_pending_topic_destructive_outbox(&mut tx, key).await? {
+        tx.commit().await?;
+        return Ok(PageApplyOutcome::Applied {
+            written_messages: 0,
+            deleted_messages: 0,
+            loaded_ranges: local_ranges,
+            last_synced_seq: local_synced_seq,
+        });
+    }
+
+    // 0b. Monotonic freshness guard: reject strictly stale in-flight responses (older
+    // history_reset_seq or older topic_seq under the same revision) so pre-delete HTTP
+    // responses can never trigger backwards resets or resurrect deleted rows.
+    let forward_rev_reset =
+        is_forward_revision_reset(local_revision.as_deref(), &response.history_revision);
+    let stale_rev = is_stale_revision(local_revision.as_deref(), &response.history_revision);
+    let stale_seq = !forward_rev_reset
+        && !response.history_reset
+        && local_synced_seq > 0
+        && response.topic_seq > 0
+        && response.topic_seq < local_synced_seq;
+    if stale_rev || stale_seq {
+        tx.commit().await?;
+        return Ok(PageApplyOutcome::Applied {
+            written_messages: 0,
+            deleted_messages: 0,
+            loaded_ranges: local_ranges,
+            last_synced_seq: local_synced_seq,
+        });
+    }
+
     // 1. Check historyReset / historyResetSeq / historyRevision guard before writing.
-    let revision_mismatch = !local_ranges.is_empty()
-        && local_revision
-            .as_deref()
-            .is_some_and(|r| !r.is_empty() && !response.history_revision.is_empty() && r != response.history_revision);
+    let unanchored_reset = local_revision
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+        && !local_ranges.is_empty()
+        && response.history_reset_seq > 0;
+    let revision_mismatch = (!local_ranges.is_empty() && forward_rev_reset) || unanchored_reset;
     let reset_seq_advanced =
         local_synced_seq > 0 && response.history_reset_seq > local_synced_seq;
 
@@ -2527,14 +2737,16 @@ pub async fn apply_topic_messages_page(
         _ => upsert_hub_messages_in_tx(&mut tx, key, &response.messages, &cas_map).await?,
     };
 
-    // 6. Apply explicit deletedIds (strictly keeping 'local' unsynced, active_generations & pending outbox).
+    // 6. Apply explicit deletedIds (strictly keeping 'local' unsynced, active_generations &
+    // non-delete pending outbox; intentionally allows remote deletion confirmation to purge
+    // locally soft-deleted `message.delete` tombstones).
     let mut deleted_messages = 0usize;
-    if !response.deleted_ids.is_empty() && !has_pending_topic_destructive_outbox(&mut tx, key).await? {
-        let pending_msg_ids = pending_outbox_message_ids(&mut tx, key).await?;
+    if !response.deleted_ids.is_empty() {
+        let non_delete_shield = pending_outbox_non_delete_message_ids(&mut tx, key).await?;
         let filtered_deleted_ids: Vec<&String> = response
             .deleted_ids
             .iter()
-            .filter(|id| !pending_msg_ids.contains(id.as_str()))
+            .filter(|id| !non_delete_shield.contains(id.as_str()))
             .collect();
         for chunk in filtered_deleted_ids.chunks(400) {
             for table in ["render_cache", "message_attachments", "message_live_references"] {
@@ -2587,8 +2799,38 @@ pub async fn apply_topic_messages_page(
         }
     }
 
-    // 7. Compute next loaded_ranges & last_synced_seq.
+    // 6b. Hard invariant: physically prune any remote row with `remote_ordinal >= remote_count`,
+    // and for authoritative range modes (`Latest` / `Older` / `Newer` / `Around`), prune any stale
+    // remote row within the authoritative range absent from `response.messages`.
     let remote_count = response.remote_msg_count.max(0);
+    if remote_count > 0 {
+        let auth_range = match mode {
+            HubPageApplyMode::Latest => response.range_start.map(|lo| (lo, None)),
+            HubPageApplyMode::Older | HubPageApplyMode::Newer | HubPageApplyMode::Around => {
+                match (response.range_start, response.range_end) {
+                    (Some(lo), Some(hi)) => Some((lo, Some(hi))),
+                    _ => None,
+                }
+            }
+            HubPageApplyMode::SinceSeq { .. } => None,
+        };
+        let keep_ids: HashSet<&str> = response
+            .messages
+            .iter()
+            .filter(|m| !m.id.is_empty())
+            .map(|m| m.id.as_str())
+            .collect();
+        deleted_messages += prune_stale_hub_messages_in_range_in_tx(
+            &mut tx,
+            key,
+            remote_count,
+            auth_range,
+            &keep_ids,
+        )
+        .await?;
+    }
+
+    // 7. Compute next loaded_ranges & last_synced_seq.
     let next_ranges = if remote_count == 0 {
         // Guard against 0 - 1 underflow; purge any stale remote cache rows.
         purge_remote_messages_in_topic(&mut tx, key, false).await?;
@@ -2664,16 +2906,29 @@ pub async fn apply_topic_messages_page(
     })
 }
 
-/// Atomically persist the terminal `HubMessageDto` attached to a `/ws-hub` `turn_end` frame,
+/// Outcome of persisting a terminal `HubMessageDto` from `/hub/live/stream` `turn_end`.
+pub(crate) struct TurnEndPersistResult {
+    pub blocks: Vec<ContentBlock>,
+    pub timestamp: u64,
+    pub topic_updated_at: i64,
+    /// `true` when `msg.remote_ordinal` was not contiguous with `loaded_ranges_json`
+    /// (e.g. fast HTTP 400 arrived before the preceding user message received its ordinal),
+    /// signalling caller to trigger an on-demand topic refresh to close the gap cleanly.
+    pub needs_refresh: bool,
+}
+
+/// Atomically persist the terminal `HubMessageDto` attached to a `/hub/live/stream` `turn_end` frame,
 /// pre-compiling its `render_cache` blocks outside SQLite so the UI settles with zero extra fetch.
 /// Plan B (`GW-G4`): strictly enforces `msg.remote_ordinal >= 0` so negative ordinals can never
-/// poison `messages.remote_ordinal` (caller falls back to `since_seq` / `Latest` reconciliation).
+/// poison `messages.remote_ordinal`. Returns `Ok(None)` when skipped by a destructive Outbox epoch
+/// change or active shield (preventing stale turn_end resurrection).
 pub(crate) async fn apply_single_hub_message_from_turn_end(
     db: &DbState,
     attachments_root: Option<&Path>,
     key: &TopicKey,
     msg: &HubMessageDto,
-) -> Result<(Vec<ContentBlock>, u64, i64), String> {
+    expected_destructive_epoch: Option<u64>,
+) -> Result<Option<TurnEndPersistResult>, String> {
     if msg.remote_ordinal < 0 {
         return Err(format!(
             "turn_end 消息 {} 缺少有效远端序号 ({})",
@@ -2686,7 +2941,39 @@ pub(crate) async fn apply_single_hub_message_from_turn_end(
             .await?;
 
     let mut tx = db.write_transaction("hub.apply.turn_end").await?;
+    if let Some(expected) = expected_destructive_epoch {
+        if current_destructive_outbox_epoch() != expected {
+            tx.commit().await?;
+            return Ok(None);
+        }
+    }
+    if has_pending_topic_destructive_outbox(&mut tx, key).await? {
+        tx.commit().await?;
+        return Ok(None);
+    }
+
     upsert_hub_messages_in_tx(&mut tx, key, std::slice::from_ref(msg), &cas_map).await?;
+
+    // Guard: if the message was shielded (e.g. pending local delete/patch or active_generation),
+    // verify the row is actually live before writing render_cache or advancing topic ranges.
+    let is_live: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM messages
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
+               AND deleted_at IS NULL
+         )",
+    )
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
+    .bind(&msg.id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    if !is_live {
+        tx.commit().await?;
+        return Ok(None);
+    }
 
     let content_hash = normalized_message_hash(msg);
     let now = now_millis();
@@ -2713,7 +3000,10 @@ pub(crate) async fn apply_single_hub_message_from_turn_end(
     .await
     .map_err(|e| format!("写入 turn_end render_cache 失败: {e}"))?;
 
-    // Merge remote_ordinal into topic ranges and advance remote_msg_count.
+    // Only extend loaded_ranges_json when `remote_ordinal` is contiguous with existing ranges
+    // (prevents creating a disjoint `[ord, ord]` hole when fast HTTP 400 arrives before the
+    // preceding user turn receives its remote ordinal).
+    let mut needs_refresh = false;
     if let Some((ranges_json, cur_remote_count)) = sqlx::query_as::<_, (String, Option<i64>)>(
         "SELECT loaded_ranges_json, remote_msg_count FROM topics
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
@@ -2725,32 +3015,51 @@ pub(crate) async fn apply_single_hub_message_from_turn_end(
     .await
     .map_err(|e| e.to_string())?
     {
-        let next_count = cur_remote_count
-            .unwrap_or(0)
-            .max(msg.remote_ordinal.saturating_add(1));
         let prev_ranges = parse_loaded_ranges(&ranges_json);
-        let merged = merge_loaded_ranges(
-            prev_ranges,
-            Some(LoadedRange(msg.remote_ordinal, msg.remote_ordinal)),
-        );
-        let clamped = clamp_loaded_ranges(merged, next_count);
-        let next_ranges_json = serialize_loaded_ranges(&clamped);
-        sqlx::query(
-            "UPDATE topics
-             SET remote_msg_count = ?,
-                 remote_last_message_at = MAX(remote_last_message_at, ?),
-                 loaded_ranges_json = ?
-             WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
-        )
-        .bind(next_count)
-        .bind(msg.updated_at.max(msg.timestamp))
-        .bind(&next_ranges_json)
-        .bind(&key.owner_type)
-        .bind(&key.owner_id)
-        .bind(&key.topic_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+        let is_contiguous = msg.remote_ordinal == 0
+            || ranges_contain(&prev_ranges, msg.remote_ordinal)
+            || ranges_contain(&prev_ranges, msg.remote_ordinal.saturating_sub(1));
+        if is_contiguous {
+            let next_count = cur_remote_count
+                .unwrap_or(0)
+                .max(msg.remote_ordinal.saturating_add(1));
+            let merged = merge_loaded_ranges(
+                prev_ranges,
+                Some(LoadedRange(msg.remote_ordinal, msg.remote_ordinal)),
+            );
+            let clamped = clamp_loaded_ranges(merged, next_count);
+            let next_ranges_json = serialize_loaded_ranges(&clamped);
+            sqlx::query(
+                "UPDATE topics
+                 SET remote_msg_count = ?,
+                     remote_last_message_at = MAX(remote_last_message_at, ?),
+                     loaded_ranges_json = ?
+                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+            )
+            .bind(next_count)
+            .bind(msg.updated_at.max(msg.timestamp))
+            .bind(&next_ranges_json)
+            .bind(&key.owner_type)
+            .bind(&key.owner_id)
+            .bind(&key.topic_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        } else {
+            needs_refresh = true;
+            sqlx::query(
+                "UPDATE topics
+                 SET remote_last_message_at = MAX(remote_last_message_at, ?)
+                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+            )
+            .bind(msg.updated_at.max(msg.timestamp))
+            .bind(&key.owner_type)
+            .bind(&key.owner_id)
+            .bind(&key.topic_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
     }
 
     recompute_topic_activity(&mut tx, key).await?;
@@ -2767,7 +3076,12 @@ pub(crate) async fn apply_single_hub_message_from_turn_end(
     .unwrap_or(now);
 
     tx.commit().await?;
-    Ok((blocks, msg.timestamp.max(0) as u64, topic_updated_at))
+    Ok(Some(TurnEndPersistResult {
+        blocks,
+        timestamp: msg.timestamp.max(0) as u64,
+        topic_updated_at,
+        needs_refresh,
+    }))
 }
 
 /// Persist a batch of freshly downloaded avatar images in a single SQLite write transaction
@@ -3648,7 +3962,7 @@ pub(crate) mod tests {
         // Plan B (GW-G4): turn_end.message with negative remote_ordinal must be rejected without writing
         let neg_msg = sample_msg("m-neg", -1, "bad ordinal", 'z');
         assert!(
-            apply_single_hub_message_from_turn_end(&db, None, &key, &neg_msg)
+            apply_single_hub_message_from_turn_end(&db, None, &key, &neg_msg, None)
                 .await
                 .is_err()
         );
@@ -3772,5 +4086,124 @@ pub(crate) mod tests {
             old_arch_deleted.is_some(),
             "epoch change must purge stale old-epoch archived Hub topic"
         );
+
+        // Bug #1 regression: tail delete + Latest must physically prune ghost rows beyond
+        // remote_msg_count, stale responses must not resurrect deleted rows, and disjoint
+        // fast-error turn_end must not punch a hole in loaded_ranges_json.
+        sqlx::query("DELETE FROM offline_outbox")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let initial_msgs = vec![
+            sample_msg("b0", 0, "u0", '1'),
+            sample_msg("b1", 1, "a1", '2'),
+            sample_msg("b2", 2, "u2", '3'),
+            sample_msg("b3", 3, "a3", '4'),
+            sample_msg("b4-ghost", 4, "deleted agent reply", '5'),
+        ];
+        apply_topic_messages_page(
+            &db,
+            None,
+            &key,
+            HubPageApplyMode::Latest,
+            &HubTopicMessagesResponse {
+                history_reset_seq: 0,
+                history_revision: "ep2:0".into(),
+                remote_msg_count: 5,
+                topic_seq: 110,
+                range_start: Some(0),
+                range_end: Some(4),
+                messages: initial_msgs.clone(),
+                deleted_ids: Vec::new(),
+                history_reset: false,
+                too_many_changes: false,
+                tail_contiguous: None,
+                tail_end_ordinal: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Tail delete of b4-ghost synced via mode=latest (empty deleted_ids) MUST prune b4-ghost.
+        apply_topic_messages_page(
+            &db,
+            None,
+            &key,
+            HubPageApplyMode::Latest,
+            &HubTopicMessagesResponse {
+                history_reset_seq: 0,
+                history_revision: "ep2:0".into(),
+                remote_msg_count: 4,
+                topic_seq: 111,
+                range_start: Some(0),
+                range_end: Some(3),
+                messages: initial_msgs[..4].to_vec(),
+                deleted_ids: Vec::new(),
+                history_reset: false,
+                too_many_changes: false,
+                tail_contiguous: None,
+                tail_end_ordinal: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let ghost_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE msg_id = 'b4-ghost')")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(!ghost_exists, "Latest must prune stale tail-deleted ghost rows");
+
+        // Stale in-flight Latest (topic_seq=110 < last_synced_seq=111) MUST NOT resurrect b4-ghost.
+        apply_topic_messages_page(
+            &db,
+            None,
+            &key,
+            HubPageApplyMode::Latest,
+            &HubTopicMessagesResponse {
+                history_reset_seq: 0,
+                history_revision: "ep2:0".into(),
+                remote_msg_count: 5,
+                topic_seq: 110,
+                range_start: Some(0),
+                range_end: Some(4),
+                messages: initial_msgs,
+                deleted_ids: Vec::new(),
+                history_reset: false,
+                too_many_changes: false,
+                tail_contiguous: None,
+                tail_end_ordinal: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let ghost_resurrected: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE msg_id = 'b4-ghost')")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(
+            !ghost_resurrected,
+            "stale pre-delete response must not resurrect deleted rows"
+        );
+
+        // Fast HTTP 400 turn_end at ord=5 while loaded_ranges=[[0,3]] must persist message
+        // without punching a disjoint [5,5] hole and signal needs_refresh=true.
+        let fast_err_msg = sample_msg("b5-err", 5, "[系统错误] HTTP 400", 'e');
+        let turn_res = apply_single_hub_message_from_turn_end(&db, None, &key, &fast_err_msg, None)
+            .await
+            .unwrap()
+            .expect("live turn_end should persist");
+        assert!(turn_res.needs_refresh);
+        let ranges_after_turn: String = sqlx::query_scalar(
+            "SELECT loaded_ranges_json FROM topics WHERE topic_id = 't1'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(ranges_after_turn, "[[0,3]]");
     }
 }

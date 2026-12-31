@@ -86,6 +86,7 @@ struct HubManagerInner {
     state_tx: watch::Sender<HubConnectionState>,
     _state_rx: watch::Receiver<HubConnectionState>,
     standalone_mode: AtomicBool,
+    auth_blocked: AtomicBool,
     settings_generation: AtomicU64,
     started: AtomicBool,
     status: RwLock<HubStatusSnapshot>,
@@ -132,6 +133,7 @@ impl HubConnectionManager {
                 state_tx,
                 _state_rx: state_rx,
                 standalone_mode: AtomicBool::new(false),
+                auth_blocked: AtomicBool::new(false),
                 settings_generation: AtomicU64::new(0),
                 started: AtomicBool::new(false),
                 status: RwLock::new(HubStatusSnapshot::default()),
@@ -192,6 +194,7 @@ impl HubConnectionManager {
             // MOB-G5: bump settings generation BEFORE updating client/state so any in-flight
             // bootstrap/changes HTTP request from the previous server/mode cannot write SQLite
             // or transition back to HubOnline after `await`.
+            self.inner.auth_blocked.store(false, Ordering::Release);
             self.inner
                 .settings_generation
                 .fetch_add(1, Ordering::AcqRel);
@@ -269,6 +272,10 @@ impl HubConnectionManager {
     /// explicitly enables `standaloneMode = true`.
     pub fn is_tracking_enabled(&self) -> bool {
         !self.inner.standalone_mode.load(Ordering::Acquire)
+    }
+
+    pub fn is_auth_blocked(&self) -> bool {
+        self.inner.auth_blocked.load(Ordering::Acquire)
     }
 
     pub fn current_settings_generation(&self) -> u64 {
@@ -443,7 +450,7 @@ impl HubConnectionManager {
         match next_key {
             Some(key) => {
                 if let Some(app) = self.inner.app_handle.read().await.clone() {
-                    self.ensure_active_topic_hydrated(&app, key).await;
+                    self.ensure_active_topic_hydrated(&app, key, false).await;
                 }
             }
             None => {
@@ -523,6 +530,9 @@ impl HubConnectionManager {
     }
 
     async fn emit_status(&self, app: &AppHandle) {
+        if !crate::vcp_modules::infra::lifecycle_manager::is_app_in_foreground(app) {
+            return;
+        }
         let snap = self.snapshot().await;
         let _ = app.emit("vcp-hub-status-changed", &snap);
     }
@@ -603,8 +613,13 @@ impl HubConnectionManager {
             }
 
             if !activity.maintain() {
-                self.set_state(&app, HubConnectionState::ToolBoxFallback, Some(false), None)
-                    .await;
+                self.set_state(
+                    &app,
+                    HubConnectionState::ToolBoxFallback,
+                    Some(false),
+                    Some(None),
+                )
+                .await;
                 retry = Retry::default();
                 let wake = tokio::select! {
                     r = config_rx.changed() => r,
@@ -705,8 +720,33 @@ impl HubConnectionManager {
             };
 
             let ws_stream = match connect_res {
-                Ok(Ok((stream, _))) => stream,
+                Ok(Ok((stream, _))) => {
+                    self.inner.auth_blocked.store(false, Ordering::Release);
+                    stream
+                }
                 Ok(Err(error)) => {
+                    let is_auth_rejected = matches!(
+                        &error,
+                        tokio_tungstenite::tungstenite::Error::Http(resp)
+                            if matches!(resp.status().as_u16(), 401 | 403)
+                    );
+                    if is_auth_rejected {
+                        log::warn!("[Hub] /ws-hub rejected authentication: {error}");
+                        self.inner.auth_blocked.store(true, Ordering::Release);
+                        self.inner.live_receiver.clear_all_live_state(&app, true).await;
+                        self.set_state(
+                            &app,
+                            HubConnectionState::ToolBoxFallback,
+                            Some(false),
+                            Some(Some("中枢鉴权失败，请检查访问令牌".to_string())),
+                        )
+                        .await;
+                        retry = Retry::default();
+                        if config_rx.changed().await.is_err() {
+                            break 'outer;
+                        }
+                        continue 'outer;
+                    }
                     log::warn!("[Hub] /ws-hub connect failed: {error}");
                     self.set_state(
                         &app,
@@ -819,11 +859,16 @@ impl HubConnectionManager {
 
             let healthy = socket_healthy || heartbeat.confirmed();
             if self.is_tracking_enabled() {
+                let err_msg = if activity_rx.borrow().maintain() {
+                    Some("中枢连接已断开，等待重连".to_string())
+                } else {
+                    None
+                };
                 self.set_state(
                     &app,
                     HubConnectionState::ToolBoxFallback,
                     Some(false),
-                    Some(Some("中枢连接已断开，等待重连".to_string())),
+                    Some(err_msg),
                 )
                 .await;
             }
@@ -1077,7 +1122,7 @@ impl HubConnectionManager {
                 self.inner.outbox.notify();
                 self.emit_status(app).await;
                 if let Some(view) = self.active_topic_view().await {
-                    self.ensure_active_topic_hydrated(app, view.key).await;
+                    self.ensure_active_topic_hydrated(app, view.key, false).await;
                 }
                 let _ = self.spawn_bulk_cache(app.clone(), None).await;
             }
@@ -1482,7 +1527,7 @@ impl HubConnectionManager {
                     "writtenMessages": written_messages,
                 }),
             );
-            self.ensure_active_topic_hydrated(app, view.key).await;
+            self.ensure_active_topic_hydrated(app, view.key, true).await;
             return;
         }
 
@@ -1528,7 +1573,7 @@ impl HubConnectionManager {
                 );
             }
         }
-        self.ensure_active_topic_hydrated(app, view.key).await;
+        self.ensure_active_topic_hydrated(app, view.key, true).await;
     }
 
     fn spawn_avatar_fetcher(
@@ -1679,7 +1724,14 @@ impl HubConnectionManager {
     /// High-priority silent completion lane for the currently opened topic.
     /// Runs independently of the background bulk queue so an opened topic is never stuck
     /// waiting behind older historical topics, using pure watermark delta (`sinceSeq = last_synced_seq`).
-    pub async fn ensure_active_topic_hydrated(&self, app: &AppHandle, key: TopicKey) {
+    /// When `force_restart` is true (e.g. after a new `SeqAdvance` or `history_reset`), cancels any
+    /// older in-flight task for the same topic so stale pre-delete frames cannot race ahead.
+    pub async fn ensure_active_topic_hydrated(
+        &self,
+        app: &AppHandle,
+        key: TopicKey,
+        force_restart: bool,
+    ) {
         let Some(client) = self.online_client().await else {
             return;
         };
@@ -1714,7 +1766,7 @@ impl HubConnectionManager {
         let cancel = {
             let mut slot = self.inner.active_sync_task.lock().await;
             if let Some((ref cur_key, ref cur_cancel)) = *slot {
-                if cur_key == &key && !cur_cancel.is_cancelled() {
+                if !force_restart && cur_key == &key && !cur_cancel.is_cancelled() {
                     return;
                 }
                 cur_cancel.cancel();
@@ -1815,7 +1867,9 @@ impl HubConnectionManager {
                 cancel,
                 progress_arc,
                 move |prog| {
-                    let _ = emit_app.emit("vcp-hub-bulk-progress", prog);
+                    if crate::vcp_modules::infra::lifecycle_manager::is_app_in_foreground(&emit_app) {
+                        let _ = emit_app.emit("vcp-hub-bulk-progress", prog);
+                    }
                 },
                 move |committed_key, history_reset| {
                     let is_active = commit_manager

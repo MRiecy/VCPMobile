@@ -324,17 +324,17 @@ onUnmounted(() => {
           class="shrink-0"
         />
 
-        <div class="flex flex-col min-w-0 flex-1">
-          <span 
-            class="font-bold text-sm truncate"
+        <CoreStatusIndicator
+          class="min-w-0 flex-1"
+          :error-tooltip="lifecycleStore.errorMsg || undefined"
+        >
+          <span
+            class="font-bold text-sm truncate w-full leading-tight"
             :style="{ color: sessionStore.currentSelectedItem?.avatarCalculatedColor || 'var(--primary-text)' }"
           >
             {{ effectiveHeaderTitle }}
           </span>
-  <div class="flex items-center gap-1" :title="lifecycleStore.errorMsg || undefined">
-    <CoreStatusIndicator />
-  </div>
-</div>
+        </CoreStatusIndicator>
 </div>
 
 <div class="flex items-center gap-2 shrink-0">

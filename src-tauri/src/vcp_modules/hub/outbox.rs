@@ -1242,17 +1242,42 @@ pub async fn pending_outbox_message_ids(
     tx: &mut SqliteConnection,
     key: &TopicKey,
 ) -> Result<HashSet<String>, String> {
+    collect_pending_outbox_message_ids(tx, key, true).await
+}
+
+/// Message IDs with pending non-delete local mutations (`message.patch`, `attachment.*`,
+/// `turn.append`). Excludes `message.delete` so remote deletion confirmation (`deletedIds` /
+/// stale-range pruning) can physically clean Mobile's soft-deleted tombstones even while the
+/// confirming `message.delete` row is still `inflight`.
+pub async fn pending_outbox_non_delete_message_ids(
+    tx: &mut SqliteConnection,
+    key: &TopicKey,
+) -> Result<HashSet<String>, String> {
+    collect_pending_outbox_message_ids(tx, key, false).await
+}
+
+async fn collect_pending_outbox_message_ids(
+    tx: &mut SqliteConnection,
+    key: &TopicKey,
+    include_delete: bool,
+) -> Result<HashSet<String>, String> {
     let scope = topic_scope_key(key);
-    let rows = sqlx::query(
+    let sql = if include_delete {
         "SELECT op_type, target_id, payload_json FROM offline_outbox
          WHERE scope_key = ?
            AND op_type IN ('message.patch', 'message.delete', 'attachment.set_hidden', 'attachment.delete', 'turn.append')
-           AND status IN ('pending', 'inflight', 'retry_wait')",
-    )
-    .bind(&scope)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
+           AND status IN ('pending', 'inflight', 'retry_wait')"
+    } else {
+        "SELECT op_type, target_id, payload_json FROM offline_outbox
+         WHERE scope_key = ?
+           AND op_type IN ('message.patch', 'attachment.set_hidden', 'attachment.delete', 'turn.append')
+           AND status IN ('pending', 'inflight', 'retry_wait')"
+    };
+    let rows = sqlx::query(sql)
+        .bind(&scope)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let mut ids = HashSet::new();
     for row in rows {

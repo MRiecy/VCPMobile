@@ -9,6 +9,7 @@
 use super::apply::apply_single_hub_message_from_turn_end;
 use super::client::{HubClient, HubClientError};
 use super::manager::HubConnectionManager;
+use super::outbox::current_destructive_outbox_epoch;
 use super::types::{
     HubActivityItem, HubChatStopRequest, HubChatSubmitRequest, HubChatSubmitResponse,
     HubChatWithdrawRequest, HubConnectionState, HubGroupRoundDto, HubLiveActivityEvent,
@@ -85,6 +86,7 @@ struct DetachedTurnEnd {
     finish_reason: String,
     error: Option<String>,
     message: Option<HubMessageDto>,
+    expected_destructive_epoch: u64,
     output: Arc<RequestOutput>,
     accumulated: String,
 }
@@ -106,9 +108,21 @@ struct ReceiverState {
     topic_origins: HashMap<TopicKey, String>,
     settled_turns: VecDeque<SettledTurnRecord>,
     cds_ready: bool,
+    /// Shared Core activity lease held while any Hub turn or group round is live
+    /// so `vcp_ws_activity::WsActivity::maintain()` stays true across brief background switches.
+    activity_guard: Option<vcp_ws_activity::ChatActivityGuard>,
 }
 
 impl ReceiverState {
+    fn sync_activity_guard(&mut self, app: &AppHandle) {
+        let has_live = !self.live_turns.is_empty() || !self.active_group_rounds.is_empty();
+        if has_live && self.activity_guard.is_none() {
+            self.activity_guard = Some(vcp_ws_activity::ChatActivityGuard::acquire(app));
+        } else if !has_live {
+            self.activity_guard = None;
+        }
+    }
+
     fn record_settled(&mut self, record: SettledTurnRecord) {
         if self.settled_turns.len() >= MAX_SETTLED_RECORDS {
             self.settled_turns.pop_front();
@@ -220,8 +234,7 @@ impl HubLiveReceiver {
         let mut config_rx = hub.subscribe_config();
         let mut state_rx = hub.subscribe_state();
         let mut activity_rx = vcp_ws_activity::subscribe(&app);
-        let mut backoff = Duration::from_secs(1);
-        let mut consecutive_failures: u32 = 0;
+        let mut retry = vcp_ws_activity::Retry::default();
 
         'outer: loop {
             let activity = *activity_rx.borrow_and_update();
@@ -229,12 +242,16 @@ impl HubLiveReceiver {
             let _ = state_rx.borrow_and_update();
             let settings_gen = hub.current_settings_generation();
 
-            if cfg.standalone_mode || cfg.url.trim().is_empty() || cfg.token.trim().is_empty() {
+            if cfg.standalone_mode
+                || cfg.url.trim().is_empty()
+                || cfg.token.trim().is_empty()
+                || hub.is_auth_blocked()
+            {
                 self.clear_all_live_state(&app, true).await;
-                backoff = Duration::from_secs(1);
-                consecutive_failures = 0;
+                retry = vcp_ws_activity::Retry::default();
                 let wake = tokio::select! {
                     r = config_rx.changed() => r,
+                    r = state_rx.changed() => r,
                     r = activity_rx.changed() => r,
                 };
                 if wake.is_err() {
@@ -244,8 +261,7 @@ impl HubLiveReceiver {
             }
 
             if !activity.maintain() {
-                backoff = Duration::from_secs(1);
-                consecutive_failures = 0;
+                retry = vcp_ws_activity::Retry::default();
                 let wake = tokio::select! {
                     r = config_rx.changed() => r,
                     r = activity_rx.changed() => r,
@@ -258,6 +274,7 @@ impl HubLiveReceiver {
 
             let Some(client) = hub.configured_client().await else {
                 self.clear_all_live_state(&app, true).await;
+                retry = vcp_ws_activity::Retry::default();
                 let wake = tokio::select! {
                     r = config_rx.changed() => r,
                     r = state_rx.changed() => r,
@@ -268,7 +285,6 @@ impl HubLiveReceiver {
                 continue 'outer;
             };
 
-            let start_probe_epoch = activity.probe_epoch;
             let connect_res = tokio::select! {
                 biased;
                 res = config_rx.changed() => {
@@ -277,113 +293,81 @@ impl HubLiveReceiver {
                     }
                     if hub.current_settings_generation() != settings_gen {
                         self.clear_all_live_state(&app, true).await;
-                        backoff = Duration::from_secs(1);
-                        consecutive_failures = 0;
+                        retry = vcp_ws_activity::Retry::default();
                     }
                     continue 'outer;
                 }
-                res = activity_rx.changed() => {
-                    if res.is_err() {
-                        break 'outer;
-                    }
-                    let next = *activity_rx.borrow_and_update();
-                    if !next.maintain() || next.probe_epoch != start_probe_epoch {
-                        backoff = Duration::from_secs(1);
-                        continue 'outer;
-                    }
-                    continue 'outer;
-                }
+                _ = vcp_ws_activity::until_idle(&mut activity_rx) => continue 'outer,
                 res = tokio::time::timeout(Duration::from_secs(12), client.live_stream()) => res,
             };
 
+            let mut healthy = false;
             match connect_res {
                 Ok(Ok(resp)) => {
-                    let received_valid_frame = self
+                    healthy = self
                         .consume_sse_stream(
                             &app,
                             &hub,
                             resp,
                             settings_gen,
-                            start_probe_epoch,
                             &mut config_rx,
+                            &mut state_rx,
                             &mut activity_rx,
                         )
                         .await;
-                    if hub.current_settings_generation() != settings_gen {
+                    if hub.current_settings_generation() != settings_gen || hub.is_auth_blocked() {
                         self.clear_all_live_state(&app, true).await;
-                        backoff = Duration::from_secs(1);
-                        consecutive_failures = 0;
+                        retry = vcp_ws_activity::Retry::default();
                         continue 'outer;
                     }
                     if !activity_rx.borrow().maintain() {
-                        backoff = Duration::from_secs(1);
-                        consecutive_failures = 0;
+                        retry = vcp_ws_activity::Retry::default();
                         continue 'outer;
                     }
-                    if activity_rx.borrow().probe_epoch != start_probe_epoch {
-                        // Foreground resume or network handoff: immediate zero-backoff reconnect.
-                        backoff = Duration::from_secs(1);
-                        consecutive_failures = 0;
-                        continue 'outer;
-                    }
-                    if received_valid_frame {
-                        backoff = Duration::from_secs(1);
-                        consecutive_failures = 0;
+                    if healthy {
                         self.mark_live_turns_reconnecting().await;
-                        tokio::select! {
-                            biased;
-                            _ = config_rx.changed() => continue 'outer,
-                            _ = activity_rx.changed() => continue 'outer,
-                            _ = tokio::time::sleep(Duration::from_millis(200)) => continue 'outer,
-                        }
-                    } else {
-                        consecutive_failures = consecutive_failures.saturating_add(1);
                     }
                 }
+                Ok(Err(HubClientError::Unauthorized(_))) => {
+                    log::warn!("[HubLive] /hub/live/stream rejected authentication; waiting for config update");
+                    self.clear_all_live_state(&app, true).await;
+                    retry = vcp_ws_activity::Retry::default();
+                    let wake = tokio::select! {
+                        r = config_rx.changed() => r,
+                        r = state_rx.changed() => r,
+                    };
+                    if wake.is_err() {
+                        break 'outer;
+                    }
+                    continue 'outer;
+                }
                 Ok(Err(err)) => {
-                    consecutive_failures = consecutive_failures.saturating_add(1);
                     log::debug!("[HubLive] /hub/live/stream connect failed: {err}");
                 }
                 Err(_) => {
-                    consecutive_failures = consecutive_failures.saturating_add(1);
                     log::debug!("[HubLive] /hub/live/stream connect timed out");
                 }
             }
 
-            // If desktop is genuinely unreachable (failed retry), settle any stale local
-            // reconnecting turns so the UI never hangs indefinitely in "生成中".
-            if consecutive_failures >= 1 {
+            if !healthy {
+                // Desktop is unreachable on a fresh dial: settle stale local reconnecting turns
+                // so the UI never hangs indefinitely in "生成中".
                 self.clear_all_live_state(&app, true).await;
             }
 
-            let wait_delay = backoff;
-            backoff = (backoff * 2).min(Duration::from_secs(30));
-            tokio::select! {
-                biased;
-                res = config_rx.changed() => {
-                    if res.is_err() {
-                        break 'outer;
+            if !retry.disconnected(healthy) {
+                tokio::select! {
+                    biased;
+                    res = state_rx.changed() => {
+                        if res.is_err() {
+                            break 'outer;
+                        }
+                        if *state_rx.borrow_and_update() == HubConnectionState::HubOnline {
+                            retry = vcp_ws_activity::Retry::default();
+                        }
                     }
-                    backoff = Duration::from_secs(1);
-                    consecutive_failures = 0;
+                    () = retry.wait(&mut config_rx, &mut activity_rx) => {}
                 }
-                res = state_rx.changed() => {
-                    if res.is_err() {
-                        break 'outer;
-                    }
-                    if *state_rx.borrow_and_update() == HubConnectionState::HubOnline {
-                        backoff = Duration::from_secs(1);
-                        consecutive_failures = 0;
-                    }
-                }
-                res = activity_rx.changed() => {
-                    if res.is_err() {
-                        break 'outer;
-                    }
-                    backoff = Duration::from_secs(1);
-                    consecutive_failures = 0;
-                }
-                _ = tokio::time::sleep(wait_delay) => {}
             }
         }
     }
@@ -395,14 +379,15 @@ impl HubLiveReceiver {
         hub: &HubConnectionManager,
         resp: reqwest::Response,
         settings_gen: u64,
-        start_probe_epoch: u64,
         config_rx: &mut watch::Receiver<(u64, crate::vcp_modules::infra::settings_manager::HubConfig)>,
+        state_rx: &mut watch::Receiver<HubConnectionState>,
         activity_rx: &mut watch::Receiver<vcp_ws_activity::WsActivity>,
     ) -> bool {
         let mut stream = resp.bytes_stream();
         let mut parser = SseEventParser::default();
         let mut events: Vec<(String, String)> = Vec::new();
         let mut received_any_event = false;
+        let mut saw_hub_online = *state_rx.borrow_and_update() == HubConnectionState::HubOnline;
 
         loop {
             let next_chunk = tokio::select! {
@@ -414,14 +399,32 @@ impl HubLiveReceiver {
                     }
                     continue;
                 }
+                res = state_rx.changed() => {
+                    if res.is_err() {
+                        return received_any_event;
+                    }
+                    let next_state = *state_rx.borrow_and_update();
+                    if hub.is_auth_blocked() {
+                        return false;
+                    }
+                    if next_state == HubConnectionState::HubOnline {
+                        saw_hub_online = true;
+                    } else if saw_hub_online {
+                        // Primary `/ws-hub` Heartbeat detected a dead peer/network handoff:
+                        // recycle SSE immediately instead of waiting for the 35s idle timeout.
+                        return received_any_event;
+                    }
+                    continue;
+                }
                 res = activity_rx.changed() => {
                     if res.is_err() {
                         return received_any_event;
                     }
-                    let next = *activity_rx.borrow_and_update();
-                    if !next.maintain() || next.probe_epoch != start_probe_epoch {
+                    if !activity_rx.borrow_and_update().maintain() {
                         return received_any_event;
                     }
+                    // Keep healthy SSE stream intact on foreground/network probe ticks;
+                    // `/ws-hub` Heartbeat validates the link in <=5s and signals via `state_rx`.
                     continue;
                 }
                 chunk = tokio::time::timeout(SSE_READ_IDLE_TIMEOUT, stream.next()) => chunk,
@@ -554,7 +557,9 @@ impl HubLiveReceiver {
             st.cds_ready = snap.cds_ready;
             st.remote_activity = effective_activity.clone();
         }
-        let _ = app.emit("vcp-hub-activity", &effective_activity);
+        if crate::vcp_modules::infra::lifecycle_manager::is_app_in_foreground(app) {
+            let _ = app.emit("vcp-hub-activity", &effective_activity);
+        }
 
         if !snap.cds_ready {
             self.clear_all_live_state(app, false).await;
@@ -614,6 +619,7 @@ impl HubLiveReceiver {
                     ));
                 }
             }
+            st.sync_activity_guard(app);
             (removed_live, surviving, events)
         };
 
@@ -879,6 +885,7 @@ impl HubLiveReceiver {
         }
         let key = MessageKey::new(topic.clone(), evt.reply_id.clone());
 
+        let expected_destructive_epoch = current_destructive_outbox_epoch();
         let (live_opt, topic_origin) = {
             let mut st = self.state.lock().await;
             let live = st.live_turns.remove(&key);
@@ -890,6 +897,7 @@ impl HubLiveReceiver {
                 phase: evt.phase.clone(),
                 error: evt.error.clone(),
             });
+            st.sync_activity_guard(app);
             (live, origin)
         };
         self.bump_voice_epoch();
@@ -944,6 +952,7 @@ impl HubLiveReceiver {
             finish_reason,
             error: evt.error,
             message: evt.message,
+            expected_destructive_epoch,
             output,
             accumulated,
         })
@@ -964,6 +973,7 @@ impl HubLiveReceiver {
             finish_reason,
             error,
             message,
+            expected_destructive_epoch,
             output,
             accumulated,
         } = detached;
@@ -986,6 +996,7 @@ impl HubLiveReceiver {
                     att_root.as_deref(),
                     &topic,
                     &hub_msg,
+                    Some(expected_destructive_epoch),
                 )
                 .await
             } else {
@@ -993,15 +1004,35 @@ impl HubLiveReceiver {
             };
 
             match db_res {
-                Ok((blocks, ts, topic_updated_at)) => {
+                Ok(Some(persisted)) => {
                     let mut evt = StreamEvent::end(
                         reply_id.clone(),
                         ctx,
                         Some(finish_reason),
                         Some(hub_msg.content),
-                        Some(blocks),
-                        Some(ts),
-                        Some(topic_updated_at),
+                        Some(persisted.blocks),
+                        Some(persisted.timestamp),
+                        Some(persisted.topic_updated_at),
+                    );
+                    if phase == "failed" {
+                        evt.error = error;
+                    }
+                    let _ = output.send(evt);
+                    if persisted.needs_refresh {
+                        hub.refresh_topic_on_demand(app.clone(), topic);
+                    }
+                }
+                Ok(None) => {
+                    // Skipped due to concurrent destructive Outbox op or active shield:
+                    // emit deterministic terminal end so UI exits generating without resurrecting rows.
+                    let mut evt = StreamEvent::end(
+                        reply_id.clone(),
+                        ctx,
+                        Some(finish_reason),
+                        Some(accumulated),
+                        None,
+                        None,
+                        None,
                     );
                     if phase == "failed" {
                         evt.error = error;
@@ -1096,12 +1127,14 @@ impl HubLiveReceiver {
                         origin_user_message_id: origin.clone(),
                     };
                     st.active_group_rounds.insert(topic.clone(), snapshot);
+                    st.sync_activity_guard(app);
                     group_round_to_stream_event(&topic, &r, rev, true, origin.as_deref())
                 }
                 None => {
                     let Some(prev) = st.active_group_rounds.remove(&topic) else {
                         return;
                     };
+                    st.sync_activity_guard(app);
                     group_round_to_stream_event(
                         &topic,
                         &prev.round,
@@ -1127,7 +1160,9 @@ impl HubLiveReceiver {
             let mut st = self.state.lock().await;
             st.remote_activity = items.clone();
         }
-        let _ = app.emit("vcp-hub-activity", &items);
+        if crate::vcp_modules::infra::lifecycle_manager::is_app_in_foreground(app) {
+            let _ = app.emit("vcp-hub-activity", &items);
+        }
         self.bump_voice_epoch();
     }
 
@@ -1160,6 +1195,7 @@ impl HubLiveReceiver {
                 st.live_turns.drain().map(|(_, v)| v).collect();
             let drained_rounds: Vec<(TopicKey, HubActiveGroupRound)> =
                 st.active_group_rounds.drain().collect();
+            st.activity_guard = None;
             let mut events = Vec::with_capacity(drained_rounds.len());
             for (topic, prev) in drained_rounds {
                 st.group_round_revision = st.group_round_revision.saturating_add(1);
@@ -1210,7 +1246,9 @@ impl HubLiveReceiver {
             }
         }
 
-        if emit_empty_activity {
+        if emit_empty_activity
+            && crate::vcp_modules::infra::lifecycle_manager::is_app_in_foreground(app)
+        {
             let _ = app.emit("vcp-hub-activity", Vec::<HubActivityItem>::new());
         }
         self.bump_voice_epoch();
@@ -1674,6 +1712,7 @@ impl HubLiveReceiver {
             output,
         }));
         st.live_turns.insert(key.clone(), live.clone());
+        st.sync_activity_guard(app);
         live
     }
 }

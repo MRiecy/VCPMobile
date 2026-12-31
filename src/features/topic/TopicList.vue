@@ -13,6 +13,7 @@ import { useLayoutStore } from "../../core/stores/layout";
 import { useOverlayStore } from "../../core/stores/overlay";
 import { useNotificationStore } from "../../core/stores/notification";
 import { allowChatMutation, chatMutationBlockReason } from "../chat/chatMutationPolicy";
+import AvatarWaveSlot from "../../components/ui/AvatarWaveSlot.vue";
 import TopicExportSheet from "./TopicExportSheet.vue";
 import type { OverlayActionItem } from "../../core/types/overlay";
 import {
@@ -507,11 +508,11 @@ onUnmounted(() => {
           )
           " v-longpress="() => showTopicRowContextMenu(item.data)">
           <div class="relative p-3 glass-panel rounded-xl flex items-center gap-3 border shadow-sm cursor-pointer transition-[background-color,border-color,transform,box-shadow] duration-300 z-10 w-full active:scale-[0.98] origin-center"
+            :aria-busy="isTopicGenerating(item.data.topic) ? 'true' : undefined"
             :class="[
               !topicListStore.archivedPreview && sessionStore.currentTopicId === item.data.topic.id
                 ? 'glass-panel-active'
                 : 'border-transparent hover:bg-black/5 dark:hover:bg-white/5',
-              isTopicGenerating(item.data.topic) ? 'border-l-2 !border-l-blue-500' : '',
             ]">
             <!-- 未读小红点 / 计数角标 (基于桌面端主题同步) -->
             <div v-if="item.data.topic.unreadCount && item.data.topic.unreadCount > 0"
@@ -523,28 +524,20 @@ onUnmounted(() => {
               class="absolute -top-1 -right-1 w-3 h-3 rounded-full border-2 border-white dark:border-gray-900 z-10 shadow-sm shrink-0"
               style="background: #ff6b6b"></div>
 
-            <div
-              class="relative w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border border-black/5 dark:border-white/10"
-              style="background: var(--vcp-highlight-bg-10); color: var(--highlight-text)">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <AvatarWaveSlot
+              variant="icon"
+              class="vcp-sidebar-avatar-slot w-10 h-10 shrink-0 pointer-events-none"
+              :active="isTopicGenerating(item.data.topic)"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                 <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
               </svg>
-            </div>
+            </AvatarWaveSlot>
             <div class="flex flex-col overflow-hidden flex-1">
-              <div class="flex justify-between items-center w-full gap-1.5">
-                <div class="flex items-center min-w-0 flex-1 gap-1.5">
-                  <span class="font-bold text-sm truncate text-primary-text">{{
-                    item.data.topic.name
-                    }}</span>
-                  <span
-                    v-if="isTopicGenerating(item.data.topic)"
-                    data-testid="topic-generating-badge"
-                    class="inline-flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded font-mono text-[9px] font-bold tracking-tight text-blue-600 dark:text-blue-400 bg-blue-500/10 border border-blue-500/25 leading-none"
-                  >
-                    <span aria-hidden="true" class="w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0"></span>
-                    <span>生成中</span>
-                  </span>
-                </div>
+              <div class="flex justify-between items-center w-full gap-2">
+                <span class="font-bold text-sm truncate text-primary-text">{{
+                  item.data.topic.name
+                  }}</span>
                 <span v-if="item.data.topic.msgCount !== undefined"
                   class="text-[11px] font-bold shrink-0 px-[8px] py-[3px] rounded-[10px]" style="
                     background-color: var(--accent-bg);

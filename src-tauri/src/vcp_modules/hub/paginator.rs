@@ -311,10 +311,13 @@ impl HubPaginator {
             return Ok(EnsureOutcome::AlreadySatisfied);
         }
 
-        // Re-opening a cached topic whose tail gap is <= 30 messages uses `since_seq`.
+        // Re-opening or reconciling a cached topic uses `since_seq` whenever the tail did not
+        // grow by more than `SINCE_SEQ_MAX_GAP` — explicitly INCLUDING tail deletes and in-place
+        // edits (`remote_count <= hi + 1`) so authoritative `deletedIds` are received instead of
+        // falling back to `mode=latest`.
         if topic.last_synced_seq > 0 && topic.last_synced_seq < topic.remote_change_seq {
             if let Some(hi) = tail_hi {
-                if hi < remote_count && (remote_count - (hi + 1)) <= SINCE_SEQ_MAX_GAP {
+                if (remote_count - (hi + 1)) <= SINCE_SEQ_MAX_GAP {
                     return self
                         .fetch_since_seq_dedup(
                             db,
@@ -322,7 +325,7 @@ impl HubPaginator {
                             attachments_root,
                             key,
                             topic.last_synced_seq,
-                            Some(hi),
+                            Some(hi.min(remote_count.saturating_sub(1))),
                             None,
                             limit,
                         )

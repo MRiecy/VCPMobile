@@ -174,7 +174,9 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
     }
   };
 
+  let hubStatusEpoch = 0;
   registerHubListener<HubStatusSnapshot>('vcp-hub-status-changed', (payload) => {
+    hubStatusEpoch += 1;
     const previous = notificationStore.hubStatus;
     const leftStandalone = !payload.standaloneMode && previous.standaloneMode;
     const becameOnline = !payload.standaloneMode
@@ -426,6 +428,7 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
   let logStatusRead = 0;
   const hydrateSystemStatus = async () => {
     const read = ++logStatusRead;
+    const hubRead = ++hubStatusEpoch;
     const previousLogStatus = notificationStore.vcpStatus;
     try {
       console.log('[Lifecycle] Fetching system status snapshot...');
@@ -480,7 +483,7 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
         });
       }
 
-      if (snapshot.hub) {
+      if (snapshot.hub && hubRead === hubStatusEpoch) {
         notificationStore.updateHubStatus(snapshot.hub);
         if (!snapshot.hub.standaloneMode) {
           void refreshHubOutboxStatus();
