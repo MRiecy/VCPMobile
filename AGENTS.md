@@ -6,14 +6,14 @@
 
 ## ⛔ 0. 工作区隔离铁律
 
-> 工作空间包含多个项目。`G:\VCPMobile` 是当前开发目标：
+> 工作空间包含多个项目。`E:\VCPMobile` 是当前开发目标：
 >
 > | 目录            | 规则                                      |
 > | --------------- | ----------------------------------------- |
 > | `E:\VCPMobile`  | ✅ 可读可写                                |
 > | `E:\VCPToolBox` | ❌ 参考工程，禁止修改                      |
 >
-> **VChat 仅允许修改 `VCPDistributedServer/Plugin/VCPMobileSync/**` 与 `rust_chat_data_service/**`，严禁修改任何非同步模块。**
+> **VChat 仅允许修改 `rust_mobile_hub/**`、`rust_hub_contract/**`、`rust_chat_data_service/**` 与 `VCPDistributedServer/Plugin/VCPMobileSync/**`，严禁修改任何非同步模块。**
 
 ---
 
@@ -53,14 +53,18 @@ VCPMobile/
 │   │   ├── constants/          # 常量（如 Z-Index）
 │   │   └── utils/              # 工具函数
 │   ├── features/               # 按领域划分的功能模块
-│   │   ├── chat/               # 对话引擎
+│   │   ├── chat/               # 对话引擎与富文本块
 │   │   ├── agent/              # 智能体管理
 │   │   ├── topic/              # 话题管理
+│   │   ├── hub/                # VChat 中枢同步中心
+│   │   ├── settings/           # 全局设置与 VChat 账号登录
 │   │   ├── notification/       # 通知与 Toast
-│   │   ├── settings/           # 全局设置
-│   │   ├── sync/               # 同步前端
-│   │   ├── distributed/        # 分布式能力
+│   │   ├── distributed/        # 分布式能力与插件管理
+│   │   ├── cli/                # 移动端 CLI 工作区
+│   │   ├── diary/              # 日记中心
+│   │   ├── globalsearch/       # 双通道全局搜索
 │   │   ├── rag/                # RAG 灵视中心
+│   │   └── ...                 # forum、mail、logcenter、taskcenter、guide、agentmgr、assistant
 │   ├── components/             # 共享组件
 │   │   ├── layout/             # 布局外壳
 │   │   ├── settings/           # 设置页原子组件
@@ -74,18 +78,22 @@ VCPMobile/
 │   │   ├── commands.rs         # IPC 命令注册表 + 防爆栈总闸（macro_rules!，在 lib.rs 展开）
 │   │   ├── vcp_modules/        # 业务逻辑（按领域组织）
 │   │   │   ├── agent/          # 智能体领域
-│   │   │   ├── chat/           # 对话领域
+│   │   │   ├── chat/           # 对话领域与预渲染管线
 │   │   │   ├── group/          # 群组领域
-│   │   │   ├── infra/          # 基础设施
-│   │   │   ├── persistence/    # 持久化
-│   │   │   ├── sync/           # 同步
-│   │   │   └── updater/        # 更新
-│   │   └── distributed/        # 分布式计算与设备工具
-│   │       ├── client.rs, tool_registry.rs, types.rs
-│   │       └── tools/          # 设备能力工具
+│   │   │   ├── hub/            # VChat 中枢同步、离线 Outbox、实时 SSE 与云端配置
+│   │   │   ├── plugin_host/    # QuickJS-NG 动态插件宿主
+│   │   │   ├── host_api/       # 语义化设备/应用 Host API 路由
+│   │   │   ├── cli/            # 移动端 CLI 运行时
+│   │   │   ├── infra/          # 基础设施（配置、文件 CAS、生命周期、分享等）
+│   │   │   ├── persistence/    # SQLite 持久化与独立写池
+│   │   │   ├── updater/        # 应用内更新
+│   │   │   └── ...             # diary、forum、mail、logcenter、taskcenter、agentmgr
+│   │   └── distributed/        # 分布式节点连接、工具注册与流式调度
+│   │       └── client.rs, tool_registry.rs, streaming_scheduler.rs, types.rs
 │   ├── Cargo.toml              # Rust 依赖与构建配置
 │   ├── tauri.conf.json         # Tauri 配置
 │   ├── crates/voice-mp3/       # 双端共享的裁剪 LAME 编码核心（Rust/C）
+│   ├── crates/vcp-quickjs/     # 预编译哈希锁定的 QuickJS-NG 运行时封装
 │   ├── crates/config-export/   # host 开发期配置契约导出，生成 Vue 类型/默认值/字段规则
 │   └── plugins/
 │       └── vcp-mobile/         # Android 原生实现与分期接入的 iOS Swift 插件
@@ -93,13 +101,14 @@ VCPMobile/
 ├── docs/                       # 技术文档体系（详见 §2.1）
 │   ├── vue_docs/               # 前端知识库
 │   ├── modules/                # Rust 模块文档
-│   ├── sync/                   # 同步子系统文档
+│   ├── sync/                   # 历史同步专题参考资料
 │   ├── plugins/                # 插件文档
+│   ├── VChat-Hub.md            # VChat 中枢架构与协议总览
+│   ├── VChat-Hub-Sync-and-Window.md # 水位线增量同步与窗口分页规范
 │   ├── ANDROID_PLUGIN_MANAGEMENT.md
 │   ├── MOBILE_UI_COMPATIBILITY.md
 │   ├── UI_LAYER_ARCHITECTURE.md
-│   ├── DEPENDENCY_MANAGEMENT.md
-│   └── SYNC_ARCHITECTURE.md
+│   └── DEPENDENCY_MANAGEMENT.md
 ├── .github/workflows/          # CI / Release
 │   ├── ci.yml
 │   └── release.yml
@@ -119,7 +128,7 @@ VCPMobile/
 | ------ | -------- | ---------- | -------- |
 | `docs/vue_docs/` | `src/` 全部 Vue 3 / TypeScript 前端源码 | 前端状态、组件交互、Pinia 数据流 | 前端开发者、UI 调试者 |
 | `docs/modules/` | `src-tauri/src/vcp_modules/` 与 `distributed/` 核心模块 | 核心业务领域状态机、后端调度逻辑 | Rust 核心开发者 |
-| `docs/sync/` | 同步 V2 子系统全链路（WebSocket + HTTP + SHA-256 哈希比对） | 多端同步协议、管线生命周期与冲突解决 | 同步系统维护者 |
+| `docs/sync/` | 历史同步协议参考资料（2.0 中枢规范见顶层 `VChat-Hub.md` 与 `VChat-Hub-Sync-and-Window.md`） | 同步机制背景与协议演变对照 | 同步系统维护者 |
 | `docs/plugins/` | `src-tauri/plugins/vcp-mobile/` Android 原生插件说明 | 平台权限、前台服务、原生硬件通信 | 移动端原生开发者 |
 四者与 `docs/*.md` 顶层规范文档的关系：
 

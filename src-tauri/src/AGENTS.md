@@ -30,10 +30,12 @@ Vue invoke ──> commands.rs IPC 总闸 ──> vcp_modules / distributed owne
 | `lib.rs` | Tauri 组合根：构建器配置、启动期状态注入、插件挂载与系统事件接入 |
 | `commands.rs` | App 命令中央注册表与 JavaBridge 线程防爆栈总闸 |
 | `vcp_modules/agent/`、`group/`、`chat/` | 智能体、群聊调度、会话状态机、消息流与语音通信服务 |
-| `vcp_modules/persistence/` | SQLite 数据库连接池、读写队列与权威消息仓储 |
-| `vcp_modules/infra/` | 配置中心、文件与附件存储、媒体转换、分享收件箱及底层系统桥接 |
-| `vcp_modules/sync/`、`updater/`、`cli/` | 多端数据同步流水线、应用内更新与移动端 CLI 运行时 |
-| `distributed/` | 分布式节点通信、工具注册中心与设备端能力集成 |
+| `vcp_modules/persistence/` | SQLite 数据库连接池、独立写队列与权威消息仓储 |
+| `vcp_modules/infra/` | 配置中心、文件与附件 CAS 存储、媒体转换、分享收件箱及底层系统桥接 |
+| `vcp_modules/hub/` | VChat 中枢水位线增量同步、离线 Outbox 重放、实时 SSE、云端配置同步与端口适配 |
+| `vcp_modules/plugin_host/`、`host_api/` | QuickJS-NG 动态插件宿主运行时与语义化设备/应用 Host API 路由 |
+| `vcp_modules/updater/`、`cli/` | 应用内更新与移动端 CLI 工作区运行时 |
+| `distributed/` | 分布式节点通信、工具注册中心与流式调度器 |
 
 ---
 
@@ -45,7 +47,7 @@ Vue invoke ──> commands.rs IPC 总闸 ──> vcp_modules / distributed owne
 | R2 | Command handler 内部严禁使用 `unwrap()` 或 `expect()`，所有错误必须显式映射为 `Result<T, String>` | `commands.rs` | 单点参数异常或 IO 错误升级为进程级崩溃 |
 | R3 | 所有网络、持久化与异步 IO 必须使用 async；CPU 密集型（LAME 编码、媒体处理、解密）与同步驱动操作必须调度至 `spawn_blocking` 或专有 worker | `chat/voice_service/` | 霸占 tokio 运行时 worker 线程，导致全应用 IPC 调用假死 |
 | R4 | 业务逻辑与状态所有权必须封闭在 `vcp_modules/<domain>/` 内，`lib.rs` 仅作为生命周期挂载点，不得堆砌业务分支 | `lib.rs` | 破坏领域聚合，引发全局状态隐式依赖与竞态 |
-| R5 | 数据库读写边界由 `persistence/` 独占拥有，调用层不得建立平行的持久化缓存或绕过仓储直接写库 | `persistence/` | 引发 SQLite 事务冲突、数据回退或脏数据落盘 |
+| R5 | 数据库读写边界由 `persistence/` 独占拥有（含独立写连接与 `hub/storage/writer.rs` 单通道序列化写提交），调用层不得建立平行的持久化缓存或绕过仓储直接写库 | `persistence/` | 引发 SQLite 事务冲突、数据回退或脏数据落盘 |
 | R6 | 通话、气泡朗读与试听共用统一 TTS 执行器，输入类型由 `TtsJob` 隔离，生命周期与取消彼此独立 | `chat/voice_service/` | 语音状态相互污染，导致挂断后残余音频播放或后台泄漏 |
 | R7 | 配置持久化与规范化由 `settings_manager` 在 DbState 事务内原子提交，异常缺项回退至类型默认值，不破坏已有合法字段 | `infra/settings_manager/` | 用户设置静默丢失，或非法配置引发全应用启动死锁 |
 | R8 | 群组发言与 JEV 状态由 `group_session.rs` 单一协调，群聊模式与本地参数独立保存，不侵入全局同步协议 | `group/group_session.rs` | 群组发言调度失序，或多端同步因字段不兼容被阻断 |
