@@ -1,7 +1,7 @@
 // group_chat_application_service.rs: 编排群聊工作流
 // 职责: 1. 读取配置 2. 保存消息 3. 决策发言者 4. 组装上下文 5. 执行 AI 调用 6. 发射事件
 
-use crate::vcp_modules::agent_service::{read_agent_config_internal, AgentConfigState};
+use crate::vcp_modules::agent_service::{load_group_members, AgentConfigState};
 #[cfg(target_os = "ios")]
 use crate::vcp_modules::chat::ios_reply_task::ReplyTask;
 use crate::vcp_modules::chat::voice_service::VoiceReplyPolicy;
@@ -463,73 +463,64 @@ pub(crate) async fn process_prepared_group_chat_message(
         return Ok(json!({ "status": "cancelled" }));
     }
 
-    // D5 & Online Group Chat routing: try Hub at most ONCE (releasing local ActiveGroupTurnLease
-    // so Hub's `group_round` stream is the single owner). On `FallbackToLocal`, jump directly
-    // into `process_local_group_chat_message` without recursive re-entry.
+    // D5 & Online Group Chat routing: try Hub ONCE via `HubChatPort::try_submit` (releasing local
+    // ActiveGroupTurnLease so Hub's `group_round` stream is the single owner), reacquiring
+    // local `ActiveGroupTurnLease` ONLY on `FallbackToLocal`.
     if !append_user_msg {
         let topic_key = TopicKey::new("group", &params.group_id, &params.topic_id);
         let effective_cancel = voice_cancellation
             .clone()
             .unwrap_or_else(|| group_turn.child_token());
-        if HubChatPort::has_online_topic_session(
+        let settings =
+            read_config(app_handle.clone(), app_handle.state::<SettingsState>()).await?;
+        drop(group_turn);
+        match HubChatPort::try_submit(
             &app_handle,
             &db_state,
-            &topic_key,
+            Some(&settings),
+            HubChatAction::GroupMessage {
+                group_id: &params.group_id,
+                topic_id: &params.topic_id,
+                user_message: &params.user_message,
+                reply_policy: reply_policy.clone(),
+            },
             &effective_cancel,
         )
-        .await
+        .await?
         {
-            let settings =
-                read_config(app_handle.clone(), app_handle.state::<SettingsState>()).await?;
-            drop(group_turn);
-            match HubChatPort::try_submit(
-                &app_handle,
-                &db_state,
-                Some(&settings),
-                HubChatAction::GroupMessage {
-                    group_id: &params.group_id,
-                    topic_id: &params.topic_id,
-                    user_message: &params.user_message,
-                    reply_policy: reply_policy.clone(),
-                },
-                &effective_cancel,
-            )
-            .await?
-            {
-                HubChatSubmitOutcome::Handled(val) => return Ok(val),
-                HubChatSubmitOutcome::FallbackToLocal => {
-                    let reacquired = app_handle
-                        .state::<ActiveGroupTurns>()
-                        .try_acquire(topic_key)?;
-                    reacquired.set_origin_user_message(&params.user_message.id)?;
-                    reacquired.bind_optional_output(&app_handle, params.stream_channel.clone())?;
-                    let conn = match params.connection {
-                        Some(c) => Some(c),
-                        None => Some(freeze_chat_connection(
-                            &settings,
-                            ChatRequestPurpose::Interactive,
-                        )?),
-                    };
-                    return process_local_group_chat_message(
-                        app_handle,
-                        group_state,
-                        agent_state,
-                        db_state,
-                        active_requests,
-                        reacquired,
-                        GroupChatParams {
-                            group_id: params.group_id,
-                            topic_id: params.topic_id,
-                            user_message: params.user_message,
-                            connection: conn,
-                            stream_channel: params.stream_channel,
-                        },
-                        append_user_msg,
-                        reply_policy,
-                        voice_cancellation,
-                    )
-                    .await;
-                }
+            HubChatSubmitOutcome::Handled(val) => return Ok(val),
+            HubChatSubmitOutcome::FallbackToLocal => {
+                let reacquired = app_handle
+                    .state::<ActiveGroupTurns>()
+                    .try_acquire(topic_key)?;
+                reacquired.set_origin_user_message(&params.user_message.id)?;
+                reacquired.bind_optional_output(&app_handle, params.stream_channel.clone())?;
+                let conn = match params.connection {
+                    Some(c) => Some(c),
+                    None => Some(freeze_chat_connection(
+                        &settings,
+                        ChatRequestPurpose::Interactive,
+                    )?),
+                };
+                return process_local_group_chat_message(
+                    app_handle,
+                    group_state,
+                    agent_state,
+                    db_state,
+                    active_requests,
+                    reacquired,
+                    GroupChatParams {
+                        group_id: params.group_id,
+                        topic_id: params.topic_id,
+                        user_message: params.user_message,
+                        connection: conn,
+                        stream_channel: params.stream_channel,
+                    },
+                    append_user_msg,
+                    reply_policy,
+                    voice_cancellation,
+                )
+                .await;
             }
         }
     }
@@ -589,15 +580,9 @@ async fn process_local_group_chat_message(
     let group_config =
         read_group_config(app_handle.clone(), group_state.clone(), group_id.clone()).await?;
 
-    // 2. 加载成员配置
-    let mut active_member_configs = Vec::new();
-    for member_id in &group_config.members {
-        if let Ok(cfg) =
-            read_agent_config_internal(&app_handle, &agent_state, member_id, Some(false)).await
-        {
-            active_member_configs.push(cfg);
-        }
-    }
+    // 2. 单次批量轻量加载成员配置（不查各成员私有 topics 列表）
+    let active_member_configs =
+        load_group_members(&app_handle, &agent_state, &group_config.members).await;
 
     // 3. 异步追加用户消息 (重新生成时设为 false)
     if append_user_msg {
@@ -673,14 +658,32 @@ async fn process_local_group_chat_message(
             )
         }
         GroupChatMode::InviteOnly => {
-            HubMutationPort::record_offline_turn_if_tracking(
-                &app_handle,
-                &db_state,
-                &topic_key,
-                std::slice::from_ref(&user_message.id),
-            )
-            .await;
-            return Ok(json!({"status":"no_ai_response", "reason":"invite_only"}));
+            let pairs: Vec<(&str, &str)> = active_member_configs
+                .iter()
+                .map(|m| (m.id.as_str(), m.name.as_str()))
+                .collect();
+            let mentioned_ids = extract_clean_group_mentions(&user_message.content, &pairs);
+            let mentioned_speakers: Vec<crate::vcp_modules::agent_types::AgentConfig> =
+                mentioned_ids
+                    .into_iter()
+                    .filter_map(|id| {
+                        active_member_configs
+                            .iter()
+                            .find(|m| m.id == id)
+                            .cloned()
+                    })
+                    .collect();
+            if mentioned_speakers.is_empty() {
+                HubMutationPort::record_offline_turn_if_tracking(
+                    &app_handle,
+                    &db_state,
+                    &topic_key,
+                    std::slice::from_ref(&user_message.id),
+                )
+                .await;
+                return Ok(json!({"status":"no_ai_response", "reason":"invite_only"}));
+            }
+            mentioned_speakers
         }
     };
 
@@ -865,7 +868,6 @@ pub(crate) async fn submit_group_session_input(
     );
     // The text is already durably stored by the normal typed/voice entry point.
     // Mentions only use actual members; no user-facing message is fabricated.
-    let mut members = Vec::new();
     let key = app
         .state::<ActiveGroupTurns>()
         .topic_for_session(&session)
@@ -876,13 +878,12 @@ pub(crate) async fn submit_group_session_input(
         key.owner_id.clone(),
     )
     .await?;
-    for id in &config.members {
-        if let Ok(member) =
-            read_agent_config_internal(app, &app.state::<AgentConfigState>(), id, Some(false)).await
-        {
-            members.push((id.clone(), member.name));
-        }
-    }
+    let members: Vec<(String, String)> =
+        load_group_members(app, &app.state::<AgentConfigState>(), &config.members)
+            .await
+            .into_iter()
+            .map(|m| (m.id, m.name))
+            .collect();
     let mentions = extract_group_mentions(&message.content, &members);
     crate::vcp_modules::chat::voice_service::feed_chat_event(
         app,
@@ -960,15 +961,8 @@ async fn run_jev_session(
             }
             continue;
         }
-        let mut members = Vec::new();
-        for id in &config.members {
-            if let Ok(member) =
-                read_agent_config_internal(app, &app.state::<AgentConfigState>(), id, Some(false))
-                    .await
-            {
-                members.push(member);
-            }
-        }
+        let members =
+            load_group_members(app, &app.state::<AgentConfigState>(), &config.members).await;
         if members.is_empty() {
             if session.close_if_current(input_revision, "no_active_members")? {
                 return Ok(());
@@ -1218,20 +1212,15 @@ pub async fn control_group_session(
         payload.action == "continue",
     )?;
     if payload.action == "start" {
-        let mut members = Vec::new();
-        for id in &config.members {
-            if read_agent_config_internal(
-                &app_handle,
-                &app_handle.state::<AgentConfigState>(),
-                id,
-                Some(false),
-            )
-            .await
-            .is_ok()
-            {
-                members.push(id.clone());
-            }
-        }
+        let members: Vec<String> = load_group_members(
+            &app_handle,
+            &app_handle.state::<AgentConfigState>(),
+            &config.members,
+        )
+        .await
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
         if members.is_empty() {
             return Err("群组没有可用的成员".into());
         }
@@ -1427,25 +1416,20 @@ pub async fn invite_group_member_to_speak(
         }
     }
 
+    // 单次批量轻量加载全部成员配置供群上下文组装与受邀成员筛选复用
+    let active_member_configs =
+        load_group_members(&app_handle, &agent_state, &group_config.members).await;
     let mut speakers = Vec::with_capacity(invited_ids.len());
     for agent_id in invited_ids {
         if group_turn.is_cancelled() {
             return Ok(json!({"status": "cancelled"}));
         }
-        let speaker = read_agent_config_internal(&app_handle, &agent_state, &agent_id, Some(false))
-            .await
-            .map_err(|e| format!("加载被邀请成员 {} 的配置失败: {e}", agent_id))?;
+        let speaker = active_member_configs
+            .iter()
+            .find(|m| m.id == agent_id)
+            .cloned()
+            .ok_or_else(|| format!("加载被邀请成员 {} 的配置失败: Agent {} not found", agent_id, agent_id))?;
         speakers.push(speaker);
-    }
-
-    // 全部成员配置供群上下文组装使用
-    let mut active_member_configs = Vec::new();
-    for member_id in &group_config.members {
-        if let Ok(cfg) =
-            read_agent_config_internal(&app_handle, &agent_state, member_id, Some(false)).await
-        {
-            active_member_configs.push(cfg);
-        }
     }
 
     // 轻量全量历史（含附件提取文本），与接力链路一致

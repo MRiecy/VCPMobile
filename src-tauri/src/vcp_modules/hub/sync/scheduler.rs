@@ -12,8 +12,7 @@
 use super::bulk_stream::{find_pending_bulk_topics, run_bulk_stream, BulkRunOutcome};
 use crate::vcp_modules::hub::events::{HubEvent, HubEventEmitter, HubTopicUpdatedEvent};
 use crate::vcp_modules::hub::storage::HubWriteExecutor;
-use crate::vcp_modules::hub::transport::HubClient;
-use crate::vcp_modules::hub::types::{HubBulkProgress, HubBulkStatus};
+use crate::vcp_modules::hub::types::{HubBulkProgress, HubBulkStatus, SessionLease};
 use crate::vcp_modules::topic_types::TopicKey;
 use sqlx::SqlitePool;
 use std::collections::{HashSet, VecDeque};
@@ -26,13 +25,6 @@ use tokio::sync::{Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 
 const DIRTY_TOPIC_DEBOUNCE: Duration = Duration::from_millis(1500);
-
-#[derive(Debug, Clone)]
-pub struct SchedulerSession {
-    pub client: HubClient,
-    pub hub_epoch: String,
-    pub generation: u64,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum JobPriority {
@@ -49,8 +41,9 @@ struct RunningJob {
 
 #[derive(Default)]
 struct SchedulerQueue {
-    session: Option<SchedulerSession>,
+    session: Option<SessionLease>,
     observed_active_topic: Option<TopicKey>,
+    active_request_seq: u64,
     pending_active: Option<TopicKey>,
     dirty_queue: VecDeque<TopicKey>,
     dirty_set: HashSet<TopicKey>,
@@ -61,17 +54,17 @@ struct SchedulerQueue {
 
 enum NextWork {
     ActiveTopic {
-        session: SchedulerSession,
+        session: SessionLease,
         key: TopicKey,
         cancel: CancellationToken,
     },
     DirtySet {
-        session: SchedulerSession,
+        session: SessionLease,
         keys: Vec<TopicKey>,
         cancel: CancellationToken,
     },
     FullCatchup {
-        session: SchedulerSession,
+        session: SessionLease,
         cancel: CancellationToken,
     },
     WaitUntil(Instant),
@@ -126,77 +119,139 @@ impl TopicSyncScheduler {
         });
     }
 
-    /// Attach a verified online session (wakes worker immediately if work is pending).
-    pub fn attach_session(&self, session: SchedulerSession) {
+    /// Apply or clear the verified online [`SessionLease`].
+    ///
+    /// - `Some(lease)`: wakes the worker (cancelling any stale running stream if generation/epoch changed);
+    /// - `None`: clears queued work and cancels any active bulk stream immediately.
+    pub fn apply_session_lease(&self, lease: Option<SessionLease>) {
         {
             let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let changed = q
-                .session
-                .as_ref()
-                .is_none_or(|s| s.generation != session.generation || s.hub_epoch != session.hub_epoch);
-            if changed {
-                if let Some(running) = q.running.as_ref() {
-                    running.cancel.cancel();
+            match lease {
+                Some(new_lease) => {
+                    let changed = q.session.as_ref().is_none_or(|s| {
+                        s.generation != new_lease.generation
+                            || s.hub_epoch != new_lease.hub_epoch
+                            || s.cancel.is_cancelled()
+                    });
+                    if changed {
+                        if let Some(running) = q.running.as_ref() {
+                            running.cancel.cancel();
+                        }
+                    }
+                    q.session = Some(new_lease);
+                }
+                None => {
+                    q.session = None;
+                    q.active_request_seq = q.active_request_seq.wrapping_add(1);
+                    q.pending_active = None;
+                    q.dirty_queue.clear();
+                    q.dirty_set.clear();
+                    q.dirty_ready_at = None;
+                    q.full_catchup_requested = false;
+                    if let Some(running) = q.running.as_ref() {
+                        running.cancel.cancel();
+                    }
                 }
             }
-            q.session = Some(session);
         }
         self.inner.notify.notify_one();
     }
 
-    /// Detach session on disconnect, settings change, or standalone mode.
-    pub async fn detach_session(&self, app: &AppHandle) {
-        {
-            let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.session = None;
-            q.pending_active = None;
-            q.dirty_queue.clear();
-            q.dirty_set.clear();
-            q.dirty_ready_at = None;
-            q.full_catchup_requested = false;
-            if let Some(running) = q.running.as_ref() {
-                running.cancel.cancel();
-            }
-        }
-        let mut p = self.inner.progress.write().await;
-        if p.status == HubBulkStatus::Running {
-            p.status = HubBulkStatus::Cancelled;
-            p.current_topic_id = None;
-            self.inner.emitter.publish_bulk_progress(app, p.clone());
-        }
-        self.inner.notify.notify_one();
-    }
-
-    /// Update the currently viewed topic (used to emit `vcp-hub-topic-updated` when
-    /// background sync finishes committing the active topic).
-    pub fn set_observed_active_topic(&self, key: Option<TopicKey>) {
+    /// Sole writer of `observed_active_topic` (determines whether background dirty/bulk
+    /// commits emit `vcp-hub-topic-updated`).
+    pub fn set_active_topic(&self, key: Option<TopicKey>) {
         let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.observed_active_topic = key;
     }
 
-    /// Schedule highest-priority hydration for the currently opened topic.
-    /// Preempts lower-priority background bulk cleanly without losing dirty topics.
+    /// Alias kept for callers naming `set_observed_active_topic`.
+    #[inline]
+    pub fn set_observed_active_topic(&self, key: Option<TopicKey>) {
+        self.set_active_topic(key);
+    }
+
+    /// Schedule highest-priority hydration for `key` WITHOUT modifying `observed_active_topic`.
+    ///
+    /// When `!force_restart`, never cancels an already-running job for the same active topic,
+    /// and verifies `find_pending_bulk_topics` before preempting a running background stream so
+    /// opening/refreshing an already-caught-up topic never aborts an active bulk stream.
     pub fn request_active_topic(&self, key: TopicKey, force_restart: bool) {
-        {
+        let precheck = {
             let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.observed_active_topic = Some(key.clone());
-            // Remove from dirty queue to avoid duplicate scheduling once active completes.
-            if q.dirty_set.remove(&key) {
-                q.dirty_queue.retain(|k| k != &key);
+            if q.session.is_none() {
+                return;
             }
-            if let Some(ref running) = q.running {
-                let same_active =
-                    running.priority == JobPriority::ActiveTopic && running.active_key.as_ref() == Some(&key);
-                if same_active && !force_restart && !running.cancel.is_cancelled() {
+            if !force_restart {
+                if let Some(ref running) = q.running {
+                    let same_active = running.priority == JobPriority::ActiveTopic
+                        && running.active_key.as_ref() == Some(&key);
+                    if same_active && !running.cancel.is_cancelled() {
+                        return;
+                    }
+                }
+                if q.pending_active.as_ref() == Some(&key) {
                     return;
                 }
-                if running.priority < JobPriority::ActiveTopic || force_restart || !same_active {
+            }
+
+            q.active_request_seq = q.active_request_seq.wrapping_add(1);
+            let req_seq = q.active_request_seq;
+
+            if force_restart || q.running.is_none() {
+                if q.dirty_set.remove(&key) {
+                    q.dirty_queue.retain(|k| k != &key);
+                }
+                q.pending_active = Some(key);
+                if let Some(ref running) = q.running {
                     running.cancel.cancel();
                 }
+                None
+            } else {
+                Some((req_seq, key))
             }
-            q.pending_active = Some(key);
-        }
-        self.inner.notify.notify_one();
+        };
+
+        let Some((req_seq, key)) = precheck else {
+            self.inner.notify.notify_one();
+            return;
+        };
+
+        let sched = self.clone();
+        let pool = self.inner.pool.clone();
+        tokio::spawn(async move {
+            let needs = find_pending_bulk_topics(&pool, Some(std::slice::from_ref(&key)))
+                .await
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            if !needs {
+                return;
+            }
+            let should_notify = {
+                let mut q = sched.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.session.is_none() || q.active_request_seq != req_seq {
+                    false
+                } else {
+                    if let Some(ref running) = q.running {
+                        let same_active = running.priority == JobPriority::ActiveTopic
+                            && running.active_key.as_ref() == Some(&key);
+                        if same_active && !running.cancel.is_cancelled() {
+                            return;
+                        }
+                    }
+                    if q.dirty_set.remove(&key) {
+                        q.dirty_queue.retain(|k| k != &key);
+                    }
+                    q.pending_active = Some(key);
+                    if let Some(ref running) = q.running {
+                        running.cancel.cancel();
+                    }
+                    true
+                }
+            };
+            if should_notify {
+                sched.inner.notify.notify_one();
+            }
+        });
     }
 
     /// Enqueue closed dirty topics from `/hub/changes` with debounced coalescing.
@@ -265,19 +320,15 @@ impl TopicSyncScheduler {
         p.clone()
     }
 
-    pub async fn progress_snapshot(&self) -> HubBulkProgress {
-        self.inner.progress.read().await.clone()
-    }
-
     fn take_next_work(&self) -> NextWork {
         let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(session) = q.session.clone() else {
+        let Some(session) = q.session.clone().filter(|s| !s.cancel.is_cancelled()) else {
             return NextWork::Park;
         };
 
         // Tier 1: ActiveTopic (highest priority, immediate)
         if let Some(key) = q.pending_active.take() {
-            let cancel = CancellationToken::new();
+            let cancel = session.cancel.child_token();
             q.running = Some(RunningJob {
                 priority: JobPriority::ActiveTopic,
                 active_key: Some(key.clone()),
@@ -301,7 +352,7 @@ impl TopicSyncScheduler {
             let keys: Vec<TopicKey> = q.dirty_queue.drain(..).collect();
             q.dirty_set.clear();
             q.dirty_ready_at = None;
-            let cancel = CancellationToken::new();
+            let cancel = session.cancel.child_token();
             q.running = Some(RunningJob {
                 priority: JobPriority::DirtySet,
                 active_key: None,
@@ -317,7 +368,7 @@ impl TopicSyncScheduler {
         // Tier 3: FullCatchup
         if q.full_catchup_requested {
             q.full_catchup_requested = false;
-            let cancel = CancellationToken::new();
+            let cancel = session.cancel.child_token();
             q.running = Some(RunningJob {
                 priority: JobPriority::FullCatchup,
                 active_key: None,
@@ -357,6 +408,20 @@ impl TopicSyncScheduler {
             let work = self.take_next_work();
             match work {
                 NextWork::Park => {
+                    let detached = {
+                        let q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        q.session
+                            .as_ref()
+                            .is_none_or(|s| s.cancel.is_cancelled())
+                    };
+                    if detached {
+                        let mut p = self.inner.progress.write().await;
+                        if p.status == HubBulkStatus::Running {
+                            p.status = HubBulkStatus::Cancelled;
+                            p.current_topic_id = None;
+                            self.inner.emitter.publish_bulk_progress(&app, p.clone());
+                        }
+                    }
                     self.inner.notify.notified().await;
                 }
                 NextWork::WaitUntil(deadline) => {

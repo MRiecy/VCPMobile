@@ -193,7 +193,6 @@ const hydrate = () => {
   void refreshCacheSummary();
   if (!isStandalone.value) {
     void hubStore.refreshOutboxStatus();
-    void hubStore.refreshBulkProgress();
   }
 };
 
@@ -240,7 +239,6 @@ const handleManualRefresh = async () => {
       await Promise.all([
         refreshCacheSummary(),
         hubStore.refreshOutboxStatus(),
-        hubStore.refreshBulkProgress(),
       ]);
     }
   } catch (err) {

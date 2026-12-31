@@ -132,7 +132,6 @@ async fn apply_lifecycle_transition(app: AppHandle, snapshot: LifecycleSnapshot)
 
     if is_foreground {
         super::vcp_log_service::flush_background_logs(&app);
-        crate::vcp_modules::hub::ports::HubControlPort::replay_on_foreground(&app);
     }
     #[cfg(target_os = "ios")]
     reconcile_ios_foreground_services(&app, is_foreground).await;

@@ -15,10 +15,11 @@ use crate::vcp_modules::hub::types::{
     HubArchivedTopicMessagesResponse, HubArchivedTopicsResponse, HubAttachmentUploadResponse,
     HubAvatarUploadResponse, HubBootstrapResponse, HubBulkRequest, HubChangesResponse,
     HubChatStopRequest, HubChatStopResponse, HubChatSubmitRequest, HubChatSubmitResponse,
-    HubChatWithdrawRequest, HubErrorEnvelope, HubHealthResponse, HubInfoResponse,
-    HubMutateResponse, HubOkResponse, HubOwnerCreateResponse, HubSearchRequest, HubSearchResponse,
-    HubTopicArchiveResponse, HubTopicBranchResponse, HubTopicCreateResponse,
-    HubTopicDeleteResponse, HubTopicMessagesResponse, HubTurnAppendRequest, HubTurnAppendResponse,
+    HubChatWithdrawRequest, HubErrorEnvelope, HubForkAppendRequest, HubForkAppendResponse,
+    HubHealthResponse, HubInfoResponse, HubMutateResponse, HubOkResponse, HubOwnerCreateResponse,
+    HubSearchRequest, HubSearchResponse, HubTopicArchiveResponse, HubTopicBranchResponse,
+    HubTopicCreateResponse, HubTopicDeleteResponse, HubTopicMessagesResponse, HubTurnAppendRequest,
+    HubTurnAppendResponse,
 };
 use crate::vcp_modules::infra::utils::{calculate_sha256, finalize_sha256_hex, is_valid_cas_hash};
 use crate::vcp_modules::infra::vcp_http_endpoint::{append_url_segments, validate_http_url};
@@ -44,6 +45,7 @@ const MAX_ERROR_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_HUB_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const WRITE_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+const ATTACHMENT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 static SHARED_HUB_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
@@ -62,6 +64,8 @@ fn shared_http_client() -> Result<Client, HubClientError> {
         .clone()
         .map_err(HubClientError::Transport)
 }
+
+pub type HubApiError = HubClientError;
 
 #[derive(Debug, Clone)]
 pub enum HubClientError {
@@ -617,17 +621,15 @@ impl HubClient {
 
         let query_pairs = [("name", safe_name), ("type", normalized_mime)];
         let stream = ReaderStream::with_capacity(file, 256 * 1024);
-        let resp = self
+        let req = self
             .http
             .post(url)
             .headers(headers)
             .query(&query_pairs)
-            .body(ReqwestBody::wrap_stream(stream))
-            .send()
-            .await
-            .map_err(|error| HubClientError::Transport(error.to_string()))?;
+            .body(ReqwestBody::wrap_stream(stream));
 
-        let uploaded: HubAttachmentUploadResponse = Self::decode_json_response(resp).await?;
+        let uploaded: HubAttachmentUploadResponse =
+            self.send_json(req, ATTACHMENT_UPLOAD_TIMEOUT).await?;
         if !uploaded.ok {
             return Err(HubClientError::Decode(
                 "中枢附件上传返回 ok=false".to_string(),
@@ -1182,6 +1184,20 @@ impl HubClient {
             .headers(self.auth_headers_with_op_id(Some(op_id))?)
             .json(request);
         self.send_json(req, WRITE_REQUEST_TIMEOUT).await
+    }
+
+    pub async fn fork_append_topic(
+        &self,
+        op_id: &str,
+        req: &HubForkAppendRequest,
+    ) -> Result<HubForkAppendResponse, HubApiError> {
+        let url = self.endpoint_url(&["hub", "topics", "fork-append"])?;
+        let builder = self
+            .http
+            .post(url)
+            .headers(self.auth_headers_with_op_id(Some(op_id))?)
+            .json(req);
+        self.send_json(builder, WRITE_REQUEST_TIMEOUT).await
     }
 
     // ========================================================================

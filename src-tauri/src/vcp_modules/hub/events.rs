@@ -1,8 +1,8 @@
 //! Strongly-typed Hub Tauri event contract & unified foreground-gated [`HubEventEmitter`].
 //!
 //! All `vcp-hub-*` event names, camelCase JSON payloads, monotonic `statusRevision`
-//! numbering, and foreground replay snapshots live here as the single source of truth
-//! aligned with `src/core/hub/contracts.ts`.
+//! numbering, and cached snapshots for `get_system_snapshot` live here as the single
+//! source of truth aligned with `src/core/hub/contracts.ts`.
 
 use crate::vcp_modules::hub::types::{
     HubActivityItem, HubBulkProgress, HubOutboxRejectedEvent, HubOutboxStatusDto,
@@ -194,8 +194,11 @@ impl HubEventEmitter {
         }
     }
 
-    /// Emit any strongly-typed [`HubEvent`] through the unified emitter.
+    /// Emit any strongly-typed [`HubEvent`] through the unified foreground-gated emitter.
     pub fn emit<R: Runtime>(&self, app: &AppHandle<R>, event: &HubEvent) {
+        if !is_app_in_foreground(app) {
+            return;
+        }
         match event {
             HubEvent::DirectoryUpdated(p) => {
                 let _ = app.emit(EVENT_DIRECTORY_UPDATED, p);
@@ -216,17 +219,5 @@ impl HubEventEmitter {
                 let _ = app.emit(EVENT_TURN_FORKED, p);
             }
         }
-    }
-
-    /// Replay the latest cached status snapshot and active remote generation list when
-    /// returning to foreground (complements single-shot `get_system_snapshot` reconciliation).
-    pub fn replay_on_foreground<R: Runtime>(&self, app: &AppHandle<R>) {
-        if !is_app_in_foreground(app) {
-            return;
-        }
-        let status = self.latest_status();
-        let activities = self.latest_activities();
-        let _ = app.emit(EVENT_STATUS_CHANGED, &status);
-        let _ = app.emit(EVENT_ACTIVITY, &activities);
     }
 }

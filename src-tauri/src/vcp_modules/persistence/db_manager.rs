@@ -7,14 +7,43 @@ use tauri::{AppHandle, Emitter, Manager};
 #[derive(Clone)]
 pub struct DbState {
     pub(crate) pool: Pool<Sqlite>,
+    write_pool: Pool<Sqlite>,
     pub(crate) path: std::path::PathBuf,
     writes: WriteCoordinator,
 }
 
+fn build_runtime_connect_options(db_path: &Path) -> sqlx::sqlite::SqliteConnectOptions {
+    // 运行期连接只配置 connection-local PRAGMA。journal_mode/page_size/auto_vacuum
+    // 由 open_and_check_db 在连接池建立前通过单连接统一 bootstrap，避免池扩容时在
+    // WriteCoordinator 外重复触发持久数据库写入。
+    sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(db_path)
+        .create_if_missing(true)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_secs(30))
+        .pragma("mmap_size", "268435456")
+        .pragma("temp_store", "2")
+        .pragma("cache_size", "-8000")
+        .pragma("foreign_keys", "1")
+}
+
 impl DbState {
     pub(crate) fn new(pool: Pool<Sqlite>, path: std::path::PathBuf) -> Self {
+        // Physically isolate the 1-connection SQLx writer pool from the 5-connection read pool
+        // on file-backed databases so saturated readers can never block writers.
+        let write_pool = if path.as_os_str().is_empty() {
+            pool.clone()
+        } else {
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .after_connect(|conn, _| Box::pin(super::db_health::protect_sqlx(conn)))
+                .connect_lazy_with(super::db_health::pool_options(
+                    build_runtime_connect_options(&path),
+                ))
+        };
         Self {
             pool,
+            write_pool,
             path,
             writes: WriteCoordinator::new(),
         }
@@ -24,7 +53,9 @@ impl DbState {
         &self,
         operation: &'static str,
     ) -> Result<DbWriteTransaction, String> {
-        self.writes.write_transaction(&self.pool, operation).await
+        self.writes
+            .write_transaction(&self.write_pool, operation)
+            .await
     }
 
     pub(crate) fn write_coordinator(&self) -> &WriteCoordinator {
@@ -71,21 +102,7 @@ pub async fn init_db(app_handle: &AppHandle) -> Result<(Pool<Sqlite>, std::path:
 
     log::info!("[DBManager] Initializing SQLite at: {:?}", db_path);
 
-    // 配置连接选项
-    let mut connect_options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(&db_path)
-        .create_if_missing(true);
-
-    // 运行期连接只配置 connection-local PRAGMA。journal_mode/page_size/auto_vacuum
-    // 由 open_and_check_db 在连接池建立前通过单连接统一 bootstrap，避免池扩容时在
-    // WriteCoordinator 外重复触发持久数据库写入。
-    connect_options = connect_options
-        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
-        .busy_timeout(std::time::Duration::from_secs(30))
-        .pragma("mmap_size", "268435456")
-        .pragma("temp_store", "2")
-        .pragma("cache_size", "-8000")
-        .pragma("foreign_keys", "1");
+    let connect_options = build_runtime_connect_options(&db_path);
 
     let pool = match prepare_database(app_handle, &connect_options, &db_path).await {
         Ok(p) => p,
@@ -725,6 +742,33 @@ pub async fn search_messages_fts_local(
 
     if local_only {
         sql.push_str(" AND m.sync_origin = 'local' AND m.remote_ordinal IS NULL");
+    } else {
+        // Authoritative `TopicCacheState` SegmentClamp: prevent unaligned or evicted `'hub'`
+        // rows outside `Full` (`[0..remote_msg_count-1]`) or `Partial` (`tail` / `around`)
+        // from leaking through local FTS5 / short-term searches.
+        sql.push_str(
+            " AND (
+                t.remote_msg_count IS NULL
+                OR (m.sync_origin = 'local' AND m.remote_ordinal IS NULL)
+                OR (
+                    t.remote_msg_count > 0
+                    AND m.remote_ordinal >= 0
+                    AND m.remote_ordinal < t.remote_msg_count
+                    AND (
+                        t.last_synced_seq > 0
+                        OR (t.tail_lo IS NOT NULL AND t.tail_lo >= 0 AND m.remote_ordinal >= t.tail_lo)
+                        OR (
+                            t.around_lo IS NOT NULL
+                            AND t.around_hi IS NOT NULL
+                            AND t.around_lo >= 0
+                            AND t.around_lo <= t.around_hi
+                            AND m.remote_ordinal >= t.around_lo
+                            AND m.remote_ordinal <= t.around_hi
+                        )
+                    )
+                )
+            )",
+        );
     }
 
     // 短词子串条件（两条路径通用，全部参数化绑定）
@@ -933,43 +977,11 @@ pub async fn search_messages_fts(
     }
 
     let limit_usize = limit_val as usize;
-    let cursor = match (
-        filter.before_timestamp,
-        &filter.before_owner_type,
-        &filter.before_owner_id,
-        &filter.before_topic_id,
-        &filter.before_message_id,
-    ) {
-        (Some(ts), Some(ot), Some(oid), Some(tid), Some(mid)) => {
-            Some(crate::vcp_modules::hub::HubSearchCursor {
-                before_timestamp: ts,
-                before_owner_type: ot.clone(),
-                before_owner_id: oid.clone(),
-                before_topic_id: tid.clone(),
-                before_message_id: mid.clone(),
-            })
-        }
-        _ => None,
-    };
-    let hub_req = crate::vcp_modules::hub::HubSearchRequest {
-        query: filter.query.trim().to_string(),
-        owner_type: filter.owner_type.clone(),
-        owner_id: filter.owner_id.clone(),
-        topic_id: filter.topic_id.clone(),
-        role: filter.role.clone(),
-        speaker_agent_id: filter.agent_id.clone(),
-        start_time: filter.start_time,
-        end_time: filter.end_time,
-        sort: filter.sort.clone(),
-        limit: Some(limit_usize),
-        offset: None,
-        cursor,
-    };
-
     let (hub_res, local_delta_res) = tokio::join!(
-        crate::vcp_modules::hub::ports::HubReadPort::search_messages_remote(
+        crate::vcp_modules::hub::ports::HubReadPort::search_messages_for_filter(
             &hub_state,
-            &hub_req,
+            &filter,
+            limit_usize,
             std::time::Duration::from_millis(2500),
         ),
         search_messages_fts_local(&db_state.pool, &filter, true),
@@ -1349,6 +1361,40 @@ mod tests {
         assert_eq!(
             merged.iter().map(|r| r.msg_id.as_str()).collect::<Vec<_>>(),
             vec!["m-hub-new", "m-local"]
+        );
+
+        // Hub-bound Partial topic SegmentClamp: only ordinals inside `tail` / `around` (plus `'local'`) match.
+        sqlx::query(
+            "INSERT INTO topics (
+                owner_type, owner_id, topic_id, title, created_at, updated_at,
+                remote_msg_count, remote_epoch, last_synced_seq, tail_lo, tail_seq, around_lo, around_hi
+             ) VALUES ('agent', 'a1', 't-partial', '部分话题', 1, 1, 100, 'ep1', 0, 70, 50, NULL, NULL);
+             INSERT INTO messages (owner_type, owner_id, topic_id, msg_id, role, content, timestamp, created_at, updated_at, sync_origin, remote_ordinal)
+             VALUES
+               ('agent', 'a1', 't-partial', 'm-stale-island', 'assistant', '过期搜索孤岛关键词测试', 1500, 1500, 1500, 'hub', 20),
+               ('agent', 'a1', 't-partial', 'm-valid-tail', 'assistant', '有效尾部区间关键词测试', 1600, 1600, 1600, 'hub', 75);
+             INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id)
+             SELECT rowid, msg_id, topic_id, content, owner_type, owner_id FROM messages WHERE topic_id = 't-partial';",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed partial topic");
+
+        let clamped_filter = FtsSearchFilter {
+            topic_id: Some("t-partial".into()),
+            owner_id: Some("a1".into()),
+            owner_type: Some("agent".into()),
+            ..filter
+        };
+        let clamped_hits = search_messages_fts_local(&pool, &clamped_filter, false)
+            .await
+            .expect("clamped search");
+        assert_eq!(
+            clamped_hits
+                .iter()
+                .map(|r| r.msg_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m-valid-tail"]
         );
     }
 }

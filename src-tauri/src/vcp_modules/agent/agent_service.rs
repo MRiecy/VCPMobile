@@ -118,6 +118,76 @@ pub async fn read_agent_config_internal<R: Runtime>(
     read_agent_config_locked(app_handle, state, agent_id, allow_default).await
 }
 
+/// 单次批量轻量查询群聊成员配置（保留 `member_ids` 原始顺序；命中 `AgentConfigState.caches` 直接复用并剥离 `topics`，
+/// 未命中者通过单条 `json_each` SQL 批量加载 `agents LEFT JOIN avatars`，不查询各成员私有 `topics` 列表）。
+pub async fn load_group_members<R: Runtime>(
+    app_handle: &AppHandle<R>,
+    state: &AgentConfigState,
+    member_ids: &[String],
+) -> Vec<AgentConfig> {
+    if member_ids.is_empty() {
+        return Vec::new();
+    }
+
+    let mut resolved_map: HashMap<String, AgentConfig> = HashMap::with_capacity(member_ids.len());
+    let mut missing_ids: Vec<String> = Vec::new();
+
+    for member_id in member_ids {
+        let trimmed = member_id.trim();
+        if trimmed.is_empty() || resolved_map.contains_key(trimmed) {
+            continue;
+        }
+        if let Some(cached) = state.caches.get(trimmed) {
+            let mut cfg = cached.value().clone();
+            cfg.topics.clear();
+            resolved_map.insert(trimmed.to_string(), cfg);
+        } else if !missing_ids.iter().any(|m| m == trimmed) {
+            missing_ids.push(trimmed.to_string());
+        }
+    }
+
+    if !missing_ids.is_empty() {
+        if let Some(db_state) = app_handle.try_state::<DbState>() {
+            if let Ok(ids_json) = serde_json::to_string(&missing_ids) {
+                let query_res = sqlx::query(
+                    "SELECT a.agent_id, a.name, a.system_prompt, a.mobile_system_prompt, a.model,
+                            a.temperature, a.context_token_limit, a.max_output_tokens,
+                            a.stream_output, a.use_temperature, a.voice_config, av.dominant_color
+                     FROM agents a
+                     LEFT JOIN avatars av
+                       ON av.owner_id = a.agent_id AND av.owner_type = 'agent' AND av.deleted_at IS NULL
+                     WHERE a.owner_type = 'agent'
+                       AND a.deleted_at IS NULL
+                       AND a.agent_id IN (SELECT value FROM json_each(?))",
+                )
+                .bind(ids_json)
+                .fetch_all(&db_state.pool)
+                .await;
+
+                if let Ok(rows) = query_res {
+                    use sqlx::Row;
+                    for row in rows {
+                        let Ok(agent_id) = row.try_get::<String, _>("agent_id") else {
+                            continue;
+                        };
+                        if let Ok(decoded) = agent_repository::decode_agent_row(&row, &agent_id) {
+                            resolved_map.insert(agent_id, decoded.config);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut members = Vec::with_capacity(member_ids.len());
+    for member_id in member_ids {
+        if let Some(cfg) = resolved_map.get(member_id.trim()) {
+            members.push(cfg.clone());
+        }
+    }
+    members
+}
+
 async fn read_agent_config_locked<R: Runtime>(
     app_handle: &AppHandle<R>,
     state: &AgentConfigState,

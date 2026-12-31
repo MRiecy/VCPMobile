@@ -15,7 +15,6 @@ export const HUB_EVENTS = {
   ACTIVITY: 'vcp-hub-activity',
   ATTACHMENT_READY: 'vcp-hub-attachment-ready',
   ATTACHMENT_DOWNLOAD_PROGRESS: 'vcp-hub-attachment-download-progress',
-  ATTACHMENT_FAILED: 'vcp-hub-attachment-failed',
   ATTACHMENT_UPLOAD_STATUS: 'vcp-hub-attachment-upload-status',
 } as const;
 
@@ -25,7 +24,6 @@ export const HUB_COMMANDS = {
   SYNC_NOW: 'hub_sync_now',
   START_BULK_CACHE: 'hub_start_bulk_cache',
   CANCEL_BULK_CACHE: 'hub_cancel_bulk_cache',
-  GET_BULK_PROGRESS: 'hub_get_bulk_progress',
   GET_CACHE_SUMMARY: 'hub_get_cache_summary',
   GET_OUTBOX_STATUS: 'hub_get_outbox_status',
   RETRY_REJECTED_OUTBOX: 'hub_retry_rejected_outbox',
@@ -59,7 +57,7 @@ export interface HubBulkProgress {
   lastError: string | null;
 }
 
-export interface HubStatusSnapshot {
+export interface HubStatusState {
   standaloneMode: boolean;
   configured: boolean;
   state: HubConnectionState;
@@ -68,7 +66,10 @@ export interface HubStatusSnapshot {
   lastAppliedSeq: number;
   statusRevision: number;
   lastError: string | null;
-  bulk: HubBulkProgress;
+}
+
+export interface HubStatusSnapshot extends HubStatusState {
+  bulk?: HubBulkProgress;
 }
 
 export interface HubCacheSummary {
@@ -190,11 +191,6 @@ export interface HubAttachmentDownloadResult {
   status: 'ready' | string;
 }
 
-export interface HubAttachmentFailedEvent {
-  hash: string;
-  error: string;
-}
-
 export interface HubAttachmentUploadStatusEvent {
   hash: string;
   status: 'uploading' | 'uploaded' | 'error';
@@ -214,6 +210,5 @@ export interface HubEventPayloadMap {
   [HUB_EVENTS.ACTIVITY]: HubActivityItem[];
   [HUB_EVENTS.ATTACHMENT_READY]: HubAttachmentDownloadResult;
   [HUB_EVENTS.ATTACHMENT_DOWNLOAD_PROGRESS]: HubAttachmentDownloadProgress;
-  [HUB_EVENTS.ATTACHMENT_FAILED]: HubAttachmentFailedEvent;
   [HUB_EVENTS.ATTACHMENT_UPLOAD_STATUS]: HubAttachmentUploadStatusEvent;
 }

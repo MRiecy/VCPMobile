@@ -2,15 +2,16 @@ use crate::vcp_modules::chat_manager::{Attachment, ChatMessage, LiveReferenceMet
 use crate::vcp_modules::content_parser::ContentBlock;
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::file_manager::resolve_attachment_cas_file;
-use crate::vcp_modules::hub::ports::{HubMutation, HubMutationPort, HubReadPort};
+use crate::vcp_modules::hub::ports::{HubMutation, HubMutationPort, HubReadPort, TopicCacheState};
 use crate::vcp_modules::message_repository::{
     compile_and_serialize_render_async, compute_message_fingerprint, deserialize_render_async,
-    resolve_message_updated_at, serialize_render_async, write_render_cache_cas, MessageRepository,
-    RENDERER_SCHEMA_VERSION,
+    resolve_message_updated_at, serialize_render_async, write_render_cache_batch_cas,
+    write_render_cache_cas, MessageRepository, RenderCacheCasEntry, RENDERER_SCHEMA_VERSION,
 };
 use crate::vcp_modules::topic_types::{
     load_topic_activity, refresh_topic_activity, MessageKey, TopicActivityDto, TopicKey,
 };
+use futures_util::StreamExt;
 use serde::Serialize;
 use sqlx::Row;
 use tauri::ipc::Channel;
@@ -131,21 +132,32 @@ pub async fn load_chat_history_internal(
     let pool = &db_state.pool;
     let key = TopicKey::new(owner_type, owner_id, topic_id);
 
-    let owner_matches: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM topics
-            WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL
-         )",
+    let topic_row = sqlx::query(
+        "SELECT remote_msg_count, remote_epoch, remote_reset_seq, last_synced_seq,
+                tail_lo, tail_seq, around_lo, around_hi
+         FROM topics
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
     )
     .bind(&key.owner_type)
     .bind(&key.owner_id)
     .bind(&key.topic_id)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
-    .map_err(|e| e.to_string())?;
-    if owner_matches == 0 {
-        return Err("topic does not belong to the selected owner".to_string());
-    }
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "topic does not belong to the selected owner".to_string())?;
+
+    let cache_state = TopicCacheState::from_optional_db_columns(
+        topic_row.try_get("remote_msg_count").ok().flatten(),
+        topic_row
+            .try_get::<String, _>("remote_epoch")
+            .unwrap_or_default(),
+        topic_row.try_get("remote_reset_seq").unwrap_or(0),
+        topic_row.try_get("last_synced_seq").unwrap_or(0),
+        topic_row.try_get("tail_lo").ok().flatten(),
+        topic_row.try_get("tail_seq").unwrap_or(0),
+        topic_row.try_get("around_lo").ok().flatten(),
+        topic_row.try_get("around_hi").ok().flatten(),
+    );
 
     let offset = offset.unwrap_or(0);
     if before_timestamp.is_some() != before_message_id.is_some() {
@@ -157,7 +169,7 @@ pub async fn load_chat_history_internal(
         );
     }
 
-    let before_ord = if limit.is_some() {
+    let before_ord_opt: Option<i64> = if limit.is_some() {
         if let Some(before_id) = before_message_id {
             sqlx::query_scalar::<_, Option<i64>>(
                 "SELECT remote_ordinal FROM messages
@@ -171,17 +183,43 @@ pub async fn load_chat_history_internal(
             .await
             .map_err(|e| e.to_string())?
             .flatten()
-            .unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY)
         } else {
-            NULL_REMOTE_ORDINAL_SORT_KEY
+            None
         }
     } else {
-        NULL_REMOTE_ORDINAL_SORT_KEY
+        None
+    };
+    let before_ord = before_ord_opt.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY);
+
+    // Compute `TopicCacheState`-based SegmentClamp using `COALESCE(m.remote_ordinal, 9223372036854775807)`
+    // so mid-history `around` islands or stale rows outside cached segments never splice across holes.
+    let clamp = match cache_state.as_ref() {
+        None => HistorySegmentClamp::None,
+        Some(state) => {
+            if let Some((seg, is_tail)) =
+                before_ord_opt.and_then(|ord| state.segment_containing(ord))
+            {
+                HistorySegmentClamp::Range {
+                    lo: seg.lo,
+                    hi: seg.hi,
+                    include_local: is_tail,
+                }
+            } else if let Some(tail) = state.tail_range() {
+                HistorySegmentClamp::Range {
+                    lo: tail.lo,
+                    hi: tail.hi,
+                    include_local: true,
+                }
+            } else {
+                HistorySegmentClamp::LocalOnly
+            }
+        }
     };
 
     let mut query = format!(
         "{ROW_SELECT} WHERE m.owner_type = ? AND m.owner_id = ? AND m.topic_id = ? AND m.deleted_at IS NULL"
     );
+    query.push_str(clamp.sql_clause());
     if limit.is_some() && before_timestamp.is_some() {
         query.push_str(
             " AND (COALESCE(m.remote_ordinal, 9223372036854775807), m.timestamp, m.msg_id) < (?, ?, ?)",
@@ -197,6 +235,9 @@ pub async fn load_chat_history_internal(
         .bind(&key.owner_type)
         .bind(&key.owner_id)
         .bind(&key.topic_id);
+    if let HistorySegmentClamp::Range { lo, hi, .. } = clamp {
+        q = q.bind(lo).bind(hi);
+    }
     if let Some(l) = limit {
         if let (Some(before_ts), Some(before_id)) = (before_timestamp, before_message_id) {
             q = q
@@ -383,88 +424,122 @@ pub(super) async fn project_history_rows(
         Err(error) => return Err(error.to_string()),
     };
 
-    let mut history = Vec::new();
-    for row in rows {
-        use sqlx::Row;
-        let msg_id: String = row.get("msg_id");
-        let role: String = row.get("role");
-        let name: Option<String> = row.get("name");
+    struct RawRow {
+        msg_id: String,
+        role: String,
+        name: Option<String>,
+        content: String,
+        content_hash_raw: String,
+        render_content: Option<Vec<u8>>,
+        cache_content_hash: Option<String>,
+        renderer_schema_version: Option<i64>,
+        timestamp: i64,
+        updated_at: i64,
+        agent_id: Option<String>,
+        group_id: Option<String>,
+        is_group_message: bool,
+        finish_reason: Option<String>,
+        remote_ordinal: Option<i64>,
+        sync_origin: Option<String>,
+    }
 
-        let content: String = row.get("content");
-        let content_hash_raw: String = row.get("content_hash");
+    let raw_rows: Vec<RawRow> = rows
+        .into_iter()
+        .map(|row| RawRow {
+            msg_id: row.get("msg_id"),
+            role: row.get("role"),
+            name: row.get("name"),
+            content: row.get("content"),
+            content_hash_raw: row.get("content_hash"),
+            render_content: row.get("render_content"),
+            cache_content_hash: row.get("cache_content_hash"),
+            renderer_schema_version: row.get("renderer_schema_version"),
+            timestamp: row.get("timestamp"),
+            updated_at: row.get("updated_at"),
+            agent_id: row.get("agent_id"),
+            group_id: row.get("group_id"),
+            is_group_message: row.get::<i64, _>("is_group_message") != 0,
+            finish_reason: row.get("finish_reason"),
+            remote_ordinal: row.try_get("remote_ordinal").ok().flatten(),
+            sync_origin: row.try_get("sync_origin").ok(),
+        })
+        .collect();
+
+    // Bounded concurrent deserialization / cache-miss compilation (preserving input order)
+    // followed by ONE single-transaction batched CAS write for all cache misses!
+    let compiled_results: Vec<
+        Result<(RawRow, Option<serde_json::Value>, String, Option<Vec<u8>>), String>,
+    > = futures_util::stream::iter(raw_rows.into_iter().map(|raw| async move {
         let cached_blocks = decode_valid_render_cache(
-            row.get("render_content"),
-            row.get("cache_content_hash"),
-            row.get("renderer_schema_version"),
-            &content_hash_raw,
+            raw.render_content.clone(),
+            raw.cache_content_hash.clone(),
+            raw.renderer_schema_version,
+            &raw.content_hash_raw,
         )
         .await;
 
-        // 缓存只有在 source hash、renderer schema 和压缩载荷均有效时才命中。
-        let (blocks, content) = if let Some(blocks) = cached_blocks {
-            let content = if include_content {
-                content
+        if let Some(blocks) = cached_blocks {
+            let projected_content = if include_content {
+                raw.content.clone()
             } else {
                 String::new()
             };
-            (Some(blocks), content)
+            Ok((raw, Some(blocks), projected_content, None))
+        } else if raw.content.is_empty() {
+            Ok((raw, None, String::new(), None))
         } else {
-            // 未命中：直接用明文 content → 编译 blocks → 异步回写 cache
-            let decompressed = content.clone();
-            if decompressed.is_empty() {
-                (None, String::new())
+            let (compiled, serialized) =
+                compile_and_serialize_render_async(raw.content.clone()).await?;
+            let blocks_json = serde_json::to_value(&compiled).ok();
+            let projected_content = if include_content {
+                raw.content.clone()
             } else {
-                let (compiled, serialized) =
-                    compile_and_serialize_render_async(decompressed.clone()).await?;
-                let blocks_json = serde_json::to_value(&compiled).ok();
+                String::new()
+            };
+            Ok((raw, blocks_json, projected_content, Some(serialized)))
+        }
+    }))
+    .buffered(4)
+    .collect()
+    .await;
 
-                let db_c = app_handle.state::<DbState>().inner().clone();
-                let cache_key = MessageKey::new(key.clone(), msg_id.clone());
-                let observed_hash = content_hash_raw.clone();
-                tokio::spawn(async move {
-                    let _ = write_render_cache_cas(&db_c, &cache_key, &observed_hash, &serialized)
-                        .await;
-                });
+    let mut history = Vec::with_capacity(compiled_results.len());
+    let mut cache_misses: Vec<RenderCacheCasEntry> = Vec::new();
 
-                let content = if include_content {
-                    decompressed
-                } else {
-                    String::new()
-                };
-                (blocks_json, content)
-            }
-        };
+    for res in compiled_results {
+        let (raw, blocks, content, maybe_serialized) = res?;
+        if let Some(serialized) = maybe_serialized {
+            cache_misses.push(RenderCacheCasEntry {
+                key: MessageKey::new(key.clone(), raw.msg_id.clone()),
+                observed_content_hash: raw.content_hash_raw.clone(),
+                render_content: serialized,
+            });
+        }
 
-        let content_hash = if content_hash_raw.is_empty() {
+        let content_hash = if raw.content_hash_raw.is_empty() {
             None
         } else {
-            Some(content_hash_raw)
+            Some(raw.content_hash_raw)
         };
-
-        let timestamp: i64 = row.get("timestamp");
-        let remote_ordinal: Option<i64> = row.try_get("remote_ordinal").ok().flatten();
-        let sync_origin: Option<String> = row.try_get("sync_origin").ok();
-        let is_thinking: Option<bool> = Some(false);
-
-        let attachments = att_map.remove(&msg_id);
-        let live_references = live_ref_map.remove(&msg_id);
+        let attachments = att_map.remove(&raw.msg_id);
+        let live_references = live_ref_map.remove(&raw.msg_id);
 
         let mut message = ChatMessage {
-            id: msg_id,
-            role,
-            name,
+            id: raw.msg_id,
+            role: raw.role,
+            name: raw.name,
             content,
-            timestamp: timestamp as u64,
-            updated_at: u64::try_from(row.get::<i64, _>("updated_at")).ok(),
-            is_thinking,
-            agent_id: row.get("agent_id"),
-            group_id: row.get("group_id"),
+            timestamp: raw.timestamp as u64,
+            updated_at: u64::try_from(raw.updated_at).ok(),
+            is_thinking: Some(false),
+            agent_id: raw.agent_id,
+            group_id: raw.group_id,
             topic_id: Some(key.topic_id.clone()),
-            is_group_message: Some(row.get::<i64, _>("is_group_message") != 0),
-            finish_reason: row.get("finish_reason"),
+            is_group_message: Some(raw.is_group_message),
+            finish_reason: raw.finish_reason,
             attachments,
-            remote_ordinal,
-            sync_origin,
+            remote_ordinal: raw.remote_ordinal,
+            sync_origin: raw.sync_origin,
             live_references,
             blocks,
             shell: None,
@@ -480,142 +555,60 @@ pub(super) async fn project_history_rows(
         history.push(message);
     }
 
+    if !cache_misses.is_empty() {
+        let db_c = db_state.inner().clone();
+        tokio::spawn(async move {
+            let _ = write_render_cache_batch_cas(&db_c, &cache_misses).await;
+        });
+    }
+
     Ok(history)
 }
 
-/// 锚点加载：以指定消息为中心，取前 before_n 条 + 锚点 + 后 after_n 条，
-/// 按 (timestamp, msg_id) 升序返回。为全局搜索结果跳转定位服务。
-pub async fn load_chat_history_around_internal(
-    app_handle: &AppHandle,
-    owner_id: &str,
-    owner_type: &str,
-    topic_id: &str,
-    anchor_msg_id: &str,
-    before_n: usize,
-    after_n: usize,
-) -> Result<Vec<ChatMessage>, String> {
-    let db_state = app_handle.state::<crate::vcp_modules::db_manager::DbState>();
-    let pool = &db_state.pool;
-    let key = TopicKey::new(owner_type, owner_id, topic_id);
-
-    let owner_matches: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM topics
-            WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL
-         )",
-    )
-    .bind(&key.owner_type)
-    .bind(&key.owner_id)
-    .bind(&key.topic_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    if owner_matches == 0 {
-        return Err("topic does not belong to the selected owner".to_string());
-    }
-
-    let anchor_row: Option<(Option<i64>, i64)> = sqlx::query_as(
-        "SELECT remote_ordinal, timestamp FROM messages
-         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
-           AND deleted_at IS NULL",
-    )
-    .bind(&key.owner_type)
-    .bind(&key.owner_id)
-    .bind(&key.topic_id)
-    .bind(anchor_msg_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    let Some((anchor_ord_opt, anchor_ts)) = anchor_row else {
-        return Ok(Vec::new());
-    };
-    let anchor_ord = anchor_ord_opt.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY);
-
-    let mut rows: Vec<sqlx::sqlite::SqliteRow> = Vec::new();
-
-    // 前向窗口（早于锚点，含锚点本身）
-    let before_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "{} WHERE m.owner_type = ? AND m.owner_id = ? AND m.topic_id = ? AND m.deleted_at IS NULL
-           AND (COALESCE(m.remote_ordinal, 9223372036854775807), m.timestamp, m.msg_id) <= (?, ?, ?)
-         ORDER BY COALESCE(m.remote_ordinal, 9223372036854775807) DESC, m.timestamp DESC, m.msg_id DESC LIMIT ?",
-        ROW_SELECT
-    )))
-    .bind(&key.owner_type)
-    .bind(&key.owner_id)
-    .bind(&key.topic_id)
-    .bind(anchor_ord)
-    .bind(anchor_ts)
-    .bind(anchor_msg_id)
-    .bind(before_n as i64 + 1)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    rows.extend(before_rows);
-
-    // 后向窗口（晚于锚点）
-    if after_n > 0 {
-        let after_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "{} WHERE m.owner_type = ? AND m.owner_id = ? AND m.topic_id = ? AND m.deleted_at IS NULL
-               AND (COALESCE(m.remote_ordinal, 9223372036854775807), m.timestamp, m.msg_id) > (?, ?, ?)
-             ORDER BY COALESCE(m.remote_ordinal, 9223372036854775807) ASC, m.timestamp ASC, m.msg_id ASC LIMIT ?",
-            ROW_SELECT
-        )))
-        .bind(&key.owner_type)
-        .bind(&key.owner_id)
-        .bind(&key.topic_id)
-        .bind(anchor_ord)
-        .bind(anchor_ts)
-        .bind(anchor_msg_id)
-        .bind(after_n as i64)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        rows.extend(after_rows);
-    }
-
-    // 统一按 (COALESCE(remote_ordinal, i64::MAX), timestamp, msg_id) 升序排序后转换
-    rows.sort_by(|a, b| {
-        use sqlx::Row;
-        let oa = a
-            .try_get::<Option<i64>, _>("remote_ordinal")
-            .ok()
-            .flatten()
-            .unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY);
-        let ob = b
-            .try_get::<Option<i64>, _>("remote_ordinal")
-            .ok()
-            .flatten()
-            .unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY);
-        let ta: i64 = a.get("timestamp");
-        let tb: i64 = b.get("timestamp");
-        let ia: std::string::String = a.get("msg_id");
-        let ib: std::string::String = b.get("msg_id");
-        (oa, ta, ia).cmp(&(ob, tb, ib))
-    });
-
-    convert_history_rows(app_handle, pool, &key, rows, false, false).await
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistorySegmentClamp {
+    None,
+    Range {
+        lo: i64,
+        hi: i64,
+        include_local: bool,
+    },
+    LocalOnly,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ContextSegmentClamp {
-    None,
-    TailRange(i64, i64),
-    LocalOnly,
+impl HistorySegmentClamp {
+    const fn sql_clause(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Range {
+                include_local: true,
+                ..
+            } => {
+                " AND COALESCE(m.remote_ordinal, 9223372036854775807) >= ? AND (COALESCE(m.remote_ordinal, 9223372036854775807) <= ? OR COALESCE(m.remote_ordinal, 9223372036854775807) = 9223372036854775807)"
+            }
+            Self::Range {
+                include_local: false,
+                ..
+            } => " AND COALESCE(m.remote_ordinal, 9223372036854775807) BETWEEN ? AND ?",
+            Self::LocalOnly => " AND COALESCE(m.remote_ordinal, 9223372036854775807) = 9223372036854775807",
+        }
+    }
 }
 
 async fn resolve_context_segment_clamp(
     pool: &sqlx::SqlitePool,
     key: &TopicKey,
-) -> Result<ContextSegmentClamp, String> {
+) -> Result<HistorySegmentClamp, String> {
     let Some(record) = HubReadPort::read_topic_cache_record(pool, key).await? else {
-        return Ok(ContextSegmentClamp::None);
+        return Ok(HistorySegmentClamp::None);
     };
-    if record.state.remote_count() <= 0 {
-        return Ok(ContextSegmentClamp::None);
-    }
     Ok(match record.state.tail_range() {
-        Some(tail) => ContextSegmentClamp::TailRange(tail.lo, tail.hi),
-        None => ContextSegmentClamp::LocalOnly,
+        Some(tail) => HistorySegmentClamp::Range {
+            lo: tail.lo,
+            hi: tail.hi,
+            include_local: true,
+        },
+        None => HistorySegmentClamp::LocalOnly,
     })
 }
 
@@ -632,15 +625,7 @@ pub(crate) async fn load_chat_plain_text_history_for_context(
     let limit = i64::try_from(limit).map_err(|error| error.to_string())?;
     let byte_budget = i64::try_from(byte_budget).map_err(|error| error.to_string())?;
     let clamp = resolve_context_segment_clamp(pool, key).await?;
-    let clamp_clause = match clamp {
-        ContextSegmentClamp::None => "",
-        ContextSegmentClamp::TailRange(_, _) => {
-            " AND ((m.remote_ordinal BETWEEN ? AND ?) OR (m.sync_origin = 'local' AND m.remote_ordinal IS NULL))"
-        }
-        ContextSegmentClamp::LocalOnly => {
-            " AND (m.sync_origin = 'local' AND m.remote_ordinal IS NULL)"
-        }
-    };
+    let clamp_clause = clamp.sql_clause();
     let sql = format!(
         "WITH candidates AS MATERIALIZED (
             SELECT m.rowid AS message_rowid,
@@ -678,7 +663,7 @@ pub(crate) async fn load_chat_plain_text_history_for_context(
         .bind(&key.owner_type)
         .bind(&key.owner_id)
         .bind(&key.topic_id);
-    if let ContextSegmentClamp::TailRange(lo, hi) = clamp {
+    if let HistorySegmentClamp::Range { lo, hi, .. } = clamp {
         query = query.bind(lo).bind(hi);
     }
     let rows = query
@@ -736,17 +721,7 @@ pub async fn load_chat_text_history_for_context(
                AND ag.topic_id = m.topic_id AND ag.msg_id = m.msg_id
            )",
     );
-    match clamp {
-        ContextSegmentClamp::None => {}
-        ContextSegmentClamp::TailRange(_, _) => {
-            query_str.push_str(
-                " AND ((m.remote_ordinal BETWEEN ? AND ?) OR (m.sync_origin = 'local' AND m.remote_ordinal IS NULL))",
-            );
-        }
-        ContextSegmentClamp::LocalOnly => {
-            query_str.push_str(" AND (m.sync_origin = 'local' AND m.remote_ordinal IS NULL)");
-        }
-    }
+    query_str.push_str(clamp.sql_clause());
     query_str.push_str(
         " ORDER BY COALESCE(m.remote_ordinal, 9223372036854775807) DESC, m.timestamp DESC, m.msg_id DESC",
     );
@@ -758,7 +733,7 @@ pub async fn load_chat_text_history_for_context(
         .bind(&key.owner_type)
         .bind(&key.owner_id)
         .bind(&key.topic_id);
-    if let ContextSegmentClamp::TailRange(lo, hi) = clamp {
+    if let HistorySegmentClamp::Range { lo, hi, .. } = clamp {
         q = q.bind(lo).bind(hi);
     }
     if let Some(l) = limit {

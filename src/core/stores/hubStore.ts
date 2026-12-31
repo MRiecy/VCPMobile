@@ -10,6 +10,7 @@ import {
   type HubConnectionTestResult,
   type HubOutboxStatusDto,
   type HubStatusSnapshot,
+  type HubStatusState,
 } from '../hub/contracts';
 
 export interface HubConnectionBadge {
@@ -51,7 +52,7 @@ export const createDefaultHubBulkProgress = (): HubBulkProgress => ({
   lastError: null,
 });
 
-export const createDefaultHubStatus = (): HubStatusSnapshot => ({
+export const createDefaultHubStatus = (): HubStatusState => ({
   standaloneMode: false,
   configured: false,
   state: 'fallback',
@@ -60,7 +61,6 @@ export const createDefaultHubStatus = (): HubStatusSnapshot => ({
   lastAppliedSeq: 0,
   statusRevision: 0,
   lastError: null,
-  bulk: createDefaultHubBulkProgress(),
 });
 
 export const hubTopicScopeKey = (
@@ -70,7 +70,8 @@ export const hubTopicScopeKey = (
 ) => JSON.stringify([ownerType, ownerId, topicId]);
 
 export const useHubStore = defineStore('hub', () => {
-  const status = ref<HubStatusSnapshot>(createDefaultHubStatus());
+  const status = ref<HubStatusState>(createDefaultHubStatus());
+  const bulkProgress = ref<HubBulkProgress>(createDefaultHubBulkProgress());
   const outboxStatus = ref<HubOutboxStatusDto>(createDefaultHubOutboxStatus());
   const remoteActivities = ref<HubActivityItem[]>([]);
 
@@ -90,16 +91,15 @@ export const useHubStore = defineStore('hub', () => {
     return isOnline.value ? 'online' : 'offline';
   });
 
-  const bulkProgress = computed(() => status.value.bulk);
-  const isBulkRunning = computed(() => status.value.bulk.status === 'running');
+  const isBulkRunning = computed(() => bulkProgress.value.status === 'running');
   const bulkProgressPercent = computed(() => {
-    const p = status.value.bulk;
+    const p = bulkProgress.value;
     if (p.totalTopics <= 0) return 0;
     return Math.min(100, Math.round((p.completedTopics / p.totalTopics) * 100));
   });
 
   const bulkProgressText = computed(() => {
-    const p = status.value.bulk;
+    const p = bulkProgress.value;
     if (p.status === 'running') {
       return `全量缓存中 ${p.completedTopics}/${p.totalTopics} 话题 · ${p.syncedMessages} 条`;
     }
@@ -225,11 +225,34 @@ export const useHubStore = defineStore('hub', () => {
     const seqAdvanced = payload.lastAppliedSeq > previousSeq;
 
     lastStatusRevision = incomingRevision;
-    status.value = {
-      ...payload,
+    const nextStatus: HubStatusState = {
+      standaloneMode: payload.standaloneMode,
+      configured: payload.configured,
+      state: payload.state,
+      cdsReady: payload.cdsReady,
+      hubEpoch: payload.hubEpoch,
+      lastAppliedSeq: payload.lastAppliedSeq,
       statusRevision: incomingRevision,
-      bulk: payload.bulk ? { ...payload.bulk } : status.value.bulk,
+      lastError: payload.lastError,
     };
+    const statusFieldsChanged =
+      previous.standaloneMode !== nextStatus.standaloneMode
+      || previous.configured !== nextStatus.configured
+      || previous.state !== nextStatus.state
+      || previous.cdsReady !== nextStatus.cdsReady
+      || previous.hubEpoch !== nextStatus.hubEpoch
+      || previous.lastAppliedSeq !== nextStatus.lastAppliedSeq
+      || previous.statusRevision !== nextStatus.statusRevision
+      || previous.lastError !== nextStatus.lastError;
+    if (statusFieldsChanged) {
+      status.value = nextStatus;
+    }
+
+    if (payload.bulk) {
+      bulkProgress.value = { ...payload.bulk };
+    } else if (payload.standaloneMode) {
+      bulkProgress.value = createDefaultHubBulkProgress();
+    }
 
     if (payload.standaloneMode) {
       outboxStatus.value = createDefaultHubOutboxStatus();
@@ -249,10 +272,7 @@ export const useHubStore = defineStore('hub', () => {
   };
 
   const applyBulkProgress = (progress: HubBulkProgress) => {
-    status.value = {
-      ...status.value,
-      bulk: { ...progress },
-    };
+    bulkProgress.value = { ...progress };
   };
 
   const applyOutboxStatus = (payload: HubOutboxStatusDto) => {
@@ -292,17 +312,6 @@ export const useHubStore = defineStore('hub', () => {
       return next;
     } catch (err) {
       console.warn('[HubStore] Failed to refresh outbox status:', err);
-      return null;
-    }
-  };
-
-  const refreshBulkProgress = async (): Promise<HubBulkProgress | null> => {
-    if (status.value.standaloneMode) return null;
-    try {
-      const progress = await invoke<HubBulkProgress>(HUB_COMMANDS.GET_BULK_PROGRESS);
-      if (progress) applyBulkProgress(progress);
-      return progress;
-    } catch {
       return null;
     }
   };
@@ -373,7 +382,6 @@ export const useHubStore = defineStore('hub', () => {
     applyOutboxStatus,
     applyRemoteActivities,
     refreshOutboxStatus,
-    refreshBulkProgress,
     syncNow,
     startBulkCache,
     cancelBulkCache,

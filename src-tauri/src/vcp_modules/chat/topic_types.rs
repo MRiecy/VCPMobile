@@ -103,55 +103,41 @@ pub struct Topic {
 }
 
 /// Recompute `topics.msg_count` and `last_message_updated_at` in SQLite.
-/// Uses `SUM(CASE ...)` so synced and local-only counts stay exact.
+/// Scans `messages` for the target topic in a single CTE aggregation pass.
 pub(crate) async fn recompute_topic_activity(
     tx: &mut SqliteConnection,
     key: &TopicKey,
 ) -> Result<(), String> {
     sqlx::query(
-        "UPDATE topics
+        "WITH msg_stats AS (
+             SELECT
+                 COALESCE(SUM(CASE WHEN m.sync_origin = 'local' AND m.remote_ordinal IS NULL AND m.deleted_at IS NULL THEN 1 ELSE 0 END), 0) AS local_live_count,
+                 COALESCE(SUM(CASE WHEN m.remote_ordinal IS NOT NULL AND m.deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS remote_tombstone_count,
+                 COALESCE(SUM(CASE WHEN m.deleted_at IS NULL THEN 1 ELSE 0 END), 0) AS total_live_count,
+                 COALESCE(MAX(CASE WHEN m.deleted_at IS NULL THEN m.updated_at ELSE NULL END), 0) AS max_live_updated_at
+             FROM messages m
+             WHERE m.owner_type = ? AND m.owner_id = ? AND m.topic_id = ?
+         )
+         UPDATE topics
          SET
              msg_count = CASE
                  WHEN remote_msg_count IS NOT NULL THEN MAX(
                      0,
                      remote_msg_count
-                     + COALESCE((
-                         SELECT SUM(CASE WHEN m.sync_origin = 'local' AND m.remote_ordinal IS NULL AND m.deleted_at IS NULL THEN 1 ELSE 0 END)
-                         FROM messages m
-                         WHERE m.owner_type = topics.owner_type
-                           AND m.owner_id = topics.owner_id
-                           AND m.topic_id = topics.topic_id
-                     ), 0)
-                     - COALESCE((
-                         SELECT SUM(CASE WHEN m.remote_ordinal IS NOT NULL AND m.deleted_at IS NOT NULL THEN 1 ELSE 0 END)
-                         FROM messages m
-                         WHERE m.owner_type = topics.owner_type
-                           AND m.owner_id = topics.owner_id
-                           AND m.topic_id = topics.topic_id
-                     ), 0)
+                     + (SELECT local_live_count FROM msg_stats)
+                     - (SELECT remote_tombstone_count FROM msg_stats)
                  )
-                 ELSE COALESCE((
-                     SELECT COUNT(*)
-                     FROM messages m
-                     WHERE m.owner_type = topics.owner_type
-                       AND m.owner_id = topics.owner_id
-                       AND m.topic_id = topics.topic_id
-                       AND m.deleted_at IS NULL
-                 ), 0)
+                 ELSE (SELECT total_live_count FROM msg_stats)
              END,
              last_message_updated_at = MAX(
-                 COALESCE((
-                     SELECT MAX(m.updated_at)
-                     FROM messages m
-                     WHERE m.owner_type = topics.owner_type
-                       AND m.owner_id = topics.owner_id
-                       AND m.topic_id = topics.topic_id
-                       AND m.deleted_at IS NULL
-                 ), 0),
+                 (SELECT max_live_updated_at FROM msg_stats),
                  remote_last_message_at
              )
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
     )
+    .bind(&key.owner_type)
+    .bind(&key.owner_id)
+    .bind(&key.topic_id)
     .bind(&key.owner_type)
     .bind(&key.owner_id)
     .bind(&key.topic_id)

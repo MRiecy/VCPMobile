@@ -295,24 +295,41 @@ const resultItemKey = (item: FtsSearchResultItem) =>
   `${item.ownerType}:${item.ownerId}:${item.topicId}:${item.msgId}`;
 
 const findArchivedTopicForResult = async (
-  item: FtsSearchResultItem,
+  item: Pick<FtsSearchResultItem, 'ownerType' | 'ownerId' | 'topicId'>,
+  ownerFilter?: { ownerType: 'agent' | 'group'; ownerId: string },
 ): Promise<ArchivedTopicListItem | null> => {
+  const targetOwnerType = ownerFilter?.ownerType ?? item.ownerType;
+  const targetOwnerId = ownerFilter?.ownerId ?? item.ownerId;
   const localMatch = topicStore.archivedTopics.find(
     (candidate) =>
-      candidate.ownerType === item.ownerType
-      && candidate.ownerId === item.ownerId
+      candidate.ownerType === targetOwnerType
+      && candidate.ownerId === targetOwnerId
       && candidate.id === item.topicId,
   );
   if (localMatch) return localMatch;
 
   try {
-    const response = await invoke<ArchivedTopicsResponse>('get_archived_topics', {
-      ownerId: item.ownerId,
-      ownerType: item.ownerType,
-      limit: 200,
-      offset: 0,
-    });
-    return response.items.find((candidate) => candidate.id === item.topicId) ?? null;
+    const PAGE_LIMIT = 500;
+    const MAX_SCAN_OFFSET = 2000;
+    for (let offset = 0; offset < MAX_SCAN_OFFSET; ) {
+      const response = await invoke<ArchivedTopicsResponse>('get_archived_topics', {
+        ownerId: targetOwnerId,
+        ownerType: targetOwnerType,
+        limit: PAGE_LIMIT,
+        offset,
+      });
+      const hit = response.items.find(
+        (candidate) =>
+          candidate.id === item.topicId
+          && candidate.ownerType === targetOwnerType
+          && candidate.ownerId === targetOwnerId,
+      );
+      if (hit) return hit;
+      const fetched = response.items.length;
+      if (fetched === 0 || offset + fetched >= response.total) break;
+      offset += fetched;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -329,7 +346,10 @@ const jumpToResult = async (item: FtsSearchResultItem) => {
     if (result === 'accepted') {
       emit('close');
     } else if (result === 'missing') {
-      const archivedTopic = await findArchivedTopicForResult(item);
+      const archivedTopic = await findArchivedTopicForResult(item, {
+        ownerType: item.ownerType,
+        ownerId: item.ownerId,
+      });
       if (!sessionStore.isNavigationCurrent(intent)) return;
       if (archivedTopic) {
         notificationStore.addNotification({
@@ -338,7 +358,7 @@ const jumpToResult = async (item: FtsSearchResultItem) => {
           message: `「${archivedTopic.name}」已在桌面归档，已切换为只读预览`,
           toastOnly: true,
         });
-        void topicStore.openArchivedPreview(archivedTopic);
+        void topicStore.openArchivedPreview(archivedTopic, { targetMsgId: item.msgId });
         emit('close');
       } else {
         notificationStore.addNotification({

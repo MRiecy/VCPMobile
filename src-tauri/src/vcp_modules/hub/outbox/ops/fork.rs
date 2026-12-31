@@ -7,14 +7,19 @@
 use super::turn_append::build_turn_attachment_hints;
 use super::{classify_client_error, OpExecError, OutboxPayload, OutboxRow, PostSuccessAction};
 use crate::vcp_modules::db_manager::DbState;
+use crate::vcp_modules::hub::outbox::coalesce::{
+    enqueue_message_delete_in_tx, enqueue_message_patch_in_tx,
+};
 use crate::vcp_modules::hub::shield::topic_scope_key;
 use crate::vcp_modules::hub::state::{
     decide_topic_transition, OrdinalRange, TopicCacheState, TopicTransitionDecision,
     TopicTransitionEvent, WatermarkVersion,
 };
 use crate::vcp_modules::hub::transport::{HubAttachmentCoordinator, HubClient};
-use crate::vcp_modules::hub::types::{HubTurnAppendRequest, HubTurnAppendResponse};
-use crate::vcp_modules::infra::utils::{calculate_sha256, now_millis};
+use crate::vcp_modules::hub::types::{
+    HubForkAppendRequest, HubTurnAppendRequest, HubTurnAppendResponse,
+};
+use crate::vcp_modules::infra::utils::now_millis;
 use crate::vcp_modules::topic_types::{recompute_topic_activity, TopicKey};
 use sqlx::{Row, SqliteConnection};
 use std::collections::{HashMap, HashSet};
@@ -31,6 +36,7 @@ pub(crate) async fn execute_continuation_fork(
     source_key: &TopicKey,
     req: &HubTurnAppendRequest,
     materialized_ids: &[String],
+    sent_snapshots: HashMap<String, i64>,
     reason: &str,
 ) -> Result<PostSuccessAction, OpExecError> {
     let orig_title: String = sqlx::query_scalar(
@@ -61,51 +67,45 @@ pub(crate) async fn execute_continuation_fork(
         }
     );
 
-    // Deterministic fork_topic_id from row.created_at + op_id hash ensures 100% retry
-    // idempotency across Gateway `OpIdCache` hits.
-    let deterministic_ts = row.created_at.max(0);
-    let op_hash = calculate_sha256(row.op_id.as_bytes());
-    let op_tag = &op_hash[..8];
-    let requested_fork_topic_id = if source_key.owner_type == "group" {
-        format!("group_topic_{deterministic_ts}_{op_tag}")
-    } else {
-        format!("topic_{deterministic_ts}_{op_tag}")
+    // Single atomic `POST /hub/topics/fork-append` call keyed by `row.op_id`
+    // (eliminating two-step orphan `"xxx · 离线续聊"` topics on partial failure).
+    let fork_req = HubForkAppendRequest {
+        owner_type: source_key.owner_type.clone(),
+        owner_id: source_key.owner_id.clone(),
+        title: fork_title.clone(),
+        messages: req.messages.clone(),
     };
-
-    let create_op_id = format!("{}-fork-create", row.op_id);
-    let created = client
-        .create_topic(
-            &create_op_id,
-            &source_key.owner_type,
-            &source_key.owner_id,
-            &requested_fork_topic_id,
-            &fork_title,
-        )
+    let hints = build_turn_attachment_hints(req);
+    let fork_resp = attachments
+        .run_with_heal(app, db, client, Some(hub_epoch), &hints, || {
+            client.fork_append_topic(&row.op_id, &fork_req)
+        })
         .await
         .map_err(classify_client_error)?;
-    let actual_fork_topic_id = if !created.topic_id.trim().is_empty() {
-        created.topic_id.trim().to_string()
-    } else {
-        requested_fork_topic_id
-    };
+
+    let actual_fork_topic_id = fork_resp.topic_id.trim().to_string();
+    if actual_fork_topic_id.is_empty() {
+        return Err(OpExecError::Retryable(
+            "桌面端续聊分叉响应缺少新话题 ID".to_string(),
+        ));
+    }
     let fork_key = TopicKey::new(
         &source_key.owner_type,
         &source_key.owner_id,
         &actual_fork_topic_id,
     );
 
-    let fork_req = HubTurnAppendRequest {
-        base_msg_id: None,
-        messages: req.messages.clone(),
+    let resp = HubTurnAppendResponse {
+        ok: fork_resp.ok,
+        mutated: true,
+        replayed: !fork_resp.created,
+        revision: fork_resp.revision,
+        hub_epoch: fork_resp.hub_epoch,
+        history_reset_seq: fork_resp.history_reset_seq,
+        remote_msg_count: fork_resp.remote_msg_count,
+        topic_seq: fork_resp.topic_seq,
+        assigned_ordinals: fork_resp.assigned_ordinals,
     };
-    let append_op_id = format!("{}-fork-append", row.op_id);
-    let hints = build_turn_attachment_hints(&fork_req);
-    let resp = attachments
-        .run_with_heal(app, db, client, Some(hub_epoch), &hints, || {
-            client.append_topic_turn(&append_op_id, &fork_key, &fork_req)
-        })
-        .await
-        .map_err(classify_client_error)?;
 
     Ok(PostSuccessAction::CommitContinuationFork {
         source_key: source_key.clone(),
@@ -114,6 +114,7 @@ pub(crate) async fn execute_continuation_fork(
         reason: reason.to_string(),
         migrated_msg_ids: materialized_ids.to_vec(),
         resp,
+        sent_snapshots,
     })
 }
 
@@ -154,6 +155,7 @@ async fn purge_remote_messages_in_sqlx_tx(
 ///    (`turn.append`, `attachment.upload`, `message.patch`, `message.delete`,
 ///    `messages.truncate_after`, `attachment.set_hidden`, `attachment.delete`) onto `fork_scope`;
 /// 4. Archive or soft-delete `source_key` if empty, returning `(migrated_count, source_soft_deleted)`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn commit_continuation_fork_in_tx(
     tx: &mut SqliteConnection,
     source_key: &TopicKey,
@@ -162,6 +164,7 @@ pub(crate) async fn commit_continuation_fork_in_tx(
     reason: &str,
     migrated_msg_ids: &[String],
     resp: &HubTurnAppendResponse,
+    sent_snapshots: &HashMap<String, i64>,
 ) -> Result<(usize, bool), String> {
     let now = now_millis();
     let ordinal_map: HashMap<&str, i64> = resp
@@ -209,6 +212,7 @@ pub(crate) async fn commit_continuation_fork_in_tx(
             version: incoming_version,
             remote_count,
             topic_seq,
+            remote_change_seq: 0,
             assigned_range,
             is_new_fork_topic: true,
         },
@@ -292,6 +296,9 @@ pub(crate) async fn commit_continuation_fork_in_tx(
     }
 
     let mut migrated_count = 0usize;
+    let mut deleted_in_flight: Vec<String> = Vec::new();
+    let mut patched_in_flight: Vec<(String, String, i64)> = Vec::new();
+
     for msg_id in &all_migrate_ids {
         let assigned_ord = ordinal_map.get(msg_id.as_str()).copied();
         let next_origin = if assigned_ord.is_some() {
@@ -300,7 +307,23 @@ pub(crate) async fn commit_continuation_fork_in_tx(
             "local"
         };
 
-        let inserted: Option<(i64, String)> = sqlx::query_as(
+        if let Some(ord) = assigned_ord {
+            sqlx::query(
+                "DELETE FROM messages
+                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
+                   AND remote_ordinal = ? AND msg_id <> ?",
+            )
+            .bind(&fork_key.owner_type)
+            .bind(&fork_key.owner_id)
+            .bind(&fork_key.topic_id)
+            .bind(ord)
+            .bind(msg_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+
+        let inserted: Option<(i64, String, i64)> = sqlx::query_as(
             "INSERT INTO messages (
                 owner_type, owner_id, topic_id, msg_id, role, name, agent_id, content, timestamp,
                 is_group_message, group_id, finish_reason, content_hash, created_at, updated_at,
@@ -317,7 +340,7 @@ pub(crate) async fn commit_continuation_fork_in_tx(
                 sync_origin = excluded.sync_origin,
                 remote_ordinal = COALESCE(excluded.remote_ordinal, messages.remote_ordinal),
                 deleted_at = NULL
-             RETURNING rowid, content",
+             RETURNING rowid, content, updated_at",
         )
         .bind(&fork_key.topic_id)
         .bind(next_origin)
@@ -330,10 +353,37 @@ pub(crate) async fn commit_continuation_fork_in_tx(
         .await
         .map_err(|e| format!("迁移续聊消息({msg_id})失败: {e}"))?;
 
-        let Some((new_rowid, content)) = inserted else {
+        let Some((new_rowid, content, cur_updated_at)) = inserted else {
+            if assigned_ord.is_some() {
+                let was_soft_deleted: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM messages
+                         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
+                           AND deleted_at IS NOT NULL
+                     )",
+                )
+                .bind(&source_key.owner_type)
+                .bind(&source_key.owner_id)
+                .bind(&source_key.topic_id)
+                .bind(msg_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+                if was_soft_deleted {
+                    deleted_in_flight.push(msg_id.clone());
+                }
+            }
             continue;
         };
         migrated_count += 1;
+
+        if assigned_ord.is_some() {
+            if let Some(&snap_ts) = sent_snapshots.get(msg_id) {
+                if cur_updated_at > snap_ts {
+                    patched_in_flight.push((msg_id.clone(), content.clone(), cur_updated_at));
+                }
+            }
+        }
 
         sqlx::query("DELETE FROM messages_fts WHERE rowid = ?")
             .bind(new_rowid)
@@ -429,6 +479,13 @@ pub(crate) async fn commit_continuation_fork_in_tx(
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+    }
+
+    if !deleted_in_flight.is_empty() {
+        enqueue_message_delete_in_tx(tx, fork_key, &deleted_in_flight).await?;
+    }
+    for (msg_id, content, updated_at) in patched_in_flight {
+        enqueue_message_patch_in_tx(tx, fork_key, &msg_id, &content, updated_at).await?;
     }
 
     // Retarget remaining pending/retry_wait message-level Outbox rows in `source_scope`

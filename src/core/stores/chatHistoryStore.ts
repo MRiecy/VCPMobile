@@ -1,7 +1,7 @@
 import { defineStore } from "pinia";
 import { onScopeDispose, ref, watch } from "vue";
 import { useChatWindow } from "./chatWindow";
-import { invoke, Channel } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { useChatSessionStore } from "./chatSessionStore";
 import { useChatStreamStore } from "./chatStreamStore";
 import { useAttachmentStore } from "./attachmentStore";
@@ -13,7 +13,6 @@ import { useHubStore } from "./hubStore";
 import { useNotificationStore } from "./notification";
 import { useOverlayStore } from "./overlay";
 import { clearMessageCache } from "../utils/astRenderer";
-import { extractMentionedMemberIds } from "../utils/mention";
 import { triggerMessageHaptic } from "../utils/nativeHaptics";
 import { allowChatMutation } from "../../features/chat/chatMutationPolicy";
 import { useChatPreferencesStore } from "../../features/chat/preferences/store";
@@ -26,7 +25,6 @@ import type {
   GroupChatResultDto,
   MessageWriteResultDto,
   RegenerateTopicResultDto,
-  StreamEventDto,
   TopicActivityDto,
 } from "../types/chat";
 import type {
@@ -174,38 +172,12 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
   };
 
 
-  /**
-   * 构造群聊/单聊共用的流式事件 Channel 接线
-   */
-  const makeStreamChannel = (key: ConversationKey | null) => {
-    const streamChannel = new Channel<StreamEventDto>();
-    streamChannel.onmessage = (event) => {
-      const target = key ?? captureLoadedConversation();
-      const canCommitEvent = () => target !== null
-        && event.context?.ownerId === target.ownerId
-        && event.context?.ownerType === target.ownerType
-        && event.context?.topicId === target.topicId
-        && canCommitConversation(target);
-      return streamStore.processStreamEvent(event, {
-        onMessageCreated: (msg) => {
-          if (target && canCommitEvent()) projectLiveMessage(target, msg);
-        },
-        onStreamFinished: () => {
-          if (target && canCommitEvent()) {
-            window.notifyStreamFinalized(target);
-            summarizeTopic();
-          }
-        },
-      });
-    };
-    return streamChannel;
-  };
-
   // Register unidirectional window bridge so chatStreamStore never imports useChatHistoryStore.
+  // All stream events route dynamically by (ownerType, ownerId, topicId) without freezing ConversationKey.epoch.
   const unbindWindowBridge = streamStore.bindWindowBridge({
     findMessage: (topic, messageId) => window.findMessage(topic, messageId),
     noteMessageChange: (topic, messageId) => noteMessageChange(topic, messageId),
-    projectLiveMessage: (topic, message) => {
+    commitStreamMessage: (topic, message, notifyFinished) => {
       const loaded = window.loadedConversationKey.value;
       if (
         loaded
@@ -215,9 +187,12 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
         && canCommitConversation(loaded)
       ) {
         projectLiveMessage(loaded, message);
+        if (notifyFinished) {
+          void summarizeTopic();
+        }
       }
     },
-    onStreamFinished: (topic) => {
+    onStreamDetached: (topic) => {
       const loaded = window.loadedConversationKey.value;
       if (
         loaded
@@ -226,8 +201,9 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
         && loaded.topicId === topic.topicId
         && canCommitConversation(loaded)
       ) {
-        window.notifyStreamFinalized(loaded);
-        void summarizeTopic();
+        void reconcileWindow(false).catch((error) => {
+          console.warn("[ChatHistoryStore] Detached stream reconcile failed:", error);
+        });
       }
     },
     reconcileWindow: () => reconcileWindow(),
@@ -247,14 +223,13 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
       const settings = settingsStore.settings;
       if (!settings) throw new Error("应用尚未完成初始化");
 
-      const streamChannel = makeStreamChannel(key);
       await invoke("invite_group_member_to_speak", {
         payload: {
           groupId: key.ownerId,
           topicId: key.topicId,
           agentIds,
         },
-        streamChannel,
+        streamChannel: streamStore.createRequestStreamChannel(),
       });
     } catch (e) {
       console.error("[ChatHistoryStore] Invite failed:", e);
@@ -281,7 +256,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
     try {
       await invoke<GroupChatResultDto>("control_group_session", {
         payload: { groupId: key.ownerId, topicId: key.topicId, action },
-        streamChannel: makeStreamChannel(key),
+        streamChannel: streamStore.createRequestStreamChannel(),
       });
     } catch (error) {
       notificationStore.addNotification({
@@ -353,7 +328,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
       const settings = settingsStore.settings;
       if (!settings) throw new Error("应用尚未完成初始化");
 
-      const streamChannel = makeStreamChannel(key);
+      const streamChannel = streamStore.createRequestStreamChannel();
 
       if (key.ownerType === "group") {
         const result = await invoke<GroupChatResultDto>("handle_group_chat_message", {
@@ -364,42 +339,17 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
           },
           streamChannel
         });
-        // 群组回合可能合法地"无人发言"（如未实现的发言模式），必须显式可见，
-        // 否则用户看到的是"发送后没有任何反应"
+        // 在线与离线群聊的 @成员 提及解析均已由 Rust 侧一次性完成；仅在无人被触发时提示用户。
         if (result?.status === "no_ai_response") {
-          if (result.reason === "invite_only") {
-            // 提及即邀约：整批成员按出现顺序交给同一群轮，停止不会另启后续邀约；
-            // 未提及任何成员时引导用户使用邀约横条
-            const group = assistantStore.groups.find((g) => g.id === key.ownerId);
-            const mentionedIds = group
-              ? extractMentionedMemberIds(
-                  userMsg.content ?? "",
-                  group.members.map((id) => ({
-                    id,
-                    name: assistantStore.agents.find((a) => a.id === id)?.name ?? "",
-                  })),
-                )
-              : [];
-            if (mentionedIds.length > 0) {
-              await inviteGroupMembers(mentionedIds, key);
-            } else {
-              notificationStore.addNotification({
-                type: "info",
-                title: "群组未产生回复",
-                message: "邀请发言模式下成员不会自动回复，可点击上方成员头像邀约，或在消息中 @ 成员后发送。",
-                toastOnly: true,
-                duration: 6000,
-              });
-            }
-          } else {
-            notificationStore.addNotification({
-              type: "info",
-              title: "群组未产生回复",
-              message: "没有成员满足发言条件，可尝试 @提及 成员或调整发言模式。",
-              toastOnly: true,
-              duration: 6000,
-            });
-          }
+          notificationStore.addNotification({
+            type: "info",
+            title: "群组未产生回复",
+            message: result.reason === "invite_only"
+              ? "邀请发言模式下成员不会自动回复，可点击上方成员头像邀约，或在消息中 @ 成员后发送。"
+              : "没有成员满足发言条件，可尝试 @提及 成员或调整发言模式。",
+            toastOnly: true,
+            duration: 6000,
+          });
         }
       } else {
         const result = await invoke<AgentChatResultDto>("handle_agent_chat_message", {
@@ -599,6 +549,8 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
         msgIds: [messageId],
       });
       noteMessageChange(key, messageId);
+      const wasActiveAnchor = window.activeAnchorId.value === messageId
+        || sessionStore.acceptedWindow?.anchorId === messageId;
       streamStore.retireStreamProjection(key.ownerId, key.ownerType, key.topicId, messageId);
       if (canCommitConversation(key)) {
         window.removeMessage(key, messageId);
@@ -615,7 +567,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
         key.topicId,
         activity.updatedAt,
       );
-      if (canCommitConversation(key) && !window.isLoadingHistory.value && sessionStore.acceptedWindow?.anchorId === messageId) {
+      if (canCommitConversation(key) && !window.isLoadingHistory.value && wasActiveAnchor) {
         await refreshAfterMutation();
       }
     } catch (e) {
@@ -771,22 +723,24 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
     if (!allowChatMutation(key)) return;
     const targetIndex = currentChatHistory.value.findIndex(m => m.id === targetMessageId);
     if (targetIndex === -1) return;
+    const targetMsg = currentChatHistory.value[targetIndex];
     const releaseOperation = streamStore.beginConversationOperation(key.ownerId, key.ownerType, key.topicId);
 
     const hubOnline = isHubOnline();
+    // 仅当目标消息已有 remoteOrdinal 时后端才会走桌面中枢重生成；本地未分配序号消息会 FallbackToLocal，必须执行乐观预截断避免双气泡。
+    const useHubRegenerate = hubOnline && targetMsg?.remoteOrdinal != null;
 
-    // 离线直连时当前窗口负责乐观更新；在线中枢模式跳过本地预截断（单聊 removeFrom / 群聊全模式单成员 remove+speakers 均以桌面确认为准）。
     let lastUserMsgIndex = targetIndex - 1;
     while (lastUserMsgIndex >= 0 && currentChatHistory.value[lastUserMsgIndex].role !== "user") {
       lastUserMsgIndex--;
     }
-    const didOptimisticTruncate = !hubOnline && lastUserMsgIndex >= 0;
+    const didOptimisticTruncate = !useHubRegenerate && lastUserMsgIndex >= 0;
     const narration = useBubbleNarration();
     const narratedKey = narration.activeMessageKey;
     const affectsNarrated = Boolean(
       narratedKey
       && sameConversation(narratedKey.conversation, key)
-      && (hubOnline
+      && (useHubRegenerate
         ? (key.ownerType === "group"
           ? narratedKey.messageId === targetMessageId
           : currentChatHistory.value.slice(targetIndex).some((message) => message.id === narratedKey.messageId))
@@ -808,10 +762,9 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
       topicStore.decrementTopicMsgCount(key.ownerId, key.ownerType, key.topicId, countToDelete);
     }
 
-    const hubOnlineSingleChat = hubOnline && key.ownerType === "agent";
+    const hubOnlineSingleChat = useHubRegenerate && key.ownerType === "agent";
     if (hubOnlineSingleChat) {
       const anchorUserMsg = lastUserMsgIndex >= 0 ? currentChatHistory.value[lastUserMsgIndex] : null;
-      const targetMsg = currentChatHistory.value[targetIndex];
       streamStore.beginOptimisticHubThinking(
         key,
         targetMessageId,
@@ -825,7 +778,7 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
 
     let hubAccepted = false;
     try {
-      const streamChannel = makeStreamChannel(key);
+      const streamChannel = streamStore.createRequestStreamChannel();
 
       const result = await invoke<RegenerateTopicResultDto>("regenerate_topic_response", {
         ownerId: key.ownerId,
@@ -836,7 +789,10 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
       });
       const generation = result?.generation;
       const replayed = Boolean(generation && "replayed" in generation && generation.replayed);
-      hubAccepted = Boolean(hubOnline && generation?.status === "accepted");
+      hubAccepted = Boolean(useHubRegenerate && generation?.status === "accepted");
+      if (hubAccepted && canCommitConversation(key)) {
+        window.confirmRegenerateTruncation(key, targetMessageId);
+      }
       if (hubOnlineSingleChat && (!hubAccepted || replayed)) {
         streamStore.clearOptimisticHubThinking(key, targetMessageId);
       }
@@ -1018,7 +974,6 @@ export const useChatHistoryStore = defineStore("chatHistory", () => {
     deleteAttachment,
     toggleAttachmentHidden,
     triggerGeneration,
-    makeStreamChannel,
     inviteGroupMember,
     summarizeTopic,
     captureMessageActionKey,

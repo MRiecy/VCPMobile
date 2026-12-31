@@ -5,7 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useNotificationStore } from "./notification";
 import { useHubStore } from "./hubStore";
 import { useChatSessionStore } from "./chatSessionStore";
-import { HUB_COMMANDS, type HubAttachmentFailedEvent } from "../hub/contracts";
+import { HUB_COMMANDS } from "../hub/contracts";
 import { isAndroid, isIOS } from "../utils/platform";
 import { cancelFileOperation, pickFile, pickFiles } from "../utils/nativeFilePicker";
 import type { PickedFile } from "tauri-plugin-vcp-mobile";
@@ -91,11 +91,6 @@ export const useAttachmentStore = defineStore("attachment", () => {
         hash: key,
       },
     };
-  };
-
-  const handleHubDownloadFailed = (payload: HubAttachmentFailedEvent) => {
-    if (disposed || !payload?.hash) return;
-    clearHubDownloadState(payload.hash);
   };
 
   const handleHubAttachmentReady = (payload: HubAttachmentDownloadResult) => {
@@ -527,7 +522,6 @@ export const useAttachmentStore = defineStore("attachment", () => {
     clearHubUploadState,
     clearAllHubUploads,
     handleHubDownloadProgress,
-    handleHubDownloadFailed,
     handleHubAttachmentReady,
     handleHubUploadStatus,
     handleAttachment,

@@ -195,58 +195,54 @@ pub(crate) async fn process_prepared_agent_chat_message(
     let cancel = request.cancellation_token.clone();
 
     if !append_user_msg {
-        let topic_key = TopicKey::new("agent", &payload.agent_id, &payload.topic_id);
-        if HubChatPort::has_online_topic_session(&app_handle, &db_state, &topic_key, &cancel).await
+        // Release local fake-ID lease up front and perform a single Hub session resolution
+        // inside `HubChatPort::try_submit`, reacquiring a local `PreparedAgentRequest` ONLY
+        // when Hub returns `FallbackToLocal`.
+        drop(request);
+        match HubChatPort::try_submit(
+            &app_handle,
+            &db_state,
+            Some(&settings),
+            HubChatAction::AgentMessage {
+                agent_id: &payload.agent_id,
+                topic_id: &payload.topic_id,
+                user_message: &payload.user_message,
+                reply_policy: reply_policy.clone(),
+            },
+            &cancel,
+        )
+        .await?
         {
-            // Release local fake-ID lease before HubLiveRuntime receives authoritative replyId.
-            drop(request);
-            match HubChatPort::try_submit(
-                &app_handle,
-                &db_state,
-                Some(&settings),
-                HubChatAction::AgentMessage {
-                    agent_id: &payload.agent_id,
-                    topic_id: &payload.topic_id,
-                    user_message: &payload.user_message,
-                    reply_policy: reply_policy.clone(),
-                },
-                &cancel,
-            )
-            .await?
-            {
-                HubChatSubmitOutcome::Handled(val) => return Ok(val),
-                HubChatSubmitOutcome::FallbackToLocal => {
-                    let reacquired = PreparedAgentRequest::acquire(
-                        &app_handle,
-                        &app_handle.state::<ActiveRequests>(),
-                        &payload.agent_id,
-                        &payload.topic_id,
-                        &payload.user_message.id,
-                        stream_channel.clone(),
-                        cancel,
-                    )?;
-                    let conn = match connection {
-                        Some(c) => c,
-                        None => {
-                            freeze_chat_connection(&settings, ChatRequestPurpose::Interactive)?
-                        }
-                    };
-                    let wry_app = app_handle.clone();
-                    return process_prepared_agent_chat_message_inner(
-                        app_handle,
-                        Some(wry_app),
-                        Some(settings.server.endpoint_mode),
-                        agent_state,
-                        db_state,
-                        reacquired,
-                        payload,
-                        conn,
-                        stream_channel,
-                        append_user_msg,
-                        reply_policy,
-                    )
-                    .await;
-                }
+            HubChatSubmitOutcome::Handled(val) => return Ok(val),
+            HubChatSubmitOutcome::FallbackToLocal => {
+                let reacquired = PreparedAgentRequest::acquire(
+                    &app_handle,
+                    &app_handle.state::<ActiveRequests>(),
+                    &payload.agent_id,
+                    &payload.topic_id,
+                    &payload.user_message.id,
+                    stream_channel.clone(),
+                    cancel,
+                )?;
+                let conn = match connection {
+                    Some(c) => c,
+                    None => freeze_chat_connection(&settings, ChatRequestPurpose::Interactive)?,
+                };
+                let wry_app = app_handle.clone();
+                return process_prepared_agent_chat_message_inner(
+                    app_handle,
+                    Some(wry_app),
+                    Some(settings.server.endpoint_mode),
+                    agent_state,
+                    db_state,
+                    reacquired,
+                    payload,
+                    conn,
+                    stream_channel,
+                    append_user_msg,
+                    reply_policy,
+                )
+                .await;
             }
         }
     }

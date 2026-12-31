@@ -16,6 +16,7 @@ use crate::vcp_modules::vcp_client::{
     current_chat_output_channel, next_consumer_revision, ActiveGeneration, ActiveRequests,
     RequestOutput, StreamEvent,
 };
+use dashmap::DashMap;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,8 @@ use super::finalizer::DetachedTurnEnd;
 
 const AURORA_TICK: Duration = Duration::from_millis(33);
 const MAX_SETTLED_RECORDS: usize = 64;
+const QUESTION_ORIGIN_TTL: Duration = Duration::from_secs(600);
+const MAX_QUESTION_ORIGINS: usize = 128;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SettledTurnRecord {
@@ -53,6 +56,25 @@ pub(crate) struct HubLiveTurn {
     pub output: Arc<RequestOutput>,
 }
 
+#[derive(Clone)]
+pub(crate) struct FinalizingLiveTurn {
+    pub key: MessageKey,
+    pub speaker: Option<String>,
+    pub agent_name: Option<String>,
+    pub ctx: Option<Value>,
+    pub created_at: i64,
+    pub preview_text: String,
+    pub output: Arc<RequestOutput>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct QuestionOriginEntry {
+    pub topic: TopicKey,
+    pub question_id: String,
+    pub origin_msg_id: String,
+    pub registered_at: Instant,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct HubActiveGroupRound {
     pub round: HubGroupRoundDto,
@@ -63,25 +85,106 @@ pub(crate) struct HubActiveGroupRound {
 #[derive(Default)]
 pub(crate) struct PoolState {
     pub live_turns: HashMap<MessageKey, Arc<Mutex<HubLiveTurn>>>,
+    pub finalizing_turns: HashMap<MessageKey, FinalizingLiveTurn>,
     pub active_group_rounds: HashMap<TopicKey, HubActiveGroupRound>,
     pub group_round_revision: u64,
     pub remote_activity: Vec<HubActivityItem>,
-    pub topic_origins: HashMap<TopicKey, String>,
+    pub question_origins: VecDeque<QuestionOriginEntry>,
     pub settled_turns: VecDeque<SettledTurnRecord>,
     pub cds_ready: bool,
-    /// Shared Core activity lease held while any Hub turn or group round is live
+    /// Shared Core activity lease held while any Hub turn or group round is live/finalizing
     /// so `vcp_ws_activity::WsActivity::maintain()` stays true across brief background switches.
     pub activity_guard: Option<vcp_ws_activity::ChatActivityGuard>,
 }
 
 impl PoolState {
     pub(crate) fn sync_activity_guard(&mut self, app: &AppHandle) {
-        let has_live = !self.live_turns.is_empty() || !self.active_group_rounds.is_empty();
+        let has_live = !self.live_turns.is_empty()
+            || !self.finalizing_turns.is_empty()
+            || !self.active_group_rounds.is_empty();
         if has_live && self.activity_guard.is_none() {
             self.activity_guard = Some(vcp_ws_activity::ChatActivityGuard::acquire(app));
         } else if !has_live {
             self.activity_guard = None;
         }
+    }
+
+    pub(crate) fn prune_expired_origins(&mut self) {
+        let now = Instant::now();
+        self.question_origins
+            .retain(|e| now.saturating_duration_since(e.registered_at) < QUESTION_ORIGIN_TTL);
+    }
+
+    pub(crate) fn register_question_origin(
+        &mut self,
+        topic: &TopicKey,
+        question_id: &str,
+        origin_msg_id: &str,
+    ) {
+        self.prune_expired_origins();
+        let qid = question_id.trim();
+        let oid = origin_msg_id.trim();
+        if qid.is_empty() || oid.is_empty() {
+            return;
+        }
+        self.question_origins
+            .retain(|e| !(e.topic == *topic && e.question_id == qid));
+        while self.question_origins.len() >= MAX_QUESTION_ORIGINS {
+            self.question_origins.pop_front();
+        }
+        self.question_origins.push_back(QuestionOriginEntry {
+            topic: topic.clone(),
+            question_id: qid.to_string(),
+            origin_msg_id: oid.to_string(),
+            registered_at: Instant::now(),
+        });
+        if let Some(round) = self.active_group_rounds.get_mut(topic) {
+            if round.origin_user_message_id.is_none() {
+                round.origin_user_message_id = Some(oid.to_string());
+            }
+        }
+    }
+
+    pub(crate) fn remove_question_origin(&mut self, topic: &TopicKey, question_id: &str) {
+        let qid = question_id.trim();
+        if qid.is_empty() {
+            return;
+        }
+        self.question_origins
+            .retain(|e| !(e.topic == *topic && (e.question_id == qid || e.origin_msg_id == qid)));
+    }
+
+    pub(crate) fn resolve_origin(
+        &mut self,
+        topic: &TopicKey,
+        question_id: Option<&str>,
+    ) -> Option<String> {
+        self.prune_expired_origins();
+        if let Some(qid) = question_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(found) = self
+                .question_origins
+                .iter()
+                .rev()
+                .find(|e| &e.topic == topic && e.question_id == qid)
+            {
+                return Some(found.origin_msg_id.clone());
+            }
+            return Some(qid.to_string());
+        }
+        if topic.owner_type == "group" {
+            if let Some(origin) = self
+                .active_group_rounds
+                .get(topic)
+                .and_then(|r| r.origin_user_message_id.clone())
+            {
+                return Some(origin);
+            }
+        }
+        self.question_origins
+            .iter()
+            .rev()
+            .find(|e| &e.topic == topic)
+            .map(|e| e.origin_msg_id.clone())
     }
 
     pub(crate) fn record_settled(&mut self, record: SettledTurnRecord) {
@@ -102,6 +205,7 @@ impl PoolState {
 
 pub(crate) struct TurnPool {
     state: Mutex<PoolState>,
+    live_or_finalizing_keys: DashMap<MessageKey, ()>,
     flush_notify: Arc<Notify>,
     ticker_started: AtomicBool,
     voice_epoch_tx: watch::Sender<u64>,
@@ -118,10 +222,16 @@ impl TurnPool {
         let (voice_epoch_tx, _rx) = watch::channel(0u64);
         Self {
             state: Mutex::new(PoolState::default()),
+            live_or_finalizing_keys: DashMap::new(),
             flush_notify: Arc::new(Notify::new()),
             ticker_started: AtomicBool::new(false),
             voice_epoch_tx,
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_live_or_finalizing_turn(&self, key: &MessageKey) -> bool {
+        self.live_or_finalizing_keys.contains_key(key)
     }
 
     pub(crate) fn subscribe_voice_epoch(&self) -> watch::Receiver<u64> {
@@ -239,6 +349,15 @@ impl TurnPool {
         if live.ended {
             return;
         }
+        if let Some(qid) = turn.question_id.as_deref().filter(|s| !s.is_empty()) {
+            let resolved_origin = {
+                let mut st = self.state.lock().await;
+                st.resolve_origin(&topic, Some(qid))
+            };
+            if let Some(orig) = resolved_origin {
+                live.output.set_origin_user_message(&orig);
+            }
+        }
         if !from_snapshot && turn.seq > 0 && live.last_seq > 0 {
             if turn.seq < live.last_seq {
                 return;
@@ -353,9 +472,10 @@ impl TurnPool {
         }
     }
 
-    /// Detach the in-memory live turn on `turn_end` BEFORE handing it to `TopicEventCommitter`.
-    /// Note (P1-2): does NOT record `settled_turns` or bump `voice_epoch` here — `finalizer`
-    /// does that strictly AFTER `apply_turn_end` persists and `StreamEvent::end` is emitted!
+    /// Detach the in-memory live turn on `turn_end` and move it atomically into
+    /// `finalizing_turns` BEFORE handing it to `TopicEventCommitter`.
+    /// Remains visible to `is_live_or_finalizing_turn` and `attach_output_channel` until
+    /// `finalize_turn_end` commits to SQLite and emits `StreamEvent::end`.
     pub(crate) async fn detach_turn_end(
         &self,
         app: &AppHandle,
@@ -370,12 +490,9 @@ impl TurnPool {
         let key = MessageKey::new(topic.clone(), evt.reply_id.clone());
         let expected_gen = global_destructive_gen().snapshot(&topic);
 
-        let (live_opt, topic_origin) = {
-            let mut st = self.state.lock().await;
-            let live = st.live_turns.remove(&key);
-            let origin = st.topic_origins.get(&topic).cloned();
-            st.sync_activity_guard(app);
-            (live, origin)
+        let existing_handle = {
+            let st = self.state.lock().await;
+            st.live_turns.get(&key).cloned()
         };
 
         let finish_reason = match evt.phase.as_str() {
@@ -391,7 +508,7 @@ impl TurnPool {
                 .and_then(|m| m.speaker_agent_id.clone())
         });
 
-        let (output, accumulated, cached_agent_name) = match live_opt {
+        let pre_extracted = match existing_handle {
             Some(handle) => {
                 let mut live = handle.lock().await;
                 live.ended = true;
@@ -411,12 +528,59 @@ impl TurnPool {
                     );
                 }
                 let text = std::mem::take(&mut live.aurora.full_text);
-                (live.output.clone(), text, live.agent_name.clone())
+                Some((
+                    live.output.clone(),
+                    text,
+                    live.agent_name.clone(),
+                    live.ctx.clone(),
+                    live.created_at,
+                ))
             }
-            None => {
-                let origin = evt.question_id.as_deref().or(topic_origin.as_deref());
-                (make_hub_request_output(app, origin), String::new(), None)
-            }
+            None => None,
+        };
+
+        let (output, accumulated, cached_agent_name) = {
+            let mut st = self.state.lock().await;
+            st.live_turns.remove(&key);
+            let (out, acc, name, ctx, created_at) = match pre_extracted {
+                Some((out, acc, name, ctx, created_at)) => (out, acc, name, ctx, created_at),
+                None => {
+                    let origin = st.resolve_origin(&topic, evt.question_id.as_deref());
+                    let out = make_hub_request_output(app, origin.as_deref());
+                    let ctx = Some(build_turn_context(
+                        &key,
+                        effective_speaker.as_deref(),
+                        None,
+                    ));
+                    let created_at = evt
+                        .message
+                        .as_ref()
+                        .map(|m| m.timestamp)
+                        .filter(|&ts| ts > 0)
+                        .unwrap_or_else(crate::vcp_modules::infra::utils::now_millis);
+                    let preview = evt
+                        .message
+                        .as_ref()
+                        .map(|m| m.content.clone())
+                        .unwrap_or_default();
+                    (out, preview, None, ctx, created_at)
+                }
+            };
+            st.finalizing_turns.insert(
+                key.clone(),
+                FinalizingLiveTurn {
+                    key: key.clone(),
+                    speaker: effective_speaker.clone(),
+                    agent_name: name.clone(),
+                    ctx,
+                    created_at,
+                    preview_text: acc.clone(),
+                    output: out.clone(),
+                },
+            );
+            self.live_or_finalizing_keys.insert(key.clone(), ());
+            st.sync_activity_guard(app);
+            (out, acc, name)
         };
 
         let effective_hub_epoch = evt
@@ -448,10 +612,34 @@ impl TurnPool {
         })
     }
 
-    pub(crate) async fn record_settled_and_bump(&self, record: SettledTurnRecord) {
+    pub(crate) async fn remove_finalizing_turn(&self, app: &AppHandle, key: &MessageKey) {
+        let mut st = self.state.lock().await;
+        st.finalizing_turns.remove(key);
+        if !st.live_turns.contains_key(key) {
+            self.live_or_finalizing_keys.remove(key);
+        }
+        st.sync_activity_guard(app);
+    }
+
+    pub(crate) async fn finish_finalizing_turn(
+        &self,
+        app: &AppHandle,
+        key: &MessageKey,
+        record: SettledTurnRecord,
+    ) {
         {
             let mut st = self.state.lock().await;
+            st.finalizing_turns.remove(key);
+            if !st.live_turns.contains_key(key) {
+                self.live_or_finalizing_keys.remove(key);
+            }
+            if record.topic.owner_type != "group" {
+                if let Some(ref qid) = record.question_id {
+                    st.remove_question_origin(&record.topic, qid);
+                }
+            }
             st.record_settled(record);
+            st.sync_activity_guard(app);
         }
         self.bump_voice_epoch();
     }
@@ -477,7 +665,7 @@ impl TurnPool {
                         .active_group_rounds
                         .get(topic)
                         .and_then(|prev| prev.origin_user_message_id.clone())
-                        .or_else(|| st.topic_origins.get(topic).cloned());
+                        .or_else(|| st.resolve_origin(topic, None));
                     let snapshot = HubActiveGroupRound {
                         round: r.clone(),
                         revision: rev,
@@ -491,6 +679,9 @@ impl TurnPool {
                     let Some(prev) = st.active_group_rounds.remove(topic) else {
                         return;
                     };
+                    if let Some(ref orig) = prev.origin_user_message_id {
+                        st.remove_question_origin(topic, orig);
+                    }
                     st.sync_activity_guard(app);
                     group_round_to_stream_event(
                         topic,
@@ -558,6 +749,9 @@ impl TurnPool {
                 .collect();
             let mut removed_live = Vec::with_capacity(orphan_keys.len());
             for key in orphan_keys {
+                if !st.finalizing_turns.contains_key(&key) {
+                    self.live_or_finalizing_keys.remove(&key);
+                }
                 if let Some(handle) = st.live_turns.remove(&key) {
                     removed_live.push(handle);
                 }
@@ -639,7 +833,8 @@ impl TurnPool {
     }
 
     /// P0-4: Disconnect/reset cleanup emits `finish_reason: "detached"` + `context.detached = true`
-    /// and clears BOTH `settled_turns` and `topic_origins` alongside active turns/rounds.
+    /// and clears BOTH `settled_turns` and `question_origins` alongside active turns/rounds.
+    /// Any turn already in `finalizing_turns` is finished deterministically by `TopicEventCommitter`.
     pub(crate) async fn clear_all_detached(
         &self,
         app: &AppHandle,
@@ -651,12 +846,19 @@ impl TurnPool {
             st.cds_ready = false;
             st.remote_activity.clear();
             st.settled_turns.clear();
-            st.topic_origins.clear();
-            let lives: Vec<Arc<Mutex<HubLiveTurn>>> =
-                st.live_turns.drain().map(|(_, v)| v).collect();
+            st.question_origins.clear();
+            let drained_lives: Vec<(MessageKey, Arc<Mutex<HubLiveTurn>>)> =
+                st.live_turns.drain().collect();
+            let mut lives = Vec::with_capacity(drained_lives.len());
+            for (key, handle) in drained_lives {
+                if !st.finalizing_turns.contains_key(&key) {
+                    self.live_or_finalizing_keys.remove(&key);
+                }
+                lives.push(handle);
+            }
             let drained_rounds: Vec<(TopicKey, HubActiveGroupRound)> =
                 st.active_group_rounds.drain().collect();
-            st.activity_guard = None;
+            st.sync_activity_guard(app);
             let mut events = Vec::with_capacity(drained_rounds.len());
             for (topic, prev) in drained_rounds {
                 st.group_round_revision = st.group_round_revision.saturating_add(1);
@@ -701,23 +903,24 @@ impl TurnPool {
     pub(crate) async fn has_active_streams_in_topic(&self, topic: &TopicKey) -> bool {
         let st = self.state.lock().await;
         st.live_turns.keys().any(|k| &k.topic == topic)
+            || st.finalizing_turns.keys().any(|k| &k.topic == topic)
             || st.active_group_rounds.contains_key(topic)
             || st.topic_has_remote_activity(topic)
     }
 
-    pub(crate) async fn register_topic_origin(&self, topic: &TopicKey, origin: Option<String>) {
+    pub(crate) async fn register_question_origin(
+        &self,
+        topic: &TopicKey,
+        question_id: &str,
+        origin_msg_id: &str,
+    ) {
         let mut st = self.state.lock().await;
-        match origin.filter(|s| !s.is_empty()) {
-            Some(id) => {
-                if let Some(round) = st.active_group_rounds.get_mut(topic) {
-                    round.origin_user_message_id = Some(id.clone());
-                }
-                st.topic_origins.insert(topic.clone(), id);
-            }
-            None => {
-                st.topic_origins.remove(topic);
-            }
-        }
+        st.register_question_origin(topic, question_id, origin_msg_id);
+    }
+
+    pub(crate) async fn remove_question_origin(&self, topic: &TopicKey, question_id: &str) {
+        let mut st = self.state.lock().await;
+        st.remove_question_origin(topic, question_id);
     }
 
     pub(crate) async fn attach_output_channel<R: Runtime>(
@@ -731,25 +934,29 @@ impl TurnPool {
         let active_requests = Vec::new();
         let mut group_turns = Vec::new();
 
-        let (live_list, rounds, activity_snapshot) = {
+        let (live_list, finalizing_list, rounds, activity_snapshot) = {
             let st = self.state.lock().await;
             let live_list: Vec<Arc<Mutex<HubLiveTurn>>> = st.live_turns.values().cloned().collect();
+            let finalizing_list: Vec<FinalizingLiveTurn> =
+                st.finalizing_turns.values().cloned().collect();
             let rounds: Vec<(TopicKey, HubActiveGroupRound)> = st
                 .active_group_rounds
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             let activity_snapshot = st.remote_activity.clone();
-            (live_list, rounds, activity_snapshot)
+            (live_list, finalizing_list, rounds, activity_snapshot)
         };
 
         emitter.publish_activities(app, activity_snapshot);
 
+        let mut seen_keys = HashSet::new();
         for handle in live_list {
             let mut live = handle.lock().await;
             if live.ended {
                 continue;
             }
+            seen_keys.insert(live.key.clone());
             hub_generations.push(ActiveGeneration {
                 msg_id: live.key.msg_id.clone(),
                 topic_id: live.key.topic.topic_id.clone(),
@@ -786,6 +993,46 @@ impl TurnPool {
                         true,
                     );
                 }
+            }
+        }
+
+        for fin in finalizing_list {
+            if !seen_keys.insert(fin.key.clone()) {
+                continue;
+            }
+            if !fin
+                .output
+                .attach_connection(channel.clone(), replace_connection)?
+            {
+                // `StreamEvent::end` already closed `fin.output`; SQLite already has the durable row.
+                continue;
+            }
+            hub_generations.push(ActiveGeneration {
+                msg_id: fin.key.msg_id.clone(),
+                topic_id: fin.key.topic.topic_id.clone(),
+                owner_id: fin.key.topic.owner_id.clone(),
+                owner_type: fin.key.topic.owner_type.clone(),
+                created_at: fin.created_at,
+                agent_id: if fin.key.topic.owner_type == "group" {
+                    fin.speaker.clone()
+                } else {
+                    Some(fin.key.topic.owner_id.clone())
+                },
+                agent_name: fin.agent_name.clone(),
+                stop_requested: false,
+            });
+            let _ = fin.output.send(StreamEvent {
+                r#type: "connected".to_string(),
+                message_id: fin.key.msg_id.clone(),
+                context: fin.ctx.clone(),
+                ..Default::default()
+            });
+            if !fin.preview_text.is_empty() {
+                let mut snap_buf = AuroraBuffer::new();
+                snap_buf.append_chunk(&fin.preview_text);
+                let _ = snap_buf.process_queue();
+                fin.output
+                    .send_aurora(&mut snap_buf, &fin.key.msg_id, &fin.ctx, None, true);
             }
         }
 
@@ -837,19 +1084,7 @@ impl TurnPool {
             return existing.clone();
         }
 
-        let origin = question_id
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                if key.topic.owner_type == "group" {
-                    st.active_group_rounds
-                        .get(&key.topic)
-                        .and_then(|r| r.origin_user_message_id.clone())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| st.topic_origins.get(&key.topic).cloned());
+        let origin = st.resolve_origin(&key.topic, question_id);
 
         let output = make_hub_request_output(app, origin.as_deref());
         let ctx = Some(build_turn_context(
@@ -874,6 +1109,7 @@ impl TurnPool {
             output,
         }));
         st.live_turns.insert(key.clone(), live.clone());
+        self.live_or_finalizing_keys.insert(key.clone(), ());
         st.sync_activity_guard(app);
         live
     }

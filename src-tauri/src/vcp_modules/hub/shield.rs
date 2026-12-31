@@ -5,9 +5,7 @@
 //! cross-topic false aborts) and 5 drifting `WHERE op_type IN (...)` copies across
 //! `apply.rs`, `bulk.rs`, and `outbox.rs`.
 
-use crate::vcp_modules::hub::state::{
-    TopicCacheState, TopicDbColumns, VersionOrder, WatermarkVersion,
-};
+use crate::vcp_modules::hub::state::{TopicCacheState, VersionOrder, WatermarkVersion};
 use crate::vcp_modules::topic_types::{OwnerKey, TopicKey};
 use dashmap::DashMap;
 use rusqlite::Transaction;
@@ -139,6 +137,7 @@ pub fn check_gen_unlocked(
 #[derive(Debug, Clone)]
 pub struct TopicGuardSnapshot {
     pub state: TopicCacheState,
+    pub remote_change_seq: i64,
     pub protected_msg_ids: HashSet<String>,
     pub non_delete_protected_msg_ids: HashSet<String>,
     pub active_generation_ids: HashSet<String>,
@@ -177,7 +176,7 @@ impl TopicWriteGuard {
         }
 
         // 2. Load live topic row & reconstruct canonical `TopicCacheState`.
-        let Some(state) = read_live_topic_state_in_tx(tx, key)? else {
+        let Some((state, remote_change_seq)) = read_live_topic_state_and_seq_in_tx(tx, key)? else {
             return Ok(TopicWriteGuardOutcome::MissingOrDeleted);
         };
 
@@ -214,6 +213,7 @@ impl TopicWriteGuard {
 
         Ok(TopicWriteGuardOutcome::Allowed(TopicGuardSnapshot {
             state,
+            remote_change_seq,
             protected_msg_ids,
             non_delete_protected_msg_ids,
             active_generation_ids,
@@ -225,14 +225,15 @@ impl TopicWriteGuard {
 // Rusqlite Shield Query Helpers (shared by message_repo & directory_repo)
 // ============================================================================
 
-pub fn read_live_topic_state_in_tx(
+pub fn read_live_topic_state_and_seq_in_tx(
     tx: &Transaction<'_>,
     key: &TopicKey,
-) -> Result<Option<TopicCacheState>, String> {
+) -> Result<Option<(TopicCacheState, i64)>, String> {
     let mut stmt = tx
         .prepare_cached(
             "SELECT remote_msg_count, remote_epoch, remote_reset_seq,
-                    last_synced_seq, tail_lo, tail_seq, around_lo, around_hi
+                    last_synced_seq, tail_lo, tail_seq, around_lo, around_hi,
+                    remote_change_seq
              FROM topics
              WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3 AND deleted_at IS NULL",
         )
@@ -244,17 +245,18 @@ pub fn read_live_topic_state_in_tx(
         return Ok(None);
     };
     let remote_msg_count: Option<i64> = row.get(0).map_err(|e| e.to_string())?;
-    let cols = TopicDbColumns {
-        remote_msg_count: remote_msg_count.unwrap_or(0),
-        remote_epoch: row.get(1).map_err(|e| e.to_string())?,
-        remote_reset_seq: row.get(2).map_err(|e| e.to_string())?,
-        last_synced_seq: row.get(3).map_err(|e| e.to_string())?,
-        tail_lo: row.get(4).map_err(|e| e.to_string())?,
-        tail_seq: row.get(5).map_err(|e| e.to_string())?,
-        around_lo: row.get(6).map_err(|e| e.to_string())?,
-        around_hi: row.get(7).map_err(|e| e.to_string())?,
-    };
-    Ok(Some(TopicCacheState::from_db(cols)))
+    let state = TopicCacheState::from_db_columns(
+        remote_msg_count.unwrap_or(0),
+        row.get::<_, String>(1).map_err(|e| e.to_string())?,
+        row.get(2).map_err(|e| e.to_string())?,
+        row.get(3).map_err(|e| e.to_string())?,
+        row.get(4).map_err(|e| e.to_string())?,
+        row.get(5).map_err(|e| e.to_string())?,
+        row.get(6).map_err(|e| e.to_string())?,
+        row.get(7).map_err(|e| e.to_string())?,
+    );
+    let remote_change_seq: i64 = row.get(8).map_err(|e| e.to_string())?;
+    Ok(Some((state, remote_change_seq)))
 }
 
 pub fn has_pending_owner_outbox_in_tx(

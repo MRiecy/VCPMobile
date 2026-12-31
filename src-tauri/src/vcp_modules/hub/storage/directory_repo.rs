@@ -10,18 +10,19 @@
 //! - Returns exact updated/restored `OwnerKey`s for granular `AvatarsUpdated` events.
 
 use super::message_repo::{
-    persist_topic_state_in_tx, purge_remote_messages_in_tx, recompute_topic_activity_in_tx,
+    persist_topic_state_in_tx, prune_out_of_bounds_hub_messages_in_tx, purge_remote_messages_in_tx,
+    recompute_topic_activity_in_tx,
 };
 use super::writer::{HubWriteExecutor, TxControl};
 use crate::vcp_modules::avatar_service::is_valid_avatar_owner;
 use crate::vcp_modules::hub::shield::{
     has_pending_avatar_outbox_in_tx, has_pending_owner_outbox_in_tx,
     has_pending_topic_destructive_outbox_in_tx, has_pending_topic_meta_outbox_in_tx,
+    pending_outbox_message_ids_in_tx,
 };
 use crate::vcp_modules::hub::state::{
     decide_topic_transition, normalize_agent_dto, normalize_group_dto, normalize_topic_dto,
-    TopicCacheState, TopicDbColumns, TopicTransitionDecision, TopicTransitionEvent,
-    WatermarkVersion,
+    TopicCacheState, TopicTransitionDecision, TopicTransitionEvent, WatermarkVersion,
 };
 use crate::vcp_modules::hub::types::{
     AvatarFetchTarget, HubAvatarMetaDto, HubBootstrapResponse, HubChangesResponse, HubOwnerDto,
@@ -470,6 +471,7 @@ fn upsert_archived_topic_in_tx(
     }
     let meta = normalize_topic_dto(topic, fallback_epoch, now_ms);
     let archived_at = meta.archived_at.unwrap_or(now_ms);
+    let prev_remote_count = read_topic_row_any_in_tx(tx, &key)?.and_then(|(_, _, count, _, _)| count);
 
     tx.prepare_cached(
         "INSERT INTO topics (
@@ -512,6 +514,16 @@ fn upsert_archived_topic_in_tx(
         archived_at
     ])
     .map_err(|e| format!("写入归档话题({}) 失败: {e}", key.topic_id))?;
+
+    if prev_remote_count.is_some_and(|old| meta.remote_msg_count < old) {
+        let (_, non_delete_shield) = pending_outbox_message_ids_in_tx(tx, &key)?;
+        prune_out_of_bounds_hub_messages_in_tx(
+            tx,
+            &key,
+            meta.remote_msg_count,
+            Some(&non_delete_shield),
+        )?;
+    }
 
     recompute_topic_activity_in_tx(tx, &key)?;
     Ok(())
@@ -1147,26 +1159,37 @@ pub async fn apply_changes(
                 let meta = normalize_topic_dto(topic, &payload_owned.hub_epoch, now);
                 let existing = read_topic_row_any_in_tx(tx, &key)?;
 
-                let (current_state, is_recovery) = match existing {
-                    Some((deleted_at, was_archived, remote_msg_count, cols)) => {
-                        let recovery =
-                            deleted_at.is_some() || was_archived || remote_msg_count.is_none();
-                        (TopicCacheState::from_db(cols), recovery)
-                    }
-                    None => (
-                        TopicCacheState::Empty {
-                            version: WatermarkVersion::unanchored(),
-                            remote_count: 0,
-                        },
-                        false,
-                    ),
-                };
+                let (current_state, old_remote_count, prev_remote_change_seq, is_recovery) =
+                    match existing {
+                        Some((
+                            deleted_at,
+                            was_archived,
+                            remote_msg_count,
+                            prev_change_seq,
+                            state,
+                        )) => {
+                            let recovery =
+                                deleted_at.is_some() || was_archived || remote_msg_count.is_none();
+                            (state, remote_msg_count, prev_change_seq, recovery)
+                        }
+                        None => (
+                            TopicCacheState::Empty {
+                                version: WatermarkVersion::unanchored(),
+                                remote_count: 0,
+                            },
+                            None,
+                            0,
+                            false,
+                        ),
+                    };
 
                 let decision = decide_topic_transition(
                     &current_state,
                     TopicTransitionEvent::DirectoryUpdate {
                         version: meta.version.clone(),
                         remote_count: meta.remote_msg_count,
+                        prev_remote_change_seq,
+                        remote_change_seq: meta.remote_change_seq,
                         is_recovery,
                     },
                 );
@@ -1186,12 +1209,24 @@ pub async fn apply_changes(
                     } => (next_state, purge_before_upsert, history_reset),
                 };
 
+                let shrank = !purge_before_upsert
+                    && old_remote_count.is_some_and(|old| next_state.remote_count() < old);
+
                 if meta_shielded {
                     // Never purge remote rows while a local topic metadata op is pending;
                     // defer reset/recovery until the pending outbox op settles, while still
                     // applying non-destructive watermark advances safely.
                     if purge_before_upsert {
                         continue;
+                    }
+                    if shrank {
+                        let (_, non_delete_shield) = pending_outbox_message_ids_in_tx(tx, &key)?;
+                        prune_out_of_bounds_hub_messages_in_tx(
+                            tx,
+                            &key,
+                            next_state.remote_count(),
+                            Some(&non_delete_shield),
+                        )?;
                     }
                     persist_topic_state_in_tx(
                         tx,
@@ -1203,6 +1238,14 @@ pub async fn apply_changes(
                 } else {
                     if purge_before_upsert {
                         purge_remote_messages_in_tx(tx, &key, false)?;
+                    } else if shrank {
+                        let (_, non_delete_shield) = pending_outbox_message_ids_in_tx(tx, &key)?;
+                        prune_out_of_bounds_hub_messages_in_tx(
+                            tx,
+                            &key,
+                            next_state.remote_count(),
+                            Some(&non_delete_shield),
+                        )?;
                     }
                     let cols = next_state.to_db();
                     tx.prepare_cached(
@@ -1434,7 +1477,7 @@ pub async fn prune_stale_local_archived_topics(
         .await
 }
 
-type RawTopicRow = (Option<i64>, bool, Option<i64>, TopicDbColumns);
+type RawTopicRow = (Option<i64>, bool, Option<i64>, i64, TopicCacheState);
 
 fn read_topic_row_any_in_tx(
     tx: &Transaction<'_>,
@@ -1443,7 +1486,8 @@ fn read_topic_row_any_in_tx(
     let mut stmt = tx
         .prepare_cached(
             "SELECT deleted_at, is_archived, remote_msg_count, remote_epoch, remote_reset_seq,
-                    last_synced_seq, tail_lo, tail_seq, around_lo, around_hi
+                    last_synced_seq, tail_lo, tail_seq, around_lo, around_hi,
+                    remote_change_seq
              FROM topics
              WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3",
         )
@@ -1457,15 +1501,22 @@ fn read_topic_row_any_in_tx(
     let deleted_at: Option<i64> = row.get(0).map_err(|e| e.to_string())?;
     let is_archived: i64 = row.get(1).map_err(|e| e.to_string())?;
     let remote_msg_count: Option<i64> = row.get(2).map_err(|e| e.to_string())?;
-    let cols = TopicDbColumns {
-        remote_msg_count: remote_msg_count.unwrap_or(0),
-        remote_epoch: row.get(3).map_err(|e| e.to_string())?,
-        remote_reset_seq: row.get(4).map_err(|e| e.to_string())?,
-        last_synced_seq: row.get(5).map_err(|e| e.to_string())?,
-        tail_lo: row.get(6).map_err(|e| e.to_string())?,
-        tail_seq: row.get(7).map_err(|e| e.to_string())?,
-        around_lo: row.get(8).map_err(|e| e.to_string())?,
-        around_hi: row.get(9).map_err(|e| e.to_string())?,
-    };
-    Ok(Some((deleted_at, is_archived != 0, remote_msg_count, cols)))
+    let state = TopicCacheState::from_db_columns(
+        remote_msg_count.unwrap_or(0),
+        row.get::<_, String>(3).map_err(|e| e.to_string())?,
+        row.get(4).map_err(|e| e.to_string())?,
+        row.get(5).map_err(|e| e.to_string())?,
+        row.get(6).map_err(|e| e.to_string())?,
+        row.get(7).map_err(|e| e.to_string())?,
+        row.get(8).map_err(|e| e.to_string())?,
+        row.get(9).map_err(|e| e.to_string())?,
+    );
+    let remote_change_seq: i64 = row.get(10).map_err(|e| e.to_string())?;
+    Ok(Some((
+        deleted_at,
+        is_archived != 0,
+        remote_msg_count,
+        remote_change_seq,
+        state,
+    )))
 }

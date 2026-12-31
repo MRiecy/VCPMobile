@@ -78,7 +78,7 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
 
   type SnapshotConsumer = (
     snapshot: SystemSnapshotDto,
-    options: { foregroundResume: boolean },
+    options: { foregroundResume: boolean; skipWindowReconcile?: boolean },
   ) => void;
   let snapshotConsumer: SnapshotConsumer | null = null;
   const registerSnapshotConsumer = (consumer: SnapshotConsumer): (() => void) => {
@@ -300,7 +300,7 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
 
   let logStatusRead = 0;
   const hydrateSystemStatus = async (
-    options: { foregroundResume?: boolean } = {},
+    options: { foregroundResume?: boolean; skipWindowReconcile?: boolean } = {},
   ): Promise<SystemSnapshotDto | null> => {
     const read = ++logStatusRead;
     const previousLogStatus = notificationStore.vcpStatus;
@@ -358,7 +358,10 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
       }
 
       if (snapshotConsumer) {
-        snapshotConsumer(snapshot, { foregroundResume: Boolean(options.foregroundResume) });
+        snapshotConsumer(snapshot, {
+          foregroundResume: Boolean(options.foregroundResume),
+          skipWindowReconcile: Boolean(options.skipWindowReconcile),
+        });
       } else {
         if (snapshot.hub) {
           const diff = hubStore.applyStatusSnapshot(snapshot.hub);

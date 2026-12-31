@@ -182,9 +182,11 @@ const logRow = computed(() => {
   };
 });
 
-const bulkRunning = computed(() => hubStore.isBulkRunning);
-const bulkPercent = computed(() => hubStore.bulkProgressPercent);
-const bulkSummaryText = computed(() => (hubStore.isBulkRunning ? hubStore.bulkProgressText : ''));
+const bulkRunning = computed(() => sheetOpen.value && hubStore.isBulkRunning);
+const bulkPercent = computed(() => (sheetOpen.value ? hubStore.bulkProgressPercent : 0));
+const bulkSummaryText = computed(() =>
+  sheetOpen.value && hubStore.isBulkRunning ? hubStore.bulkProgressText : '',
+);
 
 const triggerTooltip = computed(
   () => props.errorTooltip || coreStatus.value.message || statusConfig.value.text,

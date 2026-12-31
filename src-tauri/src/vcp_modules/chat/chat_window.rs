@@ -10,8 +10,7 @@ use super::{
 };
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::hub::ports::{
-    ActiveTopicView, EnsureOutcome, HubReadPort, OrdinalRange, TopicCacheState, TopicDbColumns,
-    WindowReadIntent,
+    ActiveTopicView, EnsureOutcome, HubReadPort, OrdinalRange, TopicCacheState, WindowReadIntent,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{sqlite::SqliteRow, FromRow, QueryBuilder, Row, Sqlite, SqliteConnection};
@@ -23,7 +22,7 @@ const CAPACITY: usize = 500;
 const BEFORE_ANCHOR: usize = 12;
 const AFTER_ANCHOR: usize = 8;
 
-#[derive(Clone, FromRow)]
+#[derive(Clone)]
 struct Member {
     id: String,
     timestamp: i64,
@@ -32,6 +31,37 @@ struct Member {
     content_hash: String,
     finish_reason: Option<String>,
     updated_at: i64,
+}
+
+/// Pure covering-index row mapped directly from `idx_messages_window_order`
+/// without reading main-table `messages` pages.
+#[derive(FromRow)]
+struct IndexedMemberRow {
+    id: String,
+    timestamp: i64,
+    sort_ordinal: i64,
+    content_hash: String,
+    finish_reason: Option<String>,
+    updated_at: i64,
+}
+
+impl From<IndexedMemberRow> for Member {
+    fn from(row: IndexedMemberRow) -> Self {
+        let (remote_ordinal, sync_origin) = if row.sort_ordinal == NULL_REMOTE_ORDINAL_SORT_KEY {
+            (None, "local".to_string())
+        } else {
+            (Some(row.sort_ordinal), "hub".to_string())
+        };
+        Self {
+            id: row.id,
+            timestamp: row.timestamp,
+            remote_ordinal,
+            sync_origin,
+            content_hash: row.content_hash,
+            finish_reason: row.finish_reason,
+            updated_at: row.updated_at,
+        }
+    }
 }
 
 impl Member {
@@ -177,7 +207,7 @@ async fn select_members(
     limit: usize,
 ) -> Result<Vec<Member>, sqlx::Error> {
     let mut q = QueryBuilder::<Sqlite>::new(
-        "SELECT msg_id AS id, timestamp, remote_ordinal, sync_origin, content_hash, finish_reason, updated_at FROM messages WHERE owner_type = ",
+        "SELECT msg_id AS id, timestamp, COALESCE(remote_ordinal, 9223372036854775807) AS sort_ordinal, content_hash, finish_reason, updated_at FROM messages WHERE owner_type = ",
     );
     q.push_bind(&key.owner_type)
         .push(" AND owner_id = ")
@@ -191,24 +221,23 @@ async fn select_members(
                 range,
                 include_local: true,
             } => {
-                q.push(" AND ((remote_ordinal BETWEEN ")
+                q.push(" AND COALESCE(remote_ordinal, 9223372036854775807) >= ")
                     .push_bind(range.lo)
-                    .push(" AND ")
+                    .push(" AND (COALESCE(remote_ordinal, 9223372036854775807) <= ")
                     .push_bind(range.hi)
-                    .push(") OR (sync_origin = 'local' AND remote_ordinal IS NULL))");
+                    .push(" OR COALESCE(remote_ordinal, 9223372036854775807) = 9223372036854775807)");
             }
             SegmentClamp::Range {
                 range,
                 include_local: false,
             } => {
-                q.push(" AND (remote_ordinal BETWEEN ")
+                q.push(" AND COALESCE(remote_ordinal, 9223372036854775807) BETWEEN ")
                     .push_bind(range.lo)
                     .push(" AND ")
-                    .push_bind(range.hi)
-                    .push(")");
+                    .push_bind(range.hi);
             }
             SegmentClamp::LocalOnly => {
-                q.push(" AND (sync_origin = 'local' AND remote_ordinal IS NULL)");
+                q.push(" AND COALESCE(remote_ordinal, 9223372036854775807) = 9223372036854775807");
             }
         }
     }
@@ -250,7 +279,8 @@ async fn select_members(
     })
     .push(" LIMIT ")
     .push_bind(limit as i64);
-    let mut members: Vec<Member> = q.build_query_as().fetch_all(conn).await?;
+    let indexed: Vec<IndexedMemberRow> = q.build_query_as().fetch_all(conn).await?;
+    let mut members: Vec<Member> = indexed.into_iter().map(Member::from).collect();
     if !ascending {
         members.reverse();
     }
@@ -337,18 +367,16 @@ async fn select_window(
         unread_count: row.get("unread_count"),
     };
     let remote_msg_count: Option<i64> = row.try_get("remote_msg_count").ok().flatten();
-    let cache_state: Option<TopicCacheState> = remote_msg_count.map(|count| {
-        TopicCacheState::from_db(TopicDbColumns {
-            remote_msg_count: count,
-            remote_epoch: row.try_get("remote_epoch").unwrap_or_default(),
-            remote_reset_seq: row.try_get("remote_reset_seq").unwrap_or(0),
-            last_synced_seq: row.try_get("last_synced_seq").unwrap_or(0),
-            tail_lo: row.try_get("tail_lo").ok().flatten(),
-            tail_seq: row.try_get("tail_seq").unwrap_or(0),
-            around_lo: row.try_get("around_lo").ok().flatten(),
-            around_hi: row.try_get("around_hi").ok().flatten(),
-        })
-    });
+    let cache_state: Option<TopicCacheState> = TopicCacheState::from_optional_db_columns(
+        remote_msg_count,
+        row.try_get::<String, _>("remote_epoch").unwrap_or_default(),
+        row.try_get("remote_reset_seq").unwrap_or(0),
+        row.try_get("last_synced_seq").unwrap_or(0),
+        row.try_get("tail_lo").ok().flatten(),
+        row.try_get("tail_seq").unwrap_or(0),
+        row.try_get("around_lo").ok().flatten(),
+        row.try_get("around_hi").ok().flatten(),
+    );
     let is_hub_topic = cache_state.is_some();
 
     let mut effective_anchor: Option<String> = match read {
@@ -384,9 +412,7 @@ async fn select_window(
     } else if is_around {
         true
     } else {
-        effective_anchor.is_some()
-            || previous.is_some_and(|p| p.pinned)
-            || matches!(read, WindowRead::Older { pin: true, .. })
+        effective_anchor.is_some() || previous.is_some_and(|p| p.pinned)
     };
 
     // Always resolve Older/Newer cursors from live SQLite rows in the current read transaction
@@ -619,8 +645,9 @@ async fn select_window(
             .map_err(|e| e.to_string())?
     };
 
+    let mut evicted_newer_for_capacity = false;
     if !stale_paging_cursor {
-        if let WindowRead::Older { before, .. } = read {
+        if let WindowRead::Older { pin: _pin, before } = read {
             let (ord, ts) = match older_cursor_live {
                 Some((ord, ts, _)) => (ord.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY), ts),
                 None => (NULL_REMOTE_ORDINAL_SORT_KEY, before.timestamp),
@@ -640,6 +667,7 @@ async fn select_window(
             if page.len() > CAPACITY {
                 page.truncate(CAPACITY);
                 pinned = true;
+                evicted_newer_for_capacity = true;
             }
             members = page;
         }
@@ -729,9 +757,11 @@ async fn select_window(
         }
         _ => true,
     };
-    if is_newer && !has_newer && at_true_tail {
+    if !evicted_newer_for_capacity && !has_newer && at_true_tail && members.len() <= CAPACITY {
         pinned = false;
-        effective_anchor = None;
+        if is_newer {
+            effective_anchor = None;
+        }
     }
 
     let replacement_anchor_id = if anchor_removed {
@@ -955,9 +985,11 @@ async fn window_projection(
     )
     .await?;
     let member_ids = window.members.iter().map(|m| m.id.clone()).collect();
+    let projection_anchor = window.anchor.clone();
+    let retained_anchor = if window.pinned { window.anchor } else { None };
     let topic_key_for_hub = id.key.clone();
     let hub_pinned = window.pinned;
-    let hub_anchor = window.anchor.clone();
+    let hub_anchor = retained_anchor.clone();
     calls.finish_window_read(
         document_id,
         ticket,
@@ -965,7 +997,7 @@ async fn window_projection(
             id,
             members: window.members,
             pinned: window.pinned,
-            anchor: window.anchor.clone(),
+            anchor: retained_anchor,
         },
     )?;
     HubReadPort::set_active_topic_view(
@@ -984,7 +1016,7 @@ async fn window_projection(
         has_newer: window.has_newer,
         offline_gap_before: window.offline_gap_before,
         pinned: window.pinned,
-        anchor_id: window.anchor,
+        anchor_id: projection_anchor,
         anchor_removed: window.anchor_removed,
         replacement_anchor_id: window.replacement_anchor_id,
         topic_activity: window.activity,
@@ -1105,6 +1137,7 @@ pub struct PlaceholderFact {
 #[tauri::command]
 pub async fn resolve_chat_placeholders(
     db: tauri::State<'_, DbState>,
+    hub: tauri::State<'_, crate::vcp_modules::hub::HubRuntime>,
     keys: Vec<PlaceholderKey>,
 ) -> Result<Vec<PlaceholderFact>, String> {
     if keys.len() > CAPACITY {
@@ -1121,9 +1154,23 @@ pub async fn resolve_chat_placeholders(
          LEFT JOIN active_generations ag USING(owner_type,owner_id,topic_id,msg_id) ORDER BY k.ordinal")
         .bind(serde_json::to_string(&keys).map_err(|e|e.to_string())?)
         .fetch_all(&db.pool).await.map_err(|e|e.to_string())?;
+    let hub_runtime = hub.inner();
     Ok(keys
         .into_iter()
         .zip(states)
-        .map(|(key, state)| PlaceholderFact { key, state })
+        .map(|(key, mut state)| {
+            if state == "missing"
+                && HubReadPort::is_live_or_finalizing_turn(
+                    hub_runtime,
+                    &key.key.owner_type,
+                    &key.key.owner_id,
+                    &key.key.topic_id,
+                    &key.message_id,
+                )
+            {
+                state = "pending".to_string();
+            }
+            PlaceholderFact { key, state }
+        })
         .collect())
 }

@@ -21,8 +21,8 @@ pub mod types;
 #[allow(unused_imports)] // Exposed for IPC commands.rs
 pub use commands::{
     hub_cancel_bulk_cache, hub_clear_rejected_outbox, hub_download_attachment,
-    hub_get_bulk_progress, hub_get_cache_summary, hub_get_outbox_status,
-    hub_retry_rejected_outbox, hub_start_bulk_cache, hub_sync_now, hub_test_connection,
+    hub_get_cache_summary, hub_get_outbox_status, hub_retry_rejected_outbox, hub_start_bulk_cache,
+    hub_sync_now, hub_test_connection,
 };
 #[allow(unused_imports)] // Public facade ports for external VCP modules
 pub use ports::{

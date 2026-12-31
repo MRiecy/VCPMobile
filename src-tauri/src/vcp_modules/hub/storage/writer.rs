@@ -8,12 +8,32 @@
 
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::persistence::db_health;
+use crate::vcp_modules::topic_types::TopicKey;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
+
+/// Online submitted-question in-place promotion payload (`POST /hub/chat/submit` watermark receipt).
+#[derive(Debug, Clone)]
+pub struct SubmittedQuestionPromotion {
+    pub topic: TopicKey,
+    pub message_id: String,
+    pub hub_epoch: String,
+    pub history_reset_seq: i64,
+    pub remote_msg_count: i64,
+    pub topic_seq: i64,
+    pub question_ordinal: i64,
+}
+
+/// Outcome of [`HubWriteExecutor::promote_submitted_question`].
+#[derive(Debug, Clone, Copy)]
+pub struct SubmittedQuestionOutcome {
+    pub promoted: bool,
+    pub needs_refresh: bool,
+}
 
 /// Controls whether [`HubWriteExecutor::execute_tx`] commits or explicitly rolls back
 /// (without issuing a wasteful empty commit when a guard short-circuits).
@@ -206,6 +226,19 @@ impl HubWriteExecutor {
         durable
             .await
             .map_err(|e| format!("Hub rusqlite 持久化写任务异常 ({operation}): {e}"))?
+    }
+
+    /// Atomically promote a locally appended online user question to `sync_origin = 'hub'`
+    /// with its assigned `question_ordinal`, evicting any colliding stale `'hub'` occupant
+    /// and advancing `TopicCacheState` only when tail continuity holds.
+    pub async fn promote_submitted_question(
+        &self,
+        req: SubmittedQuestionPromotion,
+    ) -> Result<SubmittedQuestionOutcome, String> {
+        self.execute_tx("hub.promote_question", move |tx| {
+            super::message_repo::promote_submitted_question_in_tx(tx, &req)
+        })
+        .await
     }
 }
 

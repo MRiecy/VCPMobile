@@ -592,7 +592,10 @@ impl HubReconciler {
             Ok(ex) => ex,
             Err(err) => return ReconcileStepOutcome::RetryableError(err),
         };
-        let outcome = match apply_bootstrap(&executor, &db.pool, url_fp, &resp).await {
+        let bootstrap_res = apply_bootstrap(&executor, &db.pool, url_fp, &resp).await;
+        // Always invalidate entity caches even if a mid-stream bootstrap chunk returned Err.
+        invalidate_entity_caches(app);
+        let outcome = match bootstrap_res {
             Ok(o) => o,
             Err(err) => {
                 log::warn!("[HubReconciler] apply_bootstrap failed: {err}");
@@ -610,8 +613,6 @@ impl HubReconciler {
                 return ReconcileStepOutcome::RetryableError(err);
             }
         };
-
-        invalidate_entity_caches(app);
         for key in &outcome.soft_deleted_topics {
             observe_target_deletion(app, &DeleteScope::Topic(key.clone())).await;
         }
@@ -854,6 +855,7 @@ pub(crate) async fn refresh_active_topic(
         anchor_id: view.anchor_id.clone(),
         limit: DEFAULT_PAGE_LIMIT,
     };
+    let mut effective_history_reset = false;
     match runtime
         .paginator()
         .ensure_window_ready(
@@ -872,6 +874,7 @@ pub(crate) async fn refresh_active_topic(
             written_messages,
             ..
         }) => {
+            effective_history_reset = history_reset;
             runtime.emitter().emit(
                 app,
                 &HubEvent::TopicUpdated(HubTopicUpdatedEvent::from_key(
@@ -891,7 +894,7 @@ pub(crate) async fn refresh_active_topic(
     }
 
     if let Ok(scheduler) = runtime.ensure_scheduler(app) {
-        scheduler.request_active_topic(view.key, true);
+        scheduler.request_active_topic(view.key, effective_history_reset);
     }
 }
 

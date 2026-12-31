@@ -81,8 +81,11 @@ export function useChatScroll(options: UseChatScrollOptions) {
   const showScrollToBottom = ref(false);
   const scrollScene = ref<ScrollScene>("initial");
   const activeViewportMessageId = ref<string | null>(null);
-  const followingLatest = computed(() => !options.anchored?.value
-    && (scrollScene.value === "following" || scrollScene.value === "initial"));
+  const followingLatest = computed(() =>
+    !options.hasMoreNewer?.value
+    && (scrollScene.value === "following"
+      || (scrollScene.value === "initial" && !options.anchored?.value)),
+  );
   let readingAnchor: ViewportAnchor | null = null;
 
   let lastScrollHeight = 0;
@@ -154,7 +157,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
     if (!list) return;
     isUserDetaching = false;
     readingAnchor = null;
-    if (scrollOptions?.follow && !options.anchored?.value && !options.hasMoreNewer?.value) {
+    if (scrollOptions?.follow && !options.hasMoreNewer?.value) {
       scrollScene.value = "following";
       showScrollToBottom.value = false;
     }
@@ -188,7 +191,10 @@ export function useChatScroll(options: UseChatScrollOptions) {
     const list = messageListRef.value;
     if (!list) return null;
     return captureViewportAnchor(list, {
-      allowStickToBottom: allowStickToBottom && !options.anchored?.value,
+      allowStickToBottom:
+        allowStickToBottom
+        && !options.hasMoreNewer?.value
+        && (scrollScene.value === "following" || !options.anchored?.value),
     });
   };
 
@@ -210,7 +216,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
 
     const nearBottom = isNearBottom(list);
     if (scrollScene.value !== "loading-top") {
-      const nextScene = nearBottom && !options.anchored?.value ? "following" : "free";
+      const nextScene = nearBottom && !options.hasMoreNewer?.value ? "following" : "free";
       scrollScene.value = nextScene;
       if (nextScene === "following") readingAnchor = null;
     }
@@ -316,7 +322,6 @@ export function useChatScroll(options: UseChatScrollOptions) {
         const reachedLiveTail = Boolean(
           currentList
           && !options.hasMoreNewer?.value
-          && !options.anchored?.value
           && isNearBottom(currentList),
         );
         scrollScene.value = reachedLiveTail ? "following" : "free";
@@ -364,8 +369,9 @@ export function useChatScroll(options: UseChatScrollOptions) {
     if (scrollScene.value !== "initial" || isLoadingHistory.value) return;
     const list = messageListRef.value;
     if (messageCount.value > 0) {
-      if (!options.anchored?.value) scrollToBottom(false);
-      scrollScene.value = options.anchored?.value ? "free" : "following";
+      const startFree = Boolean(options.anchored?.value || options.hasMoreNewer?.value);
+      if (!startFree) scrollToBottom(false);
+      scrollScene.value = startFree ? "free" : "following";
       if (list) syncScrollToBottom(list);
       triggerAutoLoadMoreWithDebounce();
     } else {
@@ -550,7 +556,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
       // 但若用户正在上滑惯性滚动（scrollTop 仍在减小），即使尚未离开 150px 缓冲区也不得抢先回正为 following。
       if (
         nearBottom
-        && !options.anchored?.value
+        && !options.hasMoreNewer?.value
         && scrollScene.value === "free"
         && !isUserDetaching
         && !movedTowardHistory
@@ -702,7 +708,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
       scrollScene.value === "free"
       && !lastTouchMovedTowardHistory
       && isNearBottom(list)
-      && !options.anchored?.value
+      && !options.hasMoreNewer?.value
     ) {
       scrollScene.value = "following";
       readingAnchor = null;

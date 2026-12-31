@@ -12,15 +12,18 @@
 //! - Atomic single-transaction `historyReset` (`purge + upsert` in ONE tx for `Latest`/`Around`).
 
 use super::cas_resolver::{resolve_cas_attachments_for_batch, ResolvedCasAttachment};
-use super::writer::{HubWriteExecutor, TxControl};
+use super::writer::{
+    HubWriteExecutor, SubmittedQuestionOutcome, SubmittedQuestionPromotion, TxControl,
+};
 use crate::vcp_modules::content_parser::ContentBlock;
 use crate::vcp_modules::hub::shield::{
-    check_gen_unlocked, DestructiveGenToken, TopicDestructiveGen, TopicWriteGuard,
-    TopicWriteGuardOutcome,
+    active_generation_ids_in_tx, check_gen_unlocked, has_pending_topic_destructive_outbox_in_tx,
+    pending_outbox_message_ids_in_tx, read_live_topic_state_and_seq_in_tx, DestructiveGenToken,
+    TopicDestructiveGen, TopicWriteGuard, TopicWriteGuardOutcome,
 };
 use crate::vcp_modules::hub::state::{
-    decide_topic_transition, SliceDirection, TopicCacheState, TopicDbColumns,
-    TopicTransitionDecision, TopicTransitionEvent, WatermarkVersion,
+    decide_topic_transition, OrdinalRange, SliceDirection, TopicCacheState,
+    TopicTransitionDecision, TopicTransitionEvent, VersionOrder, WatermarkVersion,
 };
 use crate::vcp_modules::hub::types::{
     HubAttachmentDto, HubLiveReferenceDto, HubMessageDto, HubTopicMessagesResponse,
@@ -34,6 +37,7 @@ use rusqlite::{ToSql, Transaction};
 use sqlx::{Row, SqlitePool};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
 // Fixed chunk sizes so `prepare_cached` caches at most 2 SQL variants per table
 // (full chunk + 1-row tail), preventing rusqlite's 16-slot statement cache thrashing.
@@ -164,20 +168,21 @@ pub async fn read_hub_topic_cache_record(
     let Some(remote_count) = remote_msg_count else {
         return Ok(None);
     };
-    let cols = TopicDbColumns {
-        remote_msg_count: remote_count,
-        remote_epoch: row.try_get("remote_epoch").map_err(|e| e.to_string())?,
-        remote_reset_seq: row.try_get("remote_reset_seq").map_err(|e| e.to_string())?,
-        last_synced_seq: row.try_get("last_synced_seq").map_err(|e| e.to_string())?,
-        tail_lo: row.try_get("tail_lo").map_err(|e| e.to_string())?,
-        tail_seq: row.try_get("tail_seq").map_err(|e| e.to_string())?,
-        around_lo: row.try_get("around_lo").map_err(|e| e.to_string())?,
-        around_hi: row.try_get("around_hi").map_err(|e| e.to_string())?,
-    };
+    let state = TopicCacheState::from_db_columns(
+        remote_count,
+        row.try_get::<String, _>("remote_epoch")
+            .map_err(|e| e.to_string())?,
+        row.try_get("remote_reset_seq").map_err(|e| e.to_string())?,
+        row.try_get("last_synced_seq").map_err(|e| e.to_string())?,
+        row.try_get("tail_lo").map_err(|e| e.to_string())?,
+        row.try_get("tail_seq").map_err(|e| e.to_string())?,
+        row.try_get("around_lo").map_err(|e| e.to_string())?,
+        row.try_get("around_hi").map_err(|e| e.to_string())?,
+    );
     let remote_change_seq: i64 = row.try_get("remote_change_seq").map_err(|e| e.to_string())?;
     let is_archived: i64 = row.try_get("is_archived").unwrap_or(0);
     Ok(Some(TopicCacheRecord {
-        state: TopicCacheState::from_db(cols),
+        state,
         remote_change_seq,
         is_archived: is_archived != 0,
     }))
@@ -509,6 +514,7 @@ pub async fn apply_turn_end(
                     version,
                     remote_ordinal: msg_owned.remote_ordinal,
                     topic_seq,
+                    remote_change_seq: snap.remote_change_seq,
                 },
             );
 
@@ -626,6 +632,202 @@ pub async fn apply_turn_end(
             )))
         })
         .await
+}
+
+/// Transactional implementation of [`HubWriteExecutor::promote_submitted_question`].
+pub(crate) fn promote_submitted_question_in_tx(
+    tx: &Transaction<'_>,
+    req: &SubmittedQuestionPromotion,
+) -> Result<TxControl<SubmittedQuestionOutcome>, String> {
+    if !req.topic.is_valid() || req.message_id.trim().is_empty() || req.question_ordinal < 0 {
+        return Ok(TxControl::Rollback(SubmittedQuestionOutcome {
+            promoted: false,
+            needs_refresh: false,
+        }));
+    }
+
+    let Some((mut current_state, remote_change_seq)) =
+        read_live_topic_state_and_seq_in_tx(tx, &req.topic)?
+    else {
+        return Ok(TxControl::Rollback(SubmittedQuestionOutcome {
+            promoted: false,
+            needs_refresh: false,
+        }));
+    };
+    let old_remote_count = current_state.remote_count();
+
+    if has_pending_topic_destructive_outbox_in_tx(tx, &req.topic)? {
+        return Ok(TxControl::Rollback(SubmittedQuestionOutcome {
+            promoted: false,
+            needs_refresh: true,
+        }));
+    }
+
+    let incoming_version = (!req.hub_epoch.trim().is_empty() || req.history_reset_seq > 0)
+        .then(|| WatermarkVersion::new(&req.hub_epoch, req.history_reset_seq));
+
+    let mut purged_on_reset = false;
+    if let Some(ref v) = incoming_version {
+        match current_state.version().compare_incoming(v) {
+            VersionOrder::Stale => {
+                return Ok(TxControl::Rollback(SubmittedQuestionOutcome {
+                    promoted: false,
+                    needs_refresh: false,
+                }));
+            }
+            VersionOrder::ForwardReset => {
+                purge_remote_messages_in_tx(tx, &req.topic, false)?;
+                current_state = TopicCacheState::Empty {
+                    version: current_state.version().adopt(v),
+                    remote_count: if req.question_ordinal == 0 {
+                        0
+                    } else {
+                        req.question_ordinal
+                    },
+                };
+                purged_on_reset = true;
+            }
+            VersionOrder::Same => {}
+        }
+    }
+
+    let (_, non_delete_shield) = pending_outbox_message_ids_in_tx(tx, &req.topic)?;
+    let active_gens = active_generation_ids_in_tx(tx, &req.topic)?;
+
+    // Pre-evict any stale `'hub'` occupant colliding on `req.question_ordinal`.
+    let occupant: Option<(String, String)> = {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT msg_id, sync_origin FROM messages
+                 WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3
+                   AND deleted_at IS NULL AND remote_ordinal = ?4",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query(rusqlite::params![
+                &req.topic.owner_type,
+                &req.topic.owner_id,
+                &req.topic.topic_id,
+                req.question_ordinal
+            ])
+            .map_err(|e| e.to_string())?;
+        match rows.next().map_err(|e| e.to_string())? {
+            Some(row) => Some((
+                row.get(0).map_err(|e| e.to_string())?,
+                row.get(1).map_err(|e| e.to_string())?,
+            )),
+            None => None,
+        }
+    };
+    if let Some((occ_id, occ_origin)) = occupant {
+        if occ_id != req.message_id {
+            if occ_origin == "hub"
+                && !active_gens.contains(&occ_id)
+                && !non_delete_shield.contains(&occ_id)
+            {
+                delete_hub_messages_by_ids_in_tx(
+                    tx,
+                    &req.topic,
+                    std::slice::from_ref(&occ_id),
+                    &non_delete_shield,
+                )?;
+            } else {
+                return Ok(TxControl::Rollback(SubmittedQuestionOutcome {
+                    promoted: false,
+                    needs_refresh: true,
+                }));
+            }
+        }
+    }
+
+    // In-place promotion of `req.message_id` to `sync_origin = 'hub', remote_ordinal = question_ordinal`.
+    let promoted_ts: Option<i64> = {
+        let mut stmt = tx
+            .prepare_cached(
+                "UPDATE messages
+                 SET sync_origin = 'hub',
+                     remote_ordinal = ?1
+                 WHERE owner_type = ?2 AND owner_id = ?3 AND topic_id = ?4 AND msg_id = ?5
+                   AND deleted_at IS NULL
+                 RETURNING MAX(updated_at, timestamp)",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query(rusqlite::params![
+                req.question_ordinal,
+                &req.topic.owner_type,
+                &req.topic.owner_id,
+                &req.topic.topic_id,
+                &req.message_id
+            ])
+            .map_err(|e| e.to_string())?;
+        match rows.next().map_err(|e| e.to_string())? {
+            Some(row) => Some(row.get(0).map_err(|e| e.to_string())?),
+            None => None,
+        }
+    };
+    let Some(msg_activity_ts) = promoted_ts else {
+        return Ok(TxControl::Rollback(SubmittedQuestionOutcome {
+            promoted: false,
+            needs_refresh: true,
+        }));
+    };
+
+    let next_count = req
+        .remote_msg_count
+        .max(req.question_ordinal.saturating_add(1));
+    if !purged_on_reset && next_count < old_remote_count {
+        prune_out_of_bounds_hub_messages_in_tx(
+            tx,
+            &req.topic,
+            next_count,
+            Some(&non_delete_shield),
+        )?;
+    }
+
+    let effective_prev_change_seq = if purged_on_reset && req.question_ordinal == 0 {
+        0
+    } else {
+        remote_change_seq
+    };
+
+    let (next_state, needs_refresh) = match decide_topic_transition(
+        &current_state,
+        TopicTransitionEvent::LocalContinuationFork {
+            version: incoming_version,
+            remote_count: next_count,
+            topic_seq: req.topic_seq.max(0),
+            remote_change_seq: effective_prev_change_seq,
+            assigned_range: OrdinalRange::new(req.question_ordinal, req.question_ordinal),
+            is_new_fork_topic: false,
+        },
+    ) {
+        TopicTransitionDecision::Apply {
+            next_state,
+            needs_refresh,
+            ..
+        } => (next_state, needs_refresh),
+        _ => {
+            return Ok(TxControl::Rollback(SubmittedQuestionOutcome {
+                promoted: false,
+                needs_refresh: true,
+            }));
+        }
+    };
+
+    persist_topic_state_in_tx(
+        tx,
+        &req.topic,
+        &next_state,
+        req.topic_seq.max(0),
+        Some(msg_activity_ts),
+    )?;
+    recompute_topic_activity_in_tx(tx, &req.topic)?;
+
+    Ok(TxControl::Commit(SubmittedQuestionOutcome {
+        promoted: true,
+        needs_refresh,
+    }))
 }
 
 /// Apply one intermediate batch of messages for a large streamed bulk topic (`>= 2,500` rows).
@@ -983,53 +1185,95 @@ pub fn persist_topic_state_in_tx(
 
 pub fn recompute_topic_activity_in_tx(tx: &Transaction<'_>, key: &TopicKey) -> Result<(), String> {
     tx.prepare_cached(
-        "UPDATE topics
+        "WITH msg_agg AS (
+             SELECT
+                 COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END), 0) AS live_total,
+                 COALESCE(SUM(CASE WHEN sync_origin = 'local' AND remote_ordinal IS NULL AND deleted_at IS NULL THEN 1 ELSE 0 END), 0) AS live_local,
+                 COALESCE(SUM(CASE WHEN remote_ordinal IS NOT NULL AND deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS deleted_remote,
+                 COALESCE(MAX(CASE WHEN deleted_at IS NULL THEN updated_at END), 0) AS max_live_updated_at
+             FROM messages
+             WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3
+         )
+         UPDATE topics
          SET
              msg_count = CASE
-                 WHEN remote_msg_count IS NOT NULL THEN MAX(
-                     0,
-                     remote_msg_count
-                     + COALESCE((
-                         SELECT SUM(CASE WHEN m.sync_origin = 'local' AND m.remote_ordinal IS NULL AND m.deleted_at IS NULL THEN 1 ELSE 0 END)
-                         FROM messages m
-                         WHERE m.owner_type = topics.owner_type
-                           AND m.owner_id = topics.owner_id
-                           AND m.topic_id = topics.topic_id
-                     ), 0)
-                     - COALESCE((
-                         SELECT SUM(CASE WHEN m.remote_ordinal IS NOT NULL AND m.deleted_at IS NOT NULL THEN 1 ELSE 0 END)
-                         FROM messages m
-                         WHERE m.owner_type = topics.owner_type
-                           AND m.owner_id = topics.owner_id
-                           AND m.topic_id = topics.topic_id
-                     ), 0)
-                 )
-                 ELSE COALESCE((
-                     SELECT COUNT(*)
-                     FROM messages m
-                     WHERE m.owner_type = topics.owner_type
-                       AND m.owner_id = topics.owner_id
-                       AND m.topic_id = topics.topic_id
-                       AND m.deleted_at IS NULL
-                 ), 0)
+                 WHEN topics.remote_msg_count IS NOT NULL
+                     THEN MAX(0, topics.remote_msg_count + msg_agg.live_local - msg_agg.deleted_remote)
+                 ELSE msg_agg.live_total
              END,
-             last_message_updated_at = MAX(
-                 COALESCE((
-                     SELECT MAX(m.updated_at)
-                     FROM messages m
-                     WHERE m.owner_type = topics.owner_type
-                       AND m.owner_id = topics.owner_id
-                       AND m.topic_id = topics.topic_id
-                       AND m.deleted_at IS NULL
-                 ), 0),
-                 remote_last_message_at
-             )
-         WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3",
+             last_message_updated_at = MAX(msg_agg.max_live_updated_at, topics.remote_last_message_at)
+         FROM msg_agg
+         WHERE topics.owner_type = ?1 AND topics.owner_id = ?2 AND topics.topic_id = ?3",
     )
     .map_err(|e| e.to_string())?
     .execute(rusqlite::params![&key.owner_type, &key.owner_id, &key.topic_id])
     .map_err(|e| format!("重算话题计数失败 ({}): {e}", key.topic_id))?;
     Ok(())
+}
+
+/// Physically delete out-of-bounds remote (`'hub'`) messages with `remote_ordinal >= new_remote_count`
+/// when `remote_msg_count` shrinks (even when `history_reset == false`), cascading `render_cache`,
+/// `message_attachments`, `message_live_references`, and `messages_fts`.
+pub fn prune_out_of_bounds_hub_messages_in_tx(
+    tx: &Transaction<'_>,
+    key: &TopicKey,
+    new_remote_count: i64,
+    non_delete_shield: Option<&HashSet<String>>,
+) -> Result<usize, String> {
+    let bound = new_remote_count.max(0);
+    if let Some(shield) = non_delete_shield.filter(|s| !s.is_empty()) {
+        let shield_refs: Vec<&str> = shield.iter().map(String::as_str).collect();
+        let shield_json = encode_json_str_array(&shield_refs)?;
+        let deleted = tx
+            .prepare_cached(
+                "DELETE FROM messages
+                 WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3
+                   AND sync_origin = 'hub'
+                   AND remote_ordinal >= ?4
+                   AND msg_id NOT IN (SELECT value FROM json_each(?5))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM active_generations ag
+                       WHERE ag.owner_type = messages.owner_type
+                         AND ag.owner_id = messages.owner_id
+                         AND ag.topic_id = messages.topic_id
+                         AND ag.msg_id = messages.msg_id
+                   )",
+            )
+            .map_err(|e| e.to_string())?
+            .execute(rusqlite::params![
+                &key.owner_type,
+                &key.owner_id,
+                &key.topic_id,
+                bound,
+                &shield_json
+            ])
+            .map_err(|e| format!("裁剪越界远端消息失败 ({}): {e}", key.topic_id))?;
+        return Ok(deleted);
+    }
+
+    let deleted = tx
+        .prepare_cached(
+            "DELETE FROM messages
+             WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3
+               AND sync_origin = 'hub'
+               AND remote_ordinal >= ?4
+               AND NOT EXISTS (
+                   SELECT 1 FROM active_generations ag
+                   WHERE ag.owner_type = messages.owner_type
+                     AND ag.owner_id = messages.owner_id
+                     AND ag.topic_id = messages.topic_id
+                     AND ag.msg_id = messages.msg_id
+               )",
+        )
+        .map_err(|e| e.to_string())?
+        .execute(rusqlite::params![
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id,
+            bound
+        ])
+        .map_err(|e| format!("裁剪越界远端消息失败 ({}): {e}", key.topic_id))?;
+    Ok(deleted)
 }
 
 /// Physically purge remote (`'hub'`) cached messages in a topic while preserving unsynced
@@ -1352,193 +1596,221 @@ pub fn upsert_hub_messages_in_tx(
         })
         .collect();
 
-    // 1b. Pre-resolve live `remote_ordinal` collisions against `idx_messages_topic_remote_ordinal_unique`:
-    //     - If an unrelated stale hub row currently holds an incoming ordinal, delete it first
-    //       (or skip the conflicting incoming row if the occupant is shielded/active_gen).
-    //     - If another row in THIS SAME batch currently holds an incoming ordinal (ordinal shift),
-    //       temporarily park it at `ord + 1_000_000_000_000` (satisfies `CHECK(remote_ordinal >= 0)`)
-    //       until step 4 writes its final ordinal.
-    let incoming_owner_by_ord: HashMap<i64, &str> = deduped
-        .iter()
-        .map(|m| (m.remote_ordinal, m.id.as_str()))
-        .collect();
-    let incoming_ordinals: Vec<i64> = incoming_owner_by_ord.keys().copied().collect();
-    let incoming_ords_json = encode_json_i64_array(&incoming_ordinals)?;
-    let incoming_id_set: HashSet<&str> = deduped.iter().map(|m| m.id.as_str()).collect();
-
-    let mut park_ids: Vec<(String, i64)> = Vec::new();
-    let mut evict_stale_ids: Vec<String> = Vec::new();
-    let mut blocked_incoming_ords: HashSet<i64> = HashSet::new();
-    {
-        let mut stmt = tx
+    // 1a. Fast O(1) PK probe: if the topic currently holds ZERO message rows (`existing_count == 0`,
+    //     e.g. cold-start Bulk or initial Latest hydration), short-circuit all 4 `json_each`
+    //     collision & diff pre-queries completely!
+    let topic_has_existing_messages: bool = {
+        let exists: i64 = tx
             .prepare_cached(
-                "SELECT msg_id, remote_ordinal FROM messages
-                 WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3
-                   AND deleted_at IS NULL
-                   AND remote_ordinal IN (SELECT value FROM json_each(?4))",
+                "SELECT EXISTS(
+                     SELECT 1 FROM messages
+                     WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3
+                 )",
+            )
+            .map_err(|e| e.to_string())?
+            .query_row(
+                rusqlite::params![&key.owner_type, &key.owner_id, &key.topic_id],
+                |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        let mut rows = stmt
-            .query(rusqlite::params![
-                &key.owner_type,
-                &key.owner_id,
-                &key.topic_id,
-                &incoming_ords_json
-            ])
-            .map_err(|e| e.to_string())?;
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let existing_id: String = row.get(0).map_err(|e| e.to_string())?;
-            let ord: i64 = row.get(1).map_err(|e| e.to_string())?;
-            if incoming_owner_by_ord.get(&ord) == Some(&existing_id.as_str()) {
-                continue;
-            }
-            if incoming_id_set.contains(existing_id.as_str()) {
-                park_ids.push((existing_id, ord));
-            } else if active_gens.contains(&existing_id)
-                || non_delete_protected_msg_ids.contains(&existing_id)
-            {
-                blocked_incoming_ords.insert(ord);
-            } else {
-                evict_stale_ids.push(existing_id);
-            }
-        }
-    }
-    if !evict_stale_ids.is_empty() {
-        delete_hub_messages_by_ids_in_tx(tx, key, &evict_stale_ids, non_delete_protected_msg_ids)?;
-    }
-    if !park_ids.is_empty() {
-        let mut park_stmt = tx
-            .prepare_cached(
-                "UPDATE messages SET remote_ordinal = ?1
-                 WHERE owner_type = ?2 AND owner_id = ?3 AND topic_id = ?4 AND msg_id = ?5",
-            )
-            .map_err(|e| e.to_string())?;
-        for (idx, (id, ord)) in park_ids.iter().enumerate() {
-            let parked_ord = 1_000_000_000_000_i64
-                .saturating_add(*ord)
-                .saturating_add(idx as i64);
-            park_stmt
-                .execute(rusqlite::params![
-                    parked_ord,
-                    &key.owner_type,
-                    &key.owner_id,
-                    &key.topic_id,
-                    id
-                ])
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    if !blocked_incoming_ords.is_empty() {
-        deduped.retain(|m| !blocked_incoming_ords.contains(&m.remote_ordinal));
-        if deduped.is_empty() {
-            return Ok(0);
-        }
-    }
-
-    // 2. Single-statement `json_each` prefetch of existing rows & child tables.
-    let msg_id_refs: Vec<&str> = deduped.iter().map(|m| m.id.as_str()).collect();
-    let msg_ids_json = encode_json_str_array(&msg_id_refs)?;
+        exists != 0
+    };
 
     let mut existing_msgs: HashMap<String, ExistingMsgRow> = HashMap::new();
-    {
-        let mut stmt = tx
-            .prepare_cached(
-                "SELECT msg_id, rowid, content, content_hash, updated_at, finish_reason, remote_ordinal, deleted_at
-                 FROM messages
-                 WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3
-                   AND msg_id IN (SELECT value FROM json_each(?4))",
-            )
-            .map_err(|e| e.to_string())?;
-        let mut rows = stmt
-            .query(rusqlite::params![
-                &key.owner_type,
-                &key.owner_id,
-                &key.topic_id,
-                &msg_ids_json
-            ])
-            .map_err(|e| e.to_string())?;
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let id: String = row.get(0).map_err(|e| e.to_string())?;
-            existing_msgs.insert(
-                id,
-                ExistingMsgRow {
-                    rowid: row.get(1).map_err(|e| e.to_string())?,
-                    content: row.get(2).map_err(|e| e.to_string())?,
-                    content_hash: row.get(3).map_err(|e| e.to_string())?,
-                    updated_at: row.get(4).map_err(|e| e.to_string())?,
-                    finish_reason: row.get(5).map_err(|e| e.to_string())?,
-                    remote_ordinal: row.get(6).map_err(|e| e.to_string())?,
-                    deleted_at: row.get(7).map_err(|e| e.to_string())?,
-                },
-            );
-        }
-    }
-
     let mut existing_atts: HashMap<String, Vec<AttTuple>> = HashMap::new();
     let mut existing_refs: HashMap<String, Vec<RefTuple>> = HashMap::new();
-    if !existing_msgs.is_empty() {
-        let existing_id_refs: Vec<&str> = existing_msgs.keys().map(String::as_str).collect();
-        let existing_ids_json = encode_json_str_array(&existing_id_refs)?;
 
+    if topic_has_existing_messages {
+        // 1b. Pre-resolve live `remote_ordinal` collisions against `idx_messages_topic_remote_ordinal_unique`:
+        //     - If an unrelated stale hub row currently holds an incoming ordinal, delete it first
+        //       (or skip the conflicting incoming row if the occupant is shielded/active_gen).
+        //     - If another row in THIS SAME batch currently holds an incoming ordinal (ordinal shift),
+        //       temporarily park it at `ord + 1_000_000_000_000` (satisfies `CHECK(remote_ordinal >= 0)`)
+        //       until step 4 writes its final ordinal.
+        let incoming_owner_by_ord: HashMap<i64, &str> = deduped
+            .iter()
+            .map(|m| (m.remote_ordinal, m.id.as_str()))
+            .collect();
+        let incoming_ordinals: Vec<i64> = incoming_owner_by_ord.keys().copied().collect();
+        let incoming_ords_json = encode_json_i64_array(&incoming_ordinals)?;
+        let incoming_id_set: HashSet<&str> = deduped.iter().map(|m| m.id.as_str()).collect();
+
+        let mut park_ids: Vec<(String, i64)> = Vec::new();
+        let mut evict_stale_ids: Vec<String> = Vec::new();
+        let mut blocked_incoming_ords: HashSet<i64> = HashSet::new();
         {
-            let mut astmt = tx
+            let mut stmt = tx
                 .prepare_cached(
-                    "SELECT msg_id, attachment_order, hash, display_name,
-                            COALESCE(src, ''), COALESCE(status, ''), hidden_in_context
-                     FROM message_attachments
+                    "SELECT msg_id, remote_ordinal FROM messages
                      WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3
-                       AND msg_id IN (SELECT value FROM json_each(?4))
-                     ORDER BY msg_id, attachment_order ASC",
+                       AND deleted_at IS NULL
+                       AND remote_ordinal IN (SELECT value FROM json_each(?4))",
                 )
                 .map_err(|e| e.to_string())?;
-            let mut arows = astmt
+            let mut rows = stmt
                 .query(rusqlite::params![
                     &key.owner_type,
                     &key.owner_id,
                     &key.topic_id,
-                    &existing_ids_json
+                    &incoming_ords_json
                 ])
                 .map_err(|e| e.to_string())?;
-            while let Some(row) = arows.next().map_err(|e| e.to_string())? {
-                let id: String = row.get(0).map_err(|e| e.to_string())?;
-                existing_atts.entry(id).or_default().push(AttTuple {
-                    order: row.get(1).map_err(|e| e.to_string())?,
-                    hash: row.get(2).map_err(|e| e.to_string())?,
-                    display_name: row.get(3).map_err(|e| e.to_string())?,
-                    src: row.get(4).map_err(|e| e.to_string())?,
-                    status: row.get(5).map_err(|e| e.to_string())?,
-                    hidden_in_context: row.get::<_, i64>(6).map_err(|e| e.to_string())? != 0,
-                });
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let existing_id: String = row.get(0).map_err(|e| e.to_string())?;
+                let ord: i64 = row.get(1).map_err(|e| e.to_string())?;
+                if incoming_owner_by_ord.get(&ord) == Some(&existing_id.as_str()) {
+                    continue;
+                }
+                if incoming_id_set.contains(existing_id.as_str()) {
+                    park_ids.push((existing_id, ord));
+                } else if active_gens.contains(&existing_id)
+                    || non_delete_protected_msg_ids.contains(&existing_id)
+                {
+                    blocked_incoming_ords.insert(ord);
+                } else {
+                    evict_stale_ids.push(existing_id);
+                }
+            }
+        }
+        if !evict_stale_ids.is_empty() {
+            delete_hub_messages_by_ids_in_tx(
+                tx,
+                key,
+                &evict_stale_ids,
+                non_delete_protected_msg_ids,
+            )?;
+        }
+        if !park_ids.is_empty() {
+            let mut park_stmt = tx
+                .prepare_cached(
+                    "UPDATE messages SET remote_ordinal = ?1
+                     WHERE owner_type = ?2 AND owner_id = ?3 AND topic_id = ?4 AND msg_id = ?5",
+                )
+                .map_err(|e| e.to_string())?;
+            for (idx, (id, ord)) in park_ids.iter().enumerate() {
+                let parked_ord = 1_000_000_000_000_i64
+                    .saturating_add(*ord)
+                    .saturating_add(idx as i64);
+                park_stmt
+                    .execute(rusqlite::params![
+                        parked_ord,
+                        &key.owner_type,
+                        &key.owner_id,
+                        &key.topic_id,
+                        id
+                    ])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if !blocked_incoming_ords.is_empty() {
+            deduped.retain(|m| !blocked_incoming_ords.contains(&m.remote_ordinal));
+            if deduped.is_empty() {
+                return Ok(0);
             }
         }
 
+        // 2. Single-statement `json_each` prefetch of existing rows & child tables.
+        let msg_id_refs: Vec<&str> = deduped.iter().map(|m| m.id.as_str()).collect();
+        let msg_ids_json = encode_json_str_array(&msg_id_refs)?;
+
         {
-            let mut rstmt = tx
+            let mut stmt = tx
                 .prepare_cached(
-                    "SELECT msg_id, ref_order, display_name, source_path, live_source, hidden_in_context
-                     FROM message_live_references
+                    "SELECT msg_id, rowid, content, content_hash, updated_at, finish_reason, remote_ordinal, deleted_at
+                     FROM messages
                      WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3
-                       AND msg_id IN (SELECT value FROM json_each(?4))
-                     ORDER BY msg_id, ref_order ASC",
+                       AND msg_id IN (SELECT value FROM json_each(?4))",
                 )
                 .map_err(|e| e.to_string())?;
-            let mut rrows = rstmt
+            let mut rows = stmt
                 .query(rusqlite::params![
                     &key.owner_type,
                     &key.owner_id,
                     &key.topic_id,
-                    &existing_ids_json
+                    &msg_ids_json
                 ])
                 .map_err(|e| e.to_string())?;
-            while let Some(row) = rrows.next().map_err(|e| e.to_string())? {
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
                 let id: String = row.get(0).map_err(|e| e.to_string())?;
-                existing_refs.entry(id).or_default().push(RefTuple {
-                    order: row.get(1).map_err(|e| e.to_string())?,
-                    display_name: row.get(2).map_err(|e| e.to_string())?,
-                    source_path: row.get(3).map_err(|e| e.to_string())?,
-                    live_source: row.get(4).map_err(|e| e.to_string())?,
-                    hidden_in_context: row.get::<_, i64>(5).map_err(|e| e.to_string())? != 0,
-                });
+                existing_msgs.insert(
+                    id,
+                    ExistingMsgRow {
+                        rowid: row.get(1).map_err(|e| e.to_string())?,
+                        content: row.get(2).map_err(|e| e.to_string())?,
+                        content_hash: row.get(3).map_err(|e| e.to_string())?,
+                        updated_at: row.get(4).map_err(|e| e.to_string())?,
+                        finish_reason: row.get(5).map_err(|e| e.to_string())?,
+                        remote_ordinal: row.get(6).map_err(|e| e.to_string())?,
+                        deleted_at: row.get(7).map_err(|e| e.to_string())?,
+                    },
+                );
+            }
+        }
+
+        if !existing_msgs.is_empty() {
+            let existing_id_refs: Vec<&str> = existing_msgs.keys().map(String::as_str).collect();
+            let existing_ids_json = encode_json_str_array(&existing_id_refs)?;
+
+            {
+                let mut astmt = tx
+                    .prepare_cached(
+                        "SELECT msg_id, attachment_order, hash, display_name,
+                                COALESCE(src, ''), COALESCE(status, ''), hidden_in_context
+                         FROM message_attachments
+                         WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3
+                           AND msg_id IN (SELECT value FROM json_each(?4))
+                         ORDER BY msg_id, attachment_order ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let mut arows = astmt
+                    .query(rusqlite::params![
+                        &key.owner_type,
+                        &key.owner_id,
+                        &key.topic_id,
+                        &existing_ids_json
+                    ])
+                    .map_err(|e| e.to_string())?;
+                while let Some(row) = arows.next().map_err(|e| e.to_string())? {
+                    let id: String = row.get(0).map_err(|e| e.to_string())?;
+                    existing_atts.entry(id).or_default().push(AttTuple {
+                        order: row.get(1).map_err(|e| e.to_string())?,
+                        hash: row.get(2).map_err(|e| e.to_string())?,
+                        display_name: row.get(3).map_err(|e| e.to_string())?,
+                        src: row.get(4).map_err(|e| e.to_string())?,
+                        status: row.get(5).map_err(|e| e.to_string())?,
+                        hidden_in_context: row.get::<_, i64>(6).map_err(|e| e.to_string())? != 0,
+                    });
+                }
+            }
+
+            {
+                let mut rstmt = tx
+                    .prepare_cached(
+                        "SELECT msg_id, ref_order, display_name, source_path, live_source, hidden_in_context
+                         FROM message_live_references
+                         WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3
+                           AND msg_id IN (SELECT value FROM json_each(?4))
+                         ORDER BY msg_id, ref_order ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let mut rrows = rstmt
+                    .query(rusqlite::params![
+                        &key.owner_type,
+                        &key.owner_id,
+                        &key.topic_id,
+                        &existing_ids_json
+                    ])
+                    .map_err(|e| e.to_string())?;
+                while let Some(row) = rrows.next().map_err(|e| e.to_string())? {
+                    let id: String = row.get(0).map_err(|e| e.to_string())?;
+                    existing_refs.entry(id).or_default().push(RefTuple {
+                        order: row.get(1).map_err(|e| e.to_string())?,
+                        display_name: row.get(2).map_err(|e| e.to_string())?,
+                        source_path: row.get(3).map_err(|e| e.to_string())?,
+                        live_source: row.get(4).map_err(|e| e.to_string())?,
+                        hidden_in_context: row.get::<_, i64>(5).map_err(|e| e.to_string())? != 0,
+                    });
+                }
             }
         }
     }
@@ -1719,59 +1991,13 @@ pub fn upsert_hub_messages_in_tx(
     let mut rowids_by_msg_id: HashMap<String, i64> = HashMap::with_capacity(msg_upserts.len());
     let is_group_i32 = if is_group { 1_i32 } else { 0_i32 };
 
-    let full_msg_sql = build_multi_row_sql(
-        "INSERT INTO messages (
-            owner_type, owner_id, topic_id, msg_id, role, name, agent_id, content,
-            timestamp, is_group_message, group_id, finish_reason, content_hash,
-            created_at, updated_at, deleted_at, sync_origin, remote_ordinal
-         ) VALUES ",
-        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'hub', ?)",
-        MSG_FULL_CHUNK,
-        " ON CONFLICT(owner_type, owner_id, topic_id, msg_id) DO UPDATE SET
-            role = excluded.role,
-            name = excluded.name,
-            agent_id = excluded.agent_id,
-            content = excluded.content,
-            timestamp = excluded.timestamp,
-            is_group_message = excluded.is_group_message,
-            group_id = excluded.group_id,
-            finish_reason = excluded.finish_reason,
-            content_hash = excluded.content_hash,
-            updated_at = excluded.updated_at,
-            deleted_at = NULL,
-            sync_origin = 'hub',
-            remote_ordinal = excluded.remote_ordinal
-         RETURNING msg_id, rowid",
-    );
-    let single_msg_sql = build_multi_row_sql(
-        "INSERT INTO messages (
-            owner_type, owner_id, topic_id, msg_id, role, name, agent_id, content,
-            timestamp, is_group_message, group_id, finish_reason, content_hash,
-            created_at, updated_at, deleted_at, sync_origin, remote_ordinal
-         ) VALUES ",
-        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'hub', ?)",
-        1,
-        " ON CONFLICT(owner_type, owner_id, topic_id, msg_id) DO UPDATE SET
-            role = excluded.role,
-            name = excluded.name,
-            agent_id = excluded.agent_id,
-            content = excluded.content,
-            timestamp = excluded.timestamp,
-            is_group_message = excluded.is_group_message,
-            group_id = excluded.group_id,
-            finish_reason = excluded.finish_reason,
-            content_hash = excluded.content_hash,
-            updated_at = excluded.updated_at,
-            deleted_at = NULL,
-            sync_origin = 'hub',
-            remote_ordinal = excluded.remote_ordinal
-         RETURNING msg_id, rowid",
-    );
+    let full_msg_sql = full_msg_upsert_sql();
+    let single_msg_sql = single_msg_upsert_sql();
 
     let full_chunks = msg_upserts.chunks_exact(MSG_FULL_CHUNK);
     let remainder = full_chunks.remainder();
     for chunk in full_chunks {
-        let mut stmt = tx.prepare_cached(&full_msg_sql).map_err(|e| e.to_string())?;
+        let mut stmt = tx.prepare_cached(full_msg_sql).map_err(|e| e.to_string())?;
         let mut params: Vec<&dyn ToSql> = Vec::with_capacity(MSG_FULL_CHUNK * 16);
         for item in chunk {
             push_msg_params(&mut params, key, item, &is_group_i32, &group_id_val);
@@ -1787,7 +2013,7 @@ pub fn upsert_hub_messages_in_tx(
         }
     }
     if !remainder.is_empty() {
-        let mut stmt = tx.prepare_cached(&single_msg_sql).map_err(|e| e.to_string())?;
+        let mut stmt = tx.prepare_cached(single_msg_sql).map_err(|e| e.to_string())?;
         for item in remainder {
             let mut params: Vec<&dyn ToSql> = Vec::with_capacity(16);
             push_msg_params(&mut params, key, item, &is_group_i32, &group_id_val);
@@ -1842,18 +2068,13 @@ pub fn upsert_hub_messages_in_tx(
         .map_err(|e| e.to_string())?;
     }
     if !fts_with_rowids.is_empty() {
-        let full_fts_sql = build_multi_row_sql(
-            "INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id) VALUES ",
-            "(?, ?, ?, ?, ?, ?)",
-            FTS_FULL_CHUNK,
-            "",
-        );
+        let full_fts_sql = full_fts_insert_sql();
         let single_fts_sql =
             "INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
         let fts_chunks = fts_with_rowids.chunks_exact(FTS_FULL_CHUNK);
         let fts_rem = fts_chunks.remainder();
         for chunk in fts_chunks {
-            let mut stmt = tx.prepare_cached(&full_fts_sql).map_err(|e| e.to_string())?;
+            let mut stmt = tx.prepare_cached(full_fts_sql).map_err(|e| e.to_string())?;
             let mut params: Vec<&dyn ToSql> = Vec::with_capacity(FTS_FULL_CHUNK * 6);
             for (rid, id, content) in chunk {
                 params.push(rid);
@@ -1896,35 +2117,12 @@ pub fn upsert_hub_messages_in_tx(
                 )
             })
             .collect();
-        let att_cat_suffix = " ON CONFLICT(hash) DO UPDATE SET
-            mime_type = CASE
-                WHEN attachments.internal_path <> '' AND attachments.mime_type <> '' THEN attachments.mime_type
-                WHEN excluded.mime_type <> '' THEN excluded.mime_type
-                ELSE attachments.mime_type
-            END,
-            size = CASE
-                WHEN attachments.internal_path <> '' AND attachments.size > 0 THEN attachments.size
-                WHEN excluded.size > 0 THEN excluded.size
-                ELSE attachments.size
-            END,
-            internal_path = CASE WHEN attachments.internal_path <> '' THEN attachments.internal_path ELSE excluded.internal_path END,
-            updated_at = MAX(attachments.updated_at, excluded.updated_at)";
-        let full_cat_sql = build_multi_row_sql(
-            "INSERT INTO attachments (hash, mime_type, size, internal_path, created_at, updated_at) VALUES ",
-            "(?, ?, ?, ?, ?, ?)",
-            ATT_CAT_FULL_CHUNK,
-            att_cat_suffix,
-        );
-        let single_cat_sql = build_multi_row_sql(
-            "INSERT INTO attachments (hash, mime_type, size, internal_path, created_at, updated_at) VALUES ",
-            "(?, ?, ?, ?, ?, ?)",
-            1,
-            att_cat_suffix,
-        );
+        let full_cat_sql = full_att_catalog_upsert_sql();
+        let single_cat_sql = single_att_catalog_upsert_sql();
         let chunks = catalog_items.chunks_exact(ATT_CAT_FULL_CHUNK);
         let rem = chunks.remainder();
         for chunk in chunks {
-            let mut stmt = tx.prepare_cached(&full_cat_sql).map_err(|e| e.to_string())?;
+            let mut stmt = tx.prepare_cached(full_cat_sql).map_err(|e| e.to_string())?;
             let mut params: Vec<&dyn ToSql> = Vec::with_capacity(ATT_CAT_FULL_CHUNK * 6);
             for (hash, att, path, created, size_i64) in chunk {
                 params.push(*hash);
@@ -1939,7 +2137,7 @@ pub fn upsert_hub_messages_in_tx(
         }
         if !rem.is_empty() {
             let mut stmt = tx
-                .prepare_cached(&single_cat_sql)
+                .prepare_cached(single_cat_sql)
                 .map_err(|e| e.to_string())?;
             for (hash, att, path, created, size_i64) in rem {
                 stmt.execute(rusqlite::params![
@@ -1956,35 +2154,12 @@ pub fn upsert_hub_messages_in_tx(
     }
 
     if !att_upserts.is_empty() {
-        let ma_suffix = " ON CONFLICT(owner_type, owner_id, topic_id, msg_id, attachment_order) DO UPDATE SET
-            hash = excluded.hash,
-            display_name = excluded.display_name,
-            src = excluded.src,
-            status = excluded.status,
-            created_at = excluded.created_at,
-            hidden_in_context = excluded.hidden_in_context";
-        let full_ma_sql = build_multi_row_sql(
-            "INSERT INTO message_attachments (
-                owner_type, owner_id, topic_id, msg_id, hash, attachment_order,
-                display_name, src, status, created_at, hidden_in_context
-             ) VALUES ",
-            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            MA_FULL_CHUNK,
-            ma_suffix,
-        );
-        let single_ma_sql = build_multi_row_sql(
-            "INSERT INTO message_attachments (
-                owner_type, owner_id, topic_id, msg_id, hash, attachment_order,
-                display_name, src, status, created_at, hidden_in_context
-             ) VALUES ",
-            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            1,
-            ma_suffix,
-        );
+        let full_ma_sql = full_msg_att_upsert_sql();
+        let single_ma_sql = single_msg_att_upsert_sql();
         let chunks = att_upserts.chunks_exact(MA_FULL_CHUNK);
         let rem = chunks.remainder();
         for chunk in chunks {
-            let mut stmt = tx.prepare_cached(&full_ma_sql).map_err(|e| e.to_string())?;
+            let mut stmt = tx.prepare_cached(full_ma_sql).map_err(|e| e.to_string())?;
             let mut params: Vec<&dyn ToSql> = Vec::with_capacity(MA_FULL_CHUNK * 11);
             for item in chunk {
                 params.push(&key.owner_type);
@@ -2003,7 +2178,7 @@ pub fn upsert_hub_messages_in_tx(
                 .map_err(|e| format!("批量写入消息附件关联失败: {e}"))?;
         }
         if !rem.is_empty() {
-            let mut stmt = tx.prepare_cached(&single_ma_sql).map_err(|e| e.to_string())?;
+            let mut stmt = tx.prepare_cached(single_ma_sql).map_err(|e| e.to_string())?;
             for item in rem {
                 stmt.execute(rusqlite::params![
                     &key.owner_type,
@@ -2045,33 +2220,12 @@ pub fn upsert_hub_messages_in_tx(
 
     // 8. Live references
     if !ref_upserts.is_empty() {
-        let lr_suffix = " ON CONFLICT(owner_type, owner_id, topic_id, msg_id, ref_order) DO UPDATE SET
-            display_name = excluded.display_name,
-            source_path = excluded.source_path,
-            live_source = excluded.live_source,
-            hidden_in_context = excluded.hidden_in_context";
-        let full_lr_sql = build_multi_row_sql(
-            "INSERT INTO message_live_references (
-                owner_type, owner_id, topic_id, msg_id, ref_order,
-                display_name, source_path, live_source, hidden_in_context
-             ) VALUES ",
-            "(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            LR_FULL_CHUNK,
-            lr_suffix,
-        );
-        let single_lr_sql = build_multi_row_sql(
-            "INSERT INTO message_live_references (
-                owner_type, owner_id, topic_id, msg_id, ref_order,
-                display_name, source_path, live_source, hidden_in_context
-             ) VALUES ",
-            "(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            1,
-            lr_suffix,
-        );
+        let full_lr_sql = full_live_ref_upsert_sql();
+        let single_lr_sql = single_live_ref_upsert_sql();
         let chunks = ref_upserts.chunks_exact(LR_FULL_CHUNK);
         let rem = chunks.remainder();
         for chunk in chunks {
-            let mut stmt = tx.prepare_cached(&full_lr_sql).map_err(|e| e.to_string())?;
+            let mut stmt = tx.prepare_cached(full_lr_sql).map_err(|e| e.to_string())?;
             let mut params: Vec<&dyn ToSql> = Vec::with_capacity(LR_FULL_CHUNK * 9);
             for item in chunk {
                 params.push(&key.owner_type);
@@ -2088,7 +2242,7 @@ pub fn upsert_hub_messages_in_tx(
                 .map_err(|e| format!("批量写入实时引用失败: {e}"))?;
         }
         if !rem.is_empty() {
-            let mut stmt = tx.prepare_cached(&single_lr_sql).map_err(|e| e.to_string())?;
+            let mut stmt = tx.prepare_cached(single_lr_sql).map_err(|e| e.to_string())?;
             for item in rem {
                 stmt.execute(rusqlite::params![
                     &key.owner_type,
@@ -2165,4 +2319,163 @@ fn build_multi_row_sql(prefix: &str, tuple: &str, count: usize, suffix: &str) ->
     }
     sql.push_str(suffix);
     sql
+}
+
+const MSG_UPSERT_PREFIX: &str = "INSERT INTO messages (
+    owner_type, owner_id, topic_id, msg_id, role, name, agent_id, content,
+    timestamp, is_group_message, group_id, finish_reason, content_hash,
+    created_at, updated_at, deleted_at, sync_origin, remote_ordinal
+ ) VALUES ";
+const MSG_UPSERT_TUPLE: &str = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'hub', ?)";
+const MSG_UPSERT_SUFFIX: &str = " ON CONFLICT(owner_type, owner_id, topic_id, msg_id) DO UPDATE SET
+    role = excluded.role,
+    name = excluded.name,
+    agent_id = excluded.agent_id,
+    content = excluded.content,
+    timestamp = excluded.timestamp,
+    is_group_message = excluded.is_group_message,
+    group_id = excluded.group_id,
+    finish_reason = excluded.finish_reason,
+    content_hash = excluded.content_hash,
+    updated_at = excluded.updated_at,
+    deleted_at = NULL,
+    sync_origin = 'hub',
+    remote_ordinal = excluded.remote_ordinal
+ RETURNING msg_id, rowid";
+
+const ATT_CAT_SUFFIX: &str = " ON CONFLICT(hash) DO UPDATE SET
+    mime_type = CASE
+        WHEN attachments.internal_path <> '' AND attachments.mime_type <> '' THEN attachments.mime_type
+        WHEN excluded.mime_type <> '' THEN excluded.mime_type
+        ELSE attachments.mime_type
+    END,
+    size = CASE
+        WHEN attachments.internal_path <> '' AND attachments.size > 0 THEN attachments.size
+        WHEN excluded.size > 0 THEN excluded.size
+        ELSE attachments.size
+    END,
+    internal_path = CASE WHEN attachments.internal_path <> '' THEN attachments.internal_path ELSE excluded.internal_path END,
+    updated_at = MAX(attachments.updated_at, excluded.updated_at)";
+
+const MA_UPSERT_PREFIX: &str = "INSERT INTO message_attachments (
+    owner_type, owner_id, topic_id, msg_id, hash, attachment_order,
+    display_name, src, status, created_at, hidden_in_context
+ ) VALUES ";
+const MA_UPSERT_SUFFIX: &str = " ON CONFLICT(owner_type, owner_id, topic_id, msg_id, attachment_order) DO UPDATE SET
+    hash = excluded.hash,
+    display_name = excluded.display_name,
+    src = excluded.src,
+    status = excluded.status,
+    created_at = excluded.created_at,
+    hidden_in_context = excluded.hidden_in_context";
+
+const LR_UPSERT_PREFIX: &str = "INSERT INTO message_live_references (
+    owner_type, owner_id, topic_id, msg_id, ref_order,
+    display_name, source_path, live_source, hidden_in_context
+ ) VALUES ";
+const LR_UPSERT_SUFFIX: &str = " ON CONFLICT(owner_type, owner_id, topic_id, msg_id, ref_order) DO UPDATE SET
+    display_name = excluded.display_name,
+    source_path = excluded.source_path,
+    live_source = excluded.live_source,
+    hidden_in_context = excluded.hidden_in_context";
+
+fn full_msg_upsert_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        build_multi_row_sql(
+            MSG_UPSERT_PREFIX,
+            MSG_UPSERT_TUPLE,
+            MSG_FULL_CHUNK,
+            MSG_UPSERT_SUFFIX,
+        )
+    })
+}
+
+fn single_msg_upsert_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| build_multi_row_sql(MSG_UPSERT_PREFIX, MSG_UPSERT_TUPLE, 1, MSG_UPSERT_SUFFIX))
+}
+
+fn full_fts_insert_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        build_multi_row_sql(
+            "INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id) VALUES ",
+            "(?, ?, ?, ?, ?, ?)",
+            FTS_FULL_CHUNK,
+            "",
+        )
+    })
+}
+
+fn full_att_catalog_upsert_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        build_multi_row_sql(
+            "INSERT INTO attachments (hash, mime_type, size, internal_path, created_at, updated_at) VALUES ",
+            "(?, ?, ?, ?, ?, ?)",
+            ATT_CAT_FULL_CHUNK,
+            ATT_CAT_SUFFIX,
+        )
+    })
+}
+
+fn single_att_catalog_upsert_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        build_multi_row_sql(
+            "INSERT INTO attachments (hash, mime_type, size, internal_path, created_at, updated_at) VALUES ",
+            "(?, ?, ?, ?, ?, ?)",
+            1,
+            ATT_CAT_SUFFIX,
+        )
+    })
+}
+
+fn full_msg_att_upsert_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        build_multi_row_sql(
+            MA_UPSERT_PREFIX,
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            MA_FULL_CHUNK,
+            MA_UPSERT_SUFFIX,
+        )
+    })
+}
+
+fn single_msg_att_upsert_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        build_multi_row_sql(
+            MA_UPSERT_PREFIX,
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            1,
+            MA_UPSERT_SUFFIX,
+        )
+    })
+}
+
+fn full_live_ref_upsert_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        build_multi_row_sql(
+            LR_UPSERT_PREFIX,
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            LR_FULL_CHUNK,
+            LR_UPSERT_SUFFIX,
+        )
+    })
+}
+
+fn single_live_ref_upsert_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        build_multi_row_sql(
+            LR_UPSERT_PREFIX,
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            1,
+            LR_UPSERT_SUFFIX,
+        )
+    })
 }

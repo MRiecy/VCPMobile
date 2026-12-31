@@ -5,6 +5,9 @@
 use super::fork::execute_continuation_fork;
 use super::{classify_client_error, OpExecError, OutboxRow, PostSuccessAction};
 use crate::vcp_modules::db_manager::DbState;
+use crate::vcp_modules::hub::outbox::coalesce::{
+    enqueue_message_delete_in_tx, enqueue_message_patch_in_tx,
+};
 use crate::vcp_modules::hub::state::{
     decide_topic_transition, OrdinalRange, TopicCacheState, TopicDbColumns,
     TopicTransitionDecision, TopicTransitionEvent, WatermarkVersion,
@@ -50,7 +53,7 @@ pub(crate) async fn execute_turn_append(
     msg_ids: &[String],
     base_msg_id: Option<String>,
 ) -> Result<PostSuccessAction, OpExecError> {
-    let messages = materialize_turn_append_messages(&db.pool, key, msg_ids)
+    let (messages, sent_snapshots) = materialize_turn_append_messages(&db.pool, key, msg_ids)
         .await
         .map_err(OpExecError::Retryable)?;
     if messages.is_empty() {
@@ -77,6 +80,7 @@ pub(crate) async fn execute_turn_append(
         Ok(resp) => Ok(PostSuccessAction::PromoteTurnAppend {
             key: key.clone(),
             resp,
+            sent_snapshots,
         }),
         Err(HubClientError::Conflict { code, message }) => match code.as_deref() {
             Some("message_streaming") | Some("topic_busy") => Err(OpExecError::Retryable(message)),
@@ -91,6 +95,7 @@ pub(crate) async fn execute_turn_append(
                     key,
                     &req,
                     &materialized_ids,
+                    sent_snapshots,
                     "topic_archived",
                 )
                 .await
@@ -108,6 +113,7 @@ pub(crate) async fn execute_turn_append(
                 key,
                 &req,
                 &materialized_ids,
+                sent_snapshots,
                 "topic_not_found",
             )
             .await
@@ -120,14 +126,15 @@ pub(crate) async fn materialize_turn_append_messages(
     pool: &SqlitePool,
     key: &TopicKey,
     msg_ids: &[String],
-) -> Result<Vec<HubTurnAppendMessage>, String> {
+) -> Result<(Vec<HubTurnAppendMessage>, HashMap<String, i64>), String> {
     if msg_ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), HashMap::new()));
     }
     let mut out = Vec::with_capacity(msg_ids.len());
+    let mut sent_snapshots = HashMap::with_capacity(msg_ids.len());
     for msg_id in msg_ids {
         let Some(row) = sqlx::query(
-            "SELECT msg_id, role, name, agent_id, content, timestamp, finish_reason
+            "SELECT msg_id, role, name, agent_id, content, timestamp, updated_at, finish_reason
              FROM messages
              WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
                AND deleted_at IS NULL AND remote_ordinal IS NULL",
@@ -183,8 +190,11 @@ pub(crate) async fn materialize_turn_append_messages(
             });
         }
 
+        let id: String = row.try_get("msg_id").map_err(|e| e.to_string())?;
+        let updated_at: i64 = row.try_get("updated_at").map_err(|e| e.to_string())?;
+        sent_snapshots.insert(id.clone(), updated_at);
         out.push(HubTurnAppendMessage {
-            id: row.try_get("msg_id").map_err(|e| e.to_string())?,
+            id,
             role: row.try_get("role").map_err(|e| e.to_string())?,
             name: row.try_get("name").map_err(|e| e.to_string())?,
             agent_id: row.try_get("agent_id").map_err(|e| e.to_string())?,
@@ -194,49 +204,32 @@ pub(crate) async fn materialize_turn_append_messages(
             finish_reason: row.try_get("finish_reason").map_err(|e| e.to_string())?,
         });
     }
-    Ok(out)
+    Ok((out, sent_snapshots))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TurnAppendPromoteOutcome {
+    pub promoted: usize,
+    pub needs_refresh: bool,
+    pub compensation_enqueued: bool,
 }
 
 /// Atomically promote local unsynced messages to `'hub'` with assigned ordinals inside
-/// the caller's `sqlx` `DbWriteTransaction`, preserving `TopicCacheState` watermark invariants.
-///
-/// P0-2 guard: `AND deleted_at IS NULL` prevents resurrecting/backfilling messages that were
-/// soft-deleted locally while `turn.append` was in flight.
+/// the caller's `sqlx` `DbWriteTransaction`, preserving `TopicCacheState` watermark invariants:
+/// 1. Pre-evicts any stale `'hub'` row occupying the same `remote_ordinal` before `UPDATE`
+///    (eliminating `idx_messages_topic_remote_ordinal_unique` conflicts);
+/// 2. Closes `'inflight'` mid-flight local delete/edit split-brain by recording compensating
+///    `message.delete` / `message.patch` Outbox ops in the same transaction;
+/// 3. Passes `remote_change_seq` to `decide_topic_transition` and propagates `needs_refresh`.
 pub(crate) async fn promote_turn_append_in_tx(
     tx: &mut SqliteConnection,
     key: &TopicKey,
     resp: &HubTurnAppendResponse,
-) -> Result<usize, String> {
-    let mut min_ord: Option<i64> = None;
-    let mut max_ord: Option<i64> = None;
-    let mut promoted = 0usize;
-
-    for assigned in &resp.assigned_ordinals {
-        if assigned.ordinal < 0 {
-            continue;
-        }
-        let res = sqlx::query(
-            "UPDATE messages
-             SET sync_origin = 'hub', remote_ordinal = ?
-             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
-               AND deleted_at IS NULL",
-        )
-        .bind(assigned.ordinal)
-        .bind(&key.owner_type)
-        .bind(&key.owner_id)
-        .bind(&key.topic_id)
-        .bind(&assigned.msg_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        promoted += res.rows_affected() as usize;
-        min_ord = Some(min_ord.map_or(assigned.ordinal, |v| v.min(assigned.ordinal)));
-        max_ord = Some(max_ord.map_or(assigned.ordinal, |v| v.max(assigned.ordinal)));
-    }
-
-    if let Some(row) = sqlx::query(
-        "SELECT remote_msg_count, remote_epoch, remote_reset_seq, last_synced_seq,
-                tail_lo, tail_seq, around_lo, around_hi
+    sent_snapshots: &HashMap<String, i64>,
+) -> Result<TurnAppendPromoteOutcome, String> {
+    let topic_row = sqlx::query(
+        "SELECT remote_msg_count, remote_epoch, remote_reset_seq, remote_change_seq,
+                last_synced_seq, tail_lo, tail_seq, around_lo, around_hi
          FROM topics
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
     )
@@ -245,10 +238,110 @@ pub(crate) async fn promote_turn_append_in_tx(
     .bind(&key.topic_id)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| e.to_string())?
-    {
+    .map_err(|e| e.to_string())?;
+    let topic_is_live = topic_row.is_some();
+
+    let mut min_ord: Option<i64> = None;
+    let mut max_ord: Option<i64> = None;
+    let mut promoted = 0usize;
+    let mut deleted_in_flight: Vec<String> = Vec::new();
+    let mut patched_in_flight: Vec<(String, String, i64)> = Vec::new();
+
+    for assigned in &resp.assigned_ordinals {
+        if assigned.ordinal < 0 {
+            continue;
+        }
+        min_ord = Some(min_ord.map_or(assigned.ordinal, |v| v.min(assigned.ordinal)));
+        max_ord = Some(max_ord.map_or(assigned.ordinal, |v| v.max(assigned.ordinal)));
+
+        let cur_msg: Option<(Option<i64>, String, i64)> = sqlx::query_as(
+            "SELECT deleted_at, content, updated_at
+             FROM messages
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?",
+        )
+        .bind(&key.owner_type)
+        .bind(&key.owner_id)
+        .bind(&key.topic_id)
+        .bind(&assigned.msg_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        match cur_msg {
+            Some((Some(_), _, _)) => {
+                // Soft-deleted locally while `turn.append` was in flight: keep tombstone and
+                // record a compensating `message.delete` Outbox op in this same transaction.
+                if topic_is_live {
+                    deleted_in_flight.push(assigned.msg_id.clone());
+                }
+            }
+            Some((None, cur_content, cur_updated_at)) => {
+                // Pre-evict any stale remote row occupying `assigned.ordinal` in this topic
+                // before setting `remote_ordinal = assigned.ordinal`.
+                sqlx::query(
+                    "DELETE FROM messages
+                     WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
+                       AND remote_ordinal = ?
+                       AND msg_id <> ?
+                       AND (sync_origin = 'hub' OR deleted_at IS NOT NULL)",
+                )
+                .bind(&key.owner_type)
+                .bind(&key.owner_id)
+                .bind(&key.topic_id)
+                .bind(assigned.ordinal)
+                .bind(&assigned.msg_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+
+                let res = sqlx::query(
+                    "UPDATE messages
+                     SET sync_origin = 'hub', remote_ordinal = ?
+                     WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
+                       AND deleted_at IS NULL",
+                )
+                .bind(assigned.ordinal)
+                .bind(&key.owner_type)
+                .bind(&key.owner_id)
+                .bind(&key.topic_id)
+                .bind(&assigned.msg_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+                promoted += res.rows_affected() as usize;
+
+                if topic_is_live {
+                    if let Some(&snap_ts) = sent_snapshots.get(&assigned.msg_id) {
+                        if cur_updated_at > snap_ts {
+                            patched_in_flight.push((
+                                assigned.msg_id.clone(),
+                                cur_content,
+                                cur_updated_at,
+                            ));
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    let mut compensation_enqueued = false;
+    if !deleted_in_flight.is_empty() {
+        compensation_enqueued |=
+            enqueue_message_delete_in_tx(tx, key, &deleted_in_flight).await?;
+    }
+    for (msg_id, content, updated_at) in patched_in_flight {
+        compensation_enqueued |=
+            enqueue_message_patch_in_tx(tx, key, &msg_id, &content, updated_at).await?;
+    }
+
+    let mut needs_refresh = false;
+    if let Some(row) = topic_row {
         let cur_remote_count: Option<i64> =
             row.try_get("remote_msg_count").map_err(|e| e.to_string())?;
+        let remote_change_seq: i64 =
+            row.try_get("remote_change_seq").map_err(|e| e.to_string())?;
         let cols = TopicDbColumns {
             remote_msg_count: cur_remote_count.unwrap_or(0),
             remote_epoch: row.try_get("remote_epoch").map_err(|e| e.to_string())?,
@@ -277,16 +370,22 @@ pub(crate) async fn promote_turn_append_in_tx(
         };
         let topic_seq = resp.topic_seq.max(0);
 
-        if let TopicTransitionDecision::Apply { next_state, .. } = decide_topic_transition(
+        if let TopicTransitionDecision::Apply {
+            next_state,
+            needs_refresh: refresh_flag,
+            ..
+        } = decide_topic_transition(
             &current_state,
             TopicTransitionEvent::LocalContinuationFork {
                 version: incoming_version,
                 remote_count: next_count,
                 topic_seq,
+                remote_change_seq,
                 assigned_range,
                 is_new_fork_topic: false,
             },
         ) {
+            needs_refresh = refresh_flag;
             let next_cols = next_state.to_db();
             sqlx::query(
                 "UPDATE topics
@@ -320,5 +419,9 @@ pub(crate) async fn promote_turn_append_in_tx(
     }
 
     recompute_topic_activity(tx, key).await?;
-    Ok(promoted)
+    Ok(TurnAppendPromoteOutcome {
+        promoted,
+        needs_refresh,
+        compensation_enqueued,
+    })
 }

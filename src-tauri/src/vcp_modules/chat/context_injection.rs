@@ -360,6 +360,14 @@ fn expand_runtime_template_vars(text: &str, vars: &RuntimeTemplateVars<'_>) -> S
     out
 }
 
+fn wrap_injection_content(body: String, wrap: bool) -> String {
+    if wrap {
+        format!("<vcp_injection>\n{}\n</vcp_injection>", body)
+    } else {
+        body
+    }
+}
+
 fn render_rule_content_with_mode(
     rule: &TarvenRule,
     plugin_mode: &TarvenPluginMode,
@@ -373,14 +381,7 @@ fn render_rule_content_with_mode(
         return None;
     }
 
-    if rule.wrap {
-        Some(format!(
-            "<vcp_injection description=\"由 VCPMobile 注入\">\n{}\n</vcp_injection>",
-            body
-        ))
-    } else {
-        Some(body)
-    }
+    Some(wrap_injection_content(body, rule.wrap))
 }
 
 fn message_text_content_mut(message: &mut serde_json::Value) -> Option<&mut String> {
@@ -496,6 +497,9 @@ fn render_surface_injection_rules(
         if content.trim().is_empty() {
             continue;
         }
+        // 手机端视角预包裹 `<vcp_injection>`，传给 Hub 时置 `wrap: false`，
+        // 避免 Hub 用桌面端的 `[本信息由VCPChat客户端注入]` 覆盖移动端包裹体。
+        let content = wrap_injection_content(content, rule.wrap);
         match rule.rule_type.as_str() {
             "system_suffix" | "user_suffix" => {
                 rendered_rules.push(SurfaceInjectionRule {
@@ -505,7 +509,7 @@ fn render_surface_injection_rules(
                             .clone()
                             .unwrap_or_else(|| "append".to_string()),
                     ),
-                    wrap: rule.wrap,
+                    wrap: false,
                     role: None,
                     depth: None,
                     content,
@@ -515,7 +519,7 @@ fn render_surface_injection_rules(
                 rendered_rules.push(SurfaceInjectionRule {
                     rule_type: rule.rule_type.clone(),
                     position: None,
-                    wrap: rule.wrap,
+                    wrap: false,
                     role: Some(rule.role.clone().unwrap_or_else(|| "user".to_string())),
                     depth: Some(rule.depth.unwrap_or(0).max(0) as u32),
                     content,
@@ -1033,8 +1037,11 @@ mod tests {
         assert_eq!(second["type"], "context_inject");
         assert_eq!(second["role"], "user");
         assert_eq!(second["depth"], 1);
-        assert_eq!(second["wrap"], true);
+        assert_eq!(second["wrap"], false);
         assert!(second.get("position").is_none());
-        assert_eq!(second["content"], "你好 Nova {{VCPMemory}}");
+        assert_eq!(
+            second["content"],
+            "<vcp_injection>\n你好 Nova {{VCPMemory}}\n</vcp_injection>"
+        );
     }
 }

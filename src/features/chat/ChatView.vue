@@ -3,6 +3,8 @@ import { ref, computed, nextTick, onMounted, onUnmounted, watch } from "vue";
 import { useChatSessionStore, type ConversationKey } from "../../core/stores/chatSessionStore";
 import { useChatHistoryStore } from "../../core/stores/chatHistoryStore";
 import { useTopicStore } from "../../core/stores/topicListManager";
+import { useAssistantStore } from "../../core/stores/assistant";
+import type { ConversationOwnerItem } from "../../core/types/assistant";
 import { useThemeStore } from "../../core/stores/theme";
 import { useChatPreferencesStore } from "./preferences/store";
 import { useOverlayStore } from "../../core/stores/overlay";
@@ -20,6 +22,11 @@ import VoiceCallControls from "./voice/VoiceCallControls.vue";
 import { useVoiceCallStore } from "./voice/voiceCallStore";
 import { useKeyboardInsets } from "../../core/composables/useKeyboardInsets";
 import { useChatScroll } from "../../core/composables/useChatScroll";
+import {
+  computeMessageScrollTop,
+  findMessageElement,
+  flashMessageElement,
+} from "../../core/composables/chatScrollGeometry";
 import { openPresentationMenu } from "./presentationMenu";
 import TurnJumpRail from "./components/TurnJumpRail.vue";
 import { useTopicTurnIndex } from "./composables/useTopicTurnIndex";
@@ -34,6 +41,7 @@ let viewDisposed = false;
 const sessionStore = useChatSessionStore();
 const historyStore = useChatHistoryStore();
 const topicStore = useTopicStore();
+const assistantStore = useAssistantStore();
 const themeStore = useThemeStore();
 const chatPreferences = useChatPreferencesStore();
 const lifecycleStore = useAppLifecycleStore();
@@ -46,6 +54,7 @@ const { keyboardHeight, forceRecalculate } = useKeyboardInsets();
 
 // 容器 refs
 const messageListRef = ref<HTMLElement | null>(null);
+const archivedListRef = ref<HTMLElement | null>(null);
 const chatViewContainerRef = ref<HTMLElement | null>(null);
 const inputRef = ref<InstanceType<typeof InputEnhancer> | null>(null);
 const footerRef = ref<HTMLElement | null>(null);
@@ -58,8 +67,57 @@ const archivedPreview = computed(() => topicStore.archivedPreview);
 const isArchivedPreview = computed(() => archivedPreview.value !== null);
 const unarchivingPreview = ref(false);
 
+const archivedPreviewOwner = computed<ConversationOwnerItem | null>(() => {
+  const preview = archivedPreview.value;
+  if (!preview) return null;
+  const { ownerType, ownerId } = preview.topic;
+  const owner = ownerType === "agent"
+    ? assistantStore.agents.find((agent) => agent.id === ownerId)
+    : assistantStore.groups.find((group) => group.id === ownerId);
+  return {
+    id: ownerId,
+    type: ownerType,
+    name: owner?.name || ownerId,
+    avatarCalculatedColor: owner?.avatarCalculatedColor ?? null,
+  };
+});
+
+const effectiveHeaderItem = computed<ConversationOwnerItem | null>(
+  () => archivedPreviewOwner.value ?? sessionStore.currentSelectedItem,
+);
+
 const effectiveHeaderTitle = computed(() =>
-  archivedPreview.value ? archivedPreview.value.topic.name : sessionStore.headerTitle,
+  archivedPreview.value
+    ? (archivedPreview.value.topic.name || archivedPreviewOwner.value?.name || "归档预览")
+    : sessionStore.headerTitle,
+);
+
+watch(
+  [
+    () => archivedPreview.value?.topic.id,
+    () => archivedPreview.value?.loading,
+    () => archivedPreview.value?.targetMsgId,
+  ],
+  async ([, loading, targetMsgId], previous) => {
+    const preview = archivedPreview.value;
+    if (!preview || loading || preview.messages.length === 0) return;
+    await nextTick();
+    if (viewDisposed || !archivedPreview.value || archivedPreview.value.loading) return;
+    const list = archivedListRef.value;
+    if (!list) return;
+    if (targetMsgId) {
+      const el = findMessageElement(list, targetMsgId);
+      if (el) {
+        const { targetTop } = computeMessageScrollTop(list, el, "center");
+        list.scrollTo({ top: targetTop, behavior: "auto" });
+        flashMessageElement(el);
+      }
+      topicStore.clearArchivedPreviewTarget();
+    } else if (previous?.[1] === true) {
+      list.scrollTo({ top: list.scrollHeight, behavior: "auto" });
+    }
+  },
+  { flush: "post" },
 );
 
 const handleUnarchivePreview = async () => {
@@ -110,14 +168,14 @@ const {
   hasMoreHistory: computed(() => historyStore.hasMoreHistory),
   hasMoreNewer: computed(() => historyStore.hasEvictedNewer),
   isLoadingHistory: computed(() => historyStore.isLoadingHistory),
-  anchored: computed(() => historyStore.anchored || historyStore.pinned),
+  anchored: computed(() => historyStore.anchored),
   onLoadMore: pin => historyStore.loadMoreHistory(pin),
   onLoadNewer: () => historyStore.loadNewerHistory(),
   onScrollActivity: () => {
     scrollActivityToken.value += 1;
   },
 });
-watch(followingLatest, following => { historyStore.followingLatest = following; }, { immediate: true });
+watch(followingLatest, following => { historyStore.setFollowingLatest(following); }, { immediate: true });
 
 const {
   turns: topicTurns,
@@ -316,10 +374,10 @@ onUnmounted(() => {
           </span>
         </button>
 
-        <!-- 头像展示 -->
+        <!-- 头像展示（归档预览时展示该归档话题自身归属的助手/群组头像） -->
         <VcpAvatar 
-          v-if="sessionStore.currentSelectedItem"
-          :target="sessionStore.currentSelectedItem"
+          v-if="effectiveHeaderItem"
+          :target="effectiveHeaderItem"
           size="w-10 h-10"
           rounded="rounded-full"
           class="shrink-0"
@@ -331,7 +389,7 @@ onUnmounted(() => {
         >
           <span
             class="font-bold text-sm truncate w-full leading-tight"
-            :style="{ color: sessionStore.currentSelectedItem?.avatarCalculatedColor || 'var(--primary-text)' }"
+            :style="{ color: effectiveHeaderItem?.avatarCalculatedColor || 'var(--primary-text)' }"
           >
             {{ effectiveHeaderTitle }}
           </span>
@@ -402,7 +460,7 @@ onUnmounted(() => {
           归档
         </span>
         <span class="text-[11px] font-mono text-secondary-text truncate">
-          归档话题 · 只读预览
+          {{ archivedPreviewOwner?.name ? `${archivedPreviewOwner.name} · 归档话题 · 只读预览` : '归档话题 · 只读预览' }}
         </span>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
@@ -427,6 +485,7 @@ onUnmounted(() => {
     <!-- 2A. 归档只读预览消息区 -->
     <div
       v-if="archivedPreview"
+      ref="archivedListRef"
       data-testid="archived-preview-list"
       class="flex-1 min-h-0 overflow-y-auto relative no-rubber-band"
     >

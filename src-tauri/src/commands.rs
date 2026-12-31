@@ -43,8 +43,8 @@ macro_rules! app_command_handler {
             get_topic_turn_index
         };
         use crate::vcp_modules::chat_manager::{
-            append_single_message, delete_messages, edit_resend_message, load_chat_history, load_chat_history_around,
-            load_chat_history_streamed, patch_single_message, truncate_history_after_message,
+            append_single_message, delete_messages, edit_resend_message,
+            patch_single_message, truncate_history_after_message,
         };
         use crate::vcp_modules::chat::voice_service::{
             begin_voice_conversation, end_voice_conversation, get_voice_conversation_snapshot,
@@ -103,7 +103,7 @@ macro_rules! app_command_handler {
         };
         use crate::vcp_modules::hub::{
             hub_cancel_bulk_cache, hub_clear_rejected_outbox, hub_download_attachment,
-            hub_get_bulk_progress, hub_get_cache_summary, hub_get_outbox_status,
+            hub_get_cache_summary, hub_get_outbox_status,
             hub_retry_rejected_outbox, hub_start_bulk_cache, hub_sync_now, hub_test_connection,
         };
         use crate::vcp_modules::plugin_host::{
@@ -149,7 +149,7 @@ macro_rules! app_command_handler {
         };
         use crate::vcp_modules::topic_export::export_topic;
         use crate::vcp_modules::topic_service::{
-            archive_topic, create_topic, create_topic_branch, delete_topic, get_archived_topic_messages, get_archived_topics, get_topics, get_topics_streamed, get_unread_counts,
+            archive_topic, create_topic, create_topic_branch, delete_topic, get_archived_topic_messages, get_archived_topics, get_topics, get_unread_counts,
             increment_topic_unread_count, regenerate_topic_response, set_topic_unread,
             summarize_topic, unarchive_topic, update_topic_title,
         };
@@ -219,9 +219,6 @@ macro_rules! app_command_handler {
                 read_chat_window,
                 reconcile_chat_window,
                 resolve_chat_placeholders,
-                load_chat_history,
-                load_chat_history_around,
-                load_chat_history_streamed,
                 patch_single_message,
                 process_message_content,
                 re_render_message,
@@ -267,7 +264,6 @@ macro_rules! app_command_handler {
                 get_archived_topics,
                 get_topics,
                 export_topic,
-                get_topics_streamed,
                 get_unread_counts,
                 increment_topic_unread_count,
                 regenerate_topic_response,
@@ -443,7 +439,6 @@ macro_rules! app_command_handler {
                 hub_cancel_bulk_cache,
                 hub_clear_rejected_outbox,
                 hub_download_attachment,
-                hub_get_bulk_progress,
                 hub_get_cache_summary,
                 hub_get_outbox_status,
                 hub_retry_rejected_outbox,

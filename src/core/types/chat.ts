@@ -210,7 +210,6 @@ export type {
   HubAttachmentDownloadMode,
   HubAttachmentDownloadProgress,
   HubAttachmentDownloadResult,
-  HubAttachmentFailedEvent,
   HubAttachmentUploadStatusEvent,
 } from "../hub/contracts";
 

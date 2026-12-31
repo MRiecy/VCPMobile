@@ -40,8 +40,8 @@ type TopicIdentity = StreamTopicIdentity;
 export interface StreamWindowBridge {
   findMessage: (topic: TopicIdentity, messageId: string) => ChatMessage | undefined;
   noteMessageChange: (topic: TopicIdentity, messageId: string) => void;
-  projectLiveMessage: (topic: TopicIdentity, message: ChatMessage) => void;
-  onStreamFinished: (topic: TopicIdentity, messageId: string) => void;
+  commitStreamMessage: (topic: TopicIdentity, message: ChatMessage, notifyFinished: boolean) => void;
+  onStreamDetached: (topic: TopicIdentity, messageId: string) => void;
   reconcileWindow: () => Promise<void>;
 }
 
@@ -116,6 +116,8 @@ export const useChatStreamStore = defineStore("chatStream", () => {
 
   // 核心：记录每个完整会话是否处于活动流状态。
   const sessionActiveStreams = ref<Record<string, string[]>>({});
+  const registeredActiveStreamKeys = new Set<string>();
+  const lastConversationSettledAt = new Map<string, number>();
 
   // 全局活跃流消息池：按完整消息身份存储正在生成的响应对象。
   // 无论是在前台还是后台，流式消息都从此池中获取，保证响应式链路不断裂
@@ -887,8 +889,22 @@ export const useChatStreamStore = defineStore("chatStream", () => {
       released = true;
       const remaining = (conversationOperations.get(key) ?? 0) - 1;
       if (remaining > 0) conversationOperations.set(key, remaining);
-      else conversationOperations.delete(key);
+      else {
+        conversationOperations.delete(key);
+        lastConversationSettledAt.set(key, Date.now());
+      }
     };
+  }
+
+  function wasConversationRecentlySettled(
+    ownerId: string,
+    ownerType: ConversationOwnerType,
+    topicId: string,
+    withinMs = 2_500,
+  ): boolean {
+    const key = conversationMapKey(ownerId, ownerType, topicId);
+    const settledAt = lastConversationSettledAt.get(key);
+    return typeof settledAt === "number" && Date.now() - settledAt < withinMs;
   }
 
   function isConversationBusy(
@@ -1171,7 +1187,7 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     for (const [messageKey] of activeStreamMessages) {
       if (remaining <= 0) break;
       // 只删除已完成的流（不在当前活跃会话中）
-      if (!activeStreamKeySet.value.has(messageKey)) {
+      if (!registeredActiveStreamKeys.has(messageKey)) {
         activeStreamMessages.delete(messageKey);
         streamConsumerRevisions.delete(messageKey);
         clearRAFUpdate(messageKey, false);
@@ -1180,18 +1196,20 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     }
   };
 
-  // 辅助方法：管理会话流状态
+  // 辅助方法：管理会话流状态（仅在新流接入时执行一次 O(1) 登记）
   const addSessionStream = (
     ownerId: string,
     ownerType: ConversationOwnerType,
     topicId: string,
     messageId: string,
   ) => {
+    const messageKey = streamMessageMapKey(ownerId, ownerType, topicId, messageId);
+    if (registeredActiveStreamKeys.has(messageKey)) return;
+    registeredActiveStreamKeys.add(messageKey);
     const key = conversationMapKey(ownerId, ownerType, topicId);
     if (!sessionActiveStreams.value[key]) {
-      sessionActiveStreams.value[key] = [];
-    }
-    if (!sessionActiveStreams.value[key].includes(messageId)) {
+      sessionActiveStreams.value[key] = [messageId];
+    } else if (!sessionActiveStreams.value[key].includes(messageId)) {
       sessionActiveStreams.value[key].push(messageId);
     }
     // 新增流时检查并执行上限保护
@@ -1212,6 +1230,7 @@ export const useChatStreamStore = defineStore("chatStream", () => {
       topicId,
       messageId,
     );
+    registeredActiveStreamKeys.delete(messageKey);
     const streams = sessionActiveStreams.value[key];
     if (streams) {
       const index = streams.indexOf(messageId);
@@ -1232,10 +1251,10 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     // 同时从全局池中移除 (延迟移除，确保 finalizeStream 能拿到对象)
     const cleanupTimer = setTimeout(() => {
       cleanupTimers.delete(cleanupTimer);
-      if (!activeStreamKeySet.value.has(messageKey)) {
+      if (!registeredActiveStreamKeys.has(messageKey)) {
         activeStreamMessages.delete(messageKey);
         streamConsumerRevisions.delete(messageKey);
-        clearRAFUpdate(messageKey, false); // 漏洞 2 修复：延迟清理时，强制安全注销 rAF 帧，杜绝句柄泄露
+        clearRAFUpdate(messageKey, false);
       }
     }, 1000);
     cleanupTimers.add(cleanupTimer);
@@ -1253,6 +1272,19 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     removeSessionStream(ownerId, ownerType, topicId, messageId, true);
   };
 
+  const retireTopicStreams = (
+    ownerId: string,
+    ownerType: ConversationOwnerType,
+    topicId: string,
+  ) => {
+    clearOptimisticHubThinking({ ownerId, ownerType, topicId });
+    const key = conversationMapKey(ownerId, ownerType, topicId);
+    const activeIds = [...(sessionActiveStreams.value[key] ?? [])];
+    for (const id of activeIds) {
+      retireStreamProjection(ownerId, ownerType, topicId, id);
+    }
+  };
+
   const acceptPersistedMessage = (key: TopicIdentity, message: ChatMessage): ChatMessage => {
     if (message.role !== "assistant") return message;
     const { ownerId, ownerType, topicId } = key;
@@ -1266,14 +1298,10 @@ export const useChatStreamStore = defineStore("chatStream", () => {
   };
 
   /**
-   * 处理流式事件的核心逻辑 (会话隔离调度器)
+   * 处理流式事件的核心逻辑（单一按 (ownerType, ownerId, topicId) 动态路由调度器，绝不直写未落盘 baseRows）
    */
   const processStreamEvent = async (
     event: StreamEventDto,
-    callbacks?: {
-      onMessageCreated?: (msg: ChatMessage, topicId: string) => void;
-      onStreamFinished?: (messageId: string, topicId: string) => void;
-    },
   ) => {
     if (disposed) return;
     const actualMessageId = event.messageId || "";
@@ -1370,12 +1398,11 @@ export const useChatStreamStore = defineStore("chatStream", () => {
       type === "end" && (event.finishReason === "detached" || ctx.detached === true);
 
     if (isDetachedEnd) {
-      // Local SSE disconnect detach: NEVER write 24h tombstone and NEVER mark durable finishReason.
-      // Only release local active state so SSE reconnect can resume the exact same reply_id seamlessly.
+      // Local SSE disconnect detach: NEVER write 24h tombstone, NEVER mark durable finishReason,
+      // and NEVER leave half-baked unpersisted objects in baseRows.
       clearOptimisticHubThinking(topicIdentity);
-      clearRAFUpdate(messageKey, true);
-      const detachedMsg = activeStreamMessages.get(messageKey)
-        ?? windowBridge?.findMessage(topicIdentity, actualMessageId);
+      clearRAFUpdate(messageKey, false);
+      const detachedMsg = activeStreamMessages.get(messageKey);
       if (detachedMsg) {
         detachedMsg.isThinking = false;
         detachedMsg.isReconnecting = false;
@@ -1383,12 +1410,14 @@ export const useChatStreamStore = defineStore("chatStream", () => {
         detachedMsg.isStopping = false;
       }
       removeSessionStream(ownerId, ownerType, topicId, actualMessageId, true);
+      windowBridge?.onStreamDetached(topicIdentity, actualMessageId);
       return;
     }
 
     streamConsumerRevisions.set(messageKey, event.consumerRevision);
-    if (type === "end") recordStreamTerminalTombstone(messageKey);
-    if (type === "end" || type === "thinking") {
+    if (type === "end") {
+      recordStreamTerminalTombstone(messageKey);
+      lastConversationSettledAt.set(conversationKey, Date.now());
       windowBridge?.noteMessageChange(topicIdentity, actualMessageId);
     }
 
@@ -1426,9 +1455,10 @@ export const useChatStreamStore = defineStore("chatStream", () => {
         }),
       });
       activeStreamMessages.set(messageKey, msg!);
-    }
+      if (type !== "end") {
+        addSessionStream(ownerId, ownerType, topicId, actualMessageId);
+      }
 
-    if (isNewStream) {
       // thinking follows admission of a new reply. A snapshot, terminal replay
       // or reattached request may be new to this WebView only.
       if (type === "thinking" && !ctx.replayed) {
@@ -1440,16 +1470,7 @@ export const useChatStreamStore = defineStore("chatStream", () => {
       }
     }
 
-    if (isNewStream || type === "thinking" || type === "aurora" || type === "end") {
-      // 回调：通知 UI 列表插入或兜底恢复活跃流消息（projectLiveMessage 在对象已存在时零成本短路）
-      if (callbacks?.onMessageCreated) {
-        callbacks.onMessageCreated(msg!, topicId);
-      } else {
-        windowBridge?.projectLiveMessage(topicIdentity, msg!);
-      }
-    }
-
-    // 维护流状态
+    // 维护流状态（未终结气泡仅驻留于 chatStreamStore，由 chatWindow.currentChatHistory 尾部无损合成）
     if (type === "thinking") {
       msg!.isThinking = true;
       msg!.isReconnecting = false;
@@ -1478,10 +1499,12 @@ export const useChatStreamStore = defineStore("chatStream", () => {
       if (msg!.finishReason === "error") msg!.finishReason = undefined;
       addSessionStream(ownerId, ownerType, topicId, actualMessageId);
     } else if (type === "aurora") {
-      msg!.isThinking = false;
-      msg!.isReconnecting = false;
-      msg!.streamRecoveryState = undefined;
-      addSessionStream(ownerId, ownerType, topicId, actualMessageId);
+      if (msg!.isThinking) msg!.isThinking = false;
+      if (msg!.isReconnecting) msg!.isReconnecting = false;
+      if (msg!.streamRecoveryState !== undefined) msg!.streamRecoveryState = undefined;
+      if (!registeredActiveStreamKeys.has(messageKey)) {
+        addSessionStream(ownerId, ownerType, topicId, actualMessageId);
+      }
 
       const aurora = event.aurora;
       if (aurora) {
@@ -1654,19 +1677,13 @@ export const useChatStreamStore = defineStore("chatStream", () => {
           msg!.updatedAt = event.updatedAt;
         }
 
-        // 定义闭环终结函数，保证在 blocks 赋值完成后才移除活动流状态
+        // 定义闭环终结函数，原子将终态落盘消息提交至 baseRows 并同步从 sessionActiveStreams 退役
         const finalizeStream = (blocks?: ContentBlock[]) => {
           if (!ownsConsumer()) return;
           // 解析失败时保留已有展示；只有完整结果到达才释放旧尾部。
           if (blocks) replaceRenderProjection(msg!, blocks);
+          windowBridge?.commitStreamMessage(topicIdentity, msg!, !ctx.replayed);
           removeSessionStream(ownerId, ownerType, topicId, actualMessageId);
-          if (!ctx.replayed) {
-            if (callbacks?.onStreamFinished) {
-              callbacks.onStreamFinished(actualMessageId, topicId);
-            } else {
-              windowBridge?.onStreamFinished(topicIdentity, actualMessageId);
-            }
-          }
           if (playCompletionFeedback && chatPreferences.messageHapticsEnabled) triggerMessageHaptic('complete');
         };
 
@@ -1838,11 +1855,26 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     });
     rAFPendingUpdates.clear();
     for (const messageKey of auroraSnapshotJobs.keys()) finishAuroraRecovery(messageKey, null);
+    registeredActiveStreamKeys.clear();
+    lastConversationSettledAt.clear();
     streamTerminalTombstones.clear();
     streamConsumerRevisions.clear();
   });
 
   const connectionError = ref<string | null>(null);
+
+  /**
+   * 构造无会话 epoch 冻结的轻量请求流转发通道，所有流事件统一汇入单一 processStreamEvent -> windowBridge
+   */
+  const createRequestStreamChannel = (): Channel<StreamEventDto> => {
+    const channel = new Channel<StreamEventDto>();
+    channel.onmessage = (event) => {
+      if (!disposed) {
+        void processStreamEvent(event);
+      }
+    };
+    return channel;
+  };
 
   const createOutputChannel = (): Channel<StreamEventDto> => {
     const epoch = ++connectionEpoch;
@@ -2016,7 +2048,6 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     if (generation.createdAt > 0) message.timestamp = generation.createdAt;
     message.shell = computeShell({ role: message.role, agentId: message.agentId, name: message.name ?? undefined });
     activeStreamMessages.set(messageKey, message);
-    windowBridge?.projectLiveMessage(topicIdentity, message);
     // 只有没有事件状态的冷占位才表示等待接管；已有消息状态由生产者继续控制。
     if (!preserveEventState && !streamConsumerRevisions.has(messageKey)) {
       message.isReconnecting = !generation.stopRequested;
@@ -2036,6 +2067,7 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     isGroupGenerating,
     currentGroupTurn,
     beginConversationOperation,
+    wasConversationRecentlySettled,
     isConversationBusy,
     isConversationPreparing,
     isOwnerBusy,
@@ -2057,8 +2089,10 @@ export const useChatStreamStore = defineStore("chatStream", () => {
     addSessionStream,
     removeSessionStream,
     retireStreamProjection,
+    retireTopicStreams,
     acceptPersistedMessage,
     requestAuroraSnapshot,
+    createRequestStreamChannel,
     processStreamEvent,
     stopMessage,
     stopTopicGeneration,

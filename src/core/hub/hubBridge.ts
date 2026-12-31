@@ -6,7 +6,6 @@ import {
   type HubActivityItem,
   type HubAttachmentDownloadProgress,
   type HubAttachmentDownloadResult,
-  type HubAttachmentFailedEvent,
   type HubAttachmentUploadStatusEvent,
   type HubAvatarsUpdatedEvent,
   type HubDirectoryUpdatedEvent,
@@ -118,7 +117,13 @@ export const useHubBridge = defineStore('hubBridge', () => {
   let mounted = false;
   let disposed = false;
   let mountPromise: Promise<void> | null = null;
+  // 区分“已观测到的后端状态水位”与“UI 目录/助手/话题 Store 实际已完成刷新的水位”：
+  // STATUS_CHANGED 与冷启动 hydrateSystemStatus 仅推进 lastObservedSeq，绝不提前推进 lastReconciledUiSeq。
   let lastObservedSeq = 0;
+  let lastReconciledUiSeq = 0;
+  let lastReconciledUiEpoch: string | null = null;
+  let preloadingBaselineSeq = 0;
+  let preloadingBaselineEpoch: string | null = null;
   let pendingDirectoryDirty = createPendingDirectoryDirty();
   let pendingAvatarsDirty = false;
   let pendingOnlineRecovery = false;
@@ -126,7 +131,7 @@ export const useHubBridge = defineStore('hubBridge', () => {
   let unregisterSnapshotConsumer: (() => void) | null = null;
   let stopReadyWatch: (() => void) | null = null;
 
-  const handleBecameOnline = () => {
+  const handleBecameOnline = (options: { skipWindowReconcile?: boolean } = {}) => {
     if (disposed) return;
     if (lifecycleStore.state !== 'READY') {
       pendingOnlineRecovery = true;
@@ -140,14 +145,17 @@ export const useHubBridge = defineStore('hubBridge', () => {
 
     // P0-5: 离线触顶上线翻页死锁解锁 —— 恢复在线后若当前窗口存在 offlineGapBefore，
     // 自动 reconcileWindow(false) 刷新窗口边界以恢复上拉分页。
-    if (historyStore.ready && historyStore.offlineGapBefore) {
+    if (!options.skipWindowReconcile && historyStore.ready && historyStore.offlineGapBefore) {
       void historyStore.reconcileWindow(false).catch((error) => {
         console.warn('[HubBridge] Online offlineGapBefore recovery failed:', error);
       });
     }
   };
 
-  const applyHubSnapshot = (payload: HubStatusSnapshot): HubStatusApplyResult => {
+  const applyHubSnapshot = (
+    payload: HubStatusSnapshot,
+    options: { skipOnlineWindowReconcile?: boolean } = {},
+  ): HubStatusApplyResult => {
     const diff = hubStore.applyStatusSnapshot(payload);
     if (!diff.applied) return diff;
 
@@ -161,7 +169,7 @@ export const useHubBridge = defineStore('hubBridge', () => {
       void hubStore.refreshOutboxStatus();
     }
     if (diff.becameOnline) {
-      handleBecameOnline();
+      handleBecameOnline({ skipWindowReconcile: options.skipOnlineWindowReconcile });
     }
     return diff;
   };
@@ -169,10 +177,19 @@ export const useHubBridge = defineStore('hubBridge', () => {
   const applyDirectoryUpdate = (payload: HubDirectoryUpdatedEvent) => {
     if (disposed || !payload) return;
 
-    if (typeof payload.latestSeq === 'number' && payload.latestSeq > lastObservedSeq) {
-      lastObservedSeq = payload.latestSeq;
+    if (typeof payload.latestSeq === 'number') {
+      if (payload.latestSeq > lastObservedSeq) {
+        lastObservedSeq = payload.latestSeq;
+      }
+      if (payload.latestSeq > lastReconciledUiSeq) {
+        lastReconciledUiSeq = payload.latestSeq;
+      }
+    }
+    if (hubStore.status.hubEpoch) {
+      lastReconciledUiEpoch = hubStore.status.hubEpoch;
     }
 
+    const activeKey = sessionStore.currentConversationKey;
     const isBootstrap = payload.kind === 'bootstrap';
     if (isBootstrap || payload.ownersChanged) {
       void assistantStore
@@ -193,16 +210,48 @@ export const useHubBridge = defineStore('hubBridge', () => {
       const ownerType = selected.type;
       const ownerId = selected.id;
       const hasArchivedForOwner = listMatchesOwner(payload.archivedTopics, ownerType, ownerId);
+      const hasSoftDeletedForOwner = listMatchesOwner(payload.softDeletedTopics, ownerType, ownerId);
+      const hasUnboundForOwner = listMatchesOwner(payload.unboundTopics, ownerType, ownerId);
+      const hasRecoveredForOwner = listMatchesOwner(payload.recoveredTopics, ownerType, ownerId);
+      const hasHistoryResetForOwner = listMatchesOwner(payload.historyResetTopics, ownerType, ownerId);
+      const ownerDirtyTopics = Array.isArray(payload.dirtyTopics)
+        ? payload.dirtyTopics.filter(
+            (item) => item.ownerType === ownerType && item.ownerId === ownerId,
+          )
+        : [];
       const affectsOwnerTopics =
         isBootstrap
-        || listMatchesOwner(payload.dirtyTopics, ownerType, ownerId)
+        || ownerDirtyTopics.length > 0
         || hasArchivedForOwner
-        || listMatchesOwner(payload.softDeletedTopics, ownerType, ownerId)
-        || listMatchesOwner(payload.unboundTopics, ownerType, ownerId)
-        || listMatchesOwner(payload.recoveredTopics, ownerType, ownerId)
-        || listMatchesOwner(payload.historyResetTopics, ownerType, ownerId);
+        || hasSoftDeletedForOwner
+        || hasUnboundForOwner
+        || hasRecoveredForOwner
+        || hasHistoryResetForOwner;
 
-      if (affectsOwnerTopics) {
+      // 当 DirectoryUpdated 仅命中当前已打开的已知活跃话题（无新增/删除/归档/重置），
+      // 且该话题正处于活跃对话/刚完成流落盘回声窗内时，节流跳过无谓的整表 get_topics 重拉。
+      const onlyActiveKnownTopicDirty =
+        !isBootstrap
+        && !payload.ownersChanged
+        && !hasArchivedForOwner
+        && !hasSoftDeletedForOwner
+        && !hasUnboundForOwner
+        && !hasRecoveredForOwner
+        && !hasHistoryResetForOwner
+        && Boolean(
+          activeKey
+          && activeKey.ownerType === ownerType
+          && activeKey.ownerId === ownerId
+          && ownerDirtyTopics.length === 1
+          && ownerDirtyTopics[0].topicId === activeKey.topicId
+          && topicStore.hasLoadedTopic(ownerId, ownerType, activeKey.topicId)
+          && (
+            streamStore.isConversationBusy(ownerId, ownerType, activeKey.topicId)
+            || streamStore.wasConversationRecentlySettled(ownerId, ownerType, activeKey.topicId)
+          ),
+        );
+
+      if (affectsOwnerTopics && !onlyActiveKnownTopicDirty) {
         void topicStore
           .refreshTopicListSilent(ownerId, ownerType)
           .catch((err) => console.warn('[HubBridge] Silent topic refresh failed:', err));
@@ -217,7 +266,6 @@ export const useHubBridge = defineStore('hubBridge', () => {
       }
     }
 
-    const activeKey = sessionStore.currentConversationKey;
     if (
       activeKey
       && listMatchesTopic(
@@ -292,15 +340,18 @@ export const useHubBridge = defineStore('hubBridge', () => {
 
   const applySystemSnapshot = (
     snapshot: SystemSnapshotDto,
-    options: { foregroundResume?: boolean } = {},
+    options: { foregroundResume?: boolean; skipWindowReconcile?: boolean } = {},
   ) => {
     if (disposed) return;
 
-    const prevSeq = lastObservedSeq;
-    let statusDiff: HubStatusApplyResult | null = null;
+    const deferOnlineWindowReconcile = Boolean(
+      options.foregroundResume || options.skipWindowReconcile,
+    );
 
     if (snapshot.hub) {
-      statusDiff = applyHubSnapshot(snapshot.hub);
+      const statusDiff = applyHubSnapshot(snapshot.hub, {
+        skipOnlineWindowReconcile: deferOnlineWindowReconcile,
+      });
       if (statusDiff.applied && snapshot.hub.lastAppliedSeq > lastObservedSeq) {
         lastObservedSeq = snapshot.hub.lastAppliedSeq;
       }
@@ -316,10 +367,20 @@ export const useHubBridge = defineStore('hubBridge', () => {
       && snapshot.hub
       && !snapshot.hub.standaloneMode
     ) {
-      const seqAdvancedSinceLastSeen =
-        statusDiff?.applied && snapshot.hub.lastAppliedSeq > prevSeq;
+      const epochChanged = Boolean(
+        snapshot.hub.hubEpoch
+        && lastReconciledUiEpoch
+        && snapshot.hub.hubEpoch !== lastReconciledUiEpoch,
+      );
+      const uiNeedsCatchUp =
+        epochChanged || snapshot.hub.lastAppliedSeq > lastReconciledUiSeq;
 
-      if (seqAdvancedSinceLastSeen) {
+      let shouldReconcileWindow = false;
+
+      if (uiNeedsCatchUp) {
+        lastReconciledUiSeq = snapshot.hub.lastAppliedSeq;
+        lastReconciledUiEpoch = snapshot.hub.hubEpoch;
+
         void assistantStore
           .fetchAgentsAndGroups()
           .then(() => {
@@ -341,18 +402,22 @@ export const useHubBridge = defineStore('hubBridge', () => {
         }
 
         if (historyStore.ready) {
-          void historyStore.reconcileWindow(false).catch((err) => {
-            console.warn('[HubBridge] Foreground active window reconcile failed:', err);
-          });
+          shouldReconcileWindow = true;
         }
       } else if (
-        !statusDiff?.becameOnline
-        && hubStore.isOnline
+        hubStore.isOnline
         && historyStore.ready
         && historyStore.offlineGapBefore
       ) {
+        shouldReconcileWindow = true;
+      }
+
+      const streamRecoveryOwnsWindow = Boolean(
+        options.skipWindowReconcile && lifecycleStore.lifecycleSnapshot?.phase === 'active',
+      );
+      if (shouldReconcileWindow && !streamRecoveryOwnsWindow) {
         void historyStore.reconcileWindow(false).catch((err) => {
-          console.warn('[HubBridge] Foreground offlineGapBefore reconcile failed:', err);
+          console.warn('[HubBridge] Foreground active window reconcile failed:', err);
         });
       }
     }
@@ -360,11 +425,16 @@ export const useHubBridge = defineStore('hubBridge', () => {
 
   /**
    * 后台切前台统一对账入口：通过单次 `get_system_snapshot` 用 `statusRevision`
-   * 无竞态恢复 Hub 状态、bulk 进度与远端活动，并在水位推进时增量刷新侧栏与当前窗口。
+   * 无竞态恢复 Hub 状态、bulk 进度与远端活动，并在 lastReconciledUiSeq 落后时增量刷新侧栏与当前窗口。
    */
-  const reconcileOnForeground = async () => {
+  const reconcileOnForeground = async (
+    options: { skipWindowReconcile?: boolean } = {},
+  ) => {
     if (disposed) return;
-    await lifecycleStore.hydrateSystemStatus({ foregroundResume: true });
+    await lifecycleStore.hydrateSystemStatus({
+      foregroundResume: true,
+      skipWindowReconcile: options.skipWindowReconcile,
+    });
   };
 
   const registerListener = <K extends keyof HubEventPayloadMap>(
@@ -394,7 +464,14 @@ export const useHubBridge = defineStore('hubBridge', () => {
     stopReadyWatch = watch(
       () => lifecycleStore.state,
       (next, previous) => {
-        if (next === 'READY' && previous !== 'READY') {
+        if (next === 'PRELOADING' && previous !== 'PRELOADING') {
+          preloadingBaselineSeq = hubStore.status.lastAppliedSeq;
+          preloadingBaselineEpoch = hubStore.status.hubEpoch;
+        } else if (next === 'READY' && previous !== 'READY') {
+          if (preloadingBaselineSeq > lastReconciledUiSeq) {
+            lastReconciledUiSeq = preloadingBaselineSeq;
+            lastReconciledUiEpoch = preloadingBaselineEpoch;
+          }
           flushPendingBeforeReady();
         }
       },
@@ -495,12 +572,10 @@ export const useHubBridge = defineStore('hubBridge', () => {
           attachmentStore.handleHubDownloadProgress(payload);
         },
       ),
-      registerListener(HUB_EVENTS.ATTACHMENT_FAILED, (payload: HubAttachmentFailedEvent) => {
-        attachmentStore.handleHubDownloadFailed(payload);
-      }),
       registerListener(HUB_EVENTS.ATTACHMENT_READY, (payload: HubAttachmentDownloadResult) => {
         attachmentStore.handleHubAttachmentReady(payload);
         historyStore.handleHubAttachmentReady(payload);
+        topicStore.handleHubAttachmentReady(payload);
       }),
       registerListener(
         HUB_EVENTS.ATTACHMENT_UPLOAD_STATUS,

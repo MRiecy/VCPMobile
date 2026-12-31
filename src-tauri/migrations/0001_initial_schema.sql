@@ -347,7 +347,10 @@ CREATE INDEX IF NOT EXISTS idx_messages_window_order
         topic_id,
         COALESCE(remote_ordinal, 9223372036854775807),
         timestamp,
-        msg_id
+        msg_id,
+        updated_at,
+        content_hash,
+        finish_reason
     )
     WHERE deleted_at IS NULL;
 

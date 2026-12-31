@@ -131,13 +131,6 @@ pub async fn hub_cancel_bulk_cache(
 }
 
 #[tauri::command]
-pub async fn hub_get_bulk_progress(
-    hub: State<'_, HubRuntime>,
-) -> Result<HubBulkProgress, String> {
-    Ok(hub.bulk_progress().await)
-}
-
-#[tauri::command]
 pub async fn hub_get_cache_summary(
     db_state: State<'_, DbState>,
 ) -> Result<HubCacheSummary, String> {
@@ -215,7 +208,7 @@ pub async fn hub_download_attachment(
     original_name: String,
     mime_type: Option<String>,
 ) -> Result<HubAttachmentDownloadResult, String> {
-    let client = hub.online_session().map(|s| s.client);
+    let client = hub.session_lease().map(|s| s.client);
     hub.attachments()
         .download_and_upgrade(
             &app,

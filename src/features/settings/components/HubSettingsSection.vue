@@ -64,17 +64,10 @@ const derivedEndpoints = computed<{ httpUrl: string; wsUrl: string } | { error: 
 
 const bulkProgressLine = computed(() => hubStore.bulkProgressText);
 
-const hydrateBulkProgress = async () => {
-  if (disposed || !props.active) return;
-  await hubStore.refreshBulkProgress();
-};
-
 watch(
   () => props.active,
   (active) => {
-    if (active) {
-      void hydrateBulkProgress();
-    } else {
+    if (!active) {
       testGeneration += 1;
     }
   },

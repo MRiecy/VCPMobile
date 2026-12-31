@@ -6,6 +6,7 @@
 
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::hub::outbox;
+pub use crate::vcp_modules::hub::outbox::ActiveOutboxProtection;
 use crate::vcp_modules::hub::runtime::HubRuntime;
 use crate::vcp_modules::topic_types::TopicKey;
 use serde_json::{Map, Value};
@@ -294,5 +295,13 @@ impl HubMutationPort {
         owner_id: &str,
     ) -> Result<HashSet<String>, String> {
         outbox::pending_unarchived_or_deleted_topic_ids(pool, owner_type, owner_id).await
+    }
+
+    /// Read active (`pending`/`inflight`/`retry_wait`) Outbox protection sets inside the caller's
+    /// `sqlx` write transaction so maintenance GC never needs raw `offline_outbox` SQL.
+    pub async fn active_outbox_protection_in_tx(
+        tx: &mut SqliteConnection,
+    ) -> Result<ActiveOutboxProtection, String> {
+        outbox::active_outbox_protection_in_tx(tx).await
     }
 }

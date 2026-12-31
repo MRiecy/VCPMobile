@@ -1017,3 +1017,62 @@ pub async fn scope_allows_pre_submit_local_fallback(
     .map_err(|e| e.to_string())?;
     Ok(!has_non_upload)
 }
+
+/// Snapshot of active (`pending` / `inflight` / `retry_wait`) Outbox scopes serialized as
+/// collision-free JSON string arrays for `json_each` filtering during soft-delete physical GC.
+#[derive(Debug, Clone)]
+pub struct ActiveOutboxProtection {
+    /// `"{owner_type}:{owner_id}"` entries for owners with ANY active outbox row.
+    pub any_owner_keys_json: String,
+    /// `"{owner_type}:{owner_id}"` entries for owners with an owner-level (`topic_id = ''`) active outbox row.
+    pub owner_level_keys_json: String,
+    /// `"{owner_type}:{len(owner_id)}:{owner_id}:{topic_id}"` entries for topic-level (`topic_id <> ''`) active outbox rows.
+    pub topic_level_keys_json: String,
+    pub is_empty: bool,
+}
+
+pub async fn active_outbox_protection_in_tx(
+    tx: &mut SqliteConnection,
+) -> Result<ActiveOutboxProtection, String> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT owner_type, owner_id, topic_id
+         FROM offline_outbox
+         WHERE status IN ('pending', 'inflight', 'retry_wait')",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if rows.is_empty() {
+        return Ok(ActiveOutboxProtection {
+            any_owner_keys_json: "[]".to_string(),
+            owner_level_keys_json: "[]".to_string(),
+            topic_level_keys_json: "[]".to_string(),
+            is_empty: true,
+        });
+    }
+
+    let mut any_owners = HashSet::new();
+    let mut owner_level = HashSet::new();
+    let mut topic_level = HashSet::new();
+
+    for (owner_type, owner_id, topic_id) in rows {
+        let owner_key = format!("{owner_type}:{owner_id}");
+        any_owners.insert(owner_key.clone());
+        if topic_id.is_empty() {
+            owner_level.insert(owner_key);
+        } else {
+            topic_level.insert(format!(
+                "{owner_type}:{}:{owner_id}:{topic_id}",
+                owner_id.chars().count()
+            ));
+        }
+    }
+
+    Ok(ActiveOutboxProtection {
+        any_owner_keys_json: serde_json::to_string(&any_owners).map_err(|e| e.to_string())?,
+        owner_level_keys_json: serde_json::to_string(&owner_level).map_err(|e| e.to_string())?,
+        topic_level_keys_json: serde_json::to_string(&topic_level).map_err(|e| e.to_string())?,
+        is_empty: false,
+    })
+}

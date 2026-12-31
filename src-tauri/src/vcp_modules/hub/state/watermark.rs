@@ -129,6 +129,56 @@ impl TopicCacheState {
         Self::normalize(version, remote_count, tail_lo, tail_seq, around)
     }
 
+    /// Unified positional column decoder for `topics` rows across `rusqlite` and `sqlx`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_db_columns(
+        remote_msg_count: i64,
+        remote_epoch: impl Into<String>,
+        remote_reset_seq: i64,
+        last_synced_seq: i64,
+        tail_lo: Option<i64>,
+        tail_seq: i64,
+        around_lo: Option<i64>,
+        around_hi: Option<i64>,
+    ) -> Self {
+        Self::from_db(TopicDbColumns {
+            remote_msg_count,
+            remote_epoch: remote_epoch.into(),
+            remote_reset_seq,
+            last_synced_seq,
+            tail_lo,
+            tail_seq,
+            around_lo,
+            around_hi,
+        })
+    }
+
+    /// Decode `Option<TopicCacheState>` (`None` for local-only topics with `remote_msg_count IS NULL`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_optional_db_columns(
+        remote_msg_count: Option<i64>,
+        remote_epoch: impl Into<String>,
+        remote_reset_seq: i64,
+        last_synced_seq: i64,
+        tail_lo: Option<i64>,
+        tail_seq: i64,
+        around_lo: Option<i64>,
+        around_hi: Option<i64>,
+    ) -> Option<Self> {
+        remote_msg_count.map(|count| {
+            Self::from_db_columns(
+                count,
+                remote_epoch,
+                remote_reset_seq,
+                last_synced_seq,
+                tail_lo,
+                tail_seq,
+                around_lo,
+                around_hi,
+            )
+        })
+    }
+
     /// Convert [`TopicCacheState`] back into `topics` SQLite columns.
     pub fn to_db(&self) -> TopicDbColumns {
         match self {
@@ -420,6 +470,8 @@ pub enum TopicTransitionEvent {
     DirectoryUpdate {
         version: WatermarkVersion,
         remote_count: i64,
+        prev_remote_change_seq: i64,
+        remote_change_seq: i64,
         is_recovery: bool,
     },
     SlicePage {
@@ -456,11 +508,13 @@ pub enum TopicTransitionEvent {
         version: Option<WatermarkVersion>,
         remote_ordinal: i64,
         topic_seq: Option<i64>,
+        remote_change_seq: i64,
     },
     LocalContinuationFork {
         version: Option<WatermarkVersion>,
         remote_count: i64,
         topic_seq: i64,
+        remote_change_seq: i64,
         assigned_range: Option<OrdinalRange>,
         is_new_fork_topic: bool,
     },
@@ -504,8 +558,17 @@ pub fn decide_topic_transition(
         TopicTransitionEvent::DirectoryUpdate {
             version,
             remote_count,
+            prev_remote_change_seq,
+            remote_change_seq,
             is_recovery,
-        } => decide_directory_update(current, version, remote_count.max(0), is_recovery),
+        } => decide_directory_update(
+            current,
+            version,
+            remote_count.max(0),
+            prev_remote_change_seq.max(0),
+            remote_change_seq.max(0),
+            is_recovery,
+        ),
 
         TopicTransitionEvent::SlicePage {
             direction,
@@ -570,12 +633,20 @@ pub fn decide_topic_transition(
             version,
             remote_ordinal,
             topic_seq,
-        } => decide_turn_end(current, version, remote_ordinal, topic_seq),
+            remote_change_seq,
+        } => decide_turn_end(
+            current,
+            version,
+            remote_ordinal,
+            topic_seq,
+            remote_change_seq.max(0),
+        ),
 
         TopicTransitionEvent::LocalContinuationFork {
             version,
             remote_count,
             topic_seq,
+            remote_change_seq,
             assigned_range,
             is_new_fork_topic,
         } => decide_local_continuation_fork(
@@ -583,6 +654,7 @@ pub fn decide_topic_transition(
             version,
             remote_count.max(0),
             topic_seq.max(0),
+            remote_change_seq.max(0),
             assigned_range,
             is_new_fork_topic,
         ),
@@ -593,6 +665,8 @@ fn decide_directory_update(
     current: &TopicCacheState,
     version: WatermarkVersion,
     remote_count: i64,
+    prev_remote_change_seq: i64,
+    remote_change_seq: i64,
     is_recovery: bool,
 ) -> TopicTransitionDecision {
     let adopted = current.version().adopt(&version);
@@ -688,7 +762,16 @@ fn decide_directory_update(
             tail_seq,
             around,
             ..
-        } => TopicCacheState::normalize(adopted, remote_count, *tail_lo, *tail_seq, *around),
+        } => {
+            // An `around` mid-history island carries no per-island causal seq; clear it
+            // automatically whenever DirectoryUpdate observes `remote_change_seq` growth.
+            let next_around = if remote_change_seq > prev_remote_change_seq {
+                None
+            } else {
+                *around
+            };
+            TopicCacheState::normalize(adopted, remote_count, *tail_lo, *tail_seq, next_around)
+        }
     };
 
     TopicTransitionDecision::Apply {
@@ -786,19 +869,27 @@ fn decide_slice_page(
         match direction {
             SliceDirection::Latest => {
                 if s.hi + 1 >= remote_count {
+                    let prev_tail_seq = tail_seq;
                     // Only keep an older tail prefix below `s.lo` if no edits occurred since `tail_seq`;
                     // otherwise `Latest` only authoritatively covers `[s.lo .. remote_count - 1]`.
                     let next_lo = match tail_lo {
-                        Some(cur_lo) if cur_lo < s.lo && tail_seq >= topic_seq && tail_seq > 0 => {
+                        Some(cur_lo)
+                            if cur_lo < s.lo && prev_tail_seq >= topic_seq && prev_tail_seq > 0 =>
+                        {
                             cur_lo
                         }
                         Some(cur_lo) if s.lo <= cur_lo => s.lo,
                         _ => s.lo,
                     };
+                    let next_tail_seq = prev_tail_seq.max(topic_seq);
+                    let jumped_tail_seq = next_tail_seq > prev_tail_seq || prev_tail_seq == 0;
                     tail_lo = Some(next_lo);
-                    tail_seq = tail_seq.max(topic_seq);
+                    tail_seq = next_tail_seq;
                     if let Some(ar) = around {
-                        if ar.lo >= next_lo {
+                        // Drop `around` if `Latest` jumped `tail_seq` without covering `around`,
+                        // preventing an unverified mid-history island from surviving behind the
+                        // newly advanced `tail_seq`.
+                        if ar.lo >= next_lo || jumped_tail_seq {
                             around = None;
                         } else if ar.hi >= next_lo {
                             around = OrdinalRange::new(ar.lo, next_lo - 1);
@@ -1221,6 +1312,7 @@ fn decide_turn_end(
     version: Option<WatermarkVersion>,
     remote_ordinal: i64,
     topic_seq: Option<i64>,
+    remote_change_seq: i64,
 ) -> TopicTransitionDecision {
     if remote_ordinal < 0 {
         return TopicTransitionDecision::IgnoreStale;
@@ -1240,27 +1332,33 @@ fn decide_turn_end(
 
     let prev_count = current.remote_count();
     let next_count = prev_count.max(remote_ordinal.saturating_add(1));
-    let contiguous_with_tail = remote_ordinal <= prev_count;
+    let tail_contiguous = match current {
+        TopicCacheState::Partial {
+            tail_lo: Some(tl), ..
+        } => remote_ordinal.saturating_add(1) >= *tl,
+        _ => true,
+    };
+    let can_advance_seq = current.is_tail_up_to_date(remote_change_seq)
+        && remote_ordinal <= prev_count
+        && tail_contiguous;
     let bumped_seq = topic_seq.map(|s| s.max(0));
+    let needs_refresh = !can_advance_seq;
 
-    let (next_state, needs_refresh) = match current {
+    let next_state = match current {
         TopicCacheState::Full { synced_seq, .. } => {
-            let next_synced = if contiguous_with_tail {
+            let next_synced = if can_advance_seq {
                 bumped_seq.map_or(*synced_seq, |s| (*synced_seq).max(s))
             } else {
-                // Gap exists before `remote_ordinal` (e.g. unsynced user turn):
+                // Either tail was behind `remote_change_seq` or a gap exists before `remote_ordinal`:
                 // expand `remote_count` so this message is IMMEDIATELY visible in read clamp,
                 // keep `synced_seq` unchanged, and trigger `needs_refresh` to close the gap.
                 *synced_seq
             };
-            (
-                TopicCacheState::Full {
-                    version: adopted,
-                    remote_count: next_count,
-                    synced_seq: next_synced,
-                },
-                !contiguous_with_tail,
-            )
+            TopicCacheState::Full {
+                version: adopted,
+                remote_count: next_count,
+                synced_seq: next_synced,
+            }
         }
         TopicCacheState::Partial {
             tail_lo,
@@ -1271,35 +1369,31 @@ fn decide_turn_end(
             let next_tail_lo = match *tail_lo {
                 Some(tl) if remote_ordinal == tl - 1 => Some(remote_ordinal),
                 Some(tl) => Some(tl),
-                None => Some(remote_ordinal),
+                None if remote_ordinal.saturating_add(1) >= next_count => Some(remote_ordinal),
+                None => None,
             };
-            let next_tail_seq = if contiguous_with_tail && tail_lo.is_some() {
+            let next_tail_seq = if can_advance_seq {
                 bumped_seq.map_or(*tail_seq, |s| (*tail_seq).max(s))
             } else {
                 *tail_seq
             };
-            let state = TopicCacheState::normalize(
+            TopicCacheState::normalize(
                 adopted,
                 next_count,
                 next_tail_lo,
                 next_tail_seq,
                 *around,
-            );
-            (state, !contiguous_with_tail || tail_lo.is_none())
+            )
         }
         TopicCacheState::Empty { .. } => {
-            let state = TopicCacheState::normalize(
-                adopted,
-                next_count,
-                Some(remote_ordinal),
-                if remote_ordinal == 0 {
-                    bumped_seq.unwrap_or(0)
-                } else {
-                    0
-                },
-                None,
-            );
-            (state, remote_ordinal > 0)
+            let next_tail_lo =
+                (remote_ordinal.saturating_add(1) >= next_count).then_some(remote_ordinal);
+            let next_tail_seq = if can_advance_seq {
+                bumped_seq.unwrap_or(0)
+            } else {
+                0
+            };
+            TopicCacheState::normalize(adopted, next_count, next_tail_lo, next_tail_seq, None)
         }
     };
 
@@ -1317,24 +1411,43 @@ fn decide_local_continuation_fork(
     version: Option<WatermarkVersion>,
     remote_count: i64,
     topic_seq: i64,
+    remote_change_seq: i64,
     assigned_range: Option<OrdinalRange>,
     is_new_fork_topic: bool,
 ) -> TopicTransitionDecision {
+    if !is_new_fork_topic {
+        if let Some(ref v) = version {
+            if current.version().compare_incoming(v) == VersionOrder::Stale {
+                return TopicTransitionDecision::IgnoreStale;
+            }
+        }
+    }
+    let forward_reset = !is_new_fork_topic
+        && version
+            .as_ref()
+            .is_some_and(|v| current.version().compare_incoming(v) == VersionOrder::ForwardReset);
     let adopted = version
         .as_ref()
         .map_or_else(|| current.version().clone(), |v| current.version().adopt(v));
 
     if remote_count == 0 {
+        let can_advance_empty = is_new_fork_topic
+            || (!forward_reset && current.is_tail_up_to_date(remote_change_seq));
+        let prev_seq = current.full_synced_seq();
         return TopicTransitionDecision::Apply {
             next_state: TopicCacheState::Full {
                 version: adopted,
                 remote_count: 0,
-                synced_seq: topic_seq,
+                synced_seq: if can_advance_empty {
+                    prev_seq.max(topic_seq)
+                } else {
+                    prev_seq
+                },
             },
             purge_before_upsert: false,
             history_reset: false,
             accept_only_ranges: None,
-            needs_refresh: false,
+            needs_refresh: !can_advance_empty,
         };
     }
 
@@ -1364,89 +1477,131 @@ fn decide_local_continuation_fork(
         };
     }
 
-    // In-place `turns/append` promotion on existing topic: NEVER falsely promote Partial to Full!
+    // In-place `turns/append` or `promote_submitted_question` on an existing topic:
+    // ONLY advance `synced_seq` / `tail_seq` (with `needs_refresh = false`) when
+    // `current.is_tail_up_to_date(remote_change_seq) && new_lo <= prev_count` (and the assigned
+    // range reaches the new tail without a forward version reset); otherwise retain the prior
+    // `synced_seq` / `tail_seq` and force `needs_refresh = true`.
     let prev_count = current.remote_count();
-    match (current, assigned_range.and_then(|r| r.clamp(remote_count))) {
-        (TopicCacheState::Full { synced_seq, .. }, Some(r)) if r.lo <= prev_count => {
-            TopicTransitionDecision::Apply {
-                next_state: TopicCacheState::Full {
-                    version: adopted,
-                    remote_count,
-                    synced_seq: (*synced_seq).max(topic_seq),
-                },
-                purge_before_upsert: false,
-                history_reset: false,
-                accept_only_ranges: None,
-                needs_refresh: false,
+    let clamped = assigned_range.and_then(|r| r.clamp(remote_count));
+
+    if forward_reset {
+        let next_state = match clamped {
+            Some(r) if r.hi + 1 >= remote_count => {
+                TopicCacheState::normalize(adopted, remote_count, Some(r.lo), 0, None)
             }
-        }
-        (
+            Some(r) => TopicCacheState::normalize(adopted, remote_count, None, 0, Some(r)),
+            None => TopicCacheState::Empty {
+                version: adopted,
+                remote_count,
+            },
+        };
+        return TopicTransitionDecision::Apply {
+            next_state,
+            purge_before_upsert: false,
+            history_reset: false,
+            accept_only_ranges: None,
+            needs_refresh: true,
+        };
+    }
+
+    let Some(r) = clamped else {
+        let next_state = match current {
+            TopicCacheState::Full { synced_seq, .. } => TopicCacheState::Full {
+                version: adopted,
+                remote_count,
+                synced_seq: *synced_seq,
+            },
             TopicCacheState::Partial {
-                tail_lo: Some(tl),
+                tail_lo,
                 tail_seq,
                 around,
                 ..
-            },
-            Some(r),
-        ) if r.lo <= prev_count => {
-            let next_tl = (*tl).min(r.lo);
-            let next_tail_seq = if *tail_seq > 0 {
-                (*tail_seq).max(topic_seq)
-            } else {
-                0
-            };
-            let next_state = TopicCacheState::normalize(
-                adopted,
-                remote_count,
-                Some(next_tl),
-                next_tail_seq,
-                *around,
-            );
-            TopicTransitionDecision::Apply {
-                next_state,
-                purge_before_upsert: false,
-                history_reset: false,
-                accept_only_ranges: None,
-                needs_refresh: false,
-            }
-        }
-        (_, Some(r)) if r.lo == 0 && r.hi + 1 >= remote_count => TopicTransitionDecision::Apply {
-            next_state: TopicCacheState::Full {
+            } => TopicCacheState::normalize(adopted, remote_count, *tail_lo, *tail_seq, *around),
+            TopicCacheState::Empty { .. } => TopicCacheState::Empty {
                 version: adopted,
                 remote_count,
-                synced_seq: topic_seq,
             },
-            purge_before_upsert: false,
-            history_reset: false,
-            accept_only_ranges: None,
-            needs_refresh: false,
-        },
-        (_, Some(r)) if r.hi + 1 >= remote_count => TopicTransitionDecision::Apply {
-            next_state: TopicCacheState::normalize(
-                adopted,
-                remote_count,
-                Some(r.lo),
-                topic_seq,
-                current.around_range(),
-            ),
+        };
+        return TopicTransitionDecision::Apply {
+            next_state,
             purge_before_upsert: false,
             history_reset: false,
             accept_only_ranges: None,
             needs_refresh: true,
+        };
+    };
+
+    let reaches_tail = r.hi + 1 >= remote_count;
+    let tail_contiguous = match current {
+        TopicCacheState::Partial {
+            tail_lo: Some(tl), ..
+        } => r.lo.saturating_add(1) >= *tl,
+        _ => true,
+    };
+    let can_advance_seq = current.is_tail_up_to_date(remote_change_seq)
+        && r.lo <= prev_count
+        && tail_contiguous
+        && reaches_tail;
+    let needs_refresh = !can_advance_seq;
+
+    let next_state = match current {
+        TopicCacheState::Full { synced_seq, .. } => TopicCacheState::Full {
+            version: adopted,
+            remote_count,
+            synced_seq: if can_advance_seq {
+                (*synced_seq).max(topic_seq)
+            } else {
+                *synced_seq
+            },
         },
-        _ => TopicTransitionDecision::Apply {
-            next_state: TopicCacheState::normalize(
-                adopted,
-                remote_count,
-                current.tail_range().map(|r| r.lo),
-                current.effective_since_seq().unwrap_or(0),
-                current.around_range(),
-            ),
-            purge_before_upsert: false,
-            history_reset: false,
-            accept_only_ranges: None,
-            needs_refresh: true,
-        },
+        TopicCacheState::Partial {
+            tail_lo,
+            tail_seq,
+            around,
+            ..
+        } => {
+            let next_tl = match *tail_lo {
+                Some(tl) if r.lo <= prev_count && tail_contiguous && reaches_tail => {
+                    Some(tl.min(r.lo))
+                }
+                Some(tl) => Some(tl),
+                None if reaches_tail => Some(r.lo),
+                None => None,
+            };
+            let next_tail_seq = if can_advance_seq {
+                (*tail_seq).max(topic_seq)
+            } else {
+                *tail_seq
+            };
+            let next_around = if next_tl.is_none() && !reaches_tail {
+                Some(around.map_or(r, |ar| ar.merge_if_adjacent(r).unwrap_or(r)))
+            } else {
+                *around
+            };
+            TopicCacheState::normalize(adopted, remote_count, next_tl, next_tail_seq, next_around)
+        }
+        TopicCacheState::Empty { .. } => {
+            if can_advance_seq {
+                TopicCacheState::Full {
+                    version: adopted,
+                    remote_count,
+                    synced_seq: topic_seq,
+                }
+            } else if reaches_tail {
+                TopicCacheState::normalize(adopted, remote_count, Some(r.lo), 0, None)
+            } else {
+                TopicCacheState::normalize(adopted, remote_count, None, 0, Some(r))
+            }
+        }
+    };
+
+    TopicTransitionDecision::Apply {
+        next_state,
+        purge_before_upsert: false,
+        history_reset: false,
+        accept_only_ranges: None,
+        needs_refresh,
     }
 }
 
@@ -1621,6 +1776,7 @@ mod tests {
                 version: Some(v("ep1", 0)),
                 remote_ordinal: 101,
                 topic_seq: Some(55),
+                remote_change_seq: 50,
             },
         ) {
             TopicTransitionDecision::Apply {
@@ -1635,20 +1791,122 @@ mod tests {
             other => panic!("expected Apply, got {other:?}"),
         }
 
-        // In-place turn append on Partial stays Partial (never falsely promotes to Full)
+        // Even when `remote_ordinal <= prev_count`, if `tail_seq < remote_change_seq` (tail behind),
+        // `TurnEnd` MUST NOT advance `tail_seq` and MUST set `needs_refresh = true`!
+        match decide_topic_transition(
+            &partial,
+            TopicTransitionEvent::TurnEnd {
+                version: Some(v("ep1", 0)),
+                remote_ordinal: 100,
+                topic_seq: Some(58),
+                remote_change_seq: 54,
+            },
+        ) {
+            TopicTransitionDecision::Apply {
+                next_state,
+                needs_refresh,
+                ..
+            } => {
+                assert!(needs_refresh);
+                assert_eq!(next_state.effective_since_seq(), Some(50));
+            }
+            other => panic!("expected Apply, got {other:?}"),
+        }
+
+        // In-place turn append on Partial when tail IS caught up (`remote_change_seq == 50`)
+        // advances `tail_seq` to 60 with `needs_refresh = false` and stays Partial.
         match decide_topic_transition(
             &partial,
             TopicTransitionEvent::LocalContinuationFork {
                 version: Some(v("ep1", 0)),
                 remote_count: 102,
                 topic_seq: 60,
+                remote_change_seq: 50,
                 assigned_range: Some(OrdinalRange { lo: 100, hi: 101 }),
                 is_new_fork_topic: false,
             },
         ) {
-            TopicTransitionDecision::Apply { next_state, .. } => {
+            TopicTransitionDecision::Apply {
+                next_state,
+                needs_refresh,
+                ..
+            } => {
+                assert!(!needs_refresh);
                 assert!(!next_state.is_fully_loaded());
                 assert_eq!(next_state.tail_range(), Some(OrdinalRange { lo: 70, hi: 101 }));
+                assert_eq!(next_state.effective_since_seq(), Some(60));
+            }
+            other => panic!("expected Apply, got {other:?}"),
+        }
+
+        // In-place turn append on Partial when tail is behind (`remote_change_seq == 55 > 50`)
+        // retains `tail_seq == 50` and sets `needs_refresh = true`.
+        match decide_topic_transition(
+            &partial,
+            TopicTransitionEvent::LocalContinuationFork {
+                version: Some(v("ep1", 0)),
+                remote_count: 102,
+                topic_seq: 60,
+                remote_change_seq: 55,
+                assigned_range: Some(OrdinalRange { lo: 100, hi: 101 }),
+                is_new_fork_topic: false,
+            },
+        ) {
+            TopicTransitionDecision::Apply {
+                next_state,
+                needs_refresh,
+                ..
+            } => {
+                assert!(needs_refresh);
+                assert_eq!(next_state.effective_since_seq(), Some(50));
+            }
+            other => panic!("expected Apply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn partial_around_clears_on_latest_seq_jump_and_directory_seq_growth() {
+        let with_around = TopicCacheState::Partial {
+            version: v("ep1", 0),
+            remote_count: 100,
+            tail_lo: Some(70),
+            tail_seq: 50,
+            around: Some(OrdinalRange { lo: 10, hi: 25 }),
+        };
+
+        // Non-contiguous Latest jumping `tail_seq` from 50 -> 60 without covering [10..25] clears `around`.
+        match decide_topic_transition(
+            &with_around,
+            TopicTransitionEvent::SlicePage {
+                direction: SliceDirection::Latest,
+                version: v("ep1", 0),
+                remote_count: 105,
+                topic_seq: 60,
+                range_start: Some(75),
+                range_end: Some(104),
+                server_history_reset: false,
+            },
+        ) {
+            TopicTransitionDecision::Apply { next_state, .. } => {
+                assert_eq!(next_state.around_range(), None);
+                assert_eq!(next_state.effective_since_seq(), Some(60));
+            }
+            other => panic!("expected Apply, got {other:?}"),
+        }
+
+        // DirectoryUpdate observing `remote_change_seq` growth (50 -> 52) clears `around`.
+        match decide_topic_transition(
+            &with_around,
+            TopicTransitionEvent::DirectoryUpdate {
+                version: v("ep1", 0),
+                remote_count: 101,
+                prev_remote_change_seq: 50,
+                remote_change_seq: 52,
+                is_recovery: false,
+            },
+        ) {
+            TopicTransitionDecision::Apply { next_state, .. } => {
+                assert_eq!(next_state.around_range(), None);
             }
             other => panic!("expected Apply, got {other:?}"),
         }

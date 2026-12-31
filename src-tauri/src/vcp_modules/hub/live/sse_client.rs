@@ -13,7 +13,7 @@ use super::finalizer::{TopicCommitJob, TopicEventCommitter};
 use super::turn_pool::TurnPool;
 use super::voice_waiter::{self, HubVoiceTurnOutcome};
 use crate::vcp_modules::hub::events::HubEventEmitter;
-use crate::vcp_modules::hub::runtime::{HubRuntime, OnlineSession};
+use crate::vcp_modules::hub::runtime::{HubRuntime, SessionLease};
 use crate::vcp_modules::hub::transport::HubClientError;
 use crate::vcp_modules::hub::types::{
     HubChatStopRequest, HubLiveActivityEvent, HubLiveGroupRoundEvent, HubLiveSnapshotEvent,
@@ -36,6 +36,19 @@ const SSE_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 const SSE_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const SSE_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const SSE_MAX_BACKOFF: Duration = Duration::from_secs(30);
+const SSE_GRACE_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_millis(750),
+    Duration::from_millis(1500),
+];
+
+#[inline]
+fn same_lease(a: &SessionLease, b: &SessionLease) -> bool {
+    a.generation == b.generation
+        && a.hub_epoch == b.hub_epoch
+        && !a.cancel.is_cancelled()
+        && !b.cancel.is_cancelled()
+}
 
 /// Lightweight W3C SSE parser extracting `(event_name, data)` frames.
 #[derive(Default)]
@@ -112,7 +125,7 @@ impl HubLiveRuntime {
         }
     }
 
-    /// Start the unified 33ms Aurora ticker and the `OnlineSession`-driven SSE consumer once.
+    /// Start the unified 33ms Aurora ticker and the `SessionLease`-driven SSE consumer once.
     pub fn ensure_started(self: &Arc<Self>, app: AppHandle, runtime: HubRuntime) {
         self.pool.ensure_ticker_started();
         if self.started.swap(true, Ordering::SeqCst) {
@@ -125,19 +138,27 @@ impl HubLiveRuntime {
     }
 
     async fn run_sse_loop(self: Arc<Self>, app: AppHandle, runtime: HubRuntime) {
-        let mut session_rx = runtime.subscribe_online_session();
+        let mut lease_rx = runtime.subscribe_session_lease();
         let mut backoff = SSE_INITIAL_BACKOFF;
         let mut immediate_retry = true;
+        // `Some(k)` (`k in 1..=3`) tracks the active post-healthy reconnect grace attempt
+        // (`250ms -> 750ms -> 1500ms`) during which live turns stay `reconnecting` and
+        // `cds_ready` remains `true` without detaching.
+        let mut grace_attempt: Option<usize> = None;
 
         'outer: loop {
-            let session_opt = session_rx.borrow_and_update().clone();
-            let Some(session) = session_opt else {
+            let lease_opt = lease_rx
+                .borrow_and_update()
+                .clone()
+                .filter(|l| !l.cancel.is_cancelled());
+            let Some(lease) = lease_opt else {
+                grace_attempt = None;
                 self.pool
                     .clear_all_detached(&app, runtime.emitter(), true)
                     .await;
                 backoff = SSE_INITIAL_BACKOFF;
                 immediate_retry = true;
-                if session_rx.changed().await.is_err() {
+                if lease_rx.changed().await.is_err() {
                     break 'outer;
                 }
                 continue 'outer;
@@ -145,27 +166,48 @@ impl HubLiveRuntime {
 
             let connect_res = tokio::select! {
                 biased;
-                changed = session_rx.changed() => {
-                    if changed.is_err() {
-                        break 'outer;
-                    }
+                _ = lease.cancel.cancelled() => {
+                    grace_attempt = None;
+                    self.pool
+                        .clear_all_detached(&app, runtime.emitter(), true)
+                        .await;
                     backoff = SSE_INITIAL_BACKOFF;
                     immediate_retry = true;
                     continue 'outer;
                 }
-                res = tokio::time::timeout(SSE_CONNECT_TIMEOUT, session.client.live_stream()) => res,
+                changed = lease_rx.changed() => {
+                    if changed.is_err() {
+                        break 'outer;
+                    }
+                    let same = lease_rx
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|cur| same_lease(cur, &lease));
+                    if !same {
+                        grace_attempt = None;
+                        self.pool
+                            .clear_all_detached(&app, runtime.emitter(), true)
+                            .await;
+                        backoff = SSE_INITIAL_BACKOFF;
+                        immediate_retry = true;
+                    }
+                    continue 'outer;
+                }
+                res = tokio::time::timeout(SSE_CONNECT_TIMEOUT, lease.client.live_stream()) => res,
             };
 
             let mut healthy = false;
             match connect_res {
                 Ok(Ok(resp)) => {
+                    grace_attempt = None;
                     healthy = self
-                        .consume_sse_stream(&app, &runtime, &session, resp, &mut session_rx)
+                        .consume_sse_stream(&app, &runtime, &lease, resp, &mut lease_rx)
                         .await;
-                    let still_same = session_rx
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|cur| cur.same_lineage(&session));
+                    let still_same = !lease.cancel.is_cancelled()
+                        && lease_rx
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|cur| same_lease(cur, &lease));
                     if !still_same {
                         self.pool
                             .clear_all_detached(&app, runtime.emitter(), true)
@@ -177,22 +219,54 @@ impl HubLiveRuntime {
                     if healthy {
                         self.pool.mark_live_turns_reconnecting().await;
                         backoff = SSE_INITIAL_BACKOFF;
-                        immediate_retry = true;
+                        immediate_retry = false;
+                        // Enter short reconnect grace window (250ms -> 750ms -> 1500ms).
+                        let delay = SSE_GRACE_BACKOFFS[0];
+                        grace_attempt = Some(1);
+                        tokio::select! {
+                            biased;
+                            _ = lease.cancel.cancelled() => {
+                                grace_attempt = None;
+                                self.pool
+                                    .clear_all_detached(&app, runtime.emitter(), true)
+                                    .await;
+                                immediate_retry = true;
+                            }
+                            changed = lease_rx.changed() => {
+                                if changed.is_err() {
+                                    break 'outer;
+                                }
+                                let same = lease_rx
+                                    .borrow()
+                                    .as_ref()
+                                    .is_some_and(|cur| same_lease(cur, &lease));
+                                if !same {
+                                    grace_attempt = None;
+                                    self.pool
+                                        .clear_all_detached(&app, runtime.emitter(), true)
+                                        .await;
+                                    immediate_retry = true;
+                                }
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        continue 'outer;
                     }
                 }
                 Ok(Err(HubClientError::Unauthorized(msg))) => {
                     log::warn!(
                         "[HubLive] /hub/live/stream rejected authentication: {msg}"
                     );
+                    grace_attempt = None;
                     self.pool
                         .clear_all_detached(&app, runtime.emitter(), true)
                         .await;
                     runtime
-                        .on_auth_rejected(&app, session.generation, msg)
+                        .on_auth_rejected(&app, lease.generation, msg)
                         .await;
                     backoff = SSE_INITIAL_BACKOFF;
                     immediate_retry = true;
-                    if session_rx.changed().await.is_err() {
+                    if lease_rx.changed().await.is_err() {
                         break 'outer;
                     }
                     continue 'outer;
@@ -206,7 +280,60 @@ impl HubLiveRuntime {
             }
 
             if !healthy {
-                // Fresh dial failed: detach stale live turns cleanly (no 24h tombstone!).
+                let still_same = !lease.cancel.is_cancelled()
+                    && lease_rx
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|cur| same_lease(cur, &lease));
+                if !still_same {
+                    grace_attempt = None;
+                    self.pool
+                        .clear_all_detached(&app, runtime.emitter(), true)
+                        .await;
+                    backoff = SSE_INITIAL_BACKOFF;
+                    immediate_retry = true;
+                    continue 'outer;
+                }
+
+                if let Some(attempt_num) = grace_attempt {
+                    if attempt_num < SSE_GRACE_BACKOFFS.len() {
+                        let delay = SSE_GRACE_BACKOFFS[attempt_num];
+                        grace_attempt = Some(attempt_num + 1);
+                        tokio::select! {
+                            biased;
+                            _ = lease.cancel.cancelled() => {
+                                grace_attempt = None;
+                                self.pool
+                                    .clear_all_detached(&app, runtime.emitter(), true)
+                                    .await;
+                                backoff = SSE_INITIAL_BACKOFF;
+                                immediate_retry = true;
+                            }
+                            changed = lease_rx.changed() => {
+                                if changed.is_err() {
+                                    break 'outer;
+                                }
+                                let same = lease_rx
+                                    .borrow()
+                                    .as_ref()
+                                    .is_some_and(|cur| same_lease(cur, &lease));
+                                if !same {
+                                    grace_attempt = None;
+                                    self.pool
+                                        .clear_all_detached(&app, runtime.emitter(), true)
+                                        .await;
+                                    backoff = SSE_INITIAL_BACKOFF;
+                                    immediate_retry = true;
+                                }
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        continue 'outer;
+                    }
+                    // All 3 grace attempts (250ms, 750ms, 1500ms) exhausted; detach now.
+                    grace_attempt = None;
+                }
+
                 self.pool
                     .clear_all_detached(&app, runtime.emitter(), true)
                     .await;
@@ -221,7 +348,11 @@ impl HubLiveRuntime {
             backoff = (backoff * 2).min(SSE_MAX_BACKOFF);
             tokio::select! {
                 biased;
-                changed = session_rx.changed() => {
+                _ = lease.cancel.cancelled() => {
+                    backoff = SSE_INITIAL_BACKOFF;
+                    immediate_retry = true;
+                }
+                changed = lease_rx.changed() => {
                     if changed.is_err() {
                         break 'outer;
                     }
@@ -237,9 +368,9 @@ impl HubLiveRuntime {
         self: &Arc<Self>,
         app: &AppHandle,
         runtime: &HubRuntime,
-        session: &OnlineSession,
+        lease: &SessionLease,
         resp: reqwest::Response,
-        session_rx: &mut watch::Receiver<Option<OnlineSession>>,
+        lease_rx: &mut watch::Receiver<Option<SessionLease>>,
     ) -> bool {
         let mut stream = resp.bytes_stream();
         let mut parser = SseEventParser::default();
@@ -249,14 +380,15 @@ impl HubLiveRuntime {
         loop {
             let next_chunk = tokio::select! {
                 biased;
-                changed = session_rx.changed() => {
+                _ = lease.cancel.cancelled() => return received_any_event,
+                changed = lease_rx.changed() => {
                     if changed.is_err() {
                         return received_any_event;
                     }
-                    let same = session_rx
+                    let same = lease_rx
                         .borrow_and_update()
                         .as_ref()
-                        .is_some_and(|cur| cur.same_lineage(session));
+                        .is_some_and(|cur| same_lease(cur, lease));
                     if !same {
                         return received_any_event;
                     }
@@ -271,7 +403,7 @@ impl HubLiveRuntime {
                     parser.push_chunk(&bytes, &mut events);
                     for (event_name, data) in events.drain(..) {
                         if self
-                            .dispatch_sse_event(app, runtime, session, &event_name, &data)
+                            .dispatch_sse_event(app, runtime, lease, &event_name, &data)
                             .await
                         {
                             received_any_event = true;
@@ -298,7 +430,7 @@ impl HubLiveRuntime {
         self: &Arc<Self>,
         app: &AppHandle,
         runtime: &HubRuntime,
-        session: &OnlineSession,
+        lease: &SessionLease,
         event_name: &str,
         data: &str,
     ) -> bool {
@@ -337,7 +469,7 @@ impl HubLiveRuntime {
                 Ok(end) => {
                     if let Some(detached) = self
                         .pool
-                        .detach_turn_end(app, end, session.generation, &session.hub_epoch)
+                        .detach_turn_end(app, end, lease.generation, &lease.hub_epoch)
                         .await
                     {
                         self.committer.submit(
@@ -363,7 +495,7 @@ impl HubLiveRuntime {
                             runtime.clone(),
                             self.pool.clone(),
                             TopicCommitJob::GroupRound {
-                                session_generation: session.generation,
+                                session_generation: lease.generation,
                                 topic,
                                 round: evt.round,
                             },
@@ -467,12 +599,38 @@ impl HubLiveRuntime {
             .await;
     }
 
+    #[inline]
+    pub fn is_live_or_finalizing_turn(
+        &self,
+        owner_type: &str,
+        owner_id: &str,
+        topic_id: &str,
+        message_id: &str,
+    ) -> bool {
+        if owner_type.is_empty() || owner_id.is_empty() || topic_id.is_empty() || message_id.is_empty() {
+            return false;
+        }
+        let key = MessageKey::new(TopicKey::new(owner_type, owner_id, topic_id), message_id);
+        self.pool.is_live_or_finalizing_turn(&key)
+    }
+
     pub async fn has_active_streams_in_topic(&self, topic: &TopicKey) -> bool {
         self.pool.has_active_streams_in_topic(topic).await
     }
 
-    pub async fn register_topic_origin(&self, topic: &TopicKey, origin: Option<String>) {
-        self.pool.register_topic_origin(topic, origin).await;
+    pub async fn register_question_origin(
+        &self,
+        topic: &TopicKey,
+        question_id: &str,
+        origin_msg_id: &str,
+    ) {
+        self.pool
+            .register_question_origin(topic, question_id, origin_msg_id)
+            .await;
+    }
+
+    pub async fn remove_question_origin(&self, topic: &TopicKey, question_id: &str) {
+        self.pool.remove_question_origin(topic, question_id).await;
     }
 
     pub async fn interrupt_hub_turn(
@@ -509,7 +667,7 @@ impl HubLiveRuntime {
             });
             drop(live);
 
-            let Some(session) = runtime.online_session() else {
+            let Some(lease) = runtime.session_lease() else {
                 return Some(Err("VChat 中枢当前未在线，无法发送停止指令".to_string()));
             };
             let req = HubChatStopRequest {
@@ -524,7 +682,7 @@ impl HubLiveRuntime {
                 retract_within_ms: None,
             };
             return Some(
-                session
+                lease
                     .client
                     .chat_stop(&req)
                     .await
@@ -534,7 +692,7 @@ impl HubLiveRuntime {
         }
 
         if is_topic_wide || has_remote || !topic_lives.is_empty() {
-            let Some(session) = runtime.online_session() else {
+            let Some(lease) = runtime.session_lease() else {
                 return if has_remote || !topic_lives.is_empty() {
                     Some(Err("VChat 中枢当前未在线，无法发送停止指令".to_string()))
                 } else {
@@ -563,7 +721,7 @@ impl HubLiveRuntime {
                 retract_within_ms: None,
             };
             return Some(
-                session
+                lease
                     .client
                     .chat_stop(&req)
                     .await
@@ -592,7 +750,7 @@ impl HubLiveRuntime {
             return None;
         }
 
-        let Some(session) = runtime.online_session() else {
+        let Some(lease) = runtime.session_lease() else {
             return Some(Err("VChat 中枢当前未在线，无法停止群聊".to_string()));
         };
         let req = HubChatStopRequest {
@@ -603,7 +761,7 @@ impl HubLiveRuntime {
             retract_within_ms: None,
         };
         Some(
-            session
+            lease
                 .client
                 .chat_stop(&req)
                 .await
@@ -616,7 +774,7 @@ impl HubLiveRuntime {
         if !self.has_active_streams_in_topic(topic).await {
             return false;
         }
-        let Some(session) = runtime.online_session() else {
+        let Some(lease) = runtime.session_lease() else {
             return false;
         };
         let req = HubChatStopRequest {
@@ -630,7 +788,7 @@ impl HubLiveRuntime {
             reply: None,
             retract_within_ms: None,
         };
-        let _ = session.client.chat_stop(&req).await;
+        let _ = lease.client.chat_stop(&req).await;
         true
     }
 

@@ -95,17 +95,19 @@ export function useTopicTurnIndex(options: {
     }
   };
 
-  // 零 listen / 零双防抖：仅订阅 chatWindow 的单调窗口提交版本号与会话身份。
+  // 零 listen / 零双防抖：仅订阅话题轮次结构版本号（topicTurnRevision）与会话身份，纯本地窗口滑动期间 0 次 IPC。
   watch(
     [
       () => sessionStore.currentConversationKey,
       () => historyStore.ready,
-      () => historyStore.windowCommitVersion,
+      () => historyStore.topicTurnRevision,
+      () => !historyStore.hasMoreHistory && !historyStore.hasEvictedNewer && !historyStore.offlineGapBefore,
     ],
-    ([key, ready, commitVersion], previous) => {
+    ([key, ready, turnRevision, fullLocalBounds], previous) => {
       const prevKey = previous?.[0] ?? null;
       const prevReady = previous?.[1] ?? false;
-      const prevCommitVersion = previous?.[2];
+      const prevTurnRevision = previous?.[2];
+      const prevFullLocalBounds = previous?.[3] ?? false;
       const conversationChanged =
         prevKey?.ownerId !== key?.ownerId
         || prevKey?.ownerType !== key?.ownerType
@@ -115,10 +117,11 @@ export function useTopicTurnIndex(options: {
       if (!key || conversationChanged) {
         resetIndex();
       }
+      const promotedToFullSync = !fullySynced.value && fullLocalBounds && !prevFullLocalBounds;
       if (
         key
         && ready
-        && (conversationChanged || !prevReady || commitVersion !== prevCommitVersion)
+        && (conversationChanged || !prevReady || turnRevision !== prevTurnRevision || promotedToFullSync)
       ) {
         void fetchTurnIndex(key);
       }

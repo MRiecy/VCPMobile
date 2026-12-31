@@ -28,13 +28,13 @@ use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::hub::events::{
     HubDirectoryUpdateKind, HubDirectoryUpdatedEvent, HubEvent, HubTopicUpdatedEvent,
 };
-use crate::vcp_modules::hub::runtime::{HubRuntime, OnlineSession};
+use crate::vcp_modules::hub::runtime::{HubRuntime, SessionLease};
 use crate::vcp_modules::hub::shield::{global_destructive_gen, owner_scope_key, topic_scope_key};
 use crate::vcp_modules::hub::types::{
     HubOutboxItemDto, HubOutboxRejectedEvent, HubOutboxStatusDto, HubTurnForkedEvent,
 };
 use crate::vcp_modules::infra::utils::now_millis;
-use crate::vcp_modules::topic_types::TopicKey;
+use crate::vcp_modules::topic_types::{recompute_topic_activity, TopicKey};
 use rand::Rng;
 use sqlx::{Row, SqlitePool};
 use std::collections::{HashMap, HashSet};
@@ -72,6 +72,8 @@ enum PostCommitEmit {
     TopicUpdated {
         key: TopicKey,
         written_messages: usize,
+        needs_refresh: bool,
+        compensation_enqueued: bool,
     },
     TurnForked {
         event: HubTurnForkedEvent,
@@ -81,11 +83,45 @@ enum PostCommitEmit {
     },
 }
 
+enum CompleteRowOutcome {
+    Committed(Option<PostCommitEmit>),
+    GenerationExpired,
+}
+
+struct ActiveScopeGuard {
+    active_scopes: Arc<StdMutex<HashSet<String>>>,
+    scope_key: Option<String>,
+}
+
+impl ActiveScopeGuard {
+    fn try_register(active_scopes: &Arc<StdMutex<HashSet<String>>>, scope_key: &str) -> Option<Self> {
+        let mut guard = active_scopes.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.insert(scope_key.to_string()) {
+            Some(Self {
+                active_scopes: active_scopes.clone(),
+                scope_key: Some(scope_key.to_string()),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ActiveScopeGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.scope_key.take() {
+            if let Ok(mut guard) = self.active_scopes.lock() {
+                guard.remove(&key);
+            }
+        }
+    }
+}
+
 pub struct OutboxEngine {
     notify: Arc<Notify>,
     started: AtomicBool,
     scope_locks: StdMutex<HashMap<String, Weak<Mutex<()>>>>,
-    active_scopes: Mutex<HashSet<String>>,
+    active_scopes: Arc<StdMutex<HashSet<String>>>,
     concurrency: Arc<Semaphore>,
 }
 
@@ -101,7 +137,7 @@ impl OutboxEngine {
             notify: Arc::new(Notify::new()),
             started: AtomicBool::new(false),
             scope_locks: StdMutex::new(HashMap::new()),
-            active_scopes: Mutex::new(HashSet::new()),
+            active_scopes: Arc::new(StdMutex::new(HashSet::new())),
             concurrency: Arc::new(Semaphore::new(MAX_CONCURRENT_SCOPES)),
         }
     }
@@ -209,23 +245,23 @@ impl OutboxEngine {
                 let Ok(permit) = self.concurrency.clone().try_acquire_owned() else {
                     break;
                 };
-                {
-                    let mut active = self.active_scopes.lock().await;
-                    if !active.insert(scope_key.clone()) {
-                        drop(permit);
-                        continue;
-                    }
-                }
+                let Some(active_guard) =
+                    ActiveScopeGuard::try_register(&self.active_scopes, &scope_key)
+                else {
+                    drop(permit);
+                    continue;
+                };
                 spawned_any = true;
                 let engine = self.clone();
                 let app_c = app.clone();
                 let runtime_c = runtime.clone();
                 tauri::async_runtime::spawn(async move {
                     let _permit = permit;
+                    let _active_guard = active_guard;
                     let _ = engine
                         .drain_single_scope(&app_c, &runtime_c, &scope_key, false, None)
                         .await;
-                    engine.active_scopes.lock().await.remove(&scope_key);
+                    drop(_active_guard);
                     engine.notify.notify_one();
                 });
             }
@@ -299,7 +335,10 @@ impl OutboxEngine {
         .await
         .map_err(|e| e.to_string())?;
 
-        let active = self.active_scopes.lock().await;
+        let active = self
+            .active_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut selected = Vec::with_capacity(MAX_CONCURRENT_SCOPES);
         for scope_key in candidate_scopes {
             if active.contains(&scope_key) {
@@ -384,6 +423,15 @@ impl OutboxEngine {
                 return Err(OutboxFlushError::Cancelled);
             }
 
+            let Some(lease) = runtime.session_lease() else {
+                if completed_any {
+                    self.emit_status_changed(app, db, runtime).await;
+                }
+                return Err(OutboxFlushError::Offline(
+                    "VChat 中枢当前未在线".to_string(),
+                ));
+            };
+
             let row = self
                 .claim_next_row(db, scope_key, force_immediate)
                 .await
@@ -395,15 +443,15 @@ impl OutboxEngine {
                 return Ok(());
             };
 
-            let Some(session) = runtime.online_session() else {
-                let _ = self.requeue_pending(db, row.seq).await;
+            if lease.cancel.is_cancelled() || !runtime.is_generation_current(lease.generation) {
+                let _ = self.requeue_or_collapse_row(db, &row).await;
                 if completed_any {
                     self.emit_status_changed(app, db, runtime).await;
                 }
                 return Err(OutboxFlushError::Offline(
                     "VChat 中枢当前未在线".to_string(),
                 ));
-            };
+            }
 
             let parsed_payload = match serde_json::from_str::<OutboxPayload>(&row.payload_json) {
                 Ok(p) => p,
@@ -420,8 +468,21 @@ impl OutboxEngine {
                 }
             };
 
-            // Cross-scope causal barrier 1: `topic.branch` waits for AND drains its source
-            // topic scope (checking 'pending', 'inflight', AND 'retry_wait') with `force_immediate = true`.
+            // If `topic.create` was reset from stale `inflight` after the user already deleted
+            // the local uncreated topic, collapse `topic.create` + trailing `topic.delete` directly.
+            if matches!(parsed_payload, OutboxPayload::TopicCreate { .. })
+                && self
+                    .collapse_deleted_uncreated_topic_scope(db, &row)
+                    .await
+                    .unwrap_or(false)
+            {
+                completed_any = true;
+                continue;
+            }
+
+            // Cross-scope causal barrier 1: `topic.branch` registers `src_scope` in `active_scopes`
+            // during nested flush, and pauses in `retry_wait` with an explicit reason if the source
+            // topic has a blocking `rejected` / `dead_letter` `turn.append` (or create/branch).
             if let OutboxPayload::TopicBranch {
                 ref source_topic_id,
                 ..
@@ -445,6 +506,8 @@ impl OutboxEngine {
                     .await
                     .unwrap_or(false);
                     if src_busy {
+                        let _nested_active =
+                            ActiveScopeGuard::try_register(&self.active_scopes, &src_scope);
                         let res = Box::pin(self.drain_single_scope(
                             app,
                             runtime,
@@ -453,13 +516,55 @@ impl OutboxEngine {
                             cancel,
                         ))
                         .await;
+                        drop(_nested_active);
                         if let Err(err) = res {
-                            let _ = self.requeue_pending(db, row.seq).await;
+                            // Fall through to inspect whether `src_scope` now has a blocking
+                            // `rejected`/`dead_letter` prerequisite; otherwise requeue & return.
+                            if let Some((blk_op, blk_status)) = self
+                                .find_blocking_source_op(&db.pool, &src_scope, row.seq)
+                                .await
+                            {
+                                let reason = format!(
+                                    "等待源话题 ({source_topic_id}) 前置未决操作 ({blk_op}: {blk_status}) 处理后再同步分支"
+                                );
+                                let _ = self
+                                    .schedule_retry(
+                                        db,
+                                        row.seq,
+                                        row.retry_count,
+                                        now_millis().saturating_add(MAX_BACKOFF_MS),
+                                        &reason,
+                                    )
+                                    .await;
+                                self.emit_status_changed(app, db, runtime).await;
+                                return Err(OutboxFlushError::Other(reason));
+                            }
+                            let _ = self.requeue_or_collapse_row(db, &row).await;
                             if completed_any {
                                 self.emit_status_changed(app, db, runtime).await;
                             }
                             return Err(err);
                         }
+                    }
+
+                    if let Some((blk_op, blk_status)) = self
+                        .find_blocking_source_op(&db.pool, &src_scope, row.seq)
+                        .await
+                    {
+                        let reason = format!(
+                            "等待源话题 ({source_topic_id}) 前置未决操作 ({blk_op}: {blk_status}) 处理后再同步分支"
+                        );
+                        self.schedule_retry(
+                            db,
+                            row.seq,
+                            row.retry_count,
+                            now_millis().saturating_add(MAX_BACKOFF_MS),
+                            &reason,
+                        )
+                        .await
+                        .map_err(OutboxFlushError::Other)?;
+                        self.emit_status_changed(app, db, runtime).await;
+                        return Err(OutboxFlushError::Other(reason));
                     }
                 }
             }
@@ -469,10 +574,16 @@ impl OutboxEngine {
             // race with or resurrect after `DELETE /hub/owners/...`.
             if parsed_payload.op_type().spec().waits_for_inflight_child_topics {
                 if let Err(err) = self
-                    .wait_inflight_child_topics(db, &row.owner_type, &row.owner_id, cancel)
+                    .wait_inflight_child_topics(
+                        db,
+                        &row.owner_type,
+                        &row.owner_id,
+                        &lease.cancel,
+                        cancel,
+                    )
                     .await
                 {
-                    let _ = self.requeue_pending(db, row.seq).await;
+                    let _ = self.requeue_or_collapse_row(db, &row).await;
                     if completed_any {
                         self.emit_status_changed(app, db, runtime).await;
                     }
@@ -480,32 +591,96 @@ impl OutboxEngine {
                 }
             }
 
-            let exec_fut = self.execute_op(app, db, runtime, &session, &row, &parsed_payload);
+            let exec_fut = self.execute_op(app, db, runtime, &lease, &row, &parsed_payload);
             let outcome = match cancel {
                 Some(tok) => tokio::select! {
                     biased;
                     _ = tok.cancelled() => {
-                        let _ = self.requeue_pending(db, row.seq).await;
+                        let _ = self.requeue_or_collapse_row(db, &row).await;
                         if completed_any {
                             self.emit_status_changed(app, db, runtime).await;
                         }
                         return Err(OutboxFlushError::Cancelled);
                     }
+                    _ = lease.cancel.cancelled() => {
+                        let _ = self.requeue_or_collapse_row(db, &row).await;
+                        if completed_any {
+                            self.emit_status_changed(app, db, runtime).await;
+                        }
+                        return Err(OutboxFlushError::Offline(
+                            "VChat 中枢会话已断开或切换".to_string(),
+                        ));
+                    }
                     res = exec_fut => res,
                 },
-                None => exec_fut.await,
+                None => tokio::select! {
+                    biased;
+                    _ = lease.cancel.cancelled() => {
+                        let _ = self.requeue_or_collapse_row(db, &row).await;
+                        if completed_any {
+                            self.emit_status_changed(app, db, runtime).await;
+                        }
+                        return Err(OutboxFlushError::Offline(
+                            "VChat 中枢会话已断开或切换".to_string(),
+                        ));
+                    }
+                    res = exec_fut => res,
+                },
             };
 
             match outcome {
                 Ok(post_action) => {
-                    let post_emit = self
-                        .complete_row(db, &row, post_action)
+                    match self
+                        .complete_row(db, runtime, lease.generation, &row, post_action)
                         .await
-                        .map_err(OutboxFlushError::Other)?;
-                    if let Some(emit) = post_emit {
-                        self.emit_post_commit_events(app, runtime, emit).await;
+                    {
+                        Ok(CompleteRowOutcome::Committed(post_emit)) => {
+                            if let Some(emit) = post_emit {
+                                self.emit_post_commit_events(app, runtime, emit).await;
+                            }
+                            completed_any = true;
+                        }
+                        Ok(CompleteRowOutcome::GenerationExpired) => {
+                            if completed_any {
+                                self.emit_status_changed(app, db, runtime).await;
+                            }
+                            return Err(OutboxFlushError::Offline(
+                                "VChat 中枢会话代际已变更".to_string(),
+                            ));
+                        }
+                        Err(err) => {
+                            // Never leave a zombie `'inflight'` row locking the scope forever!
+                            log::error!(
+                                "[HubOutbox] complete_row failed for {} (seq={}): {err}",
+                                row.op_type,
+                                row.seq
+                            );
+                            if runtime.is_online()
+                                && !lease.cancel.is_cancelled()
+                                && runtime.is_generation_current(lease.generation)
+                            {
+                                let next_retry = row.retry_count.saturating_add(1);
+                                let backoff = jittered_backoff_ms(next_retry);
+                                if self
+                                    .schedule_retry(
+                                        db,
+                                        row.seq,
+                                        next_retry,
+                                        now_millis().saturating_add(backoff),
+                                        &format!("本地落盘提交失败: {err}"),
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    let _ = self.requeue_pending(db, row.seq).await;
+                                }
+                            } else {
+                                let _ = self.requeue_pending(db, row.seq).await;
+                            }
+                            self.emit_status_changed(app, db, runtime).await;
+                            return Err(OutboxFlushError::Other(err));
+                        }
                     }
-                    completed_any = true;
                 }
                 Err(OpExecError::Reject(message)) => {
                     self.reject_row(app, db, runtime, &row, &message)
@@ -519,9 +694,9 @@ impl OutboxEngine {
                 Err(OpExecError::Unauthorized(message)) => {
                     // P1-5: NEVER move auth failure to `dead_letter`; requeue to `pending`
                     // without incrementing `retry_count` and trigger `on_auth_rejected`.
-                    let _ = self.requeue_pending(db, row.seq).await;
+                    let _ = self.requeue_or_collapse_row(db, &row).await;
                     runtime
-                        .on_auth_rejected(app, session.generation, message.clone())
+                        .on_auth_rejected(app, lease.generation, message.clone())
                         .await;
                     if completed_any {
                         self.emit_status_changed(app, db, runtime).await;
@@ -529,7 +704,18 @@ impl OutboxEngine {
                     return Err(OutboxFlushError::Offline(message));
                 }
                 Err(OpExecError::Retryable(message)) => {
-                    if !runtime.is_online() {
+                    if self
+                        .collapse_deleted_uncreated_topic_scope(db, &row)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        self.emit_status_changed(app, db, runtime).await;
+                        continue;
+                    }
+                    if !runtime.is_online()
+                        || lease.cancel.is_cancelled()
+                        || !runtime.is_generation_current(lease.generation)
+                    {
                         let _ = self.requeue_pending(db, row.seq).await;
                         if completed_any {
                             self.emit_status_changed(app, db, runtime).await;
@@ -560,11 +746,91 @@ impl OutboxEngine {
         }
     }
 
+    async fn find_blocking_source_op(
+        &self,
+        pool: &SqlitePool,
+        src_scope: &str,
+        before_seq: i64,
+    ) -> Option<(String, String)> {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT op_type, status
+             FROM offline_outbox
+             WHERE scope_key = ?
+               AND seq < ?
+               AND op_type IN ('turn.append', 'topic.create', 'topic.branch')
+               AND status IN ('rejected', 'dead_letter')
+             ORDER BY seq ASC
+             LIMIT 1",
+        )
+        .bind(src_scope)
+        .bind(before_seq)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// When a `topic.create` op has not yet been created on remote (`topics.remote_msg_count IS NULL`)
+    /// and the user deleted the topic locally while `topic.create` was `'inflight'`
+    /// (`topics.deleted_at IS NOT NULL`), atomically eliminate `topic.create` and any subsequent
+    /// ops in this topic scope (including trailing `topic.delete`).
+    async fn collapse_deleted_uncreated_topic_scope(
+        &self,
+        db: &DbState,
+        row: &OutboxRow,
+    ) -> Result<bool, String> {
+        if row.op_type != "topic.create" || row.topic_id.is_empty() {
+            return Ok(false);
+        }
+        let mut tx = db
+            .write_transaction("hub.outbox.collapse_deleted_topic_create")
+            .await?;
+        let state: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT deleted_at, remote_msg_count
+             FROM topics
+             WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
+        )
+        .bind(&row.owner_type)
+        .bind(&row.owner_id)
+        .bind(&row.topic_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let should_collapse = matches!(state, Some((Some(_), None)));
+        if !should_collapse {
+            tx.commit().await.map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+
+        sqlx::query("DELETE FROM offline_outbox WHERE scope_key = ?")
+            .bind(&row.scope_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        global_destructive_gen().bump_for_op(
+            "topic.delete",
+            &row.owner_type,
+            &row.owner_id,
+            &row.topic_id,
+        );
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    async fn requeue_or_collapse_row(&self, db: &DbState, row: &OutboxRow) -> Result<(), String> {
+        if self.collapse_deleted_uncreated_topic_scope(db, row).await? {
+            return Ok(());
+        }
+        self.requeue_pending(db, row.seq).await
+    }
+
     async fn wait_inflight_child_topics(
         &self,
         db: &DbState,
         owner_type: &str,
         owner_id: &str,
+        lease_cancel: &CancellationToken,
         cancel: Option<&CancellationToken>,
     ) -> Result<(), OutboxFlushError> {
         let inflight_child_scopes: Vec<String> = sqlx::query_scalar(
@@ -585,9 +851,22 @@ impl OutboxEngine {
                 Some(tok) => tokio::select! {
                     biased;
                     _ = tok.cancelled() => return Err(OutboxFlushError::Cancelled),
+                    _ = lease_cancel.cancelled() => {
+                        return Err(OutboxFlushError::Offline(
+                            "VChat 中枢会话已断开或切换".to_string(),
+                        ));
+                    }
                     g = child_lock.lock() => g,
                 },
-                None => child_lock.lock().await,
+                None => tokio::select! {
+                    biased;
+                    _ = lease_cancel.cancelled() => {
+                        return Err(OutboxFlushError::Offline(
+                            "VChat 中枢会话已断开或切换".to_string(),
+                        ));
+                    }
+                    g = child_lock.lock() => g,
+                },
             };
             // Drop guard once the inflight child scope finishes.
         }
@@ -726,22 +1005,31 @@ impl OutboxEngine {
     async fn complete_row(
         &self,
         db: &DbState,
+        runtime: &HubRuntime,
+        expected_generation: u64,
         row: &OutboxRow,
         post: PostSuccessAction,
-    ) -> Result<Option<PostCommitEmit>, String> {
+    ) -> Result<CompleteRowOutcome, String> {
         let mut tx = db.write_transaction("hub.outbox.complete").await?;
+        if !runtime.is_generation_current(expected_generation) {
+            sqlx::query(
+                "UPDATE offline_outbox SET status = 'pending', updated_at = ?
+                 WHERE seq = ? AND status = 'inflight'",
+            )
+            .bind(now_millis())
+            .bind(row.seq)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            tx.commit().await.map_err(|e| e.to_string())?;
+            return Ok(CompleteRowOutcome::GenerationExpired);
+        }
+
         sqlx::query("DELETE FROM offline_outbox WHERE seq = ?")
             .bind(row.seq)
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
-
-        global_destructive_gen().bump_for_op(
-            &row.op_type,
-            &row.owner_type,
-            &row.owner_id,
-            &row.topic_id,
-        );
 
         let emit = match post {
             PostSuccessAction::None => None,
@@ -760,6 +1048,72 @@ impl OutboxEngine {
                 None
             }
             PostSuccessAction::MarkTopicBranched { key, msg_count } => {
+                // Collect message IDs belonging to any follow-up offline `turn.append` ops
+                // recorded AFTER `topic.branch` so only pre-cloned branch prefix rows are removed.
+                let pending_turn_payloads: Vec<String> = sqlx::query_scalar(
+                    "SELECT payload_json FROM offline_outbox
+                     WHERE scope_key = ? AND op_type = 'turn.append'
+                       AND status IN ('pending', 'inflight', 'retry_wait')",
+                )
+                .bind(&row.scope_key)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+                let mut protected_turn_ids = HashSet::new();
+                for raw in pending_turn_payloads {
+                    if let Ok(OutboxPayload::TurnAppend { msg_ids, .. }) =
+                        serde_json::from_str::<OutboxPayload>(&raw)
+                    {
+                        for id in msg_ids {
+                            protected_turn_ids.insert(id);
+                        }
+                    }
+                }
+
+                let local_prefix_candidates: Vec<String> = sqlx::query_scalar(
+                    "SELECT msg_id FROM messages
+                     WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
+                       AND sync_origin = 'local'
+                       AND remote_ordinal IS NULL
+                       AND created_at <= ?
+                       AND NOT EXISTS (
+                           SELECT 1 FROM active_generations ag
+                           WHERE ag.owner_type = messages.owner_type
+                             AND ag.owner_id = messages.owner_id
+                             AND ag.topic_id = messages.topic_id
+                             AND ag.msg_id = messages.msg_id
+                       )",
+                )
+                .bind(&key.owner_type)
+                .bind(&key.owner_id)
+                .bind(&key.topic_id)
+                .bind(row.created_at)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+
+                let purge_ids: Vec<String> = local_prefix_candidates
+                    .into_iter()
+                    .filter(|id| !protected_turn_ids.contains(id))
+                    .collect();
+                if !purge_ids.is_empty() {
+                    let ids_json = serde_json::to_string(&purge_ids).map_err(|e| e.to_string())?;
+                    sqlx::query(
+                        "DELETE FROM messages
+                         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
+                           AND sync_origin = 'local'
+                           AND remote_ordinal IS NULL
+                           AND msg_id IN (SELECT value FROM json_each(?))",
+                    )
+                    .bind(&key.owner_type)
+                    .bind(&key.owner_id)
+                    .bind(&key.topic_id)
+                    .bind(ids_json)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
+
                 sqlx::query(
                     "UPDATE topics
                      SET remote_msg_count = ?,
@@ -779,7 +1133,14 @@ impl OutboxEngine {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
-                None
+
+                recompute_topic_activity(&mut tx, &key).await?;
+                Some(PostCommitEmit::TopicUpdated {
+                    key,
+                    written_messages: 0,
+                    needs_refresh: true,
+                    compensation_enqueued: false,
+                })
             }
             PostSuccessAction::MarkTopicArchived { key, archived_at } => {
                 sqlx::query(
@@ -797,11 +1158,18 @@ impl OutboxEngine {
                 .map_err(|e| e.to_string())?;
                 None
             }
-            PostSuccessAction::PromoteTurnAppend { key, resp } => {
-                let promoted = promote_turn_append_in_tx(&mut tx, &key, &resp).await?;
+            PostSuccessAction::PromoteTurnAppend {
+                key,
+                resp,
+                sent_snapshots,
+            } => {
+                let outcome =
+                    promote_turn_append_in_tx(&mut tx, &key, &resp, &sent_snapshots).await?;
                 Some(PostCommitEmit::TopicUpdated {
                     key,
-                    written_messages: promoted,
+                    written_messages: outcome.promoted,
+                    needs_refresh: outcome.needs_refresh,
+                    compensation_enqueued: outcome.compensation_enqueued,
                 })
             }
             PostSuccessAction::CommitContinuationFork {
@@ -811,6 +1179,7 @@ impl OutboxEngine {
                 reason,
                 migrated_msg_ids,
                 resp,
+                sent_snapshots,
             } => {
                 let topic_seq = resp.topic_seq.max(0);
                 let (migrated_count, source_soft_deleted) = commit_continuation_fork_in_tx(
@@ -821,6 +1190,7 @@ impl OutboxEngine {
                     &reason,
                     &migrated_msg_ids,
                     &resp,
+                    &sent_snapshots,
                 )
                 .await?;
                 Some(PostCommitEmit::TurnForked {
@@ -839,8 +1209,21 @@ impl OutboxEngine {
                 })
             }
         };
+
+        if !runtime.is_generation_current(expected_generation) {
+            drop(tx);
+            let _ = self.requeue_pending(db, row.seq).await;
+            return Ok(CompleteRowOutcome::GenerationExpired);
+        }
+
         tx.commit().await.map_err(|e| e.to_string())?;
-        Ok(emit)
+        global_destructive_gen().bump_for_op(
+            &row.op_type,
+            &row.owner_type,
+            &row.owner_id,
+            &row.topic_id,
+        );
+        Ok(CompleteRowOutcome::Committed(emit))
     }
 
     async fn emit_post_commit_events(
@@ -854,6 +1237,8 @@ impl OutboxEngine {
             PostCommitEmit::TopicUpdated {
                 key,
                 written_messages,
+                needs_refresh,
+                compensation_enqueued,
             } => {
                 emitter.emit(
                     app,
@@ -863,6 +1248,12 @@ impl OutboxEngine {
                         false,
                     )),
                 );
+                if needs_refresh {
+                    runtime.refresh_topic_on_demand(app.clone(), key);
+                }
+                if compensation_enqueued {
+                    self.notify();
+                }
             }
             PostCommitEmit::TurnForked {
                 event,
@@ -988,7 +1379,7 @@ impl OutboxEngine {
         app: &AppHandle,
         db: &DbState,
         runtime: &HubRuntime,
-        session: &OnlineSession,
+        session: &SessionLease,
         row: &OutboxRow,
         payload: &OutboxPayload,
     ) -> Result<PostSuccessAction, OpExecError> {
@@ -1410,8 +1801,8 @@ mod tests {
         sqlx::query(
             "INSERT INTO topics (
                  owner_type, owner_id, topic_id, title, created_at, updated_at,
-                 remote_msg_count, remote_epoch, remote_reset_seq, last_synced_seq, tail_lo, tail_seq
-             ) VALUES ('agent', 'a1', 't1', '原话题', 100, 100, 2, 'ep1', 0, 10, 0, 10)",
+                 remote_msg_count, remote_epoch, remote_reset_seq, remote_change_seq, last_synced_seq, tail_lo, tail_seq
+             ) VALUES ('agent', 'a1', 't1', '原话题', 100, 100, 2, 'ep1', 0, 10, 10, 0, 10)",
         )
         .execute(&db.pool)
         .await
@@ -1426,8 +1817,12 @@ mod tests {
         .await
         .unwrap();
 
+        let mut snapshots = HashMap::new();
+        snapshots.insert("u1".to_string(), 200);
+        snapshots.insert("a1".to_string(), 201);
+
         let mut tx = db.write_transaction("test.promote").await.unwrap();
-        let promoted = promote_turn_append_in_tx(
+        let outcome = promote_turn_append_in_tx(
             &mut tx,
             &key,
             &HubTurnAppendResponse {
@@ -1450,12 +1845,24 @@ mod tests {
                     },
                 ],
             },
+            &snapshots,
         )
         .await
         .unwrap();
         tx.commit().await.unwrap();
 
-        assert_eq!(promoted, 1, "soft-deleted row a1 must NOT be promoted");
+        assert_eq!(outcome.promoted, 1, "soft-deleted row a1 must NOT be promoted");
+        assert!(
+            outcome.compensation_enqueued,
+            "mid-flight soft-deleted row a1 must record compensating message.delete"
+        );
+        let compensating_op: String = sqlx::query_scalar(
+            "SELECT op_type FROM offline_outbox WHERE topic_id = 't1' ORDER BY seq DESC LIMIT 1",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(compensating_op, "message.delete");
         let (a1_origin, a1_ord): (String, Option<i64>) = sqlx::query_as(
             "SELECT sync_origin, remote_ordinal FROM messages WHERE msg_id = 'a1'",
         )

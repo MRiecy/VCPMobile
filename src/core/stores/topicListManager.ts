@@ -1,6 +1,6 @@
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
-import { invoke, Channel } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import {
   useChatSessionStore,
   type ConversationOwnerType,
@@ -8,6 +8,7 @@ import {
 import { useAssistantStore } from "./assistant";
 import type { TopicDto } from "../types/assistant";
 import type { ChatMessage } from "../types/chat";
+import type { HubAttachmentDownloadResult } from "../hub/contracts";
 import { parseLocalPreferenceObject } from "../preferences/localPreference";
 
 import { useNotificationStore } from "./notification";
@@ -45,6 +46,7 @@ export interface ArchivedTopicMessagesResponse {
 
 export interface ArchivedTopicPreviewState {
   topic: ArchivedTopicListItem;
+  targetMsgId: string | null;
   messages: ChatMessage[];
   hasMoreOlder: boolean;
   rangeStart: number | null;
@@ -136,6 +138,8 @@ export const useTopicStore = defineStore("topic", () => {
   ) => `${ownerType}:${ownerId}:${topicSortMode}`;
   const isCurrentOwner = (ownerId: string, ownerType: string) =>
     currentAgentId.value === ownerId && currentOwnerType.value === ownerType;
+  const hasLoadedTopic = (ownerId: string, ownerType: string, topicId: string): boolean =>
+    isCurrentOwner(ownerId, ownerType) && topics.value.some((topic) => topic.id === topicId);
   const effectiveSortMode = computed<TopicSortMode>(() =>
     normalizeSortMode(sortMode.value),
   );
@@ -342,54 +346,40 @@ export const useTopicStore = defineStore("topic", () => {
     }
     void loadArchivedTopics(ownerId, owner_type).catch(() => {});
 
-    const requestTopics = new Map<string, Topic>();
-    // The IIFE can reach finally before its first await if Channel/IPC setup throws.
     let request!: Promise<void>;
     // eslint-disable-next-line prefer-const
     request = (async () => {
       try {
-      // 1. 创建 Channel 用于接收流式数据
-      const channel = new Channel<TopicDto[]>();
+        const rows = await invoke<TopicDto[]>("get_topics", {
+          ownerId,
+          ownerType: owner_type,
+          sortMode: requestedSortMode,
+        });
 
-      channel.onmessage = (chunk) => {
         // owner + generation 双重校验覆盖同 owner 重入和 A -> B -> A。
         if (generation !== loadGeneration || !isCurrentOwner(ownerId, owner_type)) return;
 
-        const mappedChunk: Topic[] = chunk.map((t) => ({
-          ...t,
-          ownerId: ownerId,
-          ownerType: owner_type,
-          name: t.name || t.id,
-          updatedAt: normalizeTopicTimestamp(t.updatedAt, t.createdAt),
-          unreadCount: t.unreadCount ?? 0,
-          msgCount: t.msgCount ?? 0,
-        }));
-
-        for (const topic of mappedChunk) {
-          requestTopics.set(topic.id, topic);
+        const seenIds = new Set<string>();
+        const mapped: Topic[] = [];
+        for (const t of rows) {
+          if (seenIds.has(t.id)) continue;
+          seenIds.add(t.id);
+          mapped.push({
+            ...t,
+            ownerId,
+            ownerType: owner_type,
+            name: t.name || t.id,
+            updatedAt: normalizeTopicTimestamp(t.updatedAt, t.createdAt),
+            unreadCount: t.unreadCount ?? 0,
+            msgCount: t.msgCount ?? 0,
+          });
         }
-        topics.value = [...requestTopics.values()];
-      };
+        topics.value = orderTopics(mapped, requestedSortMode);
+        pruneMissingPinsForOwner(ownerId, owner_type, seenIds);
 
-      // 调用 Rust 命令开始流式获取
-      await invoke("get_topics_streamed", { 
-        ownerId, 
-        ownerType: owner_type,
-        sortMode: requestedSortMode,
-        onChunk: channel 
-      });
-
-      if (generation === loadGeneration && isCurrentOwner(ownerId, owner_type)) {
-        pruneMissingPinsForOwner(
-          ownerId,
-          owner_type,
-          new Set(requestTopics.keys()),
+        console.log(
+          `[TopicStore] Topic list loaded (${mapped.length} items) for ${ownerId}`,
         );
-      }
-
-      console.log(
-        `[TopicStore] Topic list streaming completed for ${ownerId}`,
-      );
       } catch (e) {
         if (generation === loadGeneration) {
           console.error("[TopicStore] Failed to load topics:", e);
@@ -433,33 +423,10 @@ export const useTopicStore = defineStore("topic", () => {
     const incoming = new Map<string, Topic>();
 
     try {
-      const channel = new Channel<TopicDto[]>();
-      channel.onmessage = (chunk) => {
-        if (
-          baseGeneration !== loadGeneration
-          || silentGen !== silentRefreshGeneration
-          || !isCurrentOwner(ownerId, ownerType)
-        ) {
-          return;
-        }
-        for (const t of chunk) {
-          incoming.set(t.id, {
-            ...t,
-            ownerId,
-            ownerType,
-            name: t.name || t.id,
-            updatedAt: normalizeTopicTimestamp(t.updatedAt, t.createdAt),
-            unreadCount: t.unreadCount ?? 0,
-            msgCount: t.msgCount ?? 0,
-          });
-        }
-      };
-
-      await invoke("get_topics_streamed", {
+      const rows = await invoke<TopicDto[]>("get_topics", {
         ownerId,
         ownerType,
         sortMode: requestedSortMode,
-        onChunk: channel,
       });
 
       if (
@@ -468,6 +435,18 @@ export const useTopicStore = defineStore("topic", () => {
         || !isCurrentOwner(ownerId, ownerType)
       ) {
         return;
+      }
+
+      for (const t of rows) {
+        incoming.set(t.id, {
+          ...t,
+          ownerId,
+          ownerType,
+          name: t.name || t.id,
+          updatedAt: normalizeTopicTimestamp(t.updatedAt, t.createdAt),
+          unreadCount: t.unreadCount ?? 0,
+          msgCount: t.msgCount ?? 0,
+        });
       }
 
       const orderedIncoming = orderTopics([...incoming.values()], requestedSortMode);
@@ -727,12 +706,17 @@ export const useTopicStore = defineStore("topic", () => {
   };
 
   /**
-   * 打开归档话题只读预览（按需拉取消息，零 SQLite 写入）
+   * 打开归档话题只读预览（按需拉取消息，零 SQLite 写入；携带归档话题自身 ownerType/ownerId 并支持定位目标消息）
    */
-  const openArchivedPreview = async (item: ArchivedTopicListItem): Promise<void> => {
+  const openArchivedPreview = async (
+    item: ArchivedTopicListItem,
+    options: { targetMsgId?: string | null } = {},
+  ): Promise<void> => {
     const generation = ++archivedPreviewGeneration;
+    const targetMsgId = options.targetMsgId ?? null;
     archivedPreview.value = {
       topic: { ...item },
+      targetMsgId,
       messages: [],
       hasMoreOlder: false,
       rangeStart: null,
@@ -742,21 +726,61 @@ export const useTopicStore = defineStore("topic", () => {
       source: "local",
     };
     try {
+      const pageLimit = targetMsgId ? 100 : 50;
       const response = await invoke<ArchivedTopicMessagesResponse>("get_archived_topic_messages", {
         ownerId: item.ownerId,
         ownerType: item.ownerType,
         topicId: item.id,
-        limit: 50,
+        limit: pageLimit,
       });
       if (generation !== archivedPreviewGeneration || !archivedPreview.value) return;
+      let messages = Array.isArray(response.messages) ? response.messages : [];
+      let hasMoreOlder = Boolean(response.hasMoreOlder);
+      let rangeStart = response.rangeStart ?? null;
+      const source: "hub" | "local" = response.source === "hub" ? "hub" : "local";
+
+      // 若来自全局搜索跳转且首屏未包含目标消息，按需向前翻页直至命中或达到安全上限。
+      if (targetMsgId && !messages.some((msg) => msg.id === targetMsgId)) {
+        const seenIds = new Set(messages.map((msg) => msg.id));
+        const MAX_TARGET_SEEK_PAGES = 10;
+        for (
+          let pageIdx = 0;
+          pageIdx < MAX_TARGET_SEEK_PAGES && hasMoreOlder && rangeStart !== null && rangeStart > 0;
+          pageIdx += 1
+        ) {
+          const olderResp = await invoke<ArchivedTopicMessagesResponse>(
+            "get_archived_topic_messages",
+            {
+              ownerId: item.ownerId,
+              ownerType: item.ownerType,
+              topicId: item.id,
+              limit: 100,
+              beforeOrdinal: rangeStart,
+            },
+          );
+          if (generation !== archivedPreviewGeneration || !archivedPreview.value) return;
+          const olderBatch = (olderResp.messages || []).filter((msg) => {
+            if (seenIds.has(msg.id)) return false;
+            seenIds.add(msg.id);
+            return true;
+          });
+          messages = [...olderBatch, ...messages];
+          hasMoreOlder = Boolean(olderResp.hasMoreOlder);
+          rangeStart = olderResp.rangeStart ?? rangeStart;
+          if (olderBatch.length === 0 || olderBatch.some((msg) => msg.id === targetMsgId)) {
+            break;
+          }
+        }
+      }
+
       archivedPreview.value = {
         ...archivedPreview.value,
-        messages: Array.isArray(response.messages) ? response.messages : [],
-        hasMoreOlder: Boolean(response.hasMoreOlder),
-        rangeStart: response.rangeStart ?? null,
+        messages,
+        hasMoreOlder,
+        rangeStart,
         loading: false,
         error: null,
-        source: response.source === "hub" ? "hub" : "local",
+        source,
       };
     } catch (error) {
       if (generation !== archivedPreviewGeneration || !archivedPreview.value) return;
@@ -764,6 +788,50 @@ export const useTopicStore = defineStore("topic", () => {
         ...archivedPreview.value,
         loading: false,
         error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  };
+
+  const clearArchivedPreviewTarget = () => {
+    if (!archivedPreview.value || archivedPreview.value.targetMsgId === null) return;
+    archivedPreview.value = {
+      ...archivedPreview.value,
+      targetMsgId: null,
+    };
+  };
+
+  const handleHubAttachmentReady = (payload: HubAttachmentDownloadResult) => {
+    const preview = archivedPreview.value;
+    if (!preview || !payload?.hash) return;
+    const targetHash = payload.hash.trim().toLowerCase();
+    if (!targetHash) return;
+    let mutated = false;
+    const nextMessages = preview.messages.map((msg) => {
+      if (!msg.attachments?.some((att) => att.hash?.trim().toLowerCase() === targetHash)) {
+        return msg;
+      }
+      mutated = true;
+      return {
+        ...msg,
+        updatedAt: (typeof msg.updatedAt === "number" ? msg.updatedAt : msg.timestamp) + 1,
+        attachments: msg.attachments.map((att) => {
+          if (att.hash?.trim().toLowerCase() !== targetHash) return att;
+          return {
+            ...att,
+            status: "ready" as const,
+            src: payload.src,
+            internalPath: payload.internalPath,
+            type: payload.mimeType || att.type,
+            size: payload.size || att.size,
+            thumbnailPath: payload.thumbnailPath ?? att.thumbnailPath,
+          };
+        }),
+      };
+    });
+    if (mutated) {
+      archivedPreview.value = {
+        ...preview,
+        messages: nextMessages,
       };
     }
   };
@@ -1250,6 +1318,7 @@ export const useTopicStore = defineStore("topic", () => {
     filteredTopics,
     topicSections,
     setSortMode,
+    hasLoadedTopic,
     isTopicPinned,
     toggleTopicPinned,
     setTopicUpdatedAt,
@@ -1260,6 +1329,8 @@ export const useTopicStore = defineStore("topic", () => {
     archiveTopic,
     unarchiveTopic,
     openArchivedPreview,
+    clearArchivedPreviewTarget,
+    handleHubAttachmentReady,
     loadOlderArchivedMessages,
     closeArchivedPreview,
     handleArchivedTopicsEvent,

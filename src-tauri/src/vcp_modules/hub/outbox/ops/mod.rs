@@ -229,6 +229,7 @@ pub(crate) enum PostSuccessAction {
     PromoteTurnAppend {
         key: TopicKey,
         resp: HubTurnAppendResponse,
+        sent_snapshots: std::collections::HashMap<String, i64>,
     },
     CommitContinuationFork {
         source_key: TopicKey,
@@ -237,6 +238,7 @@ pub(crate) enum PostSuccessAction {
         reason: String,
         migrated_msg_ids: Vec<String>,
         resp: HubTurnAppendResponse,
+        sent_snapshots: std::collections::HashMap<String, i64>,
     },
 }
 

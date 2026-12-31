@@ -3,16 +3,21 @@
 //! opening, group member invite, and single/group regenerate) plus live stream
 //! stop/interrupt/reconnect hooks.
 
-use crate::vcp_modules::agent_service::{read_agent_config_internal, AgentConfigState};
+use crate::vcp_modules::agent_service::{
+    load_group_members as load_group_members_batch, read_agent_config_internal, AgentConfigState,
+};
 use crate::vcp_modules::chat::voice_service::VoiceReplyPolicy;
 use crate::vcp_modules::chat_manager::ChatMessage;
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::group_service::{read_group_config_internal, GroupManagerState};
 use crate::vcp_modules::group_speaking_policy::extract_clean_group_mentions;
 use crate::vcp_modules::group_types::GroupChatMode;
+use crate::vcp_modules::hub::events::{HubEvent, HubTopicUpdatedEvent};
 use crate::vcp_modules::hub::live::HubVoiceTurnOutcome;
 use crate::vcp_modules::hub::outbox::{scope_allows_pre_submit_local_fallback, OutboxFlushError};
 use crate::vcp_modules::hub::runtime::HubRuntime;
+use crate::vcp_modules::hub::shield::global_destructive_gen;
+use crate::vcp_modules::hub::storage::writer::SubmittedQuestionPromotion;
 use crate::vcp_modules::hub::transport::{
     build_agent_surface_spec, build_group_surface_spec, surface_to_submit_options,
     AttachmentHealHint,
@@ -159,20 +164,7 @@ impl HubChatPort {
             ));
         }
 
-        // Pre-flush validations specific to group actions.
-        if let HubChatAction::GroupOpening {
-            group_id, action, ..
-        } = &action
-        {
-            if *action == "continue" {
-                let group_state = app.state::<GroupManagerState>();
-                let config = read_group_config_internal(app, &group_state, group_id).await?;
-                app.state::<ActiveGroupTurns>().accept_continue(
-                    &topic_key,
-                    config.local_settings.mode_settings.jev.continue_debounce_ms,
-                )?;
-            }
-        }
+        // Pre-flush validation for explicit group member invitations.
         if let HubChatAction::GroupInvite {
             group_id,
             agent_ids,
@@ -241,14 +233,38 @@ impl HubChatPort {
             ));
         }
 
+        // Apply group JEV `"continue"` debounce strictly AFTER `flush_scope` succeeds so
+        // pre-submit flush retries never burn the debounce window.
+        if let HubChatAction::GroupOpening {
+            group_id, action, ..
+        } = &action
+        {
+            if *action == "continue" {
+                let group_state = app.state::<GroupManagerState>();
+                let config = read_group_config_internal(app, &group_state, group_id).await?;
+                app.state::<ActiveGroupTurns>().accept_continue(
+                    &topic_key,
+                    config.local_settings.mode_settings.jev.continue_debounce_ms,
+                )?;
+            }
+        }
+
         // 2. Build SurfaceSpec + HubChatSubmitRequest.
         let (submit_req, invite_only_no_speakers) =
             build_submit_request(app, db, &topic_key, &action).await?;
 
-        if let (Some(_), Some(origin)) = (reply_policy.as_ref(), origin_msg_id.as_ref()) {
+        // Bump per-topic destructive generation BEFORE online regenerate (`remove_from` / `remove`)
+        // so any concurrent pre-regenerate HTTP fetch rolls back rather than resurrecting old replies.
+        if is_regenerate || submit_req.remove_from.is_some() || submit_req.remove.is_some() {
+            global_destructive_gen().bump_topic(&topic_key);
+        }
+
+        // Uniformly register short-lived `question_id -> origin` mapping in `TurnPool`
+        // for BOTH single-chat and group-chat submissions.
+        if let Some(ref origin) = origin_msg_id {
             runtime
                 .live()
-                .register_topic_origin(&topic_key, Some(origin.clone()))
+                .register_question_origin(&topic_key, origin, origin)
                 .await;
         }
 
@@ -268,8 +284,11 @@ impl HubChatPort {
         {
             Ok(resp) => resp,
             Err(err) => {
-                if reply_policy.is_some() {
-                    runtime.live().register_topic_origin(&topic_key, None).await;
+                if let Some(ref origin) = origin_msg_id {
+                    runtime
+                        .live()
+                        .remove_question_origin(&topic_key, origin)
+                        .await;
                 }
                 let prefix = if is_regenerate {
                     "在线重新生成提交失败: "
@@ -280,10 +299,86 @@ impl HubChatPort {
             }
         };
 
+        if let (Some(ref origin), Some(ref server_msg_id)) =
+            (&origin_msg_id, &submit_resp.message_id)
+        {
+            if !server_msg_id.is_empty() && server_msg_id != origin {
+                runtime
+                    .live()
+                    .register_question_origin(&topic_key, server_msg_id, origin)
+                    .await;
+            }
+        }
+
+        // In-place watermark promotion for immediately admitted online user questions:
+        // promotes local question row to `sync_origin = 'hub', remote_ordinal = q_ord` right away,
+        // eliminating 100% false-gap refetches and question/answer bubble inversion.
+        if !submit_resp.queued {
+            if let (Some(q_ord), Some(q_msg_id)) = (
+                submit_resp.question_ordinal.filter(|&o| o >= 0),
+                origin_msg_id
+                    .as_deref()
+                    .or(submit_resp.message_id.as_deref())
+                    .filter(|s| !s.is_empty()),
+            ) {
+                let writer_res = match runtime.writer() {
+                    Some(w) => Ok(w),
+                    None => runtime.ensure_executor(app),
+                };
+                if let Ok(writer) = writer_res {
+                    let hub_epoch = submit_resp
+                        .hub_epoch
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&session.hub_epoch)
+                        .to_string();
+                    match writer
+                        .promote_submitted_question(SubmittedQuestionPromotion {
+                            topic: topic_key.clone(),
+                            message_id: q_msg_id.to_string(),
+                            hub_epoch,
+                            history_reset_seq: submit_resp.history_reset_seq.unwrap_or(0),
+                            remote_msg_count: submit_resp
+                                .remote_msg_count
+                                .unwrap_or_else(|| q_ord.saturating_add(1)),
+                            topic_seq: submit_resp.topic_seq.unwrap_or(0),
+                            question_ordinal: q_ord,
+                        })
+                        .await
+                    {
+                        Ok(outcome) => {
+                            if outcome.promoted {
+                                runtime.emitter().emit(
+                                    app,
+                                    &HubEvent::TopicUpdated(HubTopicUpdatedEvent::from_key(
+                                        &topic_key,
+                                        1,
+                                        false,
+                                    )),
+                                );
+                            }
+                            if outcome.needs_refresh {
+                                runtime.refresh_topic_on_demand(app.clone(), topic_key.clone());
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "[HubChatPort] Failed to promote submitted question {q_msg_id}: {err}"
+                            );
+                            runtime.refresh_topic_on_demand(app.clone(), topic_key.clone());
+                        }
+                    }
+                }
+            }
+        }
+
         // 4. Format response / await D5 voice turn completion.
         if invite_only_no_speakers {
-            if reply_policy.is_some() {
-                runtime.live().register_topic_origin(&topic_key, None).await;
+            if let Some(ref origin) = origin_msg_id {
+                runtime
+                    .live()
+                    .remove_question_origin(&topic_key, origin)
+                    .await;
             }
             return Ok(HubChatSubmitOutcome::Handled(json!({
                 "status": "no_ai_response",
@@ -303,7 +398,12 @@ impl HubChatPort {
                     cancel,
                 )
                 .await;
-            runtime.live().register_topic_origin(&topic_key, None).await;
+            if let Some(ref origin) = origin_msg_id {
+                runtime
+                    .live()
+                    .remove_question_origin(&topic_key, origin)
+                    .await;
+            }
             return match (&action, outcome) {
                 (_, HubVoiceTurnOutcome::Cancelled) => {
                     Ok(HubChatSubmitOutcome::Handled(json!({ "status": "cancelled" })))
@@ -351,21 +451,6 @@ impl HubChatPort {
             "queued": submit_resp.queued,
             "replayed": submit_resp.replayed,
         })))
-    }
-
-    pub async fn has_online_topic_session(
-        app: &AppHandle,
-        db: &DbState,
-        key: &TopicKey,
-        cancel: &CancellationToken,
-    ) -> bool {
-        let Some(runtime) = app.try_state::<HubRuntime>() else {
-            return false;
-        };
-        runtime
-            .resolve_online_chat_session(db, key, cancel)
-            .await
-            .is_some()
     }
 
     pub async fn has_active_streams_in_topic(app: &AppHandle, key: &TopicKey) -> bool {
@@ -731,14 +816,7 @@ async fn load_group_members(
     agent_state: &AgentConfigState,
     member_ids: &[String],
 ) -> Vec<crate::vcp_modules::agent_types::AgentConfig> {
-    let mut members = Vec::with_capacity(member_ids.len());
-    for member_id in member_ids {
-        if let Ok(cfg) = read_agent_config_internal(app, agent_state, member_id, Some(false)).await
-        {
-            members.push(cfg);
-        }
-    }
-    members
+    load_group_members_batch(app, agent_state, member_ids).await
 }
 
 async fn count_live_topic_messages(pool: &SqlitePool, key: &TopicKey) -> Result<i32, String> {

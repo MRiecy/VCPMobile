@@ -537,6 +537,16 @@ pub struct HubLiveActivityEvent {
 // Runtime Status & Command DTOs
 // ============================================================================
 
+/// Unified online Hub session lease carrying the verified [`HubClient`], `hub_epoch`,
+/// `generation`, and cancellation token shared across scheduler, SSE, and Outbox.
+#[derive(Clone, Debug)]
+pub struct SessionLease {
+    pub client: crate::vcp_modules::hub::transport::HubClient,
+    pub hub_epoch: String,
+    pub generation: u64,
+    pub cancel: tokio_util::sync::CancellationToken,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum HubConnectionState {
@@ -761,6 +771,16 @@ pub struct HubChatSubmitResponse {
     pub replayed: bool,
     #[serde(default)]
     pub queued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_reset_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_msg_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_ordinal: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -993,6 +1013,38 @@ pub struct HubTurnAppendResponse {
     pub mutated: bool,
     #[serde(default)]
     pub replayed: bool,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub hub_epoch: String,
+    #[serde(default)]
+    pub history_reset_seq: i64,
+    #[serde(default)]
+    pub remote_msg_count: i64,
+    #[serde(default)]
+    pub topic_seq: i64,
+    #[serde(default)]
+    pub assigned_ordinals: Vec<HubAssignedOrdinalDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubForkAppendRequest {
+    pub owner_type: String,
+    pub owner_id: String,
+    pub title: String,
+    pub messages: Vec<HubTurnAppendMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubForkAppendResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub topic_id: String,
+    #[serde(default)]
+    pub created: bool,
     #[serde(default)]
     pub revision: String,
     #[serde(default)]

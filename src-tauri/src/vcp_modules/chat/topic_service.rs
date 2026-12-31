@@ -28,15 +28,10 @@ pub(super) const TOPIC_LIST_QUERY: &str = "WITH topic_list AS (
          SELECT t.topic_id, t.title, t.created_at, t.unread, t.unread_count, t.msg_count,
             MAX(
                 COALESCE(NULLIF(t.updated_at, 0), t.created_at),
-                t.last_message_updated_at,
-                COALESCE(MAX(m.updated_at), 0)
+                COALESCE(t.last_message_updated_at, 0)
             ) AS list_updated_at
          FROM topics t
-         LEFT JOIN messages m
-           ON m.owner_type = t.owner_type AND m.owner_id = t.owner_id
-          AND m.topic_id = t.topic_id AND m.deleted_at IS NULL
          WHERE t.owner_id = ? AND t.owner_type = ? AND t.deleted_at IS NULL AND t.is_archived = 0
-         GROUP BY t.owner_type, t.owner_id, t.topic_id
      )
      SELECT * FROM topic_list
      ORDER BY CASE ? WHEN 1 THEN list_updated_at ELSE created_at END DESC,
@@ -197,42 +192,6 @@ pub async fn get_topics(
                 .map(|row| topic_list_item_from_row(row, &owner_id, &owner_type))
                 .collect()
         })
-}
-
-#[tauri::command]
-pub async fn get_topics_streamed(
-    db_state: State<'_, DbState>,
-    owner_id: String,
-    owner_type: String,
-    sort_mode: Option<TopicSortMode>,
-    on_chunk: Channel<Vec<TopicListItemDto>>,
-) -> Result<(), String> {
-    let pool = &db_state.pool;
-    let mut rows = sqlx::query(TOPIC_LIST_QUERY)
-        .bind(&owner_id)
-        .bind(&owner_type)
-        .bind(sort_mode.unwrap_or_default().query_code())
-        .fetch(pool);
-
-    use futures_util::StreamExt;
-    let mut chunk = Vec::new();
-    let chunk_size = 15;
-
-    while let Some(row_result) = rows.next().await {
-        let row = row_result.map_err(|e| e.to_string())?;
-        chunk.push(topic_list_item_from_row(&row, &owner_id, &owner_type));
-
-        if chunk.len() >= chunk_size {
-            on_chunk.send(chunk.clone()).map_err(|e| e.to_string())?;
-            chunk.clear();
-        }
-    }
-
-    if !chunk.is_empty() {
-        on_chunk.send(chunk).map_err(|e| e.to_string())?;
-    }
-
-    Ok(())
 }
 
 #[tauri::command]
@@ -1842,7 +1801,7 @@ pub async fn get_archived_topics(
 
     let mut source = "local".to_string();
     let mut remote_total: Option<usize> = None;
-    let clamped_limit = limit.unwrap_or(100).clamp(1, 200);
+    let clamped_limit = limit.unwrap_or(100).clamp(1, 500);
     let clamped_offset = offset.unwrap_or(0);
 
     match HubReadPort::fetch_archived_topics(

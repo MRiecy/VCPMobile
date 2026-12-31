@@ -211,6 +211,7 @@ async fn finalize_turn_end(
             None,
             None,
         ));
+        pool.remove_finalizing_turn(app, &key).await;
         return;
     }
 
@@ -348,14 +349,18 @@ async fn finalize_turn_end(
         runtime.refresh_topic_on_demand(app.clone(), topic.clone());
     }
 
-    // Step 4 of P1-2: update `settled_turns` and bump `voice_epoch` strictly AFTER
-    // DB commit + `StreamEvent::end` emission.
-    pool.record_settled_and_bump(SettledTurnRecord {
-        topic,
-        entry_id,
-        question_id,
-        phase,
-        error,
-    })
+    // Step 4 of P1-2: retire `finalizing_turns`, update `settled_turns`, and bump `voice_epoch`
+    // strictly AFTER SQLite commit + `StreamEvent::end` emission.
+    pool.finish_finalizing_turn(
+        app,
+        &key,
+        SettledTurnRecord {
+            topic,
+            entry_id,
+            question_id,
+            phase,
+            error,
+        },
+    )
     .await;
 }

@@ -271,8 +271,73 @@ pub async fn deserialize_render_async(bytes: Vec<u8>) -> Result<Vec<ContentBlock
     run_render_work(move || MessageRenderCompiler::deserialize(&bytes)).await
 }
 
-/// Writes a render result only while the source message still has the hash that was compiled.
-/// This prevents a slow cache miss/re-render from overwriting a newer edit.
+/// One render-cache item for [`write_render_cache_batch_cas`].
+pub struct RenderCacheCasEntry {
+    pub key: MessageKey,
+    pub observed_content_hash: String,
+    pub render_content: Vec<u8>,
+}
+
+const RENDER_CACHE_CAS_UPSERT_SQL: &str = "INSERT INTO render_cache (
+        owner_type, owner_id, topic_id, msg_id, render_content, content_hash,
+        renderer_schema_version, updated_at
+     ) SELECT ?, ?, ?, ?, ?, ?, ?, ?
+     WHERE EXISTS (
+        SELECT 1 FROM messages
+        WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
+          AND content_hash = ? AND deleted_at IS NULL
+     )
+     ON CONFLICT(owner_type, owner_id, topic_id, msg_id) DO UPDATE SET
+        render_content = excluded.render_content,
+        content_hash = excluded.content_hash,
+        renderer_schema_version = excluded.renderer_schema_version,
+        updated_at = excluded.updated_at
+     WHERE EXISTS (
+        SELECT 1 FROM messages
+        WHERE owner_type = excluded.owner_type AND owner_id = excluded.owner_id
+          AND topic_id = excluded.topic_id AND msg_id = excluded.msg_id
+          AND content_hash = excluded.content_hash AND deleted_at IS NULL
+     )";
+
+/// Writes a batch of compiled render results in ONE SQLite write transaction, guarding
+/// each item with `content_hash` CAS so slow cache misses can never overwrite newer edits.
+pub async fn write_render_cache_batch_cas(
+    db_state: &DbState,
+    entries: &[RenderCacheCasEntry],
+) -> Result<usize, String> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut tx = db_state
+        .write_transaction("message.render-cache.batch")
+        .await?;
+    let mut written = 0usize;
+    for entry in entries {
+        let result = sqlx::query(RENDER_CACHE_CAS_UPSERT_SQL)
+            .bind(&entry.key.topic.owner_type)
+            .bind(&entry.key.topic.owner_id)
+            .bind(&entry.key.topic.topic_id)
+            .bind(&entry.key.msg_id)
+            .bind(&entry.render_content)
+            .bind(&entry.observed_content_hash)
+            .bind(RENDERER_SCHEMA_VERSION)
+            .bind(now)
+            .bind(&entry.key.topic.owner_type)
+            .bind(&entry.key.topic.owner_id)
+            .bind(&entry.key.topic.topic_id)
+            .bind(&entry.key.msg_id)
+            .bind(&entry.observed_content_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+        written += result.rows_affected() as usize;
+    }
+    tx.commit().await.map_err(|error| error.to_string())?;
+    Ok(written)
+}
+
+/// Writes a single render result only while the source message still has the hash that was compiled.
 pub async fn write_render_cache_cas(
     db_state: &DbState,
     key: &MessageKey,
@@ -281,44 +346,23 @@ pub async fn write_render_cache_cas(
 ) -> Result<bool, String> {
     let now = chrono::Utc::now().timestamp_millis();
     let mut tx = db_state.write_transaction("message.render-cache").await?;
-    let result = sqlx::query(
-        "INSERT INTO render_cache (
-            owner_type, owner_id, topic_id, msg_id, render_content, content_hash,
-            renderer_schema_version, updated_at
-         ) SELECT ?, ?, ?, ?, ?, ?, ?, ?
-         WHERE EXISTS (
-            SELECT 1 FROM messages
-            WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?
-              AND content_hash = ? AND deleted_at IS NULL
-         )
-         ON CONFLICT(owner_type, owner_id, topic_id, msg_id) DO UPDATE SET
-            render_content = excluded.render_content,
-            content_hash = excluded.content_hash,
-            renderer_schema_version = excluded.renderer_schema_version,
-            updated_at = excluded.updated_at
-         WHERE EXISTS (
-            SELECT 1 FROM messages
-            WHERE owner_type = excluded.owner_type AND owner_id = excluded.owner_id
-              AND topic_id = excluded.topic_id AND msg_id = excluded.msg_id
-              AND content_hash = excluded.content_hash AND deleted_at IS NULL
-         )",
-    )
-    .bind(&key.topic.owner_type)
-    .bind(&key.topic.owner_id)
-    .bind(&key.topic.topic_id)
-    .bind(&key.msg_id)
-    .bind(render_content)
-    .bind(observed_content_hash)
-    .bind(RENDERER_SCHEMA_VERSION)
-    .bind(now)
-    .bind(&key.topic.owner_type)
-    .bind(&key.topic.owner_id)
-    .bind(&key.topic.topic_id)
-    .bind(&key.msg_id)
-    .bind(observed_content_hash)
-    .execute(&mut *tx)
-    .await
-    .map_err(|error| error.to_string())?;
+    let result = sqlx::query(RENDER_CACHE_CAS_UPSERT_SQL)
+        .bind(&key.topic.owner_type)
+        .bind(&key.topic.owner_id)
+        .bind(&key.topic.topic_id)
+        .bind(&key.msg_id)
+        .bind(render_content)
+        .bind(observed_content_hash)
+        .bind(RENDERER_SCHEMA_VERSION)
+        .bind(now)
+        .bind(&key.topic.owner_type)
+        .bind(&key.topic.owner_id)
+        .bind(&key.topic.topic_id)
+        .bind(&key.msg_id)
+        .bind(observed_content_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
     tx.commit().await.map_err(|error| error.to_string())?;
     Ok(result.rows_affected() == 1)
 }
@@ -373,23 +417,6 @@ pub struct RebuildProgress {
 // =================================================================
 
 type CachedMessageSource = (MessageKey, String, String);
-type RenderCacheWrite = (MessageKey, String, Vec<u8>);
-
-fn open_maintenance_rusqlite(db_path: &std::path::Path) -> Result<rusqlite::Connection, String> {
-    let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
-    super::db_health::protect_rusqlite(&conn).map_err(|error| error.to_string())?;
-    let journal_mode: String = conn
-        .pragma_query_value(None, "journal_mode", |row| row.get(0))
-        .map_err(|error| error.to_string())?;
-    if !journal_mode.eq_ignore_ascii_case("wal") {
-        return Err(format!(
-            "Render-cache writer requires bootstrapped WAL mode, got {journal_mode}"
-        ));
-    }
-    conn.execute("PRAGMA synchronous = NORMAL", []).ok();
-    conn.execute("PRAGMA busy_timeout = 30000", []).ok();
-    Ok(conn)
-}
 
 /// 分页流式读取已有渲染缓存的消息完整身份与明文内容。
 async fn stream_cached_message_contents(
@@ -438,48 +465,15 @@ async fn stream_cached_message_contents(
     Ok(())
 }
 
-fn update_render_cache_if_current(
-    conn: &rusqlite::Connection,
-    key: &MessageKey,
-    content_hash: &str,
-    bytes: &[u8],
-    now: i64,
-) -> rusqlite::Result<usize> {
-    conn.execute(
-        "UPDATE render_cache SET
-            render_content = ?1,
-            content_hash = ?2,
-            renderer_schema_version = ?3,
-            updated_at = ?4
-         WHERE owner_type = ?5 AND owner_id = ?6 AND topic_id = ?7 AND msg_id = ?8
-           AND EXISTS (
-             SELECT 1 FROM messages
-             WHERE owner_type = ?5 AND owner_id = ?6 AND topic_id = ?7 AND msg_id = ?8
-               AND content_hash = ?2 AND deleted_at IS NULL
-           )",
-        rusqlite::params![
-            bytes,
-            content_hash,
-            RENDERER_SCHEMA_VERSION,
-            now,
-            &key.topic.owner_type,
-            &key.topic.owner_id,
-            &key.topic.topic_id,
-            &key.msg_id,
-        ],
-    )
-}
-
-/// 渲染缓存批量 CAS Writer，带进度发射。
+/// 渲染缓存批量 CAS Writer，复用统一 `write_render_cache_batch_cas`（彻底淘汰第三条独立 rusqlite 连接）。
 fn run_render_cache_update_writer(
     db_state: DbState,
-    mut rx: mpsc::Receiver<Vec<RenderCacheWrite>>,
+    mut rx: mpsc::Receiver<Vec<RenderCacheCasEntry>>,
     progress_event: &str,
     app_handle: AppHandle,
     total: usize,
 ) -> tokio::task::JoinHandle<Result<(), String>> {
     let progress_event = progress_event.to_string();
-    let connection = std::sync::Arc::new(std::sync::Mutex::new(None));
 
     tokio::spawn(async move {
         let mut processed = 0;
@@ -488,50 +482,7 @@ fn run_render_cache_update_writer(
 
         while let Some(batch) = rx.recv().await {
             let batch_len = batch.len();
-            let write_lease = db_state
-                .write_coordinator()
-                .acquire_lease("maintenance.render-cache")
-                .await;
-            let transaction_started = std::time::Instant::now();
-            let connection = connection.clone();
-            let db_path = db_state.path.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), String> {
-                let mut write_lease = write_lease;
-                write_lease.mark_outcome("transaction_failed");
-                let _database_scope = super::db_health::MainRusqliteScope::enter();
-                super::db_health::ensure_writable()?;
-                let mut connection = connection
-                    .lock()
-                    .map_err(|_| "预渲染缓存连接锁已损坏".to_string())?;
-                if connection.is_none() {
-                    *connection = Some(open_maintenance_rusqlite(&db_path)?);
-                }
-                let connection = connection
-                    .as_mut()
-                    .ok_or_else(|| "预渲染缓存连接初始化失败".to_string())?;
-                let tx = connection
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .map_err(|error| error.to_string())?;
-                write_lease.mark_begin(transaction_started.elapsed());
-                let now = chrono::Utc::now().timestamp_millis();
-                for (key, content_hash, bytes) in batch {
-                    update_render_cache_if_current(&tx, &key, &content_hash, &bytes, now)
-                        .map_err(|e| e.to_string())?;
-                }
-                let finish_started = std::time::Instant::now();
-                match tx.commit() {
-                    Ok(()) => {
-                        write_lease.finish("committed", finish_started.elapsed());
-                    }
-                    Err(error) => {
-                        write_lease.finish("commit_failed", finish_started.elapsed());
-                        return Err(error.to_string());
-                    }
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|error| format!("预渲染缓存写线程失败: {error}"))??;
+            write_render_cache_batch_cas(&db_state, &batch).await?;
             processed += batch_len;
 
             if last_emit_time.elapsed() >= emit_interval || processed == total {
@@ -575,7 +526,7 @@ pub async fn rebuild_all_pre_renders(app_handle: AppHandle) -> Result<(), String
     .ok();
 
     let (tx_compiler, rx_compiler) = mpsc::channel::<CachedMessageSource>(1000);
-    let (tx_writer, rx_writer) = mpsc::channel::<Vec<RenderCacheWrite>>(100);
+    let (tx_writer, rx_writer) = mpsc::channel::<Vec<RenderCacheCasEntry>>(100);
     let total_count = total as usize;
 
     // --- Stage 3: Writer ---
@@ -612,7 +563,11 @@ pub async fn rebuild_all_pre_renders(app_handle: AppHandle) -> Result<(), String
                     Some((key, content, content_hash)) => {
                         let blocks = MessageRenderCompiler::compile(&content);
                         let bytes = MessageRenderCompiler::serialize(&blocks)?;
-                        batch.push((key, content_hash, bytes));
+                        batch.push(RenderCacheCasEntry {
+                            key,
+                            observed_content_hash: content_hash,
+                            render_content: bytes,
+                        });
 
                         if batch.len() >= 50
                             && tx_writer_clone

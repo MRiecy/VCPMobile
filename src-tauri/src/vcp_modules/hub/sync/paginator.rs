@@ -117,9 +117,12 @@ impl HubPaginator {
         if message_exists_live(pool, key, anchor_msg_id).await? {
             return Ok(true);
         }
-        let Some(_record) = read_hub_topic_cache_record(pool, key).await? else {
+        let Some(record) = read_hub_topic_cache_record(pool, key).await? else {
             return Ok(false);
         };
+        if record.is_archived {
+            return Ok(false);
+        }
         let outcome = self
             .fetch_around_dedup(
                 executor,
@@ -955,12 +958,24 @@ async fn count_local_in_segment(
     cursor_id: &str,
     limit: usize,
 ) -> Result<usize, String> {
+    // Expressed purely over `COALESCE(remote_ordinal, 9223372036854775807)` so SQLite
+    // satisfies the count strictly via `USING COVERING INDEX idx_messages_window_order`.
     let clamp_clause = if include_local {
-        "((remote_ordinal BETWEEN ? AND ?) OR (sync_origin = 'local' AND remote_ordinal IS NULL))"
+        "COALESCE(remote_ordinal, 9223372036854775807) >= ? AND (COALESCE(remote_ordinal, 9223372036854775807) <= ? OR COALESCE(remote_ordinal, 9223372036854775807) = 9223372036854775807)"
     } else {
-        "(remote_ordinal BETWEEN ? AND ?)"
+        "COALESCE(remote_ordinal, 9223372036854775807) BETWEEN ? AND ?"
     };
-    let cmp = if older { "<" } else { ">" };
+    let (cmp, order) = if older {
+        (
+            "<",
+            "ORDER BY COALESCE(remote_ordinal, 9223372036854775807) DESC, timestamp DESC, msg_id DESC",
+        )
+    } else {
+        (
+            ">",
+            "ORDER BY COALESCE(remote_ordinal, 9223372036854775807) ASC, timestamp ASC, msg_id ASC",
+        )
+    };
     let sql = format!(
         "SELECT COUNT(*) FROM (
              SELECT 1 FROM messages
@@ -968,6 +983,7 @@ async fn count_local_in_segment(
                AND deleted_at IS NULL
                AND {clamp_clause}
                AND (COALESCE(remote_ordinal, 9223372036854775807), timestamp, msg_id) {cmp} (?, ?, ?)
+             {order}
              LIMIT ?
          )"
     );

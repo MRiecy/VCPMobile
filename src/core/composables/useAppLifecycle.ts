@@ -16,6 +16,7 @@ export function useAppLifecycle() {
   let unlisten: UnlistenFn | null = null;
   let unlistenNetwork: UnlistenFn | null = null;
   let recoveryPromise: Promise<void> | null = null;
+  let foregroundWakePromise: Promise<void> | null = null;
   let disposed = false;
   const documentHidden = ref(document.hidden);
   const activeEpoch = ref<number | null>(null);
@@ -57,6 +58,23 @@ export function useAppLifecycle() {
     document.documentElement.classList.toggle('vcp-paused-animations', paused);
   }, { immediate: true });
 
+  const handleForegroundWake = () => {
+    if (disposed || documentHidden.value) return;
+    if (foregroundWakePromise) return foregroundWakePromise;
+    void infoStore.refresh();
+    foregroundWakePromise = (async () => {
+      try {
+        await hubBridge.reconcileOnForeground({ skipWindowReconcile: true });
+        if (!disposed && !documentHidden.value) {
+          await reconcileInterruptedStreams('App foreground');
+        }
+      } finally {
+        foregroundWakePromise = null;
+      }
+    })();
+    return foregroundWakePromise;
+  };
+
   // Native transitions and visibility can arrive together after JS thaws.
   // Only delivered wake signals start a read; applying its snapshot cannot start another.
   watch([() => lifecycleStore.lifecycleSnapshot?.phase, activeEpoch, visibleEpoch],
@@ -65,11 +83,13 @@ export function useAppLifecycle() {
       const woke = visible !== previousVisible || (phase === 'active' && epoch !== previousEpoch
         && lifecycleStore.lifecycleSnapshot?.transitionEpoch === epoch);
       if (woke) {
-        void hubBridge.reconcileOnForeground();
-        void infoStore.refresh();
+        void handleForegroundWake();
+        return;
       }
-      // A snapshot read on visibility may be the first authoritative active phase.
-      if (woke || (phase === 'active' && phase !== previousPhase)) void reconcileInterruptedStreams('App foreground');
+      // A snapshot read on cold start may establish the first authoritative active phase.
+      if (phase === 'active' && phase !== previousPhase) {
+        void reconcileInterruptedStreams('App foreground');
+      }
     });
 
   const handleVisibilityChange = () => {

@@ -122,11 +122,28 @@ async fn resolve_target<R: Runtime>(
             Some(topic.topic_id.as_str()),
         ),
     };
-    // Hydrate an uncached remote anchor via Hub `around_msg_id` BEFORE opening
-    // the SQLite read snapshot so search-to-message jumps never falsely return Missing.
+    // Verify `deleted_at IS NULL AND is_archived = 0` BEFORE attempting remote Hub
+    // `around_msg_id` hydration so archived search hits return `Missing` immediately
+    // with zero wasted HTTP round-trips.
     if let (Some(app), Some(anchor), DeleteScope::Topic(topic)) = (app, selection.anchor_id, scope)
     {
-        if let Some(db) = app.try_state::<DbState>() {
+        let is_live_unarchived: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM topics
+                 WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
+                   AND deleted_at IS NULL AND is_archived = 0
+             )",
+        )
+        .bind(&topic.owner_type)
+        .bind(&topic.owner_id)
+        .bind(&topic.topic_id)
+        .fetch_one(pool)
+        .await?;
+        if !is_live_unarchived {
+            if !selection.restoring {
+                return Ok(None);
+            }
+        } else if let Some(db) = app.try_state::<DbState>() {
             if let Err(err) =
                 HubReadPort::ensure_anchor_hydrated(app, db.inner(), topic, anchor).await
             {

@@ -4,4 +4,5 @@ pub mod avatar_fetcher;
 pub mod reconciler;
 pub mod supervisor;
 
-pub use supervisor::{ActiveTopicView, HubRuntime, OnlineSession};
+pub use crate::vcp_modules::hub::types::SessionLease;
+pub use supervisor::{ActiveTopicView, HubRuntime};

@@ -38,15 +38,25 @@ impl WriteCoordinator {
         pool: &Pool<Sqlite>,
         operation: &'static str,
     ) -> Result<DbWriteTransaction, String> {
-        // Waiting for the FIFO gate remains cancellation-safe. Once this await returns there is no
-        // further yield before the durable BEGIN task owns the lease.
-        let lease = self.acquire_lease(operation).await;
         super::db_health::ensure_writable()?;
-        let pool = pool.clone();
+        // Acquire the SQLx connection BEFORE acquiring WriteLease so waiting on a pool
+        // connection can never starve HubWriteExecutor or invert lock ordering.
+        let connection = pool.acquire().await.map_err(|error| {
+            format!("Failed to acquire SQLite connection for {operation}: {error}")
+        })?;
+        // Waiting for the FIFO gate remains cancellation-safe (dropping `connection` here
+        // returns an idle connection with no open transaction). Once this await returns there is
+        // zero yield before the durable BEGIN task owns both connection and lease.
+        let lease = self.acquire_lease(operation).await;
+        if let Err(error) = super::db_health::ensure_writable() {
+            drop(connection);
+            drop(lease);
+            return Err(error);
+        }
         let coordinator = self.clone();
         let task = self
             .runtime
-            .spawn(async move { begin_active_write(pool, lease, coordinator).await });
+            .spawn(async move { begin_active_write(connection, lease, coordinator).await });
 
         task.await
             .map_err(|error| format!("SQLite write BEGIN task failed for {operation}: {error}"))?
@@ -80,10 +90,6 @@ impl WriteLease {
 
     pub(crate) fn mark_begin(&mut self, duration: Duration) {
         self.begin_duration = Some(duration);
-    }
-
-    pub(crate) fn mark_outcome(&mut self, outcome: &'static str) {
-        self.outcome = outcome;
     }
 
     pub(crate) fn finish(&mut self, outcome: &'static str, duration: Duration) {
@@ -309,21 +315,12 @@ impl Drop for DbWriteTransaction {
 }
 
 async fn begin_active_write(
-    pool: Pool<Sqlite>,
-    mut lease: WriteLease,
+    connection: PoolConnection<Sqlite>,
+    lease: WriteLease,
     coordinator: WriteCoordinator,
 ) -> Result<DbWriteTransaction, String> {
     let operation = lease.operation;
     let begin_started = Instant::now();
-    let connection = match pool.acquire().await {
-        Ok(connection) => connection,
-        Err(error) => {
-            lease.finish("connection_failed", begin_started.elapsed());
-            return Err(format!(
-                "Failed to acquire SQLite connection for {operation}: {error}"
-            ));
-        }
-    };
     let mut active = ActiveWrite::new(connection, lease, coordinator.runtime.clone());
 
     if let Err(error) = sqlx::query("BEGIN IMMEDIATE")

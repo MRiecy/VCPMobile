@@ -12,8 +12,8 @@ use crate::vcp_modules::hub::storage::{
     TopicCacheRecord,
 };
 use crate::vcp_modules::hub::types::{
-    HubArchivedTopicMessagesResponse, HubArchivedTopicsResponse, HubSearchRequest,
-    HubSearchResponse,
+    HubArchivedTopicMessagesResponse, HubArchivedTopicsResponse, HubSearchCursor,
+    HubSearchRequest, HubSearchResponse,
 };
 use crate::vcp_modules::infra::file_manager;
 use crate::vcp_modules::topic_types::TopicKey;
@@ -34,6 +34,18 @@ impl HubReadPort {
         runtime.is_online()
     }
 
+    pub fn is_live_or_finalizing_turn(
+        runtime: &HubRuntime,
+        owner_type: &str,
+        owner_id: &str,
+        topic_id: &str,
+        message_id: &str,
+    ) -> bool {
+        runtime
+            .live()
+            .is_live_or_finalizing_turn(owner_type, owner_id, topic_id, message_id)
+    }
+
     /// Ensure SQLite contains the remote slice required by `intent`.
     /// Returns `(hub_online_after_ensure, Result<EnsureOutcome, String>)`.
     pub async fn ensure_window_ready<R: Runtime>(
@@ -45,7 +57,7 @@ impl HubReadPort {
         let Some(runtime) = app.try_state::<HubRuntime>() else {
             return (false, Ok(EnsureOutcome::LocalOnly));
         };
-        let Some(session) = runtime.online_session() else {
+        let Some(lease) = runtime.session_lease() else {
             return (false, Ok(EnsureOutcome::LocalOnly));
         };
         let executor = match runtime.ensure_executor(app) {
@@ -58,8 +70,8 @@ impl HubReadPort {
             .ensure_window_ready(
                 &executor,
                 &db.pool,
-                &session.client,
-                &session.hub_epoch,
+                &lease.client,
+                &lease.hub_epoch,
                 attachments_root.as_deref(),
                 key,
                 intent,
@@ -80,7 +92,7 @@ impl HubReadPort {
         let Some(runtime) = app.try_state::<HubRuntime>() else {
             return Ok(false);
         };
-        let Some(session) = runtime.online_session() else {
+        let Some(lease) = runtime.session_lease() else {
             return Ok(false);
         };
         let executor = runtime.ensure_executor(app)?;
@@ -90,8 +102,8 @@ impl HubReadPort {
             .ensure_anchor_hydrated(
                 &executor,
                 &db.pool,
-                &session.client,
-                &session.hub_epoch,
+                &lease.client,
+                &lease.hub_epoch,
                 attachments_root.as_deref(),
                 key,
                 anchor_msg_id,
@@ -115,17 +127,48 @@ impl HubReadPort {
         read_hub_topic_cache_record(pool, key).await
     }
 
-    pub async fn search_messages_remote(
+    pub async fn search_messages_for_filter(
         runtime: &HubRuntime,
-        request: &HubSearchRequest,
+        filter: &crate::vcp_modules::persistence::db_manager::FtsSearchFilter,
+        limit: usize,
         timeout: Duration,
     ) -> Result<Option<HubSearchResponse>, String> {
-        let Some(session) = runtime.online_session() else {
+        let Some(lease) = runtime.session_lease() else {
             return Ok(None);
         };
-        session
+        let cursor = match (
+            filter.before_timestamp,
+            &filter.before_owner_type,
+            &filter.before_owner_id,
+            &filter.before_topic_id,
+            &filter.before_message_id,
+        ) {
+            (Some(ts), Some(ot), Some(oid), Some(tid), Some(mid)) => Some(HubSearchCursor {
+                before_timestamp: ts,
+                before_owner_type: ot.clone(),
+                before_owner_id: oid.clone(),
+                before_topic_id: tid.clone(),
+                before_message_id: mid.clone(),
+            }),
+            _ => None,
+        };
+        let request = HubSearchRequest {
+            query: filter.query.trim().to_string(),
+            owner_type: filter.owner_type.clone(),
+            owner_id: filter.owner_id.clone(),
+            topic_id: filter.topic_id.clone(),
+            role: filter.role.clone(),
+            speaker_agent_id: filter.agent_id.clone(),
+            start_time: filter.start_time,
+            end_time: filter.end_time,
+            sort: filter.sort.clone(),
+            limit: Some(limit),
+            offset: None,
+            cursor,
+        };
+        lease
             .client
-            .search_messages(request, timeout)
+            .search_messages(&request, timeout)
             .await
             .map(Some)
             .map_err(|e| e.to_string())
@@ -141,10 +184,10 @@ impl HubReadPort {
         let Some(runtime) = app.try_state::<HubRuntime>() else {
             return Ok(None);
         };
-        let Some(session) = runtime.online_session() else {
+        let Some(lease) = runtime.session_lease() else {
             return Ok(None);
         };
-        session
+        lease
             .client
             .archived_topics(Some(owner_type), Some(owner_id), Some(limit), Some(offset))
             .await
@@ -174,10 +217,10 @@ impl HubReadPort {
         let Some(runtime) = app.try_state::<HubRuntime>() else {
             return Ok(None);
         };
-        let Some(session) = runtime.online_session() else {
+        let Some(lease) = runtime.session_lease() else {
             return Ok(None);
         };
-        session
+        lease
             .client
             .archived_topic_messages(key, limit, before_ordinal)
             .await

@@ -59,6 +59,7 @@ export function useChatWindow() {
   const loadedConversationKey = ref<ConversationKey | null>(null);
   const loadedWindowRevision = ref<number | null>(null);
   const windowCommitVersion = ref(0);
+  const topicTurnRevision = ref(0);
   const hasMoreHistory = ref(false);
   const hasEvictedNewer = ref(false);
   const offlineGapBefore = ref(false);
@@ -74,9 +75,17 @@ export function useChatWindow() {
     ? Boolean(activeAnchorId.value)
     : Boolean(session.acceptedWindow?.anchorId));
   const isDetachedFromLatest = computed(() =>
-    anchored.value || pinned.value || hasEvictedNewer.value,
+    hasEvictedNewer.value || (!ready.value && Boolean(session.acceptedWindow?.anchorId)),
   );
   const canCommitConversation = (key: ConversationKey) => ready.value && session.isConversationCurrent(key);
+
+  const setFollowingLatest = (next: boolean) => {
+    followingLatest.value = next;
+    if (next && ready.value && !hasEvictedNewer.value) {
+      if (activeAnchorId.value !== null) activeAnchorId.value = null;
+      if (pinned.value) pinned.value = false;
+    }
+  };
 
   /**
    * 唯一当前窗口投影合成者：合并 SQLite 持久化窗口 (baseRows) 与 chatStreamStore 的活跃尾部
@@ -123,12 +132,26 @@ export function useChatWindow() {
     result: Promise<HistoryPageResult>;
   }
   let reading: Read | null = null;
+  let lastTopicMsgCount: number | null = null;
+  let lastTopicUpdatedAt: number | null = null;
+  let pendingRemoteTurnDirty = false;
   let disposed = false;
+  const resetDetachedTailState = () => {
+    pinned.value = false;
+    activeAnchorId.value = null;
+    hasEvictedNewer.value = false;
+    anchorRemoved.value = false;
+    replacementAnchorId.value = null;
+  };
   const resetHistoryForConversation = () => {
     reading = null;
+    lastTopicMsgCount = null;
+    lastTopicUpdatedAt = null;
+    pendingRemoteTurnDirty = false;
     baseRows.value = [];
     loadedConversationKey.value = null;
     loadedWindowRevision.value = null;
+    topicTurnRevision.value = 0;
     hasMoreHistory.value = false;
     hasEvictedNewer.value = false;
     offlineGapBefore.value = false;
@@ -145,6 +168,9 @@ export function useChatWindow() {
 
   const bumpWindowCommitVersion = () => {
     windowCommitVersion.value += 1;
+  };
+  const bumpTopicTurnRevision = () => {
+    topicTurnRevision.value += 1;
   };
 
   // Capture committed changes across the SQLite/IPC await. A burst larger
@@ -165,40 +191,48 @@ export function useChatWindow() {
 
   const projectLiveMessage = (key: ConversationKey, message: ChatMessage) => {
     if (isOptimisticHubPlaceholderId(message.id)) return;
+    noteMessageChange(key, message.id);
     if (!canCommitConversation(key)) {
-      noteMessageChange(key, message.id);
       return;
     }
     const existing = baseRows.value.findIndex(row => row.id === message.id);
     if (existing !== -1) {
       if (baseRows.value[existing] !== message) {
-        noteMessageChange(key, message.id);
-        baseRows.value[existing] = message;
+        const next = [...baseRows.value];
+        next[existing] = message;
+        baseRows.value = next;
       }
+      bumpWindowCommitVersion();
+      bumpTopicTurnRevision();
       return;
     }
-    noteMessageChange(key, message.id);
     const oldest = baseRows.value[0];
     if (oldest && compareMessages(message, oldest) < 0) return;
     if (isDetachedFromLatest.value ||
       (!followingLatest.value && baseRows.value.length >= MAX_HISTORY_MESSAGES)) {
       hasEvictedNewer.value = true;
+      bumpTopicTurnRevision();
       return;
     }
     const rows = [...baseRows.value, message].sort(compareMessages);
     if (rows.length > MAX_HISTORY_MESSAGES) hasMoreHistory.value = true;
     baseRows.value = rows.slice(-MAX_HISTORY_MESSAGES);
-    if (message.role === 'user' || Boolean(message.finishReason)) {
-      bumpWindowCommitVersion();
-    }
+    bumpWindowCommitVersion();
+    bumpTopicTurnRevision();
   };
 
   const removeMessage = (key: ConversationKey, messageId: string, bumpCommit = true) => {
     if (!canCommitConversation(key)) return;
+    if (activeAnchorId.value === messageId) {
+      activeAnchorId.value = null;
+    }
     const idx = baseRows.value.findIndex(row => row.id === messageId);
     if (idx !== -1) {
       baseRows.value = baseRows.value.filter(row => row.id !== messageId);
-      if (bumpCommit) bumpWindowCommitVersion();
+      if (bumpCommit) {
+        bumpWindowCommitVersion();
+        bumpTopicTurnRevision();
+      }
     }
   };
 
@@ -207,19 +241,70 @@ export function useChatWindow() {
     messageId: string,
     replacement: ChatMessage,
   ) => {
+    noteMessageChange(key, messageId);
+    streams.retireTopicStreams(key.ownerId, key.ownerType, key.topicId);
     if (!canCommitConversation(key)) return;
+    resetDetachedTailState();
     const idx = baseRows.value.findIndex(row => row.id === messageId);
     if (idx === -1) return;
+    for (let i = idx + 1; i < baseRows.value.length; i++) {
+      const removedId = baseRows.value[i].id;
+      noteMessageChange(key, removedId);
+      streams.retireStreamProjection(key.ownerId, key.ownerType, key.topicId, removedId);
+    }
     const next = baseRows.value.slice(0, idx + 1);
     next[idx] = replacement;
     baseRows.value = next;
     bumpWindowCommitVersion();
+    bumpTopicTurnRevision();
   };
 
   const truncateAfterIndex = (key: ConversationKey, lastKeepIndex: number) => {
+    streams.retireTopicStreams(key.ownerId, key.ownerType, key.topicId);
     if (!canCommitConversation(key)) return;
+    resetDetachedTailState();
+    for (let i = Math.max(0, lastKeepIndex + 1); i < baseRows.value.length; i++) {
+      const removedId = baseRows.value[i].id;
+      noteMessageChange(key, removedId);
+      streams.retireStreamProjection(key.ownerId, key.ownerType, key.topicId, removedId);
+    }
     baseRows.value = baseRows.value.slice(0, lastKeepIndex + 1);
     bumpWindowCommitVersion();
+    bumpTopicTurnRevision();
+  };
+
+  const confirmRegenerateTruncation = (key: ConversationKey, targetMessageId: string) => {
+    noteMessageChange(key, targetMessageId);
+    streams.retireStreamProjection(key.ownerId, key.ownerType, key.topicId, targetMessageId);
+    if (!canCommitConversation(key)) return;
+    const wasEvictedNewer = hasEvictedNewer.value;
+    if (key.ownerType === 'agent') {
+      const idx = baseRows.value.findIndex(row => row.id === targetMessageId);
+      if (idx !== -1) {
+        for (let i = idx; i < baseRows.value.length; i++) {
+          const removedId = baseRows.value[i].id;
+          noteMessageChange(key, removedId);
+          streams.retireStreamProjection(key.ownerId, key.ownerType, key.topicId, removedId);
+        }
+        baseRows.value = baseRows.value.slice(0, idx);
+      }
+      resetDetachedTailState();
+      bumpWindowCommitVersion();
+      bumpTopicTurnRevision();
+    } else {
+      baseRows.value = baseRows.value.filter(row => row.id !== targetMessageId);
+      pinned.value = false;
+      activeAnchorId.value = null;
+      anchorRemoved.value = false;
+      replacementAnchorId.value = null;
+      if (wasEvictedNewer) {
+        void read('latest', false, false);
+      } else {
+        hasEvictedNewer.value = false;
+        bumpWindowCommitVersion();
+        bumpTopicTurnRevision();
+      }
+    }
   };
 
   const updateMessage = (
@@ -235,12 +320,16 @@ export function useChatWindow() {
     if (updated) {
       baseRows.value[idx] = updated;
     }
-    if (bumpCommit) bumpWindowCommitVersion();
+    if (bumpCommit) {
+      bumpWindowCommitVersion();
+      bumpTopicTurnRevision();
+    }
   };
 
   const notifyStreamFinalized = (key: ConversationKey) => {
     if (!canCommitConversation(key)) return;
     bumpWindowCommitVersion();
+    bumpTopicTurnRevision();
   };
 
   const read = (operation: Operation, force = false, pinOlder = true, aroundAnchorId?: string): Promise<HistoryPageResult> => {
@@ -315,11 +404,15 @@ export function useChatWindow() {
           });
         if (!current()) return { addedCount: 0, aborted: true };
         if (!task.changed || task.changed.size) {
-          // Rust may have advanced pagination already. Re-read those members
-          // without advancing a second page or installing the stale result.
-          mode = 'reconcile';
+          // Rust may have advanced pagination already for older/newer. Re-read those
+          // members without advancing a second page, while preserving 'latest'/'around'
+          // target semantics so returnToLatest/jumpToMessage never degrade into a detached reconcile.
+          if (mode !== 'latest' && mode !== 'around' && (mode !== 'open' || ready.value)) {
+            mode = 'reconcile';
+          }
           continue;
         }
+        const wasReady = ready.value;
         const byId = new Map(existing.map(row => [row.id, row]));
         let addedCount = 0;
         for (const row of page.messages) {
@@ -332,7 +425,7 @@ export function useChatWindow() {
           if (!row) throw new Error('聊天窗口缺少消息内容');
           return row;
         });
-        if (page.anchorRemoved && (!ready.value || !anchorRemoved.value)) {
+        if (page.anchorRemoved && (!wasReady || !anchorRemoved.value)) {
           notifications.addNotification({ type: 'info', title: '原消息已删除', message: '已保留此处仍存在的聊天记录。', toastOnly: true });
         }
         const resolvedAnchorId = page.anchorId !== undefined
@@ -343,12 +436,27 @@ export function useChatWindow() {
               ? null
               : mode === 'newer' && !page.hasMoreNewer && !page.pinned
                 ? null
-                : (session.acceptedWindow?.anchorId ?? null);
+                : wasReady
+                  ? activeAnchorId.value
+                  : (session.acceptedWindow?.anchorId ?? null);
 
         const atLatestTail = !page.hasMoreNewer && !page.pinned && !resolvedAnchorId;
         if (atLatestTail) {
           streams.reconcileOptimisticHubPlaceholder(key, rows);
         }
+
+        const nextMsgCount = page.topicActivity.msgCount;
+        const nextUpdatedAt = page.topicActivity.updatedAt;
+        const topicTurnChanged =
+          !wasReady
+          || force
+          || pendingRemoteTurnDirty
+          || lastTopicMsgCount === null
+          || nextMsgCount !== lastTopicMsgCount
+          || nextUpdatedAt !== lastTopicUpdatedAt;
+        lastTopicMsgCount = nextMsgCount;
+        lastTopicUpdatedAt = nextUpdatedAt;
+        pendingRemoteTurnDirty = false;
 
         baseRows.value = rows;
         hasMoreHistory.value = page.hasMoreOlder;
@@ -361,6 +469,9 @@ export function useChatWindow() {
         loadedConversationKey.value = key;
         loadedWindowRevision.value = view.windowRevision;
         bumpWindowCommitVersion();
+        if (topicTurnChanged) {
+          bumpTopicTurnRevision();
+        }
         topics.projectWindowActivity(key.ownerId, key.ownerType, key.topicId, page.topicActivity);
         return { addedCount };
       } while (current());
@@ -393,16 +504,22 @@ export function useChatWindow() {
     const key = session.currentConversationKey;
     if (!key || !matchesTopic(key, payload)) return;
     if (payload.historyReset) clearHtmlCache();
+    if (payload.writtenMessages > 0 || payload.historyReset) {
+      pendingRemoteTurnDirty = true;
+    }
     void reconcileWindow(Boolean(payload.historyReset)).catch((error) => {
       console.warn('[ChatWindow] Hub active topic reconcile failed:', error);
     });
   };
 
   // When any desktop_only attachment finishes on-demand download & CAS upgrade,
-  // immediately promote all visible message cards sharing that hash in-place.
+  // immediately promote all visible message cards sharing that hash in-place
+  // and align msg.updatedAt (+1) with Rust's bump_messages_updated_at_for_attachment.
   const handleHubAttachmentReady = (payload: HubAttachmentDownloadResult) => {
     if (disposed || !payload?.hash) return;
     const targetHash = payload.hash.trim().toLowerCase();
+    if (!targetHash) return;
+    const loaded = loadedConversationKey.value;
     for (const msg of baseRows.value) {
       if (!msg.attachments?.some((att) => att.hash?.trim().toLowerCase() === targetHash)) {
         continue;
@@ -419,6 +536,8 @@ export function useChatWindow() {
           thumbnailPath: payload.thumbnailPath ?? att.thumbnailPath,
         };
       });
+      msg.updatedAt = (typeof msg.updatedAt === 'number' ? msg.updatedAt : msg.timestamp) + 1;
+      if (loaded) noteMessageChange(loaded, msg.id);
     }
   };
 
@@ -442,12 +561,14 @@ export function useChatWindow() {
     loadedConversationKey,
     loadedWindowRevision,
     windowCommitVersion: readonly(windowCommitVersion),
+    topicTurnRevision: readonly(topicTurnRevision),
     activeAnchorId: readonly(activeAnchorId),
     isLoadingHistory,
     hasMoreHistory,
     hasEvictedNewer,
     offlineGapBefore,
     followingLatest,
+    setFollowingLatest,
     pinned,
     anchored,
     isDetachedFromLatest,
@@ -461,6 +582,7 @@ export function useChatWindow() {
     removeMessage,
     replaceMessageAndTruncateAfter,
     truncateAfterIndex,
+    confirmRegenerateTruncation,
     updateMessage,
     notifyStreamFinalized,
     ensureWindow,

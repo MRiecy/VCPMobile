@@ -3,6 +3,7 @@
 
 use super::turn_pool::TurnPool;
 use crate::vcp_modules::hub::runtime::HubRuntime;
+use crate::vcp_modules::hub::shield::global_destructive_gen;
 use crate::vcp_modules::hub::types::{HubChatStopRequest, HubChatWithdrawRequest, HubTopicRef};
 use crate::vcp_modules::topic_types::TopicKey;
 use std::time::{Duration, Instant};
@@ -48,6 +49,7 @@ pub(crate) async fn wait_for_voice_turn(
                 })
                 .cloned();
             let topic_active = st.live_turns.keys().any(|k| &k.topic == topic)
+                || st.finalizing_turns.keys().any(|k| &k.topic == topic)
                 || st.active_group_rounds.contains_key(topic)
                 || st.topic_has_remote_activity(topic);
             (matched_settled, topic_active, st.cds_ready)
@@ -88,17 +90,18 @@ pub(crate) async fn wait_for_voice_turn(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                if let Some(session) = runtime.online_session() {
+                if let Some(lease) = runtime.session_lease() {
                     if let Some(eid) = entry_id {
+                        global_destructive_gen().bump_topic(topic);
                         let withdraw = HubChatWithdrawRequest {
                             topic: HubTopicRef::from(topic),
                             entry_id: eid.to_string(),
                         };
-                        if session.client.chat_withdraw(&withdraw).await.is_ok() {
+                        if lease.client.chat_withdraw(&withdraw).await.is_ok() {
                             return HubVoiceTurnOutcome::Cancelled;
                         }
                     }
-                    let _ = session
+                    let _ = lease
                         .client
                         .chat_stop(&HubChatStopRequest {
                             topic: HubTopicRef::from(topic),

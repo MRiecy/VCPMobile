@@ -658,7 +658,7 @@ pub async fn init_automatic_maintenance(app: AppHandle) {
 
 /// Physically purge expired soft-deleted records (`deleted_at < threshold`) that
 /// are not protected by any active (`pending` / `inflight` / `retry_wait`) entry
-/// in `offline_outbox`. Replaces legacy `DeleteExecutor::cleanup_old_deleted_records`.
+/// in `HubMutationPort` (`offline_outbox` queried exclusively through Layer 4 port).
 pub(crate) async fn purge_soft_deleted_records(
     db: &DbState,
     retention_days: i64,
@@ -669,99 +669,158 @@ pub(crate) async fn purge_soft_deleted_records(
         .write_transaction("maintenance.soft-delete-purge")
         .await?;
 
-    let purged_messages = sqlx::query(
-        "DELETE FROM messages
-         WHERE deleted_at IS NOT NULL AND deleted_at < ?
-           AND NOT EXISTS (
-               SELECT 1 FROM offline_outbox o
-               WHERE o.status IN ('pending', 'inflight', 'retry_wait')
-                 AND o.owner_type = messages.owner_type
-                 AND o.owner_id = messages.owner_id
-                 AND (o.topic_id = '' OR o.topic_id = messages.topic_id)
-           )",
-    )
-    .bind(threshold)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?
-    .rows_affected();
+    let protection =
+        crate::vcp_modules::hub::ports::HubMutationPort::active_outbox_protection_in_tx(&mut tx)
+            .await?;
 
-    let purged_topics = sqlx::query(
-        "DELETE FROM topics
-         WHERE deleted_at IS NOT NULL AND deleted_at < ?
-           AND NOT EXISTS (
-               SELECT 1 FROM messages m
-               WHERE m.owner_type = topics.owner_type
-                 AND m.owner_id = topics.owner_id
-                 AND m.topic_id = topics.topic_id
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM offline_outbox o
-               WHERE o.status IN ('pending', 'inflight', 'retry_wait')
-                 AND o.owner_type = topics.owner_type
-                 AND o.owner_id = topics.owner_id
-                 AND (o.topic_id = '' OR o.topic_id = topics.topic_id)
-           )",
-    )
-    .bind(threshold)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?
-    .rows_affected();
+    let (purged_messages, purged_topics, purged_agents, purged_groups, purged_avatars) =
+        if protection.is_empty {
+            let pm = sqlx::query(
+                "DELETE FROM messages WHERE deleted_at IS NOT NULL AND deleted_at < ?",
+            )
+            .bind(threshold)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
 
-    let purged_agents = sqlx::query(
-        "DELETE FROM agents
-         WHERE deleted_at IS NOT NULL AND deleted_at < ?
-           AND NOT EXISTS (
-               SELECT 1 FROM topics t
-               WHERE t.owner_type = 'agent' AND t.owner_id = agents.agent_id
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM offline_outbox o
-               WHERE o.status IN ('pending', 'inflight', 'retry_wait')
-                 AND o.owner_type = 'agent' AND o.owner_id = agents.agent_id
-           )",
-    )
-    .bind(threshold)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?
-    .rows_affected();
+            let pt = sqlx::query(
+                "DELETE FROM topics
+                 WHERE deleted_at IS NOT NULL AND deleted_at < ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM messages m
+                       WHERE m.owner_type = topics.owner_type
+                         AND m.owner_id = topics.owner_id
+                         AND m.topic_id = topics.topic_id
+                   )",
+            )
+            .bind(threshold)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
 
-    let purged_groups = sqlx::query(
-        "DELETE FROM groups
-         WHERE deleted_at IS NOT NULL AND deleted_at < ?
-           AND NOT EXISTS (
-               SELECT 1 FROM topics t
-               WHERE t.owner_type = 'group' AND t.owner_id = groups.group_id
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM offline_outbox o
-               WHERE o.status IN ('pending', 'inflight', 'retry_wait')
-                 AND o.owner_type = 'group' AND o.owner_id = groups.group_id
-           )",
-    )
-    .bind(threshold)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?
-    .rows_affected();
+            let pa = sqlx::query(
+                "DELETE FROM agents
+                 WHERE deleted_at IS NOT NULL AND deleted_at < ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM topics t
+                       WHERE t.owner_type = 'agent' AND t.owner_id = agents.agent_id
+                   )",
+            )
+            .bind(threshold)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
 
-    let purged_avatars = sqlx::query(
-        "DELETE FROM avatars
-         WHERE deleted_at IS NOT NULL AND deleted_at < ?
-           AND NOT EXISTS (
-               SELECT 1 FROM offline_outbox o
-               WHERE o.status IN ('pending', 'inflight', 'retry_wait')
-                 AND o.owner_type = avatars.owner_type
-                 AND o.owner_id = avatars.owner_id
-           )",
-    )
-    .bind(threshold)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?
-    .rows_affected();
+            let pg = sqlx::query(
+                "DELETE FROM groups
+                 WHERE deleted_at IS NOT NULL AND deleted_at < ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM topics t
+                       WHERE t.owner_type = 'group' AND t.owner_id = groups.group_id
+                   )",
+            )
+            .bind(threshold)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+
+            let pav = sqlx::query(
+                "DELETE FROM avatars WHERE deleted_at IS NOT NULL AND deleted_at < ?",
+            )
+            .bind(threshold)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+
+            (pm, pt, pa, pg, pav)
+        } else {
+            let pm = sqlx::query(
+                "DELETE FROM messages
+                 WHERE deleted_at IS NOT NULL AND deleted_at < ?
+                   AND (messages.owner_type || ':' || messages.owner_id) NOT IN (SELECT value FROM json_each(?))
+                   AND (messages.owner_type || ':' || length(messages.owner_id) || ':' || messages.owner_id || ':' || messages.topic_id)
+                       NOT IN (SELECT value FROM json_each(?))",
+            )
+            .bind(threshold)
+            .bind(&protection.owner_level_keys_json)
+            .bind(&protection.topic_level_keys_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+
+            let pt = sqlx::query(
+                "DELETE FROM topics
+                 WHERE deleted_at IS NOT NULL AND deleted_at < ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM messages m
+                       WHERE m.owner_type = topics.owner_type
+                         AND m.owner_id = topics.owner_id
+                         AND m.topic_id = topics.topic_id
+                   )
+                   AND (topics.owner_type || ':' || topics.owner_id) NOT IN (SELECT value FROM json_each(?))
+                   AND (topics.owner_type || ':' || length(topics.owner_id) || ':' || topics.owner_id || ':' || topics.topic_id)
+                       NOT IN (SELECT value FROM json_each(?))",
+            )
+            .bind(threshold)
+            .bind(&protection.owner_level_keys_json)
+            .bind(&protection.topic_level_keys_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+
+            let pa = sqlx::query(
+                "DELETE FROM agents
+                 WHERE deleted_at IS NOT NULL AND deleted_at < ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM topics t
+                       WHERE t.owner_type = 'agent' AND t.owner_id = agents.agent_id
+                   )
+                   AND ('agent:' || agents.agent_id) NOT IN (SELECT value FROM json_each(?))",
+            )
+            .bind(threshold)
+            .bind(&protection.any_owner_keys_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+
+            let pg = sqlx::query(
+                "DELETE FROM groups
+                 WHERE deleted_at IS NOT NULL AND deleted_at < ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM topics t
+                       WHERE t.owner_type = 'group' AND t.owner_id = groups.group_id
+                   )
+                   AND ('group:' || groups.group_id) NOT IN (SELECT value FROM json_each(?))",
+            )
+            .bind(threshold)
+            .bind(&protection.any_owner_keys_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+
+            let pav = sqlx::query(
+                "DELETE FROM avatars
+                 WHERE deleted_at IS NOT NULL AND deleted_at < ?
+                   AND (avatars.owner_type || ':' || avatars.owner_id) NOT IN (SELECT value FROM json_each(?))",
+            )
+            .bind(threshold)
+            .bind(&protection.any_owner_keys_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+
+            (pm, pt, pa, pg, pav)
+        };
 
     // Clean up obsolete legacy sync marker if present.
     sqlx::query("DELETE FROM settings WHERE key = 'delete_executor_last_cleanup'")

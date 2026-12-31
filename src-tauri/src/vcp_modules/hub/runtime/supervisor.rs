@@ -21,10 +21,11 @@ use crate::vcp_modules::hub::events::HubEventEmitter;
 use crate::vcp_modules::hub::live::HubLiveRuntime;
 use crate::vcp_modules::hub::outbox::{has_pending_topic_create_or_branch, OutboxEngine};
 use crate::vcp_modules::hub::storage::{read_hub_sync_state, HubWriteExecutor};
-use crate::vcp_modules::hub::sync::{HubPaginator, SchedulerSession, TopicSyncScheduler};
+use crate::vcp_modules::hub::sync::{HubPaginator, TopicSyncScheduler};
 use crate::vcp_modules::hub::transport::{HubAttachmentCoordinator, HubClient};
 use crate::vcp_modules::hub::types::{
     AvatarFetchTarget, HubBulkProgress, HubConnectionState, HubStatusSnapshot, HubWsFrame,
+    SessionLease,
 };
 use crate::vcp_modules::infra::file_manager;
 use crate::vcp_modules::infra::settings_manager::HubConfig;
@@ -73,26 +74,19 @@ pub struct ActiveTopicView {
     pub anchor_id: Option<String>,
 }
 
-/// Verified online Hub session published ONLY after `/ws-hub` completes bootstrap/changes
-/// reconciliation and enters `HubOnline`.
-#[derive(Clone)]
-pub struct OnlineSession {
-    pub client: HubClient,
-    pub hub_epoch: String,
-    pub generation: u64,
+#[inline]
+fn same_lease_lineage(a: &SessionLease, b: &SessionLease) -> bool {
+    a.generation == b.generation
+        && a.hub_epoch == b.hub_epoch
+        && !a.cancel.is_cancelled()
+        && !b.cancel.is_cancelled()
 }
 
-impl OnlineSession {
-    #[inline]
-    pub fn same_lineage(&self, other: &Self) -> bool {
-        self.generation == other.generation && self.hub_epoch == other.hub_epoch
-    }
-}
-
-/// Single immutable runtime state snapshot replacing 18+ scattered locks/atomics.
+/// Single immutable runtime state snapshot replacing scattered locks/atomics.
 #[derive(Clone)]
 pub struct HubRuntimeState {
     pub generation: u64,
+    pub gen_cancel: CancellationToken,
     pub config: HubConfig,
     pub configured: bool,
     pub connection_state: HubConnectionState,
@@ -101,13 +95,14 @@ pub struct HubRuntimeState {
     pub hub_epoch: Option<String>,
     pub last_applied_seq: i64,
     pub last_error: Option<String>,
-    pub online_session: Option<OnlineSession>,
+    pub session_lease: Option<SessionLease>,
 }
 
 impl Default for HubRuntimeState {
     fn default() -> Self {
         Self {
             generation: 0,
+            gen_cancel: CancellationToken::new(),
             config: HubConfig::default(),
             configured: false,
             connection_state: HubConnectionState::Disabled,
@@ -116,7 +111,7 @@ impl Default for HubRuntimeState {
             hub_epoch: None,
             last_applied_seq: 0,
             last_error: None,
-            online_session: None,
+            session_lease: None,
         }
     }
 }
@@ -141,9 +136,8 @@ struct HubRuntimeInner {
     state_write_lock: StdMutex<()>,
     state_tx: watch::Sender<Arc<HubRuntimeState>>,
     _state_rx: watch::Receiver<Arc<HubRuntimeState>>,
-    online_session_tx: watch::Sender<Option<OnlineSession>>,
-    _online_session_rx: watch::Receiver<Option<OnlineSession>>,
-    gen_cancel: StdMutex<CancellationToken>,
+    session_lease_tx: watch::Sender<Option<SessionLease>>,
+    _session_lease_rx: watch::Receiver<Option<SessionLease>>,
     reconcile_lock: Mutex<()>,
     ws_reconnect_notify: Arc<Notify>,
     reconciler: Arc<HubReconciler>,
@@ -173,15 +167,14 @@ impl Default for HubRuntime {
 impl HubRuntime {
     pub fn new() -> Self {
         let (state_tx, state_rx) = watch::channel(Arc::new(HubRuntimeState::default()));
-        let (online_session_tx, online_session_rx) = watch::channel(None);
+        let (session_lease_tx, session_lease_rx) = watch::channel(None);
         Self {
             inner: Arc::new(HubRuntimeInner {
                 state_write_lock: StdMutex::new(()),
                 state_tx,
                 _state_rx: state_rx,
-                online_session_tx,
-                _online_session_rx: online_session_rx,
-                gen_cancel: StdMutex::new(CancellationToken::new()),
+                session_lease_tx,
+                _session_lease_rx: session_lease_rx,
                 reconcile_lock: Mutex::new(()),
                 ws_reconnect_notify: Arc::new(Notify::new()),
                 reconciler: Arc::new(HubReconciler::new()),
@@ -214,8 +207,8 @@ impl HubRuntime {
     }
 
     #[inline]
-    pub fn subscribe_online_session(&self) -> watch::Receiver<Option<OnlineSession>> {
-        self.inner.online_session_tx.subscribe()
+    pub fn subscribe_session_lease(&self) -> watch::Receiver<Option<SessionLease>> {
+        self.inner.session_lease_tx.subscribe()
     }
 
     #[inline]
@@ -225,12 +218,22 @@ impl HubRuntime {
 
     #[inline]
     pub fn is_online(&self) -> bool {
-        self.inner.state_tx.borrow().online_session.is_some()
+        self.inner
+            .state_tx
+            .borrow()
+            .session_lease
+            .as_ref()
+            .is_some_and(|l| !l.cancel.is_cancelled())
     }
 
     #[inline]
-    pub fn online_session(&self) -> Option<OnlineSession> {
-        self.inner.state_tx.borrow().online_session.clone()
+    pub fn session_lease(&self) -> Option<SessionLease> {
+        self.inner
+            .state_tx
+            .borrow()
+            .session_lease
+            .clone()
+            .filter(|l| !l.cancel.is_cancelled())
     }
 
     #[inline]
@@ -245,11 +248,7 @@ impl HubRuntime {
     }
 
     pub(crate) fn generation_cancel_token(&self) -> CancellationToken {
-        self.inner
-            .gen_cancel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.state_tx.borrow().gen_cancel.clone()
     }
 
     pub(crate) async fn lock_reconcile(&self) -> MutexGuard<'_, ()> {
@@ -286,6 +285,14 @@ impl HubRuntime {
 
     pub fn status_snapshot(&self) -> HubStatusSnapshot {
         self.inner.emitter.latest_status()
+    }
+
+    pub fn writer(&self) -> Option<HubWriteExecutor> {
+        self.inner
+            .executor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Lazily construct the single persistent `rusqlite` [`HubWriteExecutor`] once `DbState` exists.
@@ -331,6 +338,7 @@ impl HubRuntime {
             attachments_root,
             self.inner.emitter.clone(),
         );
+        scheduler.apply_session_lease(self.session_lease());
         scheduler.start(app.clone());
         *slot = Some(scheduler.clone());
         Ok(scheduler)
@@ -348,30 +356,71 @@ impl HubRuntime {
         &self,
         f: impl FnOnce(&mut HubRuntimeState),
     ) -> (Arc<HubRuntimeState>, Arc<HubRuntimeState>) {
-        let _lock = self
-            .inner
-            .state_write_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prev = self.inner.state_tx.borrow().clone();
-        let mut next = (*prev).clone();
-        f(&mut next);
-        let next_arc = Arc::new(next);
-        let next_session = next_arc.online_session.clone();
-        let _ = self.inner.state_tx.send(next_arc.clone());
-        self.inner.online_session_tx.send_if_modified(|cur| {
-            let same = match (cur.as_ref(), next_session.as_ref()) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.same_lineage(b),
-                _ => false,
-            };
-            if same {
-                false
-            } else {
-                *cur = next_session;
-                true
+        let mut lease_changed = false;
+        let next_lease_for_scheduler: Option<SessionLease>;
+        let (prev, next_arc) = {
+            let _lock = self
+                .inner
+                .state_write_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = self.inner.state_tx.borrow().clone();
+            let mut next = (*prev).clone();
+            f(&mut next);
+
+            // Generation switch, auth block, standalone mode, or unconfigured state
+            // automatically cancels the previous generation token and any active lease.
+            let gen_bumped = next.generation != prev.generation;
+            let gen_disabled = next.config.standalone_mode || next.auth_blocked || !next.configured;
+            if gen_bumped {
+                prev.gen_cancel.cancel();
+                next.gen_cancel = CancellationToken::new();
+                if gen_disabled {
+                    next.gen_cancel.cancel();
+                }
+            } else if gen_disabled {
+                prev.gen_cancel.cancel();
+                next.gen_cancel.cancel();
             }
-        });
+            if gen_disabled {
+                next.session_lease = None;
+            }
+
+            if let Some(ref old_lease) = prev.session_lease {
+                let keep_same = next
+                    .session_lease
+                    .as_ref()
+                    .is_some_and(|cur| same_lease_lineage(old_lease, cur));
+                if !keep_same {
+                    old_lease.cancel.cancel();
+                }
+            }
+
+            let next_arc = Arc::new(next);
+            let next_lease = next_arc.session_lease.clone();
+            next_lease_for_scheduler = next_lease.clone();
+            let _ = self.inner.state_tx.send(next_arc.clone());
+            self.inner.session_lease_tx.send_if_modified(|cur| {
+                let same = match (cur.as_ref(), next_lease.as_ref()) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => same_lease_lineage(a, b),
+                    _ => false,
+                };
+                if same {
+                    false
+                } else {
+                    *cur = next_lease;
+                    lease_changed = true;
+                    true
+                }
+            });
+            (prev, next_arc)
+        };
+        if lease_changed {
+            if let Some(scheduler) = self.current_scheduler() {
+                scheduler.apply_session_lease(next_lease_for_scheduler);
+            }
+        }
         (prev, next_arc)
     }
 
@@ -388,13 +437,14 @@ impl HubRuntime {
     /// Called synchronously in `lifecycle_manager::bootstrap` right after `read_config`
     /// and BEFORE `CoreStatus::Ready`, eliminating cold-start standalone Outbox leakage.
     pub fn seed_initial_config(&self, app: &AppHandle, config: HubConfig) {
+        let _ = self.ensure_executor(app);
         let configured = !config.standalone_mode
             && !config.url.trim().is_empty()
             && !config.token.trim().is_empty();
         let (_, next) = self.mutate_state(|st| {
             st.config = config.clone();
             st.configured = configured;
-            st.online_session = None;
+            st.session_lease = None;
             st.cds_ready = false;
             st.auth_blocked = false;
             st.last_error = None;
@@ -409,9 +459,10 @@ impl HubRuntime {
 
     /// Unified configuration entry point (replaces separate `start` + `reconcile_settings`).
     ///
-    /// Serializes server/standalone transitions with [`HubReconciler`] by cancelling in-flight
-    /// HTTP (`gen_cancel`) and acquiring `reconcile_lock` before tearing down old sessions.
+    /// Serializes server/standalone transitions with [`HubReconciler`] by cancelling the
+    /// active lease & generation token and acquiring `reconcile_lock` before clearing caches.
     pub async fn apply_config(&self, app: &AppHandle, config: HubConfig) {
+        let _ = self.ensure_executor(app);
         let prev_cfg = self.state_snapshot().config.clone();
         let connection_changed = Self::connection_params_changed(&prev_cfg, &config);
         let configured = !config.standalone_mode
@@ -419,17 +470,8 @@ impl HubRuntime {
             && !config.token.trim().is_empty();
 
         if connection_changed {
-            // 1. Cancel in-flight reconcile HTTP & bump generation BEFORE acquiring reconcile_lock
-            //    so server/standalone switches never stall waiting for old-server HTTP timeouts.
-            {
-                let mut cancel_slot = self
-                    .inner
-                    .gen_cancel
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                cancel_slot.cancel();
-                *cancel_slot = CancellationToken::new();
-            }
+            // 1. Bump generation (auto-cancelling in-flight gen_cancel + session_lease + scheduler)
+            //    BEFORE acquiring reconcile_lock so switches never stall on old-server HTTP timeouts.
             self.inner.reconciler.clear_pending();
 
             let (_, next) = self.mutate_state(|st| {
@@ -437,7 +479,7 @@ impl HubRuntime {
                 st.config = config.clone();
                 st.configured = configured;
                 st.auth_blocked = false;
-                st.online_session = None;
+                st.session_lease = None;
                 st.cds_ready = false;
                 st.last_error = None;
                 st.connection_state = if config.standalone_mode {
@@ -449,9 +491,6 @@ impl HubRuntime {
 
             // 2. Serialize against any finishing reconciler DB commit.
             let _reconcile_guard = self.inner.reconcile_lock.lock().await;
-            if let Some(scheduler) = self.current_scheduler() {
-                scheduler.detach_session(app).await;
-            }
             self.inner
                 .live
                 .clear_all_detached(app, &self.inner.emitter, true)
@@ -465,19 +504,16 @@ impl HubRuntime {
                 if config.standalone_mode {
                     st.connection_state = HubConnectionState::Disabled;
                     st.cds_ready = false;
-                    st.online_session = None;
+                    st.session_lease = None;
                     st.last_error = None;
                 } else if !configured {
                     st.connection_state = HubConnectionState::ToolBoxFallback;
                     st.cds_ready = false;
-                    st.online_session = None;
+                    st.session_lease = None;
                     st.last_error = None;
                 }
             });
             if config.standalone_mode || !configured {
-                if let Some(scheduler) = self.current_scheduler() {
-                    scheduler.detach_session(app).await;
-                }
                 self.inner
                     .live
                     .clear_all_detached(app, &self.inner.emitter, true)
@@ -501,7 +537,7 @@ impl HubRuntime {
     }
 
     /// Unified 401/403 authentication failure handler called from WS, Reconciler, SSE, and Outbox.
-    /// Sets `auth_blocked = true` and parks all connection loops until config changes.
+    /// Sets `auth_blocked = true`, cancels the active [`SessionLease`], and parks all connection loops.
     pub async fn on_auth_rejected(&self, app: &AppHandle, generation: u64, reason: String) {
         let mut applied_next = None;
         let (_, next) = self.mutate_state(|st| {
@@ -509,7 +545,7 @@ impl HubRuntime {
                 return;
             }
             st.auth_blocked = true;
-            st.online_session = None;
+            st.session_lease = None;
             st.cds_ready = false;
             st.connection_state = HubConnectionState::ToolBoxFallback;
             st.last_error = Some(if reason.trim().is_empty() {
@@ -523,9 +559,6 @@ impl HubRuntime {
             return;
         }
         self.inner.reconciler.clear_pending();
-        if let Some(scheduler) = self.current_scheduler() {
-            scheduler.detach_session(app).await;
-        }
         self.inner
             .live
             .clear_all_detached(app, &self.inner.emitter, true)
@@ -547,7 +580,7 @@ impl HubRuntime {
                 return;
             }
             st.connection_state = state;
-            st.online_session = None;
+            st.session_lease = None;
             if let Some(ready) = cds_ready {
                 st.cds_ready = ready;
             }
@@ -558,9 +591,6 @@ impl HubRuntime {
         });
         if !changed {
             return;
-        }
-        if let Some(scheduler) = self.current_scheduler() {
-            scheduler.detach_session(app).await;
         }
         self.publish_state_snapshot(app, &next);
     }
@@ -573,6 +603,7 @@ impl HubRuntime {
         hub_epoch: String,
         last_applied_seq: i64,
     ) {
+        let _ = self.ensure_scheduler(app);
         let mut epoch_changed = false;
         let mut entered = false;
         let (_, next) = self.mutate_state(|st| {
@@ -592,11 +623,19 @@ impl HubRuntime {
             st.cds_ready = true;
             st.connection_state = HubConnectionState::HubOnline;
             st.last_error = None;
-            st.online_session = Some(OnlineSession {
-                client: client.clone(),
-                hub_epoch: hub_epoch.clone(),
-                generation: expected_generation,
+            let reuse_existing = st.session_lease.as_ref().is_some_and(|prev| {
+                prev.generation == expected_generation
+                    && prev.hub_epoch == hub_epoch
+                    && !prev.cancel.is_cancelled()
             });
+            if !reuse_existing {
+                st.session_lease = Some(SessionLease {
+                    client: client.clone(),
+                    hub_epoch: hub_epoch.clone(),
+                    generation: expected_generation,
+                    cancel: st.gen_cancel.child_token(),
+                });
+            }
             entered = true;
         });
         if !entered {
@@ -606,14 +645,6 @@ impl HubRuntime {
             self.inner.attachments.clear_uploaded_cache();
         }
         self.publish_state_snapshot(app, &next);
-
-        if let Ok(scheduler) = self.ensure_scheduler(app) {
-            scheduler.attach_session(SchedulerSession {
-                client,
-                hub_epoch,
-                generation: expected_generation,
-            });
-        }
 
         // P1-5: Immediately flush transient `retry_wait` outbox rows on transition to HubOnline.
         if let Some(db) = app.try_state::<DbState>() {
@@ -643,7 +674,7 @@ impl HubRuntime {
     }
 
     /// Turn-level freeze helper: if Hub is currently in `HubReconciling`, wait up to
-    /// `1.5s` (cancellable) for it to reach `HubOnline`, then return `Some(OnlineSession)`
+    /// `1.5s` (cancellable) for it to reach `HubOnline`, then return `Some(SessionLease)`
     /// ONLY if the topic is Hub-backed (`remote_msg_count IS NOT NULL`) or has a pending
     /// `topic.create` / `topic.branch` in `offline_outbox`.
     pub async fn resolve_online_chat_session(
@@ -651,7 +682,7 @@ impl HubRuntime {
         db: &DbState,
         key: &TopicKey,
         cancel: &CancellationToken,
-    ) -> Option<OnlineSession> {
+    ) -> Option<SessionLease> {
         if !self.is_tracking_enabled() {
             return None;
         }
@@ -677,7 +708,7 @@ impl HubRuntime {
             })
             .await;
         }
-        let session = self.online_session()?;
+        let lease = self.session_lease()?;
         let remote_count: Option<Option<i64>> = sqlx::query_scalar(
             "SELECT remote_msg_count FROM topics
              WHERE owner_type = ? AND owner_id = ? AND topic_id = ?
@@ -693,98 +724,86 @@ impl HubRuntime {
             || has_pending_topic_create_or_branch(&db.pool, key)
                 .await
                 .unwrap_or(false);
-        topic_is_hub.then_some(session)
+        topic_is_hub.then_some(lease)
+    }
+
+    async fn refresh_or_enqueue_topic(&self, app: &AppHandle, lease: &SessionLease, key: TopicKey) {
+        if let Some(active_view) = self.active_topic_view().await.filter(|v| v.key == key) {
+            refresh_active_topic(
+                app,
+                self,
+                &lease.client,
+                &lease.hub_epoch,
+                active_view,
+                false,
+            )
+            .await;
+        } else if let Ok(scheduler) = self.ensure_scheduler(app) {
+            scheduler.enqueue_dirty_topics(vec![key]);
+        }
     }
 
     pub fn refresh_topic_on_demand(&self, app: AppHandle, key: TopicKey) {
         let runtime = self.clone();
         tauri::async_runtime::spawn(async move {
-            let Some(session) = runtime.online_session() else {
+            let Some(lease) = runtime.session_lease() else {
                 return;
             };
-            let view = ActiveTopicView {
-                key,
-                pinned: false,
-                anchor_id: None,
-            };
-            refresh_active_topic(
-                &app,
-                &runtime,
-                &session.client,
-                &session.hub_epoch,
-                view,
-                false,
-            )
-            .await;
+            runtime.refresh_or_enqueue_topic(&app, &lease, key).await;
         });
     }
 
     pub fn trigger_reconcile_after_rejection(&self, app: AppHandle, topic: Option<TopicKey>) {
         let runtime = self.clone();
         tauri::async_runtime::spawn(async move {
-            let Some(session) = runtime.online_session() else {
+            let Some(lease) = runtime.session_lease() else {
                 return;
             };
-            let gen_cancel = runtime.generation_cancel_token();
-            if let Ok(info) = session.client.info().await {
-                if info.cds_ready && runtime.is_generation_current(session.generation) {
+            if let Ok(info) = lease.client.info().await {
+                if info.cds_ready && runtime.is_generation_current(lease.generation) {
                     let _ = runtime
                         .inner
                         .reconciler
                         .reconcile_from_signal(
                             &app,
                             &runtime,
-                            &session.client,
-                            session.generation,
+                            &lease.client,
+                            lease.generation,
                             &info.hub_epoch,
                             info.latest_seq,
                             false,
-                            &gen_cancel,
+                            &lease.cancel,
                         )
                         .await;
                 }
             }
             if let Some(key) = topic {
-                if !runtime.is_generation_current(session.generation) {
+                if !runtime.is_generation_current(lease.generation) || lease.cancel.is_cancelled() {
                     return;
                 }
-                let view = ActiveTopicView {
-                    key,
-                    pinned: false,
-                    anchor_id: None,
-                };
-                refresh_active_topic(
-                    &app,
-                    &runtime,
-                    &session.client,
-                    &session.hub_epoch,
-                    view,
-                    false,
-                )
-                .await;
+                runtime.refresh_or_enqueue_topic(&app, &lease, key).await;
             }
         });
     }
 
     pub async fn sync_now(&self, app: AppHandle) -> Result<HubBulkProgress, String> {
-        let Some(session) = self.online_session() else {
+        let Some(lease) = self.session_lease() else {
             return Err("VChat 中枢当前未在线，无法立即同步".to_string());
         };
-        let gen_cancel = self.generation_cancel_token();
-        if let Ok(info) = session.client.info().await {
-            if info.cds_ready && self.is_generation_current(session.generation) {
+        if let Ok(info) = lease.client.info().await {
+            if info.cds_ready && self.is_generation_current(lease.generation) {
                 let _ = self
                     .inner
                     .reconciler
                     .reconcile_from_signal(
                         &app,
                         self,
-                        &session.client,
-                        session.generation,
+                        &lease.client,
+                        lease.generation,
                         &info.hub_epoch,
                         info.latest_seq,
                         false,
-                        &gen_cancel,
+                        &lease.cancel,
                     )
                     .await;
             }
@@ -804,14 +823,6 @@ impl HubRuntime {
             scheduler.cancel_full_catchup(app).await
         } else {
             HubBulkProgress::default()
-        }
-    }
-
-    pub async fn bulk_progress(&self) -> HubBulkProgress {
-        if let Some(scheduler) = self.current_scheduler() {
-            scheduler.progress_snapshot().await
-        } else {
-            self.inner.emitter.latest_status().bulk
         }
     }
 

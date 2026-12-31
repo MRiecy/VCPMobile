@@ -39,11 +39,4 @@ impl HubControlPort {
             None => Vec::new(),
         }
     }
-
-    /// Replay cached status snapshot & active remote generations upon returning to foreground.
-    pub fn replay_on_foreground(app: &AppHandle) {
-        if let Some(runtime) = app.try_state::<HubRuntime>() {
-            runtime.emitter().replay_on_foreground(app);
-        }
-    }
 }

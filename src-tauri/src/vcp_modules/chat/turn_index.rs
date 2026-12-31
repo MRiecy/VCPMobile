@@ -1,16 +1,38 @@
 use crate::vcp_modules::chat::context_sanitizer::strip_thought_chains;
 use crate::vcp_modules::db_manager::DbState;
-use crate::vcp_modules::hub::ports::{OrdinalRange, TopicCacheState, TopicDbColumns};
+use crate::vcp_modules::hub::ports::{OrdinalRange, TopicCacheState};
+use crate::vcp_modules::topic_types::TopicKey;
 use lazy_static::lazy_static;
+use lru::LruCache;
 use regex::Regex;
 use serde::Serialize;
 use sqlx::{FromRow, QueryBuilder, Row, Sqlite};
+use std::num::NonZeroUsize;
+use std::sync::{Mutex as StdMutex, OnceLock};
 use tauri::State;
 
 const MAX_TURN_INDEX_ITEMS: usize = 2000;
 const SLICE_LIMIT_CHARS: i64 = 2048;
 const USER_PREVIEW_MAX_CHARS: usize = 80;
 const REPLY_PREVIEW_MAX_CHARS: usize = 100;
+const TURN_INDEX_CACHE_CAPACITY: usize = 64;
+
+#[derive(Clone, PartialEq, Eq)]
+struct TurnIndexCacheStamp {
+    last_message_updated_at: i64,
+    msg_count: i64,
+    cache_state: Option<TopicCacheState>,
+}
+
+type TurnIndexCache = LruCache<TopicKey, (TurnIndexCacheStamp, TopicTurnIndex)>;
+
+fn turn_index_cache() -> &'static StdMutex<TurnIndexCache> {
+    static CACHE: OnceLock<StdMutex<TurnIndexCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let cap = NonZeroUsize::new(TURN_INDEX_CACHE_CAPACITY).unwrap_or(NonZeroUsize::MIN);
+        StdMutex::new(LruCache::new(cap))
+    })
+}
 
 lazy_static! {
     static ref CLOSED_THINK_TAG_RE: Regex =
@@ -206,21 +228,20 @@ async fn fetch_turn_segment_rows(
     match segment {
         TurnSegment::All => {}
         TurnSegment::RemoteRange(range) => {
-            q.push(" AND (m.remote_ordinal BETWEEN ")
+            q.push(" AND COALESCE(m.remote_ordinal, 9223372036854775807) BETWEEN ")
                 .push_bind(range.lo)
                 .push(" AND ")
-                .push_bind(range.hi)
-                .push(")");
+                .push_bind(range.hi);
         }
         TurnSegment::RemoteRangeAndLocal(range) => {
-            q.push(" AND ((m.remote_ordinal BETWEEN ")
+            q.push(" AND COALESCE(m.remote_ordinal, 9223372036854775807) >= ")
                 .push_bind(range.lo)
-                .push(" AND ")
+                .push(" AND (COALESCE(m.remote_ordinal, 9223372036854775807) <= ")
                 .push_bind(range.hi)
-                .push(") OR (m.sync_origin = 'local' AND m.remote_ordinal IS NULL))");
+                .push(" OR COALESCE(m.remote_ordinal, 9223372036854775807) = 9223372036854775807)");
         }
         TurnSegment::LocalOnly => {
-            q.push(" AND (m.sync_origin = 'local' AND m.remote_ordinal IS NULL)");
+            q.push(" AND COALESCE(m.remote_ordinal, 9223372036854775807) = 9223372036854775807");
         }
     }
 
@@ -231,72 +252,12 @@ async fn fetch_turn_segment_rows(
         .map_err(|e| e.to_string())
 }
 
-pub(crate) async fn query_topic_turn_index(
-    pool: &sqlx::SqlitePool,
-    owner_type: &str,
-    owner_id: &str,
-    topic_id: &str,
-) -> Result<TopicTurnIndex, String> {
-    let topic_row = sqlx::query(
-        "SELECT remote_msg_count, remote_epoch, remote_reset_seq, last_synced_seq,
-                tail_lo, tail_seq, around_lo, around_hi
-         FROM topics
-         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
-    )
-    .bind(owner_type)
-    .bind(owner_id)
-    .bind(topic_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let Some(topic_row) = topic_row else {
-        return Ok(TopicTurnIndex {
-            total_turns: 0,
-            truncated: false,
-            fully_synced: true,
-            items: Vec::new(),
-        });
-    };
-
-    let remote_msg_count: Option<i64> = topic_row.try_get("remote_msg_count").ok().flatten();
-    let cache_state: Option<TopicCacheState> = remote_msg_count.map(|count| {
-        TopicCacheState::from_db(TopicDbColumns {
-            remote_msg_count: count,
-            remote_epoch: topic_row.try_get("remote_epoch").unwrap_or_default(),
-            remote_reset_seq: topic_row.try_get("remote_reset_seq").unwrap_or(0),
-            last_synced_seq: topic_row.try_get("last_synced_seq").unwrap_or(0),
-            tail_lo: topic_row.try_get("tail_lo").ok().flatten(),
-            tail_seq: topic_row.try_get("tail_seq").unwrap_or(0),
-            around_lo: topic_row.try_get("around_lo").ok().flatten(),
-            around_hi: topic_row.try_get("around_hi").ok().flatten(),
-        })
-    });
-
-    let fully_synced = cache_state
-        .as_ref()
-        .is_none_or(TopicCacheState::is_fully_loaded);
-
-    // Read contiguous segments independently so mid-history `around` search islands
-    // never splice an assistant reply across an uncached hole onto an earlier user turn.
-    let mut segments: Vec<TurnSegment> = Vec::with_capacity(2);
-    match cache_state.as_ref() {
-        None => segments.push(TurnSegment::All),
-        Some(state) => {
-            if let Some(around) = state.around_range() {
-                segments.push(TurnSegment::RemoteRange(around));
-            }
-            if let Some(tail) = state.tail_range() {
-                segments.push(TurnSegment::RemoteRangeAndLocal(tail));
-            } else {
-                segments.push(TurnSegment::LocalOnly);
-            }
-        }
-    }
-
+fn build_turn_index_from_segments(
+    segment_rows: Vec<Vec<TurnQueryRow>>,
+    fully_synced: bool,
+) -> TopicTurnIndex {
     let mut items: Vec<TopicTurnIndexItem> = Vec::new();
-    for segment in segments {
-        let rows = fetch_turn_segment_rows(pool, owner_type, owner_id, topic_id, segment).await?;
+    for rows in segment_rows {
         let segment_start = items.len();
         for row in rows {
             if row.role == "user" {
@@ -336,12 +297,116 @@ pub(crate) async fn query_topic_turn_index(
         items.drain(..excess);
     }
 
-    Ok(TopicTurnIndex {
+    TopicTurnIndex {
         total_turns,
         truncated,
         fully_synced,
         items,
-    })
+    }
+}
+
+pub(crate) async fn query_topic_turn_index(
+    pool: &sqlx::SqlitePool,
+    owner_type: &str,
+    owner_id: &str,
+    topic_id: &str,
+) -> Result<TopicTurnIndex, String> {
+    let topic_key = TopicKey::new(owner_type, owner_id, topic_id);
+    let topic_row = sqlx::query(
+        "SELECT msg_count, last_message_updated_at,
+                remote_msg_count, remote_epoch, remote_reset_seq, last_synced_seq,
+                tail_lo, tail_seq, around_lo, around_hi
+         FROM topics
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+    )
+    .bind(owner_type)
+    .bind(owner_id)
+    .bind(topic_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(topic_row) = topic_row else {
+        turn_index_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop(&topic_key);
+        return Ok(TopicTurnIndex {
+            total_turns: 0,
+            truncated: false,
+            fully_synced: true,
+            items: Vec::new(),
+        });
+    };
+
+    let msg_count: i64 = topic_row.try_get("msg_count").unwrap_or(0);
+    let last_message_updated_at: i64 = topic_row.try_get("last_message_updated_at").unwrap_or(0);
+    let cache_state: Option<TopicCacheState> = TopicCacheState::from_optional_db_columns(
+        topic_row.try_get("remote_msg_count").ok().flatten(),
+        topic_row
+            .try_get::<String, _>("remote_epoch")
+            .unwrap_or_default(),
+        topic_row.try_get("remote_reset_seq").unwrap_or(0),
+        topic_row.try_get("last_synced_seq").unwrap_or(0),
+        topic_row.try_get("tail_lo").ok().flatten(),
+        topic_row.try_get("tail_seq").unwrap_or(0),
+        topic_row.try_get("around_lo").ok().flatten(),
+        topic_row.try_get("around_hi").ok().flatten(),
+    );
+
+    let stamp = TurnIndexCacheStamp {
+        last_message_updated_at,
+        msg_count,
+        cache_state: cache_state.clone(),
+    };
+    {
+        let mut cache = turn_index_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_stamp, cached_index)) = cache.get(&topic_key) {
+            if cached_stamp == &stamp {
+                return Ok(cached_index.clone());
+            }
+        }
+    }
+
+    let fully_synced = cache_state
+        .as_ref()
+        .is_none_or(TopicCacheState::is_fully_loaded);
+
+    // Read contiguous segments independently so mid-history `around` search islands
+    // never splice an assistant reply across an uncached hole onto an earlier user turn.
+    let mut segments: Vec<TurnSegment> = Vec::with_capacity(2);
+    match cache_state.as_ref() {
+        None => segments.push(TurnSegment::All),
+        Some(state) => {
+            if let Some(around) = state.around_range() {
+                segments.push(TurnSegment::RemoteRange(around));
+            }
+            if let Some(tail) = state.tail_range() {
+                segments.push(TurnSegment::RemoteRangeAndLocal(tail));
+            } else {
+                segments.push(TurnSegment::LocalOnly);
+            }
+        }
+    }
+
+    let mut segment_rows: Vec<Vec<TurnQueryRow>> = Vec::with_capacity(segments.len());
+    for segment in segments {
+        segment_rows
+            .push(fetch_turn_segment_rows(pool, owner_type, owner_id, topic_id, segment).await?);
+    }
+
+    // Offload heavy 16-regex protocol/Markdown stripping onto Tokio's blocking pool (Rust R3).
+    let index =
+        tokio::task::spawn_blocking(move || build_turn_index_from_segments(segment_rows, fully_synced))
+            .await
+            .map_err(|e| format!("轮次目录构建任务异常: {e}"))?;
+
+    turn_index_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(topic_key, (stamp, index.clone()));
+
+    Ok(index)
 }
 
 #[tauri::command]

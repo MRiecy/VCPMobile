@@ -11,6 +11,7 @@ use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::hub::events::{
     EVENT_ATTACHMENT_DOWNLOAD_PROGRESS, EVENT_ATTACHMENT_READY, EVENT_ATTACHMENT_UPLOAD_STATUS,
 };
+use crate::vcp_modules::hub::state::SingleFlight;
 use crate::vcp_modules::hub::types::{
     HubAttachmentDownloadProgress, HubAttachmentDownloadResult, HubAttachmentUploadResponse,
     HubAttachmentUploadStatusEvent, HubUploadedAttachmentDto,
@@ -21,14 +22,13 @@ use lru::LruCache;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
-use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::Semaphore;
 
 const DOWNLOAD_PROGRESS_THROTTLE: Duration = Duration::from_millis(120);
 const UPLOAD_CONCURRENCY: usize = 2;
@@ -82,61 +82,6 @@ pub struct AttachmentHealHint {
     pub mime_type: Option<String>,
 }
 
-type InflightMap<K, T, E> = Arc<StdMutex<HashMap<K, watch::Receiver<Option<Result<T, E>>>>>>;
-
-struct SingleFlightGuard<K: Eq + Hash, T, E> {
-    map: InflightMap<K, T, E>,
-    key: Option<K>,
-}
-
-impl<K: Eq + Hash, T, E> Drop for SingleFlightGuard<K, T, E> {
-    fn drop(&mut self) {
-        if let Some(key) = self.key.take() {
-            if let Ok(mut guard) = self.map.lock() {
-                guard.remove(&key);
-            }
-        }
-    }
-}
-
-enum SingleFlightSlot<K: Eq + Hash, T, E> {
-    Leader(watch::Sender<Option<Result<T, E>>>, SingleFlightGuard<K, T, E>),
-    Follower(watch::Receiver<Option<Result<T, E>>>),
-}
-
-fn acquire_single_flight<K: Eq + Hash + Clone, T: Clone, E: Clone>(
-    map: &InflightMap<K, T, E>,
-    key: K,
-) -> SingleFlightSlot<K, T, E> {
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(rx) = guard.get(&key) {
-        return SingleFlightSlot::Follower(rx.clone());
-    }
-    let (tx, rx) = watch::channel(None);
-    guard.insert(key.clone(), rx);
-    SingleFlightSlot::Leader(
-        tx,
-        SingleFlightGuard {
-            map: map.clone(),
-            key: Some(key),
-        },
-    )
-}
-
-async fn wait_single_flight<T: Clone, E: Clone>(
-    mut rx: watch::Receiver<Option<Result<T, E>>>,
-    on_cancelled: impl FnOnce() -> E,
-) -> Result<T, E> {
-    loop {
-        if let Some(result) = rx.borrow().clone() {
-            return result;
-        }
-        if rx.changed().await.is_err() {
-            return rx.borrow().clone().unwrap_or_else(|| Err(on_cancelled()));
-        }
-    }
-}
-
 struct TempFileGuard {
     path: PathBuf,
     armed: bool,
@@ -177,8 +122,8 @@ struct CachedUploadReceipt {
 }
 
 pub struct HubAttachmentCoordinator {
-    download_inflight: InflightMap<String, HubAttachmentDownloadResult, String>,
-    upload_inflight: InflightMap<UploadKey, HubAttachmentUploadResponse, HubAttachmentUploadError>,
+    download_inflight: SingleFlight<String, Result<HubAttachmentDownloadResult, String>>,
+    upload_inflight: SingleFlight<UploadKey, Result<HubAttachmentUploadResponse, HubAttachmentUploadError>>,
     uploaded_cache: StdMutex<LruCache<UploadKey, CachedUploadReceipt>>,
     upload_semaphore: Arc<Semaphore>,
 }
@@ -193,8 +138,8 @@ impl HubAttachmentCoordinator {
     pub fn new() -> Self {
         let cap = NonZeroUsize::new(UPLOADED_CACHE_CAPACITY).unwrap_or(NonZeroUsize::MIN);
         Self {
-            download_inflight: Arc::new(StdMutex::new(HashMap::new())),
-            upload_inflight: Arc::new(StdMutex::new(HashMap::new())),
+            download_inflight: SingleFlight::new(),
+            upload_inflight: SingleFlight::new(),
             uploaded_cache: StdMutex::new(LruCache::new(cap)),
             upload_semaphore: Arc::new(Semaphore::new(UPLOAD_CONCURRENCY)),
         }
@@ -361,28 +306,25 @@ impl HubAttachmentCoordinator {
             return Err("附件缺少有效的 64 位 SHA-256 哈希，无法下载".to_string());
         }
 
-        let (tx, _guard) =
-            match acquire_single_flight(&self.download_inflight, normalized_hash.clone()) {
-                SingleFlightSlot::Follower(rx) => {
-                    return wait_single_flight(rx, || "附件下载已取消".to_string()).await;
+        let client_ref = &client;
+        let hash_ref = normalized_hash.as_str();
+        self.download_inflight
+            .run_with_takeover(normalized_hash.clone(), || {
+                let client_c = client_ref.clone();
+                async move {
+                    self.download_and_upgrade_inner(
+                        app,
+                        db,
+                        roots,
+                        client_c,
+                        hash_ref,
+                        original_name,
+                        mime_hint,
+                    )
+                    .await
                 }
-                SingleFlightSlot::Leader(tx, guard) => (tx, guard),
-            };
-
-        let result = self
-            .download_and_upgrade_inner(
-                app,
-                db,
-                roots,
-                client,
-                &normalized_hash,
-                original_name,
-                mime_hint,
-            )
-            .await;
-
-        let _ = tx.send(Some(result.clone()));
-        result
+            })
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -631,22 +573,28 @@ impl HubAttachmentCoordinator {
         }
 
         // Keyed by `(hub_epoch, hash, ext)` so switching Hub servers never collides inflight uploads!
-        let (tx, _guard) = match acquire_single_flight(&self.upload_inflight, upload_key.clone()) {
-            SingleFlightSlot::Follower(rx) => {
-                return wait_single_flight(rx, || {
-                    HubAttachmentUploadError::Offline("附件上传已取消".to_string())
-                })
-                .await;
-            }
-            SingleFlightSlot::Leader(tx, guard) => (tx, guard),
-        };
-
-        let result = self
-            .upload_cas_attachment_inner(app, client, upload_key, &cas, &safe_name, &effective_mime)
-            .await;
-
-        let _ = tx.send(Some(result.clone()));
-        result
+        let client_ref = &client;
+        let upload_key_ref = &upload_key;
+        let cas_ref = &cas;
+        let safe_name_ref = safe_name.as_str();
+        let effective_mime_ref = effective_mime.as_str();
+        self.upload_inflight
+            .run_with_takeover(upload_key.clone(), || {
+                let client_c = client_ref.clone();
+                let uk_c = upload_key_ref.clone();
+                async move {
+                    self.upload_cas_attachment_inner(
+                        app,
+                        client_c,
+                        uk_c,
+                        cas_ref,
+                        safe_name_ref,
+                        effective_mime_ref,
+                    )
+                    .await
+                }
+            })
+            .await
     }
 
     async fn upload_cas_attachment_inner<R: Runtime>(
