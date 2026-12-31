@@ -315,27 +315,29 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div class="flex items-center gap-3">
-              <button v-if="fullScreenTab === 'preview' && hasSvgAnimation" :disabled="isStreaming" @click="toggleSvgPause" class="p-2 active:scale-90 transition-transform disabled:opacity-30" :aria-label="isSvgPaused ? '继续播放动画' : '暂停动画'">
-                <div :class="isSvgPaused ? 'i-ph:play-bold' : 'i-ph:pause-bold'" class="w-5 h-5 text-gray-400"></div>
-              </button>
-              <button v-if="fullScreenTab === 'preview' && isSvgDocument" :disabled="isStreaming" @click="openSvgInViewer" class="p-2 active:scale-90 transition-transform disabled:opacity-30" aria-label="缩放与导出图片">
-                <div class="i-ph:download-simple-bold w-5 h-5 text-gray-400"></div>
-              </button>
-              <button v-if="fullScreenTab === 'preview'" :disabled="isStreaming" @click="refreshPreview" class="p-2 active:rotate-180 transition-transform duration-500 disabled:opacity-30">
-                <div class="i-ph:arrow-clockwise-bold w-5 h-5 text-gray-400"></div>
-              </button>
-              <button v-else :disabled="isStreaming" @click="copyCode" class="p-2 active:scale-90 transition-transform disabled:opacity-30" aria-label="复制源码">
-                <div :class="copied ? 'i-ph:check-bold text-emerald-500' : 'i-ph:copy-bold text-gray-400'" class="w-5 h-5"></div>
-              </button>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <div class="flex items-center gap-0.5">
+                <button v-if="fullScreenTab === 'preview' && hasSvgAnimation" :disabled="isStreaming" @click="toggleSvgPause" class="p-1.5 active:scale-90 transition-transform disabled:opacity-30" :aria-label="isSvgPaused ? '继续播放动画' : '暂停动画'">
+                  <div :class="isSvgPaused ? 'i-ph:play-bold' : 'i-ph:pause-bold'" class="w-4.5 h-4.5 text-gray-400"></div>
+                </button>
+                <button v-if="fullScreenTab === 'preview' && isSvgDocument" :disabled="isStreaming" @click="openSvgInViewer" class="p-1.5 active:scale-90 transition-transform disabled:opacity-30" aria-label="缩放与导出图片">
+                  <div class="i-ph:download-simple-bold w-4.5 h-4.5 text-gray-400"></div>
+                </button>
+                <button v-if="fullScreenTab === 'preview'" :disabled="isStreaming" @click="refreshPreview" class="p-1.5 active:rotate-180 transition-transform duration-500 disabled:opacity-30">
+                  <div class="i-ph:arrow-clockwise-bold w-4.5 h-4.5 text-gray-400"></div>
+                </button>
+                <button v-else :disabled="isStreaming" @click="copyCode" class="p-1.5 active:scale-90 transition-transform disabled:opacity-30" aria-label="复制源码">
+                  <div :class="copied ? 'i-ph:check-bold text-emerald-500' : 'i-ph:copy-bold text-gray-400'" class="w-4.5 h-4.5"></div>
+                </button>
+              </div>
               
-              <div v-if="!isStreaming" class="flex p-1 rounded-xl border transition-colors duration-300" :class="themeStore.isDarkResolved ? 'bg-white/5 border-white/5' : 'bg-black/5 border-black/5'">
+              <div v-if="!isStreaming" class="flex p-0.8 rounded-xl border transition-colors duration-300 shrink-0" :class="themeStore.isDarkResolved ? 'bg-white/5 border-white/5' : 'bg-black/5 border-black/5'">
                 <button @click="setFullScreenTab('code')"
                   :class="[fullScreenTab === 'code' ? (themeStore.isDarkResolved ? 'bg-white/10 text-white shadow-md border-white/5' : 'bg-white text-gray-900 shadow-sm border-black/5') : (themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-500')]"
-                  class="px-4 py-1 text-[11px] font-bold rounded-lg transition-all border border-transparent">代码</button>
+                  class="px-3 py-1 text-[11px] font-bold rounded-lg transition-all border border-transparent whitespace-nowrap">代码</button>
                 <button @click="setFullScreenTab('preview')"
                   :class="[fullScreenTab === 'preview' ? (themeStore.isDarkResolved ? 'bg-white/10 text-white shadow-md border-white/5' : 'bg-white text-gray-900 shadow-sm border-black/5') : (themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-500')]"
-                  class="px-4 py-1 text-[11px] font-bold rounded-lg transition-all border border-transparent">预览</button>
+                  class="px-3 py-1 text-[11px] font-bold rounded-lg transition-all border border-transparent whitespace-nowrap">预览</button>
               </div>
             </div>
           </div>
@@ -369,55 +371,57 @@ onUnmounted(() => {
       </Transition>
     </Teleport>
 
-    <!-- 普通视图 Header (比全屏模式略小一点点，保持呼吸感) -->
-    <div class="h-12 flex items-center justify-between px-3.5 border-b relative z-10 box-content transition-colors duration-300"
+    <!-- 普通视图 Header (紧凑平衡，适配手机气泡宽度) -->
+    <div class="h-11 flex items-center justify-between gap-2 px-3 border-b relative z-10 box-content transition-colors duration-300"
       :class="themeStore.isDarkResolved ? 'bg-[#161b22] border-white/5' : 'bg-[#f6f8fa] border-black/5'">
-      <div class="flex items-center gap-2.5">
+      <div class="flex items-center gap-1.5 shrink-0">
         <div
-          class="w-4 h-4"
+          class="w-4 h-4 shrink-0"
           :class="isSvgDocument ? 'i-ph:polygon-bold text-sky-500' : 'i-ph:code-block-bold text-emerald-500'"
         ></div>
         <span class="text-xs font-bold uppercase tracking-wider" :class="themeStore.isDarkResolved ? 'text-gray-200' : 'text-gray-800'">{{ blockLabel }}</span>
       </div>
       
-      <div class="flex items-center gap-2.5">
-        <!-- 功能按钮：尺寸适中 -->
-        <button v-if="isPreviewing && hasSvgAnimation" :disabled="isStreaming" @click.stop="toggleSvgPause"
-          class="p-1.5 active:scale-90 transition-transform opacity-60 hover:opacity-100 disabled:opacity-30"
-          :aria-label="isSvgPaused ? '继续播放动画' : '暂停动画'">
-          <div :class="[isSvgPaused ? 'i-ph:play-bold' : 'i-ph:pause-bold', themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600']" class="w-4.5 h-4.5"></div>
-        </button>
-        <button v-if="isPreviewing && isSvgDocument" :disabled="isStreaming" @click.stop="openSvgInViewer"
-          class="p-1.5 active:scale-90 transition-transform opacity-60 hover:opacity-100 disabled:opacity-30"
-          aria-label="缩放与导出图片">
-          <div class="i-ph:download-simple-bold w-4.5 h-4.5" :class="themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600'"></div>
-        </button>
-        <button v-if="isPreviewing" :disabled="isStreaming" @click.stop="refreshPreview"
-          class="p-1.5 active:rotate-180 transition-transform duration-500 opacity-60 hover:opacity-100 disabled:opacity-30">
-          <div class="i-ph:arrow-clockwise-bold w-5 h-5" :class="themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600'"></div>
-        </button>
-        <button v-else :disabled="isStreaming" @click.stop="copyCode"
-          class="p-1.5 active:scale-90 transition-transform opacity-60 hover:opacity-100 disabled:opacity-30"
-          aria-label="复制源码">
-          <div
-            :class="copied ? 'i-ph:check-bold text-emerald-500' : ['i-ph:copy-bold', themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600']"
-            class="w-5 h-5"
-          ></div>
-        </button>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <!-- 功能按钮组：统一 16px 图标与紧凑间距 -->
+        <div class="flex items-center gap-0.5">
+          <button v-if="isPreviewing && hasSvgAnimation" :disabled="isStreaming" @click.stop="toggleSvgPause"
+            class="p-1.5 active:scale-90 transition-transform opacity-65 hover:opacity-100 disabled:opacity-30"
+            :aria-label="isSvgPaused ? '继续播放动画' : '暂停动画'">
+            <div :class="[isSvgPaused ? 'i-ph:play-bold' : 'i-ph:pause-bold', themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600']" class="w-4 h-4"></div>
+          </button>
+          <button v-if="isPreviewing && isSvgDocument" :disabled="isStreaming" @click.stop="openSvgInViewer"
+            class="p-1.5 active:scale-90 transition-transform opacity-65 hover:opacity-100 disabled:opacity-30"
+            aria-label="缩放与导出图片">
+            <div class="i-ph:download-simple-bold w-4 h-4" :class="themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600'"></div>
+          </button>
+          <button v-if="isPreviewing" :disabled="isStreaming" @click.stop="refreshPreview"
+            class="p-1.5 active:rotate-180 transition-transform duration-500 opacity-65 hover:opacity-100 disabled:opacity-30">
+            <div class="i-ph:arrow-clockwise-bold w-4 h-4" :class="themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600'"></div>
+          </button>
+          <button v-else :disabled="isStreaming" @click.stop="copyCode"
+            class="p-1.5 active:scale-90 transition-transform opacity-65 hover:opacity-100 disabled:opacity-30"
+            aria-label="复制源码">
+            <div
+              :class="copied ? 'i-ph:check-bold text-emerald-500' : ['i-ph:copy-bold', themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600']"
+              class="w-4 h-4"
+            ></div>
+          </button>
 
-        <button :disabled="isStreaming" @click.stop="openFullScreen"
-          class="p-1.5 active:scale-90 transition-transform opacity-60 hover:opacity-100 disabled:opacity-30">
-          <div class="i-ph:arrows-out-bold w-4.5 h-4.5" :class="themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600'"></div>
-        </button>
+          <button :disabled="isStreaming" @click.stop="openFullScreen"
+            class="p-1.5 active:scale-90 transition-transform opacity-65 hover:opacity-100 disabled:opacity-30">
+            <div class="i-ph:arrows-out-bold w-4 h-4" :class="themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600'"></div>
+          </button>
+        </div>
 
-        <div v-if="!isStreaming" class="flex p-0.8 rounded-xl border transition-colors duration-300"
+        <div v-if="!isStreaming" class="flex p-0.5 rounded-xl border transition-colors duration-300 shrink-0"
           :class="themeStore.isDarkResolved ? 'bg-white/5 border-white/5' : 'bg-black/5 border-black/5'">
           <button @click.stop="setPreviewMode(false)"
             :class="[!isPreviewing ? (themeStore.isDarkResolved ? 'bg-white/10 text-white shadow-md border-white/5' : 'bg-white text-gray-900 shadow-sm border-black/5') : (themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-500')]"
-            class="px-3 py-1 text-[10px] font-bold rounded-lg transition-all border border-transparent">代码</button>
+            class="px-2.5 py-1 text-[10px] font-bold rounded-lg transition-all border border-transparent whitespace-nowrap">代码</button>
           <button @click.stop="setPreviewMode(true)"
             :class="[isPreviewing ? (themeStore.isDarkResolved ? 'bg-white/10 text-white shadow-md border-white/5' : 'bg-white text-gray-900 shadow-sm border-black/5') : (themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-500')]"
-            class="px-3 py-1 text-[10px] font-bold rounded-lg transition-all border border-transparent">预览</button>
+            class="px-2.5 py-1 text-[10px] font-bold rounded-lg transition-all border border-transparent whitespace-nowrap">预览</button>
         </div>
       </div>
     </div>

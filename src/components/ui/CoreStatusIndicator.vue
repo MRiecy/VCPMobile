@@ -6,7 +6,6 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
-  Server,
   Settings,
   Trash2,
 } from '@lucide/vue';
@@ -132,44 +131,6 @@ const hubRow = computed(() => {
   };
 });
 
-const directRow = computed(() => {
-  const core = coreStatus.value.status;
-  if (core === 'error') {
-    return {
-      dot: 'bg-red-500',
-      statusText: 'ERROR',
-      statusClass: 'text-red-600 dark:text-red-400',
-      note: coreStatus.value.message || '本地核心引擎异常',
-      isError: true,
-    };
-  }
-  if (core === 'ready' && hasToolBoxUrl.value) {
-    return {
-      dot: 'bg-emerald-500',
-      statusText: 'READY',
-      statusClass: 'text-emerald-600 dark:text-emerald-400',
-      note: '',
-      isError: false,
-    };
-  }
-  if (core === 'ready') {
-    return {
-      dot: 'bg-zinc-400 dark:bg-zinc-500',
-      statusText: 'CACHED',
-      statusClass: 'text-[var(--secondary-text)]',
-      note: '未配置服务器地址',
-      isError: false,
-    };
-  }
-  return {
-    dot: 'bg-zinc-400 dark:bg-zinc-500',
-    statusText: 'OFFLINE',
-    statusClass: 'text-[var(--secondary-text)]',
-    note: '',
-    isError: false,
-  };
-});
-
 const logRow = computed(() => {
   // 兼并瞬态 connecting，避免离线重连闪烁
   const connected = logStatus.value.status === 'connected';
@@ -292,6 +253,15 @@ watch(sheetOpen, (open) => {
     >
       <div data-testid="dual-channel-status-card" class="select-none">
         <p
+          v-if="coreStatus.status === 'error'"
+          role="alert"
+          class="mb-2 relative pl-3 pr-2 py-2 bg-red-500/8 text-[11px] font-mono text-red-600 dark:text-red-400 break-words"
+        >
+          <span class="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-red-500" aria-hidden="true" />
+          {{ coreStatus.message || '本地核心引擎异常' }}
+        </p>
+
+        <p
           v-if="actionError"
           role="alert"
           class="mb-2 relative pl-3 pr-2 py-2 bg-red-500/8 text-[11px] font-mono text-red-600 dark:text-red-400 break-words"
@@ -332,27 +302,6 @@ watch(sheetOpen, (open) => {
               :class="hubRow.isError ? 'font-mono text-red-500/85 dark:text-red-400/85' : 'text-[var(--secondary-text)] opacity-75'"
             >
               {{ hubRow.note }}
-            </p>
-          </div>
-
-          <!-- VCPToolBox -->
-          <div class="px-2 py-3 space-y-1">
-            <div class="flex items-center justify-between gap-3">
-              <div class="flex items-center gap-2.5 min-w-0">
-                <Server :size="16" class="shrink-0 opacity-60" aria-hidden="true" />
-                <span class="text-[13px] font-medium text-[var(--primary-text)] truncate">VCPToolBox</span>
-              </div>
-              <div class="w-24 shrink-0 flex items-center justify-start gap-1.5 font-mono text-[11px] font-semibold tracking-tight" :class="directRow.statusClass">
-                <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="directRow.dot" aria-hidden="true" />
-                <span class="truncate">{{ directRow.statusText }}</span>
-              </div>
-            </div>
-            <p
-              v-if="directRow.note"
-              class="pl-[26px] text-[11px] leading-snug break-words"
-              :class="directRow.isError ? 'font-mono text-red-500 dark:text-red-400' : 'text-[var(--secondary-text)] opacity-75'"
-            >
-              {{ directRow.note }}
             </p>
           </div>
 
