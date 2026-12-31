@@ -1,0 +1,32 @@
+[
+  {
+    "id": "system_meta_injection",
+    "name": "系统环境元数据注入",
+    "ruleType": "system_suffix",
+    "content": "<system_metadata>\n- 运行环境: VCPMobile v{{AppVersion}} ({{PlatformName}})\n- 当前话题创建于: {{TopicCreatedAt}}\n</system_metadata>",
+    "scope": "global",
+    "wrap": false,
+    "position": "append",
+    "sortOrder": 0
+  },
+  {
+    "id": "builtin_forbid_tools",
+    "name": "禁用所有工具",
+    "ruleType": "system_suffix",
+    "content": "[[VCPToolUse=Forbidden]]",
+    "scope": "agent",
+    "wrap": false,
+    "position": "append",
+    "sortOrder": 1
+  },
+  {
+    "id": "builtin_server_auth_code",
+    "name": "获取服务器验证码",
+    "ruleType": "system_suffix",
+    "content": "工具权限验证码-服务器验证码\n{{USER_AUTH_CODE}}",
+    "scope": "agent",
+    "wrap": false,
+    "position": "append",
+    "sortOrder": 2
+  }
+]

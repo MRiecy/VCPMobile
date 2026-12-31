@@ -1,18 +1,100 @@
 use crate::vcp_modules::db_manager::DbState;
+use crate::vcp_modules::persistence::tarven_repository;
 use crate::vcp_modules::topic_types::TopicKey;
-use chrono::{Local, TimeZone};
-use log::warn;
 use serde::{Deserialize, Serialize};
-use sqlx::{sqlite::SqliteRow, Pool, Row, Sqlite};
+use sqlx::{Pool, Sqlite, SqliteConnection};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use tauri::State;
 
-pub const OFFICIAL_SYSTEM_META_ID: &str = "system_meta_injection";
-const OFFICIAL_SYSTEM_META_NAME: &str = "系统环境元数据注入";
-const OFFICIAL_SYSTEM_META_TEMPLATE: &str = "<system_metadata>\n- 运行环境: VCPMobile v{{AppVersion}} ({{PlatformName}})\n- 当前话题创建于: {{TopicCreatedAt}}\n</system_metadata>";
+#[cfg(test)]
+pub(crate) const OFFICIAL_SYSTEM_META_ID: &str = "system_meta_injection";
+const OFFICIAL_PRESETS_JSON: &str = include_str!("tarven_official_presets.json");
+
+fn default_user_source() -> String {
+    "user".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawOfficialPreset {
+    id: String,
+    name: String,
+    rule_type: String,
+    content: String,
+    scope: String,
+    #[serde(default)]
+    wrap: bool,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    depth: Option<i32>,
+    #[serde(default)]
+    position: Option<String>,
+    #[serde(default)]
+    sort_order: i32,
+}
+
+struct OfficialPresetRegistry {
+    list: Vec<TarvenRule>,
+    index_by_id: HashMap<String, usize>,
+}
+
+fn official_registry() -> &'static OfficialPresetRegistry {
+    static REGISTRY: OnceLock<OfficialPresetRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let parsed: Vec<RawOfficialPreset> = serde_json::from_str(OFFICIAL_PRESETS_JSON)
+            .unwrap_or_else(|e| panic!("Invalid tarven_official_presets.json: {e}"));
+        let mut list = Vec::with_capacity(parsed.len());
+        let mut index_by_id = HashMap::with_capacity(parsed.len());
+        for raw in parsed {
+            let mut rule = TarvenRule {
+                id: raw.id,
+                name: raw.name,
+                rule_type: raw.rule_type,
+                is_enabled: false,
+                content: raw.content,
+                scope: raw.scope,
+                wrap: raw.wrap,
+                role: raw.role,
+                depth: raw.depth,
+                position: raw.position,
+                sort_order: raw.sort_order,
+                source: "official".into(),
+                is_official: true,
+                is_customized: false,
+                is_applicable: true,
+            };
+            rule.normalize_fields();
+            index_by_id.insert(rule.id.clone(), list.len());
+            list.push(rule);
+        }
+        OfficialPresetRegistry { list, index_by_id }
+    })
+}
+
+pub fn official_presets() -> &'static [TarvenRule] {
+    &official_registry().list
+}
+
+pub fn find_official_preset(id: &str) -> Option<&'static TarvenRule> {
+    let reg = official_registry();
+    reg.index_by_id.get(id).map(|&idx| &reg.list[idx])
+}
 
 pub fn is_official_preset_id(id: &str) -> bool {
-    id == OFFICIAL_SYSTEM_META_ID
+    official_registry().index_by_id.contains_key(id)
+}
+
+pub fn is_scope_applicable(rule_scope: &str, owner_type: Option<&str>) -> bool {
+    match owner_type {
+        None => true,
+        Some(target) => rule_scope == "global" || rule_scope == target,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -21,9 +103,11 @@ pub struct TarvenRule {
     pub id: String,
     pub name: String,
     pub rule_type: String, // 'system_suffix' | 'user_suffix' | 'context_inject'
+    #[serde(default)]
     pub is_enabled: bool,
     pub content: String,
     pub scope: String, // 'global' | 'agent' | 'group'
+    #[serde(default)]
     pub wrap: bool,
 
     // context_inject 专用
@@ -33,11 +117,20 @@ pub struct TarvenRule {
     // system_suffix / user_suffix 专用
     pub position: Option<String>, // 'prepend' | 'append'
 
+    #[serde(default)]
     pub sort_order: i32,
 
-    // 官方预设元数据（由已知官方预设 ID 派生，无需变更 DB Schema）
+    #[serde(default = "default_user_source")]
+    pub source: String, // 'official' | 'user'
+
     #[serde(default)]
     pub is_official: bool,
+
+    #[serde(default)]
+    pub is_customized: bool,
+
+    #[serde(default = "default_true")]
+    pub is_applicable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -61,15 +154,18 @@ impl Default for TarvenRule {
             id: String::new(),
             name: String::new(),
             rule_type: "system_suffix".into(),
-            is_enabled: true,
+            is_enabled: false,
             content: String::new(),
             scope: "global".into(),
             wrap: false,
-            role: Some("user".into()),
-            depth: Some(0),
+            role: None,
+            depth: None,
             position: Some("append".into()),
             sort_order: 0,
+            source: "user".into(),
             is_official: false,
+            is_customized: false,
+            is_applicable: true,
         }
     }
 }
@@ -94,57 +190,47 @@ pub enum TarvenPluginMode {
 }
 
 impl TarvenRule {
-    pub(crate) fn defaults_for_id(id: &str) -> Self {
-        if id == OFFICIAL_SYSTEM_META_ID {
-            return Self {
-                id: OFFICIAL_SYSTEM_META_ID.into(),
-                name: OFFICIAL_SYSTEM_META_NAME.into(),
-                rule_type: "system_suffix".into(),
-                is_enabled: true,
-                content: OFFICIAL_SYSTEM_META_TEMPLATE.into(),
-                scope: "global".into(),
-                wrap: false,
-                role: None,
-                depth: None,
-                position: Some("append".into()),
-                sort_order: 0,
-                is_official: true,
-            };
-        }
-        Self {
-            id: id.into(),
-            ..Self::default()
-        }
+    pub(crate) fn normalize(&mut self) {
+        let official = is_official_preset_id(&self.id);
+        self.is_official = official;
+        self.source = if official {
+            "official".into()
+        } else {
+            "user".into()
+        };
+        self.normalize_fields();
     }
 
-    fn normalize(&mut self) {
-        let defaults = Self::defaults_for_id(&self.id);
-        self.is_official = is_official_preset_id(&self.id);
+    fn normalize_fields(&mut self) {
         if !matches!(
             self.rule_type.as_str(),
             "system_suffix" | "user_suffix" | "context_inject"
         ) {
-            self.rule_type = defaults.rule_type;
+            self.rule_type = "system_suffix".into();
         }
         if !matches!(self.scope.as_str(), "global" | "agent" | "group") {
-            self.scope = defaults.scope;
+            self.scope = "global".into();
         }
         if !matches!(self.role.as_deref(), None | Some("user" | "assistant")) {
-            self.role = defaults.role;
+            self.role = None;
         }
         if !matches!(self.position.as_deref(), None | Some("prepend" | "append")) {
-            self.position = defaults.position;
+            self.position = None;
         }
         if self.depth.is_some_and(|depth| depth < 0) {
-            self.depth = defaults.depth;
+            self.depth = Some(0);
         }
+
         match self.rule_type.as_str() {
             "system_suffix" | "user_suffix" => {
+                self.role = None;
+                self.depth = None;
                 if self.position.is_none() {
                     self.position = Some("append".into());
                 }
             }
             "context_inject" => {
+                self.position = None;
                 if self.role.is_none() {
                     self.role = Some("user".into());
                 }
@@ -155,101 +241,17 @@ impl TarvenRule {
             _ => {}
         }
     }
-}
 
-fn stored_rule_field<T>(
-    row: &SqliteRow,
-    key: &str,
-    default: T,
-    changed: &mut bool,
-) -> Result<T, String>
-where
-    T: for<'r> sqlx::Decode<'r, Sqlite> + sqlx::Type<Sqlite>,
-{
-    match row.try_get(key) {
-        Ok(value) => Ok(value),
-        Err(sqlx::Error::ColumnDecode { .. }) => {
-            *changed = true;
-            Ok(default)
-        }
-        Err(error) => Err(error.to_string()),
+    pub(crate) fn same_definition_as(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.rule_type == other.rule_type
+            && self.content == other.content
+            && self.scope == other.scope
+            && self.wrap == other.wrap
+            && self.role == other.role
+            && self.depth == other.depth
+            && self.position == other.position
     }
-}
-
-fn decode_rule(row: &SqliteRow) -> Result<(TarvenRule, bool), String> {
-    let id: String = row.try_get("id").map_err(|error| error.to_string())?;
-    if id.is_empty() {
-        return Err("注入规则缺少标识，无法恢复配置".into());
-    }
-    let defaults = TarvenRule::defaults_for_id(&id);
-    let mut changed = false;
-    let mut boolean = |key, default| -> Result<bool, String> {
-        let value: i64 = stored_rule_field(row, key, i64::from(default), &mut changed)?;
-        match value {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => {
-                changed = true;
-                Ok(default)
-            }
-        }
-    };
-    let is_enabled = boolean("is_enabled", defaults.is_enabled)?;
-    let wrap = boolean("wrap", defaults.wrap)?;
-    let is_official = is_official_preset_id(&id);
-    let mut rule = TarvenRule {
-        id,
-        is_enabled,
-        wrap,
-        name: stored_rule_field(row, "name", defaults.name, &mut changed)?,
-        rule_type: stored_rule_field(row, "rule_type", defaults.rule_type, &mut changed)?,
-        content: stored_rule_field(row, "content", defaults.content, &mut changed)?,
-        scope: stored_rule_field(row, "scope", defaults.scope, &mut changed)?,
-        role: stored_rule_field(row, "role", defaults.role, &mut changed)?,
-        depth: stored_rule_field(row, "depth", defaults.depth, &mut changed)?,
-        position: stored_rule_field(row, "position", defaults.position, &mut changed)?,
-        sort_order: stored_rule_field(row, "sort_order", defaults.sort_order, &mut changed)?,
-        is_official,
-    };
-    let before = rule.clone();
-    rule.normalize();
-    changed |= rule != before;
-    Ok((rule, changed))
-}
-
-const RULE_QUERY: &str = "SELECT id,name,rule_type,is_enabled,content,scope,wrap,role,depth,position,sort_order FROM tarven_rules ORDER BY sort_order ASC";
-
-async fn read_tarven_rules(db: &DbState) -> Result<Vec<TarvenRule>, String> {
-    let rows = sqlx::query(RULE_QUERY)
-        .fetch_all(&db.pool)
-        .await
-        .map_err(|error| error.to_string())?;
-    let decoded = rows
-        .iter()
-        .map(decode_rule)
-        .collect::<Result<Vec<_>, _>>()?;
-    if !decoded.iter().any(|(_, changed)| *changed) {
-        return Ok(decoded.into_iter().map(|(rule, _)| rule).collect());
-    }
-    let db = db.clone();
-    tokio::spawn(async move {
-        let mut tx = db.write_transaction("context.rule.normalize").await?;
-        let rows = sqlx::query(RULE_QUERY).fetch_all(&mut *tx).await.map_err(|error| error.to_string())?;
-        let mut rules = Vec::with_capacity(rows.len());
-        for row in rows {
-            let (rule, changed) = decode_rule(&row)?;
-            if changed {
-                sqlx::query("UPDATE tarven_rules SET name=?,rule_type=?,is_enabled=?,content=?,scope=?,wrap=?,role=?,depth=?,position=?,sort_order=? WHERE id=?")
-                    .bind(&rule.name).bind(&rule.rule_type).bind(rule.is_enabled).bind(&rule.content)
-                    .bind(&rule.scope).bind(rule.wrap).bind(&rule.role).bind(rule.depth).bind(&rule.position)
-                    .bind(rule.sort_order).bind(&rule.id).execute(&mut *tx).await.map_err(|error| error.to_string())?;
-            }
-            rules.push(rule);
-        }
-        tx.commit().await.map_err(|error| error.to_string())?;
-        rules.sort_by_key(|rule| rule.sort_order);
-        Ok(rules)
-    }).await.map_err(|error| format!("注入规则修复任务失败：{error}"))?
 }
 
 // ---------------------------------------------------------
@@ -450,41 +452,12 @@ fn apply_user_suffix_rules(
     }
 }
 
-pub async fn fetch_active_rules(db: &DbState, scope: &str) -> Result<Vec<TarvenRule>, String> {
-    Ok(read_tarven_rules(db)
-        .await?
-        .into_iter()
-        .filter(|rule| rule.is_enabled && (rule.scope == "global" || rule.scope == scope))
-        .collect())
-}
-
-async fn fetch_topic_created_at(pool: &Pool<Sqlite>, topic: &TopicKey) -> Option<String> {
-    match sqlx::query(
-        "SELECT created_at FROM topics
-         WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
-    )
-    .bind(&topic.owner_type)
-    .bind(&topic.owner_id)
-    .bind(&topic.topic_id)
-    .fetch_optional(pool)
-    .await
-    {
-        Ok(Some(row)) => {
-            let created_at: i64 = row.get("created_at");
-            Local
-                .timestamp_millis_opt(created_at)
-                .single()
-                .map(|dt| dt.format("%Y-%m-%d %H:%M:%S %Z").to_string())
-        }
-        Ok(None) => None,
-        Err(e) => {
-            warn!(
-                "Failed to fetch topic created_at for topic_id {}: {:?}",
-                topic.topic_id, e
-            );
-            None
-        }
-    }
+pub async fn fetch_active_rules_for_owner(
+    db: &DbState,
+    owner_type: &str,
+    owner_id: &str,
+) -> Result<Vec<TarvenRule>, String> {
+    tarven_repository::fetch_active_rules_for_owner(db, owner_type, owner_id).await
 }
 
 fn render_surface_injection_rules(
@@ -533,13 +506,13 @@ fn render_surface_injection_rules(
 
 /// 为 VChat Hub `SurfaceSpec` 构建已展开本机模板变量的有序注入规则列表。
 pub async fn build_surface_injection_rules(
-    pool: &Pool<Sqlite>,
+    db: &DbState,
     topic: &TopicKey,
     agent_name: &str,
-    scope: &str,
-    db: &DbState,
 ) -> Result<Vec<SurfaceInjectionRule>, String> {
-    let rules = fetch_active_rules(db, scope).await?;
+    let rules =
+        tarven_repository::fetch_active_rules_for_owner(db, &topic.owner_type, &topic.owner_id)
+            .await?;
     if rules.is_empty() {
         return Ok(Vec::new());
     }
@@ -547,7 +520,7 @@ pub async fn build_surface_injection_rules(
         .iter()
         .any(|rule| rule.content.contains("{{TopicCreatedAt}}"));
     let topic_created_at = if needs_topic_created_at {
-        fetch_topic_created_at(pool, topic).await
+        tarven_repository::fetch_topic_created_at(&db.pool, topic).await
     } else {
         None
     };
@@ -706,7 +679,7 @@ pub async fn apply_tarven_pipeline_with_mode(
         .iter()
         .any(|rule| rule.is_enabled && rule.content.contains("{{TopicCreatedAt}}"));
     let topic_created_at = if needs_topic_created_at {
-        fetch_topic_created_at(pool, topic).await
+        tarven_repository::fetch_topic_created_at(pool, topic).await
     } else {
         None
     };
@@ -725,93 +698,49 @@ pub async fn apply_tarven_pipeline_with_mode(
 // ---------------------------------------------------------
 
 #[tauri::command]
-pub async fn get_tarven_rules(db_state: State<'_, DbState>) -> Result<Vec<TarvenRule>, String> {
-    read_tarven_rules(&db_state).await
+pub async fn get_tarven_rules(
+    db_state: State<'_, DbState>,
+    owner_type: Option<String>,
+    owner_id: Option<String>,
+) -> Result<Vec<TarvenRule>, String> {
+    let owner = match (owner_type.as_deref(), owner_id.as_deref()) {
+        (Some(t), Some(id)) => Some((t, id)),
+        _ => None,
+    };
+    tarven_repository::list_rules_for_owner(&db_state, owner).await
 }
 
 #[tauri::command]
 pub async fn save_tarven_rule(
     db_state: State<'_, DbState>,
-    mut rule: TarvenRule,
+    rule: TarvenRule,
 ) -> Result<(), String> {
-    rule.normalize();
-    let now = Local::now().timestamp_millis();
-    let is_enabled_int = if rule.is_enabled { 1 } else { 0 };
-    let wrap_int = if rule.wrap { 1 } else { 0 };
+    tarven_repository::save_rule(&db_state, rule).await
+}
 
-    let mut tx = db_state.write_transaction("context.rule.save").await?;
-    sqlx::query(
-        "INSERT INTO tarven_rules (id, name, rule_type, is_enabled, content, scope, wrap, role, depth, position, sort_order, created_at, updated_at) 
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET 
-            name = excluded.name,
-            rule_type = excluded.rule_type,
-            is_enabled = excluded.is_enabled,
-            content = excluded.content,
-            scope = excluded.scope,
-            wrap = excluded.wrap,
-            role = excluded.role,
-            depth = excluded.depth,
-            position = excluded.position,
-            sort_order = excluded.sort_order,
-            updated_at = excluded.updated_at"
-    )
-    .bind(rule.id)
-    .bind(rule.name)
-    .bind(rule.rule_type)
-    .bind(is_enabled_int)
-    .bind(rule.content)
-    .bind(rule.scope)
-    .bind(wrap_int)
-    .bind(rule.role)
-    .bind(rule.depth)
-    .bind(rule.position)
-    .bind(rule.sort_order)
-    .bind(now)
-    .bind(now)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| format!("Failed to save rule: {}", e))?;
-    tx.commit().await.map_err(|e| e.to_string())?;
-
-    Ok(())
+#[tauri::command]
+pub async fn reset_official_tarven_rule(
+    db_state: State<'_, DbState>,
+    id: String,
+) -> Result<(), String> {
+    tarven_repository::reset_official_rule(&db_state, &id).await
 }
 
 #[tauri::command]
 pub async fn delete_tarven_rule(db_state: State<'_, DbState>, id: String) -> Result<(), String> {
-    if is_official_preset_id(&id) {
-        return Err("官方预设规则不可删除，可关闭或编辑其内容".to_string());
-    }
-
-    let mut tx = db_state.write_transaction("context.rule.delete").await?;
-    sqlx::query("DELETE FROM tarven_rules WHERE id = ?")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("Failed to delete rule: {}", e))?;
-    tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(())
+    tarven_repository::delete_user_rule(&db_state, &id).await
 }
 
 #[tauri::command]
-pub async fn toggle_rule_enabled(
+pub async fn set_tarven_rule_enabled(
     db_state: State<'_, DbState>,
-    id: String,
+    owner_type: String,
+    owner_id: String,
+    rule_id: String,
     enabled: bool,
 ) -> Result<(), String> {
-    let enabled_int = if enabled { 1 } else { 0 };
-    let now = Local::now().timestamp_millis();
-
-    let mut tx = db_state.write_transaction("context.rule.toggle").await?;
-    sqlx::query("UPDATE tarven_rules SET is_enabled = ?, updated_at = ? WHERE id = ?")
-        .bind(enabled_int)
-        .bind(now)
-        .bind(id)
-        .execute(&mut *tx)
+    tarven_repository::set_owner_rule_enabled(&db_state, &owner_type, &owner_id, &rule_id, enabled)
         .await
-        .map_err(|e| format!("Failed to toggle rule: {}", e))?;
-    tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 #[tauri::command]
@@ -819,128 +748,14 @@ pub async fn reorder_rules(
     db_state: State<'_, DbState>,
     rule_ids: Vec<String>,
 ) -> Result<(), String> {
-    let now = Local::now().timestamp_millis();
-    let mut tx = db_state.write_transaction("context.rule.reorder").await?;
-
-    for (index, id) in rule_ids.iter().enumerate() {
-        sqlx::query("UPDATE tarven_rules SET sort_order = ?, updated_at = ? WHERE id = ?")
-            .bind(index as i32)
-            .bind(now)
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| format!("Failed to update sort order for {}: {}", id, e))?;
-    }
-
-    tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn preview_tarven_injection(
-    mut rules: Vec<TarvenRule>,
-    mock_messages: Option<Vec<serde_json::Value>>,
-) -> Result<Vec<serde_json::Value>, String> {
-    for rule in &mut rules {
-        rule.normalize();
-    }
-    let mut messages = mock_messages.unwrap_or_else(|| {
-        vec![
-            serde_json::json!({ "role": "system", "content": "你是一个智能助手。" }),
-            serde_json::json!({ "role": "user", "content": "你好，请问你是？" }),
-            serde_json::json!({ "role": "assistant", "content": "我是你的 AI 助手，有什么可以帮你的吗？" }),
-            serde_json::json!({ "role": "user", "content": "帮我写一首关于秋天的诗。" }),
-        ]
-    });
-
-    let mock_created_at = Local::now().format("%Y-%m-%d %H:%M:%S %Z").to_string();
-    let vars = RuntimeTemplateVars {
-        app_version: env!("CARGO_PKG_VERSION"),
-        platform_name: current_platform_name(),
-        topic_created_at: Some(&mock_created_at),
-        agent_name: "秋水智能体",
-    };
-    apply_tarven_pipeline_inner(&rules, &mut messages, &TarvenPluginMode::VcpToolsServer, &vars);
-
-    Ok(messages)
-}
-
-pub async fn sync_system_preset_rules(pool: &Pool<Sqlite>) -> Result<(), String> {
-    let now = chrono::Local::now().timestamp_millis();
-    let preset = TarvenRule::defaults_for_id(OFFICIAL_SYSTEM_META_ID);
-    sqlx::query(
-        "INSERT OR IGNORE INTO tarven_rules
-         (id, name, rule_type, is_enabled, content, scope, wrap, role, depth, position, sort_order, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&preset.id)
-    .bind(&preset.name)
-    .bind(&preset.rule_type)
-    .bind(if preset.is_enabled { 1i64 } else { 0i64 })
-    .bind(&preset.content)
-    .bind(&preset.scope)
-    .bind(if preset.wrap { 1i64 } else { 0i64 })
-    .bind(&preset.role)
-    .bind(preset.depth)
-    .bind(&preset.position)
-    .bind(preset.sort_order)
-    .bind(now)
-    .bind(now)
-    .execute(pool)
-    .await
-    .map_err(|e| format!("Failed to seed official preset rule: {}", e))?;
-
-    Ok(())
+    tarven_repository::reorder_user_rules(&db_state, &rule_ids).await
 }
 
 pub async fn import_tarven_rules(
-    connection: &mut sqlx::SqliteConnection,
+    connection: &mut SqliteConnection,
     rules: &[TarvenRule],
 ) -> Result<(), String> {
-    for rule in rules {
-        if rule.id.trim().is_empty() {
-            continue;
-        }
-        let mut normalized = rule.clone();
-        normalized.normalize();
-        let now = chrono::Local::now().timestamp_millis();
-        let is_enabled_int = if normalized.is_enabled { 1i64 } else { 0i64 };
-        let wrap_int = if normalized.wrap { 1i64 } else { 0i64 };
-
-        sqlx::query(
-            "INSERT INTO tarven_rules (id, name, rule_type, is_enabled, content, scope, wrap, role, depth, position, sort_order, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                rule_type = excluded.rule_type,
-                is_enabled = excluded.is_enabled,
-                content = excluded.content,
-                scope = excluded.scope,
-                wrap = excluded.wrap,
-                role = excluded.role,
-                depth = excluded.depth,
-                position = excluded.position,
-                sort_order = excluded.sort_order,
-                updated_at = excluded.updated_at",
-        )
-        .bind(&normalized.id)
-        .bind(&normalized.name)
-        .bind(&normalized.rule_type)
-        .bind(is_enabled_int)
-        .bind(&normalized.content)
-        .bind(&normalized.scope)
-        .bind(wrap_int)
-        .bind(&normalized.role)
-        .bind(normalized.depth)
-        .bind(&normalized.position)
-        .bind(normalized.sort_order)
-        .bind(now)
-        .bind(now)
-        .execute(&mut *connection)
-        .await
-        .map_err(|e| format!("写入注入规则失败 {}: {}", normalized.id, e))?;
-    }
-    Ok(())
+    tarven_repository::import_user_rules_in_tx(connection, rules).await
 }
 
 #[cfg(test)]
@@ -948,14 +763,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn official_preset_uses_standard_system_suffix_and_rejects_fake_types() {
-        let preset = TarvenRule::defaults_for_id(OFFICIAL_SYSTEM_META_ID);
-        assert_eq!(preset.rule_type, "system_suffix");
-        assert_eq!(preset.position.as_deref(), Some("append"));
-        assert_eq!(preset.scope, "global");
-        assert!(!preset.wrap);
-        assert!(preset.is_enabled);
-        assert!(preset.is_official);
+    fn official_presets_manifest_loads_3_valid_presets_default_disabled() {
+        let presets = official_presets();
+        assert_eq!(presets.len(), 3);
+        assert_eq!(presets[0].id, OFFICIAL_SYSTEM_META_ID);
+        assert_eq!(presets[1].id, "builtin_forbid_tools");
+        assert_eq!(presets[2].id, "builtin_server_auth_code");
+        for preset in presets {
+            assert_eq!(preset.source, "official");
+            assert!(preset.is_official);
+            assert!(!preset.is_customized);
+            assert!(!preset.is_enabled);
+            assert!(!preset.wrap);
+        }
 
         let mut legacy_fake = TarvenRule {
             id: "custom_1".into(),
@@ -965,6 +785,7 @@ mod tests {
         legacy_fake.normalize();
         assert_eq!(legacy_fake.rule_type, "system_suffix");
         assert!(!legacy_fake.is_official);
+        assert_eq!(legacy_fake.source, "user");
     }
 
     #[test]
@@ -987,7 +808,10 @@ mod tests {
             topic_created_at: None,
             ..vars
         };
-        let omitted = expand_runtime_template_vars(OFFICIAL_SYSTEM_META_TEMPLATE, &without_topic_time);
+        let meta_template = &find_official_preset(OFFICIAL_SYSTEM_META_ID)
+            .unwrap()
+            .content;
+        let omitted = expand_runtime_template_vars(meta_template, &without_topic_time);
         assert_eq!(
             omitted,
             "<system_metadata>\n- 运行环境: VCPMobile v2.0.0 (Android 移动端)\n</system_metadata>"
@@ -1002,8 +826,13 @@ mod tests {
             topic_created_at: None,
             agent_name: "Nova",
         };
+        let mut active_meta = find_official_preset(OFFICIAL_SYSTEM_META_ID)
+            .unwrap()
+            .clone();
+        active_meta.is_enabled = true;
+
         let rules = vec![
-            TarvenRule::defaults_for_id(OFFICIAL_SYSTEM_META_ID),
+            active_meta,
             TarvenRule {
                 id: "blank".into(),
                 rule_type: "user_suffix".into(),

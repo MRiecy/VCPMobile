@@ -85,7 +85,7 @@ pub async fn build_agent_surface_spec(
     let system_prompt = raw_prompt.replace("{{AgentName}}", &agent_config.name);
 
     let mut injection_rules =
-        build_surface_injection_rules(&db.pool, topic, &agent_config.name, "agent", db).await?;
+        build_surface_injection_rules(db, topic, &agent_config.name).await?;
     append_voice_guidance_rule(&mut injection_rules, reply_policy);
 
     let model_params = SurfaceModelParams {
@@ -120,7 +120,7 @@ pub async fn build_group_surface_spec(
     reply_policy: Option<&VoiceReplyPolicy>,
 ) -> Result<SurfaceSpec, String> {
     let mut injection_rules =
-        build_surface_injection_rules(&db.pool, topic, &group_config.name, "group", db).await?;
+        build_surface_injection_rules(db, topic, &group_config.name).await?;
     append_voice_guidance_rule(&mut injection_rules, reply_policy);
 
     let mut member_prompts = HashMap::new();

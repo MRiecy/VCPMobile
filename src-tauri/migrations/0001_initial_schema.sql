@@ -275,15 +275,14 @@ CREATE TABLE IF NOT EXISTS emoticon_library (
     search_key TEXT NOT NULL
 );
 
--- VCPChatTarven 上下文注入规则库
+-- VCPChatTarven 用户自定义注入规则库（官方预设随包只读内嵌，不落此表）
 CREATE TABLE IF NOT EXISTS tarven_rules (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     rule_type TEXT NOT NULL,
-    is_enabled INTEGER NOT NULL DEFAULT 1,
     content TEXT NOT NULL,
     scope TEXT NOT NULL,
-    wrap INTEGER NOT NULL DEFAULT 1,
+    wrap INTEGER NOT NULL DEFAULT 0,
     role TEXT,
     depth INTEGER,
     position TEXT,
@@ -291,6 +290,29 @@ CREATE TABLE IF NOT EXISTS tarven_rules (
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL
 );
+
+-- 官方预设用户覆写表（仅存被用户修改过的官方预设；恢复默认即删除该行）
+CREATE TABLE IF NOT EXISTS tarven_official_overrides (
+    preset_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    rule_type TEXT NOT NULL,
+    content TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    wrap INTEGER NOT NULL DEFAULT 0,
+    role TEXT,
+    depth INTEGER,
+    position TEXT,
+    updated_at BIGINT NOT NULL
+);
+
+-- 按对话对象（agent / group）独立生效的开启集合（默认全关，无记录即关闭）
+CREATE TABLE IF NOT EXISTS tarven_owner_rule_states (
+    owner_type TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    PRIMARY KEY (owner_type, owner_id, rule_id)
+) WITHOUT ROWID;
 
 -- ============================================================================
 -- 4. 全文搜索索引（FTS5 trigram）与自动清理触发器
@@ -325,6 +347,43 @@ BEGIN
     DELETE FROM messages_fts WHERE rowid = new.rowid;
     INSERT INTO messages_fts (rowid, msg_id, topic_id, content, owner_type, owner_id)
     VALUES (new.rowid, new.msg_id, new.topic_id, new.content, new.owner_type, new.owner_id);
+END;
+
+-- Tarven 级联清理：用户规则删除、Agent/Group 逻辑墓碑或物理删除时原子回收开关状态
+CREATE TRIGGER IF NOT EXISTS after_tarven_rules_delete
+AFTER DELETE ON tarven_rules
+BEGIN
+    DELETE FROM tarven_owner_rule_states WHERE rule_id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS after_agents_logical_delete_tarven
+AFTER UPDATE OF deleted_at ON agents
+WHEN old.deleted_at IS NULL AND new.deleted_at IS NOT NULL
+BEGIN
+    DELETE FROM tarven_owner_rule_states
+    WHERE owner_type = 'agent' AND owner_id = new.agent_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS after_agents_physical_delete_tarven
+AFTER DELETE ON agents
+BEGIN
+    DELETE FROM tarven_owner_rule_states
+    WHERE owner_type = 'agent' AND owner_id = old.agent_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS after_groups_logical_delete_tarven
+AFTER UPDATE OF deleted_at ON groups
+WHEN old.deleted_at IS NULL AND new.deleted_at IS NOT NULL
+BEGIN
+    DELETE FROM tarven_owner_rule_states
+    WHERE owner_type = 'group' AND owner_id = new.group_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS after_groups_physical_delete_tarven
+AFTER DELETE ON groups
+BEGIN
+    DELETE FROM tarven_owner_rule_states
+    WHERE owner_type = 'group' AND owner_id = old.group_id;
 END;
 
 -- ============================================================================
@@ -364,8 +423,11 @@ CREATE INDEX IF NOT EXISTS idx_group_members_agent
 CREATE INDEX IF NOT EXISTS idx_message_attachments_hash
     ON message_attachments(hash);
 
-CREATE INDEX IF NOT EXISTS idx_tarven_rules_active
-    ON tarven_rules(rule_type, is_enabled, sort_order ASC);
+CREATE INDEX IF NOT EXISTS idx_tarven_rules_order
+    ON tarven_rules(sort_order ASC, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_tarven_owner_rule_states_rule
+    ON tarven_owner_rule_states(rule_id);
 
 CREATE INDEX IF NOT EXISTS idx_messages_agent_id
     ON messages(agent_id);

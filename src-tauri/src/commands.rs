@@ -65,8 +65,8 @@ macro_rules! app_command_handler {
             stage_vcp_cli_workspace_file_for_chat, write_vcp_mobile_cli_terminal,
         };
         use crate::vcp_modules::context_injection::{
-            delete_tarven_rule, get_tarven_rules, preview_tarven_injection, reorder_rules,
-            save_tarven_rule, toggle_rule_enabled,
+            delete_tarven_rule, get_tarven_rules, reorder_rules, reset_official_tarven_rule,
+            save_tarven_rule, set_tarven_rule_enabled,
         };
         use crate::vcp_modules::context_sanitizer::{chat_sanitize_content, chat_strip_thought_chains};
         use crate::vcp_modules::db_manager::search_messages_fts;
@@ -297,10 +297,10 @@ macro_rules! app_command_handler {
                 // ── 上下文注入（context_injection）──
                 delete_tarven_rule,
                 get_tarven_rules,
-                preview_tarven_injection,
+                reset_official_tarven_rule,
                 reorder_rules,
                 save_tarven_rule,
-                toggle_rule_enabled,
+                set_tarven_rule_enabled,
                 // ── 设置（settings_manager）──
                 export_config_domains,
                 export_group_preferences,

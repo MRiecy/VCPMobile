@@ -105,6 +105,7 @@ const globalSearchMounted = createFirstOpenLatch(() => overlayStore.isGlobalSear
       :data-vcp-modal-id="pageModalId('tarvenSettings')"
       v-if="tarvenSettingsMounted"
       :is-open="overlayStore.isTarvenSettingsOpen"
+      :rule-id="overlayStore.tarvenRuleId"
       :z-index="overlayStore.getPageZIndex('tarvenSettings')"
       @close="overlayStore.closeTarvenSettings()"
     />

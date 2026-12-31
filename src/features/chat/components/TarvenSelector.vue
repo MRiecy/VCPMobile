@@ -1,6 +1,11 @@
 <script setup lang="ts">
-import { onUnmounted, ref, watch } from 'vue';
-import { useTarvenStore } from '../../../core/stores/tarvenStore';
+import { nextTick, onUnmounted, ref, watch } from 'vue';
+import { Plus } from '@lucide/vue';
+import {
+  isOfficialPresetRule,
+  useTarvenStore,
+  type TarvenRule,
+} from '../../../core/stores/tarvenStore';
 import { useOverlayStore } from '../../../core/stores/overlay';
 import { useModalHistory } from '../../../core/composables/useModalHistory';
 
@@ -26,16 +31,16 @@ const close = () => {
   tarvenStore.isSelectorOpen = false;
 };
 
-const goToSettings = () => {
+const openEditor = (ruleId?: string) => {
   close();
-  // 延迟一丢丢，保证收起动画和滑入页面栈过渡顺滑
-  setTimeout(() => {
-    overlayStore.openTarvenSettings();
-  }, 200);
+  void nextTick(() => {
+    overlayStore.openTarvenSettings(ruleId);
+  });
 };
 
-const toggleRuleState = (id: string) => {
-  tarvenStore.toggleRule(id);
+const toggleRuleState = (rule: TarvenRule) => {
+  if (!tarvenStore.isRuleApplicableToActiveOwner(rule)) return;
+  void tarvenStore.toggleRule(rule.id);
 };
 
 onUnmounted(() => unregisterModal(modalId));
@@ -61,40 +66,57 @@ onUnmounted(() => unregisterModal(modalId));
         <div class="w-10 h-1 bg-black/10 dark:bg-white/15 rounded-full mx-auto mb-4"></div>
 
         <!-- 头部导航 -->
-        <div class="flex items-center justify-between mb-4 px-1">
-          <div class="flex flex-col">
-            <span class="text-[10px] font-bold text-zinc-400 uppercase tracking-widest leading-none">Context System</span>
+        <div class="flex items-center justify-between gap-3 mb-4 px-1">
+          <div class="flex flex-col min-w-0">
+            <span class="text-[10px] font-bold text-zinc-400 tracking-wider leading-none truncate">
+              <span class="uppercase tracking-widest">Context System</span>
+              <template v-if="tarvenStore.activeOwner"> · {{ tarvenStore.activeOwner.name }}</template>
+            </span>
             <span class="text-[17px] font-extrabold text-zinc-800 dark:text-zinc-100 mt-1">VCPChatTarven 规则仓</span>
           </div>
-          <!-- 齿轮配置入口 -->
-          <button @click="goToSettings"
-            class="w-9 h-9 flex items-center justify-center rounded-full bg-black/5 dark:bg-white/5 text-zinc-600 dark:text-zinc-400 active:scale-90 transition-transform">
-            <div class="i-heroicons-cog-6-tooth text-xl"></div>
+          <!-- 新建规则入口 -->
+          <button
+            type="button"
+            aria-label="新建规则"
+            @click="openEditor()"
+            class="w-9 h-9 shrink-0 flex items-center justify-center rounded-full bg-black/5 dark:bg-white/5 text-zinc-600 dark:text-zinc-400 active:scale-90 transition-transform"
+          >
+            <Plus :size="18" :stroke-width="2.4" aria-hidden="true" />
           </button>
         </div>
 
         <!-- 内容区域 -->
         <div class="flex flex-col max-h-[300px] overflow-y-auto px-1 gap-2 scrollbar-none">
-          <template v-if="tarvenStore.customRules.length > 0">
-            <div v-for="rule in tarvenStore.customRules" :key="rule.id"
-              class="flex items-center justify-between p-3.5 rounded-2xl bg-zinc-50 dark:bg-zinc-800/40 border border-zinc-100 dark:border-zinc-800 transition-all select-none cursor-pointer"
-              :class="{ 'border-emerald-500/40 dark:border-emerald-500/35 bg-emerald-500/[0.04] dark:bg-emerald-500/[0.02]': rule.isEnabled, 'opacity-70': !rule.isEnabled }"
-              @click="toggleRuleState(rule.id)"
+          <template v-if="tarvenStore.rules.length > 0">
+            <div v-for="rule in tarvenStore.rules" :key="rule.id"
+              class="flex items-center justify-between p-3.5 rounded-2xl bg-zinc-50 dark:bg-zinc-800/40 border border-zinc-100 dark:border-zinc-800 transition-all select-none cursor-pointer active:scale-[0.99]"
+              :class="{
+                'border-emerald-500/40 dark:border-emerald-500/35 bg-emerald-500/[0.04] dark:bg-emerald-500/[0.02]': rule.isEnabled && tarvenStore.isRuleApplicableToActiveOwner(rule),
+                'opacity-70': !rule.isEnabled && tarvenStore.isRuleApplicableToActiveOwner(rule),
+                '!opacity-45': !tarvenStore.isRuleApplicableToActiveOwner(rule),
+              }"
+              @click="openEditor(rule.id)"
             >
               <div class="flex items-center gap-3 flex-1 min-w-0 pr-4">
                 <!-- 预留图标，降级为简洁规则板 -->
                 <div class="w-10 h-10 flex items-center justify-center rounded-xl bg-zinc-100 dark:bg-zinc-800 text-zinc-500 shrink-0 transition-colors"
-                  :class="{ '!bg-emerald-500/10 !text-emerald-500': rule.isEnabled }">
+                  :class="{ '!bg-emerald-500/10 !text-emerald-500': rule.isEnabled && tarvenStore.isRuleApplicableToActiveOwner(rule) }">
                   <div class="i-heroicons-sparkles text-lg"></div>
                 </div>
                 <div class="flex flex-col min-w-0">
                   <span class="text-[14px] font-black text-zinc-800 dark:text-zinc-100 truncate transition-colors"
-                    :class="{ 'text-emerald-600 dark:text-emerald-400': rule.isEnabled }">{{ rule.name }}</span>
+                    :class="{ 'text-emerald-600 dark:text-emerald-400': rule.isEnabled && tarvenStore.isRuleApplicableToActiveOwner(rule) }">{{ rule.name }}</span>
                   
-                  <!-- 标签化元数据展示 -->
-                  <div class="flex flex-wrap items-center gap-1.5 mt-1.5">
+                  <!-- 标签化元数据展示（单行不折行，多余胶囊自动覆压裁剪） -->
+                  <div class="flex flex-nowrap items-center gap-1.5 mt-1.5 overflow-hidden">
+                    <!-- 官方小金胶囊 -->
+                    <span v-if="isOfficialPresetRule(rule)"
+                      class="px-2 py-0.5 rounded-md text-[9px] font-bold tracking-wider shrink-0 whitespace-nowrap bg-amber-500/12 text-amber-600 dark:text-amber-400 border border-amber-500/30">
+                      {{ rule.isCustomized ? '官方·已改' : '官方' }}
+                    </span>
+
                     <!-- 类型标签 -->
-                    <span class="px-2 py-0.5 rounded-md text-[9px] font-bold uppercase tracking-wider"
+                    <span class="px-2 py-0.5 rounded-md text-[9px] font-bold uppercase tracking-wider shrink-0 whitespace-nowrap"
                       :class="{
                         'bg-blue-500/10 text-blue-500 border border-blue-500/20': rule.ruleType === 'system_suffix',
                         'bg-emerald-500/10 text-emerald-500 border border-emerald-500/20': rule.ruleType === 'user_suffix',
@@ -108,7 +130,7 @@ onUnmounted(() => unregisterModal(modalId));
                     </span>
 
                     <!-- 作用域标签 -->
-                    <span class="px-2 py-0.5 rounded-md text-[9px] font-bold bg-zinc-100 dark:bg-zinc-800 text-zinc-500 border border-zinc-200 dark:border-zinc-700">
+                    <span class="px-2 py-0.5 rounded-md text-[9px] font-bold bg-zinc-100 dark:bg-zinc-800 text-zinc-500 border border-zinc-200 dark:border-zinc-700 shrink-0 whitespace-nowrap">
                       {{ 
                         rule.scope === 'global' ? '全局' : 
                         rule.scope === 'agent' ? '智能体' : '群组' 
@@ -117,20 +139,32 @@ onUnmounted(() => unregisterModal(modalId));
 
                     <!-- 注入专用信息 (角色与深度) -->
                     <span v-if="rule.ruleType === 'context_inject'" 
-                      class="px-2 py-0.5 rounded-md text-[9px] font-bold bg-zinc-100 dark:bg-zinc-800 text-zinc-400 border border-zinc-200 dark:border-zinc-700">
+                      class="px-2 py-0.5 rounded-md text-[9px] font-bold bg-zinc-100 dark:bg-zinc-800 text-zinc-400 border border-zinc-200 dark:border-zinc-700 shrink-0 whitespace-nowrap">
                       {{ rule.role === 'user' ? '用户' : '助手' }} · 深度 {{ rule.depth || 0 }}
                     </span>
                   </div>
                 </div>
               </div>
 
-              <!-- iOS 经典优雅 Switch (亮绿高对比度) -->
-              <div class="relative shrink-0 w-[42px] h-[24px] bg-zinc-200 dark:bg-zinc-700 rounded-full transition-colors duration-200"
-                :class="{ '!bg-emerald-500': rule.isEnabled }">
-                <div class="absolute top-[2px] left-[2px] w-[20px] h-[20px] bg-white rounded-full shadow-sm transition-transform duration-200"
-                  :class="{ 'translate-x-[18px]': rule.isEnabled }">
+              <!-- iOS 经典优雅 Switch (独立点击热区，作用域不匹配时禁用) -->
+              <button
+                type="button"
+                role="switch"
+                :disabled="!tarvenStore.isRuleApplicableToActiveOwner(rule)"
+                :aria-disabled="!tarvenStore.isRuleApplicableToActiveOwner(rule)"
+                :aria-checked="rule.isEnabled && tarvenStore.isRuleApplicableToActiveOwner(rule)"
+                :aria-label="`切换规则「${rule.name}」`"
+                class="shrink-0 -mr-1.5 p-1.5 bg-transparent border-0 flex items-center justify-center"
+                :class="tarvenStore.isRuleApplicableToActiveOwner(rule) ? 'cursor-pointer' : 'cursor-not-allowed pointer-events-none'"
+                @click.stop="toggleRuleState(rule)"
+              >
+                <div class="relative w-[42px] h-[24px] bg-zinc-200 dark:bg-zinc-700 rounded-full transition-colors duration-200"
+                  :class="{ '!bg-emerald-500': rule.isEnabled && tarvenStore.isRuleApplicableToActiveOwner(rule) }">
+                  <div class="absolute top-[2px] left-[2px] w-[20px] h-[20px] bg-white rounded-full shadow-sm transition-transform duration-200"
+                    :class="{ 'translate-x-[18px]': rule.isEnabled && tarvenStore.isRuleApplicableToActiveOwner(rule) }">
+                  </div>
                 </div>
-              </div>
+              </button>
             </div>
           </template>
 
@@ -142,7 +176,7 @@ onUnmounted(() => unregisterModal(modalId));
               </div>
               <span class="text-[14px] font-extrabold text-zinc-700 dark:text-zinc-300">尚未配置任何规则</span>
               <span class="text-[11px] text-zinc-400 dark:text-zinc-500 mt-1 max-w-[200px]">长按扩展菜单，在此处能够开启你的自定义系统设定</span>
-              <button @click="goToSettings"
+              <button @click="openEditor()"
                 class="mt-4 px-5 py-2.5 rounded-full bg-blue-500 text-white text-[12px] font-black shadow-sm shadow-blue-500/10 active:scale-95 transition-transform">
                 立即添加规则
               </button>

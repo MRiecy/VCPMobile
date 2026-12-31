@@ -182,14 +182,6 @@ async fn prepare_database(
         pool.close().await;
         return Err(check_startup_failure(db_path, checking, error).await);
     }
-
-    // 运行系统内置高级规则的多模态无损同步器
-    if let Err(error) =
-        crate::vcp_modules::chat::context_injection::sync_system_preset_rules(&pool).await
-    {
-        pool.close().await;
-        return Err(check_startup_failure(db_path, checking, error).await);
-    }
     Ok(pool)
 }
 

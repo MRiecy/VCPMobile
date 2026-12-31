@@ -59,6 +59,7 @@ export const useOverlayStore = defineStore('overlay', () => {
   const isHubSyncCenterOpen = computed(() => pageStack.value.some(p => p.type === 'hubSyncCenter'));
   const isRebuildSessionOpen = computed(() => pageStack.value.some(p => p.type === 'rebuildSession'));
   const isTarvenSettingsOpen = computed(() => pageStack.value.some(p => p.type === 'tarvenSettings'));
+  const tarvenRuleId = computed(() => pageStack.value.find(p => p.type === 'tarvenSettings')?.id || '');
   const isVoiceSettingsOpen = computed(() => pageStack.value.some(p => p.type === 'voiceSettings'));
   const isVoiceStyleGuidanceOpen = computed(() => pageStack.value.some(p => p.type === 'voiceStyleGuidance'));
   const isVoiceRuleDetailsOpen = computed(() => pageStack.value.some(p => p.type === 'voiceRuleDetails'));
@@ -194,8 +195,8 @@ export const useOverlayStore = defineStore('overlay', () => {
     popPage();
   };
 
-  const openTarvenSettings = () => {
-    pushPage('tarvenSettings');
+  const openTarvenSettings = (ruleId?: string) => {
+    pushPage('tarvenSettings', ruleId);
   };
 
   const closeTarvenSettings = () => {
@@ -423,6 +424,7 @@ export const useOverlayStore = defineStore('overlay', () => {
     isHubSyncCenterOpen,
     isRebuildSessionOpen,
     isTarvenSettingsOpen,
+    tarvenRuleId,
     isVoiceSettingsOpen,
     isVoiceStyleGuidanceOpen,
     isVoiceRuleDetailsOpen,

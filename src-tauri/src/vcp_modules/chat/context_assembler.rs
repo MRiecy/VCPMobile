@@ -182,7 +182,12 @@ pub(crate) async fn orchestrate_chat_context_with_plugins(
     reply_policy: Option<&VoiceReplyPolicy>,
 ) -> Result<OrchestratedChatContext, String> {
     let scope = topic.owner_type.as_str();
-    let rules = crate::vcp_modules::chat::context_injection::fetch_active_rules(db, scope).await?;
+    let rules = crate::vcp_modules::chat::context_injection::fetch_active_rules_for_owner(
+        db,
+        scope,
+        &topic.owner_id,
+    )
+    .await?;
 
     let (plugin_mode, active_local_plugins) = if endpoint_mode == ChatEndpointMode::VcpTools {
         (TarvenPluginMode::VcpToolsServer, Vec::new())
