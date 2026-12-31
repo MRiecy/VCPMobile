@@ -187,8 +187,7 @@ fn test_extract_text_bom_and_oversized_guard() {
     bom_file
         .write_all(bom_text.as_bytes())
         .expect("写入临时文件失败");
-    let text =
-        try_extract_text(bom_file.path(), "text/plain").expect("文本文件提取不应返回 None");
+    let text = try_extract_text(bom_file.path(), "text/plain").expect("文本文件提取不应返回 None");
     assert!(
         text.contains("Hello") && text.contains("文本提取测试"),
         "BOM 文本应被正确解码，实际: {text:?}"

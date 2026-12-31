@@ -480,9 +480,7 @@ fn is_vcp_marker(s: &str) -> bool {
     s.starts_with("<<<")
         || s.starts_with("[---")
         || (s.len() >= 5 && s.is_char_boundary(5) && s[..5].eq_ignore_ascii_case("[[vcp"))
-        || (s.len() >= 12
-            && s.is_char_boundary(12)
-            && s[..12].eq_ignore_ascii_case("[[flowlock::"))
+        || (s.len() >= 12 && s.is_char_boundary(12) && s[..12].eq_ignore_ascii_case("[[flowlock::"))
         || (s.len() >= 19
             && s.is_char_boundary(19)
             && s[..19].eq_ignore_ascii_case("[vcp_topic_river_v2"))
@@ -800,13 +798,7 @@ fn parse_content_internal(raw_text: &str, capture_raw: bool) -> Vec<ContentSegme
                         ContentBlock::html_preview(code)
                     } else if lang.eq_ignore_ascii_case("vcp-chart") {
                         let summary = summarize_vcp_chart(&code);
-                        ContentBlock::desktop_fold(
-                            "vcp-chart",
-                            "桌面 V图表",
-                            summary,
-                            code,
-                            true,
-                        )
+                        ContentBlock::desktop_fold("vcp-chart", "桌面 V图表", summary, code, true)
                     } else {
                         let mut node =
                             crate::vcp_modules::chat::pre_renderer::markdown_parser::finalized_code_block_node(
@@ -1173,7 +1165,9 @@ pub(crate) fn summarize_desktop_push(inner: &str) -> String {
                 .filter(|head| head.eq_ignore_ascii_case(prefix))
                 .map(|_| &trimmed[prefix.len()..])
             {
-                let value = rest.trim().trim_matches(|c| c == '"' || c == '\'' || c == ',');
+                let value = rest
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'' || c == ',');
                 if !value.is_empty() {
                     return truncate_summary(value, 48);
                 }
@@ -1193,7 +1187,9 @@ pub(crate) fn summarize_vcp_chart(code: &str) -> String {
                 .filter(|head| head.eq_ignore_ascii_case(prefix))
                 .map(|_| &trimmed[prefix.len()..])
             {
-                let value = rest.trim().trim_matches(|c| c == '"' || c == '\'' || c == ',');
+                let value = rest
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'' || c == ',');
                 if !value.is_empty() {
                     return truncate_summary(value, 48);
                 }
@@ -1206,7 +1202,9 @@ pub(crate) fn summarize_vcp_chart(code: &str) -> String {
                     .filter(|head| head.eq_ignore_ascii_case(prefix))
                     .map(|_| &trimmed[prefix.len()..])
                 {
-                    let value = rest.trim().trim_matches(|c| c == '"' || c == '\'' || c == ',');
+                    let value = rest
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'' || c == ',');
                     if !value.is_empty() {
                         fallback_id = truncate_summary(value, 48);
                     }
@@ -1321,15 +1319,21 @@ fn strip_ephemeral_comments_plain(segment: &str) -> String {
             || (trimmed
                 .get(..3)
                 .is_some_and(|head| head.eq_ignore_ascii_case("emo"))
-                && trimmed[3..].trim_start_matches([' ', '\t']).starts_with(':'));
+                && trimmed[3..]
+                    .trim_start_matches([' ', '\t'])
+                    .starts_with(':'));
         let is_persona = trimmed
             .get(..13)
             .is_some_and(|head| head.eq_ignore_ascii_case("persona_delta"))
-            && trimmed[13..].trim_start_matches([' ', '\t']).starts_with(':')
+            && trimmed[13..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with(':')
             || trimmed
                 .get(..18)
                 .is_some_and(|head| head.eq_ignore_ascii_case("persona_expression"))
-                && trimmed[18..].trim_start_matches([' ', '\t']).starts_with(':');
+                && trimmed[18..]
+                    .trim_start_matches([' ', '\t'])
+                    .starts_with(':');
 
         if is_emo {
             if let Some(close_rel) = segment[after_open..].find("-->") {
@@ -1490,7 +1494,13 @@ fn push_markdown_or_inline_segments(
         if start > last_end {
             push_cleaned_markdown_segment(segments, &text[last_end..start], capture_raw);
         }
-        push_segment(segments, block, || raw_slice.to_string(), false, capture_raw);
+        push_segment(
+            segments,
+            block,
+            || raw_slice.to_string(),
+            false,
+            capture_raw,
+        );
         last_end = end;
     }
 
@@ -2419,7 +2429,11 @@ $$\mathcal{S}_{\text{sync}}(t) = \sum_{k=1}^{N} \alpha_k$$
                 _ => None,
             })
             .collect();
-        assert_eq!(html_previews.len(), 2, "html and svg fences should both map to HtmlPreview");
+        assert_eq!(
+            html_previews.len(),
+            2,
+            "html and svg fences should both map to HtmlPreview"
+        );
         assert!(html_previews[0].contains("<rect"));
         assert!(html_previews[1].contains("<circle"));
         assert!(

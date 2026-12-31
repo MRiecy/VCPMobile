@@ -109,8 +109,7 @@ async fn run_group_speakers<R: Runtime>(
     #[cfg(target_os = "ios")]
     let ios_reply = ReplyTask::begin(params.app_handle, &params.group_config.name);
     for speaker in speakers {
-        let outcome =
-            run_group_speaker_turn(params, speaker, history, produced_msg_ids).await?;
+        let outcome = run_group_speaker_turn(params, speaker, history, produced_msg_ids).await?;
         if outcome != GroupSpeakerOutcome::Settled {
             return Ok(outcome);
         }
@@ -471,8 +470,7 @@ pub(crate) async fn process_prepared_group_chat_message(
         let effective_cancel = voice_cancellation
             .clone()
             .unwrap_or_else(|| group_turn.child_token());
-        let settings =
-            read_config(app_handle.clone(), app_handle.state::<SettingsState>()).await?;
+        let settings = read_config(app_handle.clone(), app_handle.state::<SettingsState>()).await?;
         drop(group_turn);
         match HubChatPort::try_submit(
             &app_handle,
@@ -666,12 +664,7 @@ async fn process_local_group_chat_message(
             let mentioned_speakers: Vec<crate::vcp_modules::agent_types::AgentConfig> =
                 mentioned_ids
                     .into_iter()
-                    .filter_map(|id| {
-                        active_member_configs
-                            .iter()
-                            .find(|m| m.id == id)
-                            .cloned()
-                    })
+                    .filter_map(|id| active_member_configs.iter().find(|m| m.id == id).cloned())
                     .collect();
             if mentioned_speakers.is_empty() {
                 HubMutationPort::record_offline_turn_if_tracking(
@@ -1428,7 +1421,12 @@ pub async fn invite_group_member_to_speak(
             .iter()
             .find(|m| m.id == agent_id)
             .cloned()
-            .ok_or_else(|| format!("加载被邀请成员 {} 的配置失败: Agent {} not found", agent_id, agent_id))?;
+            .ok_or_else(|| {
+                format!(
+                    "加载被邀请成员 {} 的配置失败: Agent {} not found",
+                    agent_id, agent_id
+                )
+            })?;
         speakers.push(speaker);
     }
 

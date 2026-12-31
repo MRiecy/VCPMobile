@@ -84,14 +84,15 @@ pub async fn build_agent_surface_spec(
     };
     let system_prompt = raw_prompt.replace("{{AgentName}}", &agent_config.name);
 
-    let mut injection_rules =
-        build_surface_injection_rules(db, topic, &agent_config.name).await?;
+    let mut injection_rules = build_surface_injection_rules(db, topic, &agent_config.name).await?;
     append_voice_guidance_rule(&mut injection_rules, reply_policy);
 
     let model_params = SurfaceModelParams {
         model: (!agent_config.model.trim().is_empty()).then(|| agent_config.model.clone()),
         temperature_explicit: true,
-        temperature: agent_config.use_temperature.then_some(agent_config.temperature),
+        temperature: agent_config
+            .use_temperature
+            .then_some(agent_config.temperature),
         max_tokens: (agent_config.max_output_tokens > 0).then_some(agent_config.max_output_tokens),
         context_token_limit: (agent_config.context_token_limit > 0)
             .then_some(agent_config.context_token_limit),
@@ -119,8 +120,7 @@ pub async fn build_group_surface_spec(
     members: &[AgentConfig],
     reply_policy: Option<&VoiceReplyPolicy>,
 ) -> Result<SurfaceSpec, String> {
-    let mut injection_rules =
-        build_surface_injection_rules(db, topic, &group_config.name).await?;
+    let mut injection_rules = build_surface_injection_rules(db, topic, &group_config.name).await?;
     append_voice_guidance_rule(&mut injection_rules, reply_policy);
 
     let mut member_prompts = HashMap::new();
@@ -149,7 +149,6 @@ pub async fn build_group_surface_spec(
 }
 
 pub fn surface_to_submit_options(surface: SurfaceSpec) -> Result<Value, String> {
-    let val =
-        serde_json::to_value(surface).map_err(|e| format!("序列化 SurfaceSpec 失败: {e}"))?;
+    let val = serde_json::to_value(surface).map_err(|e| format!("序列化 SurfaceSpec 失败: {e}"))?;
     Ok(json!({ "surface": val }))
 }

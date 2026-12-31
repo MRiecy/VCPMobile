@@ -641,10 +641,24 @@ pub struct FtsSearchFilter {
     pub sort: Option<String>,
 }
 
-fn validate_search_filter(filter: &FtsSearchFilter) -> Result<(bool, Vec<String>, Vec<String>, bool, i64), String> {
+struct ValidatedSearchFilter {
+    non_empty: bool,
+    long_terms: Vec<String>,
+    short_terms: Vec<String>,
+    sort_by_rank: bool,
+    limit_val: i64,
+}
+
+fn validate_search_filter(filter: &FtsSearchFilter) -> Result<ValidatedSearchFilter, String> {
     let trimmed = filter.query.trim();
     if trimmed.chars().count() < 2 {
-        return Ok((false, Vec::new(), Vec::new(), false, 0));
+        return Ok(ValidatedSearchFilter {
+            non_empty: false,
+            long_terms: Vec::new(),
+            short_terms: Vec::new(),
+            sort_by_rank: false,
+            limit_val: 0,
+        });
     }
     if filter.owner_id.is_some() != filter.owner_type.is_some() {
         return Err("search owner filter requires both ownerId and ownerType".to_string());
@@ -674,7 +688,13 @@ fn validate_search_filter(filter: &FtsSearchFilter) -> Result<(bool, Vec<String>
     if sort_by_rank && filter.before_timestamp.is_some() {
         return Err("cursor pagination is only supported in time sort mode".to_string());
     }
-    Ok((true, long_terms, short_terms, sort_by_rank, limit_val))
+    Ok(ValidatedSearchFilter {
+        non_empty: true,
+        long_terms,
+        short_terms,
+        sort_by_rank,
+        limit_val,
+    })
 }
 
 /// 本机 SQLite FTS5 / 短词子串检索核心（供 host_api、离线检索与 Hub 并发归并共用）。
@@ -683,8 +703,13 @@ pub async fn search_messages_fts_local(
     filter: &FtsSearchFilter,
     local_only: bool,
 ) -> Result<Vec<FtsSearchResult>, String> {
-    let (non_empty, long_terms, short_terms, sort_by_rank, limit_val) =
-        validate_search_filter(filter)?;
+    let ValidatedSearchFilter {
+        non_empty,
+        long_terms,
+        short_terms,
+        sort_by_rank,
+        limit_val,
+    } = validate_search_filter(filter)?;
     if !non_empty {
         return Ok(Vec::new());
     }
@@ -909,7 +934,8 @@ fn merge_hub_and_local_search_results(
         return merged;
     }
 
-    let mut combined: Vec<FtsSearchResult> = Vec::with_capacity(hub_items.len() + local_delta.len());
+    let mut combined: Vec<FtsSearchResult> =
+        Vec::with_capacity(hub_items.len() + local_delta.len());
     for item in hub_items.into_iter().chain(local_delta) {
         let key = (
             item.owner_type.clone(),
@@ -951,8 +977,12 @@ pub async fn search_messages_fts(
     hub_state: tauri::State<'_, crate::vcp_modules::hub::HubRuntime>,
     filter: FtsSearchFilter,
 ) -> Result<GlobalSearchResponse, String> {
-    let (non_empty, _long_terms, _short_terms, sort_by_rank, limit_val) =
-        validate_search_filter(&filter)?;
+    let ValidatedSearchFilter {
+        non_empty,
+        sort_by_rank,
+        limit_val,
+        ..
+    } = validate_search_filter(&filter)?;
     if !non_empty {
         return Ok(GlobalSearchResponse {
             items: Vec::new(),
@@ -999,12 +1029,18 @@ pub async fn search_messages_fts(
             let local_delta = match local_delta_res {
                 Ok(delta) => delta,
                 Err(err) => {
-                    log::warn!("[GlobalSearch] Local delta FTS query failed during Hub merge: {err}");
+                    log::warn!(
+                        "[GlobalSearch] Local delta FTS query failed during Hub merge: {err}"
+                    );
                     Vec::new()
                 }
             };
-            let items =
-                merge_hub_and_local_search_results(hub_items, local_delta, sort_by_rank, limit_usize);
+            let items = merge_hub_and_local_search_results(
+                hub_items,
+                local_delta,
+                sort_by_rank,
+                limit_usize,
+            );
             Ok(GlobalSearchResponse {
                 items,
                 source: SearchSource::Hub,
@@ -1125,7 +1161,10 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("inspect absent current_share table");
-        assert!(!has_current_share, "v2 schema must not contain current_share");
+        assert!(
+            !has_current_share,
+            "v2 schema must not contain current_share"
+        );
 
         for (table, column) in [
             ("agents", "config_hash"),
@@ -1156,12 +1195,11 @@ mod tests {
         .execute(&pool)
         .await
         .expect("insert message with default sync_origin");
-        let default_origin: String = sqlx::query_scalar(
-            "SELECT sync_origin FROM messages WHERE msg_id = 'm-default'",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("read default sync_origin");
+        let default_origin: String =
+            sqlx::query_scalar("SELECT sync_origin FROM messages WHERE msg_id = 'm-default'")
+                .fetch_one(&pool)
+                .await
+                .expect("read default sync_origin");
         assert_eq!(default_origin, "local");
 
         let legacy_err = sqlx::query(
@@ -1302,7 +1340,10 @@ mod tests {
             .await
             .expect("full local search");
         assert_eq!(
-            all_local.iter().map(|r| r.msg_id.as_str()).collect::<Vec<_>>(),
+            all_local
+                .iter()
+                .map(|r| r.msg_id.as_str())
+                .collect::<Vec<_>>(),
             vec!["m-local", "m-hub"]
         );
 
@@ -1310,7 +1351,10 @@ mod tests {
             .await
             .expect("local_only search");
         assert_eq!(
-            delta_only.iter().map(|r| r.msg_id.as_str()).collect::<Vec<_>>(),
+            delta_only
+                .iter()
+                .map(|r| r.msg_id.as_str())
+                .collect::<Vec<_>>(),
             vec!["m-local"]
         );
 

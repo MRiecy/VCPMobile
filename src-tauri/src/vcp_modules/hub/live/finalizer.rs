@@ -118,7 +118,8 @@ impl TopicEventCommitter {
                     Err(_) => {
                         // Lock map and check `try_recv` before removing so no concurrent submit is lost.
                         let raced_job = {
-                            let mut map = committer.queues.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut map =
+                                committer.queues.lock().unwrap_or_else(|e| e.into_inner());
                             match rx.try_recv() {
                                 Ok(j) => Some(j),
                                 Err(_) => {

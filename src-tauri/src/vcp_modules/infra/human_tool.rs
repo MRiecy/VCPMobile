@@ -290,12 +290,9 @@ pub fn preview_human_tool_endpoint(
     chat_endpoint_mode: ChatEndpointMode,
     human_tool_url: String,
 ) -> Result<HumanToolEndpointPreview, String> {
-    let (url, derived_from_main) = resolve_human_tool_url(
-        &vcp_url,
-        chat_endpoint_mode,
-        &human_tool_url,
-    )
-    .map_err(|error| error.to_string())?;
+    let (url, derived_from_main) =
+        resolve_human_tool_url(&vcp_url, chat_endpoint_mode, &human_tool_url)
+            .map_err(|error| error.to_string())?;
     Ok(HumanToolEndpointPreview {
         final_url: url.to_string(),
         derived_from_main,
@@ -321,8 +318,8 @@ pub async fn test_human_tool_connection(
     settings.server.human_tool_url = human_tool_url;
     settings.server.human_tool_token = human_tool_token;
 
-    let target =
-        resolve_human_tool_target(&settings, "HumanTool 测试").map_err(|error| error.to_string())?;
+    let target = resolve_human_tool_target(&settings, "HumanTool 测试")
+        .map_err(|error| error.to_string())?;
 
     // Transient single-use client per http_clients.rs rule 4 to avoid stale pooled connections.
     let probe_client = Client::builder()

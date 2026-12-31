@@ -376,7 +376,9 @@ pub(crate) fn next_consumer_revision() -> u64 {
     NEXT_CONSUMER_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) fn current_chat_output_channel(requests: &ActiveRequests) -> Option<Channel<StreamEvent>> {
+pub(crate) fn current_chat_output_channel(
+    requests: &ActiveRequests,
+) -> Option<Channel<StreamEvent>> {
     requests
         .1
         .lock()
@@ -448,7 +450,12 @@ impl RequestOutput {
         }
     }
 
-    pub(crate) fn send_activity(&self, key: &MessageKey, request_id: uuid::Uuid, active: bool) -> bool {
+    pub(crate) fn send_activity(
+        &self,
+        key: &MessageKey,
+        request_id: uuid::Uuid,
+        active: bool,
+    ) -> bool {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
@@ -1386,7 +1393,9 @@ pub async fn interruptGroupTurn(
     );
     let key = TopicKey::new(owner_type, owner_id, topic_id);
     // Check Hub-managed online group turn first.
-    if let Some(res) = crate::vcp_modules::hub::ports::HubChatPort::interrupt_group_turn(&app, &key).await {
+    if let Some(res) =
+        crate::vcp_modules::hub::ports::HubChatPort::interrupt_group_turn(&app, &key).await
+    {
         return res;
     }
     let origin = state
@@ -3242,7 +3251,8 @@ pub async fn interruptRequest(
         message_id.clone(),
     );
     // Check Hub-managed online turn or topic-wide stop first.
-    if let Some(res) = crate::vcp_modules::hub::ports::HubChatPort::interrupt_turn(&app, &key).await {
+    if let Some(res) = crate::vcp_modules::hub::ports::HubChatPort::interrupt_turn(&app, &key).await
+    {
         return res;
     }
     let origin = state.0.get(&key).and_then(|entry| {

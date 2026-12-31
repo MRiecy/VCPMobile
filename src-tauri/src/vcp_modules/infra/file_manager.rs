@@ -1453,7 +1453,10 @@ pub(crate) async fn ingest_verified_attachment_file_at<R: tauri::Runtime>(
         .to_string();
 
     let already_intact = if dest_path.exists() {
-        if check_existing_cas_size_async(&dest_path, size).await.is_ok() {
+        if check_existing_cas_size_async(&dest_path, size)
+            .await
+            .is_ok()
+        {
             true
         } else {
             // Self-heal: replace a truncated or corrupted local leftover with our

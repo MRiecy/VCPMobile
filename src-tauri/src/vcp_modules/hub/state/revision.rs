@@ -88,7 +88,10 @@ impl WatermarkVersion {
         } else {
             in_epoch.to_string()
         };
-        let next_reset = if !in_epoch.is_empty() && !self.epoch.trim().is_empty() && self.epoch.trim() != in_epoch {
+        let next_reset = if !in_epoch.is_empty()
+            && !self.epoch.trim().is_empty()
+            && self.epoch.trim() != in_epoch
+        {
             incoming.reset_seq.max(0)
         } else {
             self.reset_seq.max(0).max(incoming.reset_seq.max(0))

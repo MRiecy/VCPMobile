@@ -62,7 +62,7 @@ pub enum LoginConflictPolicy {
 pub enum HubAccountLoginOutcome {
     #[serde(rename_all = "camelCase")]
     Applied {
-        snapshot: ConfigSnapshot,
+        snapshot: Box<ConfigSnapshot>,
         restored_from_cloud: bool,
         seeded_from_desktop: bool,
         pending_blob_downloads: usize,
@@ -195,7 +195,10 @@ impl CloudProfileEngine {
             if engine.inner.generation.load(Ordering::SeqCst) != gen {
                 return;
             }
-            if let Err(err) = engine.push_snapshot_if_bound(&app, false, gen, cancel).await {
+            if let Err(err) = engine
+                .push_snapshot_if_bound(&app, false, gen, cancel)
+                .await
+            {
                 log::debug!("[CloudProfile] Debounced push deferred: {err}");
             }
         });
@@ -209,7 +212,10 @@ impl CloudProfileEngine {
             if !is_profile_dirty(&app).await {
                 return;
             }
-            if let Err(err) = engine.push_snapshot_if_bound(&app, false, gen, cancel).await {
+            if let Err(err) = engine
+                .push_snapshot_if_bound(&app, false, gen, cancel)
+                .await
+            {
                 log::debug!("[CloudProfile] Online dirty flush deferred: {err}");
             }
         });
@@ -236,7 +242,8 @@ impl CloudProfileEngine {
         expected_gen: u64,
         cancel: CancellationToken,
     ) -> Result<(), String> {
-        let settings = settings_manager::read_config(app.clone(), app.state::<SettingsState>()).await?;
+        let settings =
+            settings_manager::read_config(app.clone(), app.state::<SettingsState>()).await?;
         if settings.hub.standalone_mode
             || settings.hub.url.trim().is_empty()
             || settings.hub.token.trim().is_empty()
@@ -283,9 +290,11 @@ impl CloudProfileEngine {
                     sections_map.insert(section.key().to_string(), captured.payload);
                     for upload in captured.blobs {
                         let hash = upload.blob.sha256.clone();
-                        if !blob_uploads.contains_key(&hash) {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            blob_uploads.entry(hash)
+                        {
                             blob_refs.push(upload.blob.clone());
-                            blob_uploads.insert(hash, upload);
+                            entry.insert(upload);
                         }
                     }
                 }
@@ -438,7 +447,11 @@ async fn persist_profile_kv(app: &AppHandle, pairs: &[(&str, String)]) -> Result
 }
 
 async fn mark_profile_dirty(app: &AppHandle, dirty: bool) -> Result<(), String> {
-    persist_profile_kv(app, &[(KEY_PROFILE_DIRTY, if dirty { "1" } else { "0" }.into())]).await
+    persist_profile_kv(
+        app,
+        &[(KEY_PROFILE_DIRTY, if dirty { "1" } else { "0" }.into())],
+    )
+    .await
 }
 
 async fn is_profile_dirty(app: &AppHandle) -> bool {
@@ -521,7 +534,9 @@ fn spawn_blob_upload_worker(
             if cancel.is_cancelled() {
                 return;
             }
-            let Ok(url) = build_endpoint_url(&base_url, &["hub", "profile", "blobs", &item.blob.sha256]) else {
+            let Ok(url) =
+                build_endpoint_url(&base_url, &["hub", "profile", "blobs", &item.blob.sha256])
+            else {
                 continue;
             };
             let Ok(file) = tokio::fs::File::open(&item.path).await else {
@@ -549,7 +564,10 @@ fn spawn_blob_upload_worker(
                     );
                 }
                 Err(err) => {
-                    log::warn!("[CloudProfileBlob] Upload {} failed: {err}", item.blob.sha256);
+                    log::warn!(
+                        "[CloudProfileBlob] Upload {} failed: {err}",
+                        item.blob.sha256
+                    );
                 }
             }
         }
@@ -572,7 +590,8 @@ fn spawn_blob_download_worker(
             if cancel.is_cancelled() {
                 return;
             }
-            let Ok(url) = build_endpoint_url(&base_url, &["hub", "profile", "blobs", &item.sha256]) else {
+            let Ok(url) = build_endpoint_url(&base_url, &["hub", "profile", "blobs", &item.sha256])
+            else {
                 continue;
             };
             let resp = tokio::select! {
@@ -649,7 +668,10 @@ fn spawn_blob_download_worker(
                 );
                 continue;
             }
-            if tokio::fs::rename(&tmp_path, &item.target_path).await.is_err() {
+            if tokio::fs::rename(&tmp_path, &item.target_path)
+                .await
+                .is_err()
+            {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
                 continue;
             }
@@ -751,41 +773,47 @@ pub async fn hub_account_login(
         && !matches!(conflict_policy, Some(LoginConflictPolicy::OverwriteCloud));
 
     if use_cloud {
-        let cloud = auth.profile.as_ref().ok_or_else(|| "云端配置快照缺失".to_string())?;
+        let cloud = auth
+            .profile
+            .as_ref()
+            .ok_or_else(|| "云端配置快照缺失".to_string())?;
         let sections_data = cloud.sections.clone();
         let cloud_rev = cloud.revision;
-        let lease = db.write_coordinator().acquire_lease("cloud_profile.restore").await;
+        let lease = db
+            .write_coordinator()
+            .acquire_lease("cloud_profile.restore")
+            .await;
         let db_path = db.path.clone();
         let app_restore = app.clone();
 
         let (pending_downloads, need_plugin_reload, invalidate_agents) =
             tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let mut conn = open_rusqlite_readonly_or_rw(&db_path)?;
-            let tx = conn
-                .transaction()
-                .map_err(|e| format!("开启云主档恢复事务失败: {e}"))?;
-            let mut all_downloads = Vec::new();
-            let mut reload_plugins = false;
-            let mut invalidate_agents = false;
+                let mut conn = open_rusqlite_readonly_or_rw(&db_path)?;
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| format!("开启云主档恢复事务失败: {e}"))?;
+                let mut all_downloads = Vec::new();
+                let mut reload_plugins = false;
+                let mut invalidate_agents = false;
 
-            for section in default_sections() {
-                if let Some(payload) = sections_data.get(section.key()) {
-                    let res = section.restore(&tx, Some(&app_restore), payload)?;
-                    all_downloads.extend(res.pending_downloads);
-                    reload_plugins |= res.reload_plugins;
-                    invalidate_agents |= res.invalidate_agents_cache;
+                for section in default_sections() {
+                    if let Some(payload) = sections_data.get(section.key()) {
+                        let res = section.restore(&tx, Some(&app_restore), payload)?;
+                        all_downloads.extend(res.pending_downloads);
+                        reload_plugins |= res.reload_plugins;
+                        invalidate_agents |= res.invalidate_agents_cache;
+                    }
                 }
-            }
 
-            write_kv_in_tx(&tx, KEY_PROFILE_REVISION, &cloud_rev.to_string())?;
-            write_kv_in_tx(&tx, KEY_PROFILE_BOUND, "1")?;
-            write_kv_in_tx(&tx, KEY_PROFILE_DIRTY, "0")?;
-            tx.commit()
-                .map_err(|e| format!("提交云主档恢复事务失败: {e}"))?;
-            Ok((all_downloads, reload_plugins, invalidate_agents))
-        })
-        .await
-        .map_err(|e| format!("执行云主档恢复任务失败: {e}"))??;
+                write_kv_in_tx(&tx, KEY_PROFILE_REVISION, &cloud_rev.to_string())?;
+                write_kv_in_tx(&tx, KEY_PROFILE_BOUND, "1")?;
+                write_kv_in_tx(&tx, KEY_PROFILE_DIRTY, "0")?;
+                tx.commit()
+                    .map_err(|e| format!("提交云主档恢复事务失败: {e}"))?;
+                Ok((all_downloads, reload_plugins, invalidate_agents))
+            })
+            .await
+            .map_err(|e| format!("执行云主档恢复任务失败: {e}"))??;
         drop(lease);
 
         let restored_from_cloud = true;
@@ -849,7 +877,7 @@ pub async fn hub_account_login(
         wait_for_initial_hub_online(&app, LOGIN_BOOTSTRAP_WAIT).await;
 
         return Ok(HubAccountLoginOutcome::Applied {
-            snapshot,
+            snapshot: Box::new(snapshot),
             restored_from_cloud,
             seeded_from_desktop,
             pending_blob_downloads: pending_count,
@@ -890,10 +918,10 @@ pub async fn hub_account_login(
         if !auth.desktop_seed.user_name.trim().is_empty() {
             ident.user_name = auth.desktop_seed.user_name.trim().to_string();
         }
-    } else if ident.user_name.trim().is_empty() || ident.user_name.trim() == "用户" {
-        if !auth.desktop_seed.user_name.trim().is_empty() {
-            ident.user_name = auth.desktop_seed.user_name.trim().to_string();
-        }
+    } else if (ident.user_name.trim().is_empty() || ident.user_name.trim() == "用户")
+        && !auth.desktop_seed.user_name.trim().is_empty()
+    {
+        ident.user_name = auth.desktop_seed.user_name.trim().to_string();
     }
 
     server.admin_username = trimmed_user.clone();
@@ -940,7 +968,7 @@ pub async fn hub_account_login(
     wait_for_initial_hub_online(&app, LOGIN_BOOTSTRAP_WAIT).await;
 
     Ok(HubAccountLoginOutcome::Applied {
-        snapshot,
+        snapshot: Box::new(snapshot),
         restored_from_cloud: false,
         seeded_from_desktop,
         pending_blob_downloads: 0,

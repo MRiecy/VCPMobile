@@ -106,11 +106,7 @@ pub async fn read_hub_sync_state(pool: &SqlitePool) -> Result<HubSyncStateRecord
     Ok(state)
 }
 
-fn set_hub_sync_state_kv_in_tx(
-    tx: &Transaction<'_>,
-    key: &str,
-    value: &str,
-) -> Result<(), String> {
+fn set_hub_sync_state_kv_in_tx(tx: &Transaction<'_>, key: &str, value: &str) -> Result<(), String> {
     tx.prepare_cached(
         "INSERT INTO hub_sync_state (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -183,7 +179,11 @@ fn remove_or_unbind_topic_in_tx(
              WHERE owner_type = ?1 AND owner_id = ?2 AND topic_id = ?3",
         )
         .map_err(|e| e.to_string())?
-        .execute(rusqlite::params![&key.owner_type, &key.owner_id, &key.topic_id])
+        .execute(rusqlite::params![
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id
+        ])
         .map_err(|e| e.to_string())?;
         recompute_topic_activity_in_tx(tx, key)?;
         Ok(TopicRemovalResult::Unbound)
@@ -216,7 +216,11 @@ fn remove_or_unbind_topic_in_tx(
     }
 }
 
-fn upsert_owner_in_tx(tx: &Transaction<'_>, owner: &HubOwnerDto, now_ms: i64) -> Result<(), String> {
+fn upsert_owner_in_tx(
+    tx: &Transaction<'_>,
+    owner: &HubOwnerDto,
+    now_ms: i64,
+) -> Result<(), String> {
     if owner.owner_id.is_empty() {
         return Ok(());
     }
@@ -471,7 +475,8 @@ fn upsert_archived_topic_in_tx(
     }
     let meta = normalize_topic_dto(topic, fallback_epoch, now_ms);
     let archived_at = meta.archived_at.unwrap_or(now_ms);
-    let prev_remote_count = read_topic_row_any_in_tx(tx, &key)?.and_then(|(_, _, count, _, _)| count);
+    let prev_remote_count =
+        read_topic_row_any_in_tx(tx, &key)?.and_then(|(_, _, count, _, _)| count);
 
     tx.prepare_cached(
         "INSERT INTO topics (
@@ -592,7 +597,12 @@ fn upsert_topic_bootstrap_in_tx(
                 &key.owner_id,
                 &key.topic_id
             ])
-            .map_err(|e| format!("Bootstrap 更新受保护话题远端水位({}) 失败: {e}", key.topic_id))?;
+            .map_err(|e| {
+                format!(
+                    "Bootstrap 更新受保护话题远端水位({}) 失败: {e}",
+                    key.topic_id
+                )
+            })?;
         if updated > 0 {
             recompute_topic_activity_in_tx(tx, &key)?;
             return Ok(());
@@ -651,12 +661,14 @@ fn upsert_topic_bootstrap_in_tx(
     Ok(())
 }
 
+type AvatarMetaCacheMap = HashMap<(String, String), (String, Option<i64>)>;
+
 fn reconcile_avatar_meta_in_tx(
     tx: &Transaction<'_>,
     avatar: &HubAvatarMetaDto,
     to_fetch: &mut Vec<AvatarFetchTarget>,
     restored_owners: &mut Vec<OwnerKey>,
-    existing_map: Option<&HashMap<(String, String), (String, Option<i64>)>>,
+    existing_map: Option<&AvatarMetaCacheMap>,
     pending_outbox: Option<&HashSet<(String, String)>>,
     now_ms: i64,
 ) -> Result<(), String> {
@@ -1496,7 +1508,11 @@ fn read_topic_row_any_in_tx(
         )
         .map_err(|e| e.to_string())?;
     let mut rows = stmt
-        .query(rusqlite::params![&key.owner_type, &key.owner_id, &key.topic_id])
+        .query(rusqlite::params![
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id
+        ])
         .map_err(|e| e.to_string())?;
     let Some(row) = rows.next().map_err(|e| e.to_string())? else {
         return Ok(None);

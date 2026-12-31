@@ -256,23 +256,26 @@ pub async fn bootstrap(app: &AppHandle) -> Result<(), String> {
                 }
             }
 
-            if should_cleanup {
-                if crate::vcp_modules::maintenance_manager::purge_soft_deleted_records(&db_state, 30)
-                    .await
-                    .is_ok()
-                {
-                    let now = crate::vcp_modules::infra::utils::now_millis();
-                    if let Err(error) = persist_soft_delete_purge_marker(&db_state, now).await {
-                        log::warn!("[Lifecycle] Failed to persist purge marker: {error}");
-                    }
+            if should_cleanup
+                && crate::vcp_modules::maintenance_manager::purge_soft_deleted_records(
+                    &db_state, 30,
+                )
+                .await
+                .is_ok()
+            {
+                let now = crate::vcp_modules::infra::utils::now_millis();
+                if let Err(error) = persist_soft_delete_purge_marker(&db_state, now).await {
+                    log::warn!("[Lifecycle] Failed to persist purge marker: {error}");
                 }
             }
 
             loop {
                 tokio::time::sleep(Duration::from_secs(86400)).await;
-                if crate::vcp_modules::maintenance_manager::purge_soft_deleted_records(&db_state, 30)
-                    .await
-                    .is_ok()
+                if crate::vcp_modules::maintenance_manager::purge_soft_deleted_records(
+                    &db_state, 30,
+                )
+                .await
+                .is_ok()
                 {
                     let now = crate::vcp_modules::infra::utils::now_millis();
                     if let Err(error) = persist_soft_delete_purge_marker(&db_state, now).await {

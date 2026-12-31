@@ -108,8 +108,7 @@ fn decode_group_local_settings_from_row(
     if raw_mode_settings != canonical_ms {
         *changed = true;
     }
-    let enable_win_raw: i64 =
-        stored_group_field(row, "enable_context_message_window", 0, changed)?;
+    let enable_win_raw: i64 = stored_group_field(row, "enable_context_message_window", 0, changed)?;
     let enable_context_message_window = match enable_win_raw {
         0 => false,
         1 => true,
@@ -551,7 +550,8 @@ pub async fn update_group_config(
         patched_local = local_patch.apply(&patched_local)?;
     }
 
-    let prefer_chat_mode = updates_obj.contains_key("chatMode") || !updates_obj.contains_key("mode");
+    let prefer_chat_mode =
+        updates_obj.contains_key("chatMode") || !updates_obj.contains_key("mode");
     if let Some(config_obj) = config_val.as_object_mut() {
         for (k, v) in updates_obj {
             config_obj.insert(k.clone(), v.clone());
@@ -632,7 +632,9 @@ pub async fn create_group(
     .bind(&name)
     .bind(&config.mode)
     .bind(&mode_settings_json)
-    .bind(i32::from(config.local_settings.enable_context_message_window))
+    .bind(i32::from(
+        config.local_settings.enable_context_message_window,
+    ))
     .bind(config.local_settings.context_message_window_size as i32)
     .bind(&config.group_prompt)
     .bind(&config.invite_prompt)
@@ -759,10 +761,12 @@ async fn internal_write_group_config<R: Runtime>(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    if existing_row
-        .as_ref()
-        .is_some_and(|row| row.try_get::<Option<i64>, _>("deleted_at").ok().flatten().is_some())
-    {
+    if existing_row.as_ref().is_some_and(|row| {
+        row.try_get::<Option<i64>, _>("deleted_at")
+            .ok()
+            .flatten()
+            .is_some()
+    }) {
         tx.commit().await.map_err(|e| e.to_string())?;
         return Err(format!("Group {group_id} has been deleted"));
     }
@@ -796,7 +800,11 @@ async fn internal_write_group_config<R: Runtime>(
         .map_err(|error| format!("Group {group_id} memberTags encode failed: {error}"))?;
     let mode_settings_json = serde_json::to_string(&canonical_config.local_settings.mode_settings)
         .map_err(|e| e.to_string())?;
-    let enable_win = i32::from(canonical_config.local_settings.enable_context_message_window);
+    let enable_win = i32::from(
+        canonical_config
+            .local_settings
+            .enable_context_message_window,
+    );
     let win_size = canonical_config.local_settings.context_message_window_size as i32;
     let use_unified_int = i32::from(canonical_config.use_unified_model);
 
@@ -807,7 +815,9 @@ async fn internal_write_group_config<R: Runtime>(
         row.try_get::<String, _>("mode").ok().as_deref() != Some(canonical_config.mode.as_str())
     });
     let mode_settings_changed = existing_row.as_ref().is_none_or(|row| {
-        row.try_get::<String, _>("mode_settings_json").ok().as_deref()
+        row.try_get::<String, _>("mode_settings_json")
+            .ok()
+            .as_deref()
             != Some(mode_settings_json.as_str())
     });
     let enable_win_changed = existing_row.as_ref().is_none_or(|row| {
@@ -937,7 +947,10 @@ async fn internal_write_group_config<R: Runtime>(
                 patch_obj.insert("mode".into(), serde_json::json!(canonical_config.mode));
             }
             if members_changed || existing_row.is_none() {
-                patch_obj.insert("members".into(), serde_json::json!(canonical_config.members));
+                patch_obj.insert(
+                    "members".into(),
+                    serde_json::json!(canonical_config.members),
+                );
             }
             if group_prompt_changed {
                 patch_obj.insert(
@@ -984,7 +997,11 @@ async fn internal_write_group_config<R: Runtime>(
             if enable_win_changed {
                 patch_obj.insert(
                     "enableContextMessageWindow".into(),
-                    serde_json::json!(canonical_config.local_settings.enable_context_message_window),
+                    serde_json::json!(
+                        canonical_config
+                            .local_settings
+                            .enable_context_message_window
+                    ),
                 );
             }
             if win_size_changed {

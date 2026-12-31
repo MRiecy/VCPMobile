@@ -188,7 +188,10 @@ impl MobileCliRuntimeState {
             .ensure_provisioned(app, &operation_id)
             .await
             .map_err(|error| format!("{}: {}", error.code.as_str(), error.message))?;
-        Ok((runtime.workspace, runtime.profile.budgets.workspace_default_bytes))
+        Ok((
+            runtime.workspace,
+            runtime.profile.budgets.workspace_default_bytes,
+        ))
     }
 
     async fn ensure_initialized<R: Runtime>(&self, app: &AppHandle<R>) -> Result<(), String> {

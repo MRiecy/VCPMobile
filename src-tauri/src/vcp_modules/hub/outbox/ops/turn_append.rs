@@ -328,8 +328,7 @@ pub(crate) async fn promote_turn_append_in_tx(
 
     let mut compensation_enqueued = false;
     if !deleted_in_flight.is_empty() {
-        compensation_enqueued |=
-            enqueue_message_delete_in_tx(tx, key, &deleted_in_flight).await?;
+        compensation_enqueued |= enqueue_message_delete_in_tx(tx, key, &deleted_in_flight).await?;
     }
     for (msg_id, content, updated_at) in patched_in_flight {
         compensation_enqueued |=
@@ -340,8 +339,9 @@ pub(crate) async fn promote_turn_append_in_tx(
     if let Some(row) = topic_row {
         let cur_remote_count: Option<i64> =
             row.try_get("remote_msg_count").map_err(|e| e.to_string())?;
-        let remote_change_seq: i64 =
-            row.try_get("remote_change_seq").map_err(|e| e.to_string())?;
+        let remote_change_seq: i64 = row
+            .try_get("remote_change_seq")
+            .map_err(|e| e.to_string())?;
         let cols = TopicDbColumns {
             remote_msg_count: cur_remote_count.unwrap_or(0),
             remote_epoch: row.try_get("remote_epoch").map_err(|e| e.to_string())?,

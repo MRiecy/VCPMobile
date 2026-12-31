@@ -175,9 +175,9 @@ pub(crate) async fn load_topic_activity(
         .try_get("created_at")
         .map_err(|error| format!("Topic {} created_at decode failed: {error}", key.topic_id))?;
     Ok(TopicActivityDto {
-        msg_count: row.try_get("msg_count").map_err(|error| {
-            format!("Topic {} msg_count decode failed: {error}", key.topic_id)
-        })?,
+        msg_count: row
+            .try_get("msg_count")
+            .map_err(|error| format!("Topic {} msg_count decode failed: {error}", key.topic_id))?,
         updated_at: resolve_topic_activity_updated_at(
             topic_updated_at,
             last_message_updated_at,

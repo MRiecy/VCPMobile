@@ -137,7 +137,9 @@ impl HubReconciler {
             }
 
             let gen_cancel = runtime.generation_cancel_token();
-            let outcome = self.execute_request(&app, &runtime, &req, &gen_cancel).await;
+            let outcome = self
+                .execute_request(&app, &runtime, &req, &gen_cancel)
+                .await;
 
             match outcome {
                 ReconcileStepOutcome::Success
@@ -344,7 +346,15 @@ impl HubReconciler {
 
         if needs_bootstrap {
             return self
-                .run_bootstrap(app, runtime, db, client, expected_generation, &url_fp, gen_cancel)
+                .run_bootstrap(
+                    app,
+                    runtime,
+                    db,
+                    client,
+                    expected_generation,
+                    &url_fp,
+                    gen_cancel,
+                )
                 .await;
         }
 
@@ -383,7 +393,15 @@ impl HubReconciler {
         }
         if changes.truncated || changes.hub_epoch != remote_epoch {
             return self
-                .run_bootstrap(app, runtime, db, client, expected_generation, &url_fp, gen_cancel)
+                .run_bootstrap(
+                    app,
+                    runtime,
+                    db,
+                    client,
+                    expected_generation,
+                    &url_fp,
+                    gen_cancel,
+                )
                 .await;
         }
 
@@ -524,7 +542,8 @@ impl HubReconciler {
             let mut cached_dirty = Vec::with_capacity(closed_dirty_candidates.len());
             for key in closed_dirty_candidates {
                 if let Ok(Some(record)) = read_hub_topic_cache_record(&db.pool, &key).await {
-                    if !record.is_archived && !matches!(record.state, TopicCacheState::Empty { .. }) {
+                    if !record.is_archived && !matches!(record.state, TopicCacheState::Empty { .. })
+                    {
                         cached_dirty.push(key);
                     }
                 }
@@ -710,7 +729,8 @@ impl HubReconciler {
     ) {
         if let Some(view) = runtime.active_topic_view().await {
             if let Ok(Some(record)) = read_hub_topic_cache_record(&db.pool, &view.key).await {
-                if !record.is_archived && record.state.needs_full_catchup(record.remote_change_seq) {
+                if !record.is_archived && record.state.needs_full_catchup(record.remote_change_seq)
+                {
                     if !record.state.is_tail_up_to_date(record.remote_change_seq) {
                         let runtime_c = runtime.clone();
                         let app_c = app.clone();
@@ -887,7 +907,9 @@ pub(crate) async fn refresh_active_topic(
 
 fn jittered_retry_delay(attempt: u32) -> Duration {
     let shift = attempt.saturating_sub(1).min(5);
-    let base_ms = INITIAL_RETRY_MS.saturating_mul(1_u64 << shift).min(MAX_RETRY_MS);
+    let base_ms = INITIAL_RETRY_MS
+        .saturating_mul(1_u64 << shift)
+        .min(MAX_RETRY_MS);
     let factor: f64 = rand::thread_rng().gen_range(0.8..=1.2);
     Duration::from_millis(((base_ms as f64) * factor).round().max(200.0) as u64)
 }

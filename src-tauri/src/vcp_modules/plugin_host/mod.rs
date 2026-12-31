@@ -919,7 +919,9 @@ pub async fn import_user_plugin_zip(
     zip_path: Option<String>,
     zip_base64: Option<String>,
 ) -> Result<InstalledPluginSummary, String> {
-    let res = state.import_zip_internal(&app, zip_path, zip_base64).await?;
+    let res = state
+        .import_zip_internal(&app, zip_path, zip_base64)
+        .await?;
     crate::vcp_modules::hub::cloud_profile::notify_changed(&app);
     Ok(res)
 }

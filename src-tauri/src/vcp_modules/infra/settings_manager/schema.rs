@@ -97,8 +97,7 @@ fn collect_fields(
             (
                 ConfigDomain::Server,
                 "apiKey" | "humanToolToken" | "adminPassword" | "fileKey"
-            )
-                | (ConfigDomain::Log, "key")
+            ) | (ConfigDomain::Log, "key")
                 | (ConfigDomain::Hub, "token")
                 | (ConfigDomain::Distributed, "vcpKey")
                 | (ConfigDomain::Voice, "connection.apiKey")
@@ -226,10 +225,7 @@ fn collect_fields(
                 .collect();
         }
         (ConfigDomain::Preferences, "topic.sortMode") => {
-            field.options = ["created", "updated"]
-                .iter()
-                .map(|v| (*v).into())
-                .collect();
+            field.options = ["created", "updated"].iter().map(|v| (*v).into()).collect();
         }
         _ => {}
     }

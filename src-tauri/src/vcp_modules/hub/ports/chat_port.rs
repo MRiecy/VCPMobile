@@ -200,13 +200,12 @@ impl HubChatPort {
                     ));
                 }
                 OutboxFlushError::Offline(msg) if allow_pre_submit_fallback => {
-                    let can_fallback =
-                        scope_allows_pre_submit_local_fallback(&db.pool, &topic_key)
-                            .await
-                            .unwrap_or(false)
-                            && settings.is_some_and(|s| {
-                                freeze_chat_connection(s, ChatRequestPurpose::Interactive).is_ok()
-                            });
+                    let can_fallback = scope_allows_pre_submit_local_fallback(&db.pool, &topic_key)
+                        .await
+                        .unwrap_or(false)
+                        && settings.is_some_and(|s| {
+                            freeze_chat_connection(s, ChatRequestPurpose::Interactive).is_ok()
+                        });
                     if can_fallback {
                         log::info!(
                             "[HubChatPort] Hub went offline during pre-submit flush; falling back to LocalDirectBackend"
@@ -351,9 +350,7 @@ impl HubChatPort {
                                 runtime.emitter().emit(
                                     app,
                                     &HubEvent::TopicUpdated(HubTopicUpdatedEvent::from_key(
-                                        &topic_key,
-                                        1,
-                                        false,
+                                        &topic_key, 1, false,
                                     )),
                                 );
                             }
@@ -405,9 +402,9 @@ impl HubChatPort {
                     .await;
             }
             return match (&action, outcome) {
-                (_, HubVoiceTurnOutcome::Cancelled) => {
-                    Ok(HubChatSubmitOutcome::Handled(json!({ "status": "cancelled" })))
-                }
+                (_, HubVoiceTurnOutcome::Cancelled) => Ok(HubChatSubmitOutcome::Handled(
+                    json!({ "status": "cancelled" }),
+                )),
                 (_, HubVoiceTurnOutcome::Failed(err)) => Err(err),
                 (HubChatAction::AgentMessage { .. }, HubVoiceTurnOutcome::Settled) => {
                     Ok(HubChatSubmitOutcome::Handled(json!({ "status": "sent" })))
@@ -557,7 +554,8 @@ async fn build_submit_request(
                     options,
                 }
             } else {
-                let submit_msg = build_hub_submit_message(&db.pool, topic_key, user_message).await?;
+                let submit_msg =
+                    build_hub_submit_message(&db.pool, topic_key, user_message).await?;
                 let receipt = build_submit_receipt(
                     topic_key,
                     "send",
@@ -640,7 +638,8 @@ async fn build_submit_request(
                     options,
                 }
             } else {
-                let submit_msg = build_hub_submit_message(&db.pool, topic_key, user_message).await?;
+                let submit_msg =
+                    build_hub_submit_message(&db.pool, topic_key, user_message).await?;
                 let receipt = build_submit_receipt(
                     topic_key,
                     "send",
@@ -779,7 +778,8 @@ async fn build_submit_request(
                     let group_state = app.state::<GroupManagerState>();
                     let group_config =
                         read_group_config_internal(app, &group_state, owner_id).await?;
-                    let members = load_group_members(app, &agent_state, &group_config.members).await;
+                    let members =
+                        load_group_members(app, &agent_state, &group_config.members).await;
                     let surface =
                         build_group_surface_spec(db, topic_key, &group_config, &members, None)
                             .await?;

@@ -1586,8 +1586,12 @@ pub async fn archive_topic(
         None
     };
 
-    HubMutationPort::record_in_tx(&mut tx, hub_tracking, HubMutation::TopicArchive { key: &key })
-        .await?;
+    HubMutationPort::record_in_tx(
+        &mut tx,
+        hub_tracking,
+        HubMutation::TopicArchive { key: &key },
+    )
+    .await?;
 
     tx.commit().await.map_err(|e| e.to_string())?;
     observe_target_deletion(&app_handle, &scope).await;
@@ -1628,7 +1632,9 @@ pub async fn unarchive_topic(
         .unwrap_or("已恢复话题")
         .to_string();
 
-    let mut tx = db_state.write_transaction("identity.topic.unarchive").await?;
+    let mut tx = db_state
+        .write_transaction("identity.topic.unarchive")
+        .await?;
     let existing: Option<(String,)> = sqlx::query_as(
         "SELECT title FROM topics
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ?",
@@ -1882,7 +1888,9 @@ pub async fn get_archived_topics(
             .then_with(|| b.id.cmp(&a.id))
     });
 
-    let total = remote_total.map(|t| t.max(items.len())).unwrap_or(items.len());
+    let total = remote_total
+        .map(|t| t.max(items.len()))
+        .unwrap_or(items.len());
     if source == "local" {
         items = items
             .into_iter()

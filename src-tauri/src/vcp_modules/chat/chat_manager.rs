@@ -40,11 +40,7 @@ pub struct Attachment {
     pub thumbnail_path: Option<String>,
     #[serde(rename = "createdAt", skip_serializing_if = "Option::is_none")]
     pub created_at: Option<u64>,
-    #[serde(
-        rename = "hiddenInContext",
-        default,
-        skip_serializing_if = "is_false"
-    )]
+    #[serde(rename = "hiddenInContext", default, skip_serializing_if = "is_false")]
     pub hidden_in_context: bool,
 }
 
@@ -198,7 +194,8 @@ pub async fn delete_messages(
     msg_ids: Vec<String>,
 ) -> Result<TopicActivityDto, String> {
     let key = TopicKey::new(owner_type, owner_id, &topic_id);
-    let hub_tracking = crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(&app_handle);
+    let hub_tracking =
+        crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(&app_handle);
     let result =
         message_service::delete_messages_with_outbox(&db_state, &key, msg_ids, None, hub_tracking)
             .await?;
@@ -269,7 +266,8 @@ pub async fn truncate_history_after_message(
     anchor_message_id: String,
 ) -> Result<TopicActivityDto, String> {
     let key = TopicKey::new(owner_type, owner_id, &topic_id);
-    let hub_tracking = crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(&app_handle);
+    let hub_tracking =
+        crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(&app_handle);
     let deletion = message_service::truncate_history_after_message_with_outbox(
         &db_state,
         &key,

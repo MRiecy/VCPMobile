@@ -175,7 +175,8 @@ impl SettingsState {
     where
         F: FnOnce(Arc<Settings>, Arc<ConfigSnapshot>, bool) + Send + 'static,
     {
-        self.replace_domains(db, BTreeMap::new(), on_committed).await
+        self.replace_domains(db, BTreeMap::new(), on_committed)
+            .await
     }
 
     async fn mutate<F>(
@@ -220,44 +221,48 @@ impl SettingsState {
         let current = Arc::new(project_records(&records)?);
 
         let (writes, is_internal_replace) = match request {
-            ConfigMutation::Update(request) => match prepare_update(&records, &current.snapshot, request)? {
-                PreparedUpdate::Rejected(issues) => {
-                    transaction.commit().await?;
-                    *self.inner.cache.write().await = Some(current.clone());
-                    drop(guard);
-                    if normalized {
-                        on_committed(
-                            previous_settings.unwrap_or_else(|| current.settings.clone()),
-                            current.snapshot.clone(),
-                            false,
-                        );
+            ConfigMutation::Update(request) => {
+                match prepare_update(&records, &current.snapshot, request)? {
+                    PreparedUpdate::Rejected(issues) => {
+                        transaction.commit().await?;
+                        *self.inner.cache.write().await = Some(current.clone());
+                        drop(guard);
+                        if normalized {
+                            on_committed(
+                                previous_settings.unwrap_or_else(|| current.settings.clone()),
+                                current.snapshot.clone(),
+                                false,
+                            );
+                        }
+                        return Ok(ConfigSaveResult::Rejected { issues });
                     }
-                    return Ok(ConfigSaveResult::Rejected { issues });
-                }
-                PreparedUpdate::Conflict(conflicts) => {
-                    transaction.commit().await?;
-                    *self.inner.cache.write().await = Some(current.clone());
-                    drop(guard);
-                    if normalized {
-                        on_committed(
-                            previous_settings.unwrap_or_else(|| current.settings.clone()),
-                            current.snapshot.clone(),
-                            false,
-                        );
+                    PreparedUpdate::Conflict(conflicts) => {
+                        transaction.commit().await?;
+                        *self.inner.cache.write().await = Some(current.clone());
+                        drop(guard);
+                        if normalized {
+                            on_committed(
+                                previous_settings.unwrap_or_else(|| current.settings.clone()),
+                                current.snapshot.clone(),
+                                false,
+                            );
+                        }
+                        return Ok(ConfigSaveResult::Conflict {
+                            snapshot: current.snapshot.as_ref().clone(),
+                            conflicts,
+                        });
                     }
-                    return Ok(ConfigSaveResult::Conflict {
-                        snapshot: current.snapshot.as_ref().clone(),
-                        conflicts,
-                    });
+                    PreparedUpdate::Ready(writes) => (writes, false),
                 }
-                PreparedUpdate::Ready(writes) => (writes, false),
-            },
+            }
             ConfigMutation::ReplaceDomains(replacements) => {
                 let mut writes = Vec::new();
                 for (domain, raw) in replacements {
                     let next = normalize_domain(domain, &raw);
                     let existing = records.get(&domain);
-                    if existing.is_some_and(|r| r.value == next && r.schema_version == domain.schema_version()) {
+                    if existing.is_some_and(|r| {
+                        r.value == next && r.schema_version == domain.schema_version()
+                    }) {
                         continue;
                     }
                     let revision = existing
@@ -813,9 +818,9 @@ mod tests {
     async fn patch_validation_field_merge_and_stale_writer_conflicts() {
         {
             let db = database().await;
-        let state = SettingsState::new();
-        let base = state.read_snapshot(&db).await.unwrap();
-        let after = saved(
+            let state = SettingsState::new();
+            let base = state.read_snapshot(&db).await.unwrap();
+            let after = saved(
             save(
                 &state,
                 &db,
@@ -827,115 +832,50 @@ mod tests {
             )
             .await,
         );
-        assert_eq!(
-            after.data.voice.asr.stream,
-            Settings::default().voice.asr.stream
-        );
-        assert_eq!(
-            after.data.voice.tts.mode,
-            super::super::VoiceTtsMode::Builtin
-        );
-        assert_eq!(after.data.voice.guidance.rules, "valid sibling");
+            assert_eq!(
+                after.data.voice.asr.stream,
+                Settings::default().voice.asr.stream
+            );
+            assert_eq!(
+                after.data.voice.tts.mode,
+                super::super::VoiceTtsMode::Builtin
+            );
+            assert_eq!(after.data.voice.guidance.rules, "valid sibling");
 
-        let invalid = DomainPatch {
-            domain: ConfigDomain::Server,
-            expected_revision: after.domains[&ConfigDomain::Server].revision.clone(),
-            changes: json!({"arbitrary":"private-input"})
-                .as_object()
+            let invalid = DomainPatch {
+                domain: ConfigDomain::Server,
+                expected_revision: after.domains[&ConfigDomain::Server].revision.clone(),
+                changes: json!({"arbitrary":"private-input"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                base_values: Map::new(),
+            };
+            let result = save(
+                &state,
+                &db,
+                vec![
+                    invalid,
+                    patch(
+                        &after,
+                        ConfigDomain::Identity,
+                        json!({"userName":"must-not-commit"}),
+                    ),
+                ],
+            )
+            .await;
+            assert!(matches!(result, ConfigSaveResult::Rejected { .. }));
+            assert!(!serde_json::to_string(&result)
                 .unwrap()
-                .clone(),
-            base_values: Map::new(),
-        };
-        let result = save(
-            &state,
-            &db,
-            vec![
-                invalid,
-                patch(
-                    &after,
-                    ConfigDomain::Identity,
-                    json!({"userName":"must-not-commit"}),
-                ),
-            ],
-        )
-        .await;
-        assert!(matches!(result, ConfigSaveResult::Rejected { .. }));
-        assert!(!serde_json::to_string(&result)
-            .unwrap()
-            .contains("private-input"));
-        assert_eq!(state.read_snapshot(&db).await.unwrap(), after);
+                .contains("private-input"));
+            assert_eq!(state.read_snapshot(&db).await.unwrap(), after);
         }
 
         {
             let db = database().await;
-        let state = SettingsState::new();
-        let base = state.read_snapshot(&db).await.unwrap();
-        let first = saved(
-            save(
-                &state,
-                &db,
-                vec![patch(
-                    &base,
-                    ConfigDomain::Server,
-                    json!({"url":"https://one.test"}),
-                )],
-            )
-            .await,
-        );
-        let merged = saved(
-            save(
-                &state,
-                &db,
-                vec![patch(
-                    &base,
-                    ConfigDomain::Server,
-                    json!({"apiKey":"new-token"}),
-                )],
-            )
-            .await,
-        );
-        assert_eq!(merged.data.server.url, "https://one.test");
-        assert_eq!(merged.data.server.api_key, "new-token");
-        assert_ne!(
-            first.domains[&ConfigDomain::Server].revision,
-            merged.domains[&ConfigDomain::Server].revision
-        );
-        let result = save(
-            &state,
-            &db,
-            vec![
-                patch(
-                    &base,
-                    ConfigDomain::Identity,
-                    json!({"userName":"must-not-commit"}),
-                ),
-                patch(
-                    &base,
-                    ConfigDomain::Server,
-                    json!({"url":"https://two.test"}),
-                ),
-            ],
-        )
-        .await;
-        match result {
-            ConfigSaveResult::Conflict {
-                conflicts,
-                snapshot,
-            } => {
-                assert_eq!(conflicts.len(), 1);
-                assert_eq!(conflicts[0].field, "url");
-                assert_eq!(snapshot.data.server.url, "https://one.test");
-                assert_eq!(
-                    snapshot.data.identity.user_name,
-                    base.data.identity.user_name
-                );
-            }
-            other => panic!("expected field conflict, got {other:?}"),
-        }
-        assert_eq!(state.read_snapshot(&db).await.unwrap(), merged);
-        // Replaying a stale update whose intended value already exists is safe.
-        assert_eq!(
-            saved(
+            let state = SettingsState::new();
+            let base = state.read_snapshot(&db).await.unwrap();
+            let first = saved(
                 save(
                     &state,
                     &db,
@@ -945,48 +885,113 @@ mod tests {
                         json!({"url":"https://one.test"}),
                     )],
                 )
-                .await
-            ),
-            merged
-        );
-
-        // Normalized configuration still protects newer edits from stale writers
-        sqlx::query("UPDATE config_domains SET value=? WHERE domain='voice'")
-            .bind(r#"{"vad":"broken-group","guidance":{"rules":"原来的规则"}}"#)
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        let state_a = SettingsState::new();
-        let base_a = state_a.read_snapshot(&db).await.unwrap();
-        let stale_req = patch(
-            &base_a,
-            ConfigDomain::Voice,
-            json!({"guidance.rules":"stale draft"}),
-        );
-        let state_b = SettingsState::new();
-        let newer = saved(
-            save(
-                &state_b,
+                .await,
+            );
+            let merged = saved(
+                save(
+                    &state,
+                    &db,
+                    vec![patch(
+                        &base,
+                        ConfigDomain::Server,
+                        json!({"apiKey":"new-token"}),
+                    )],
+                )
+                .await,
+            );
+            assert_eq!(merged.data.server.url, "https://one.test");
+            assert_eq!(merged.data.server.api_key, "new-token");
+            assert_ne!(
+                first.domains[&ConfigDomain::Server].revision,
+                merged.domains[&ConfigDomain::Server].revision
+            );
+            let result = save(
+                &state,
                 &db,
-                vec![patch(
-                    &base_a,
-                    ConfigDomain::Voice,
-                    json!({"guidance.rules":"另一个操作保存的规则"}),
-                )],
+                vec![
+                    patch(
+                        &base,
+                        ConfigDomain::Identity,
+                        json!({"userName":"must-not-commit"}),
+                    ),
+                    patch(
+                        &base,
+                        ConfigDomain::Server,
+                        json!({"url":"https://two.test"}),
+                    ),
+                ],
             )
-            .await,
-        );
-        match save(&state_a, &db, vec![stale_req]).await {
-            ConfigSaveResult::Conflict {
-                snapshot,
-                conflicts,
-            } => {
-                assert_eq!(conflicts[0].field, "guidance.rules");
-                assert_eq!(conflicts[0].code, "fieldConflict");
-                assert_eq!(snapshot, newer);
+            .await;
+            match result {
+                ConfigSaveResult::Conflict {
+                    conflicts,
+                    snapshot,
+                } => {
+                    assert_eq!(conflicts.len(), 1);
+                    assert_eq!(conflicts[0].field, "url");
+                    assert_eq!(snapshot.data.server.url, "https://one.test");
+                    assert_eq!(
+                        snapshot.data.identity.user_name,
+                        base.data.identity.user_name
+                    );
+                }
+                other => panic!("expected field conflict, got {other:?}"),
             }
-            other => panic!("expected field conflict, got {other:?}"),
-        }
+            assert_eq!(state.read_snapshot(&db).await.unwrap(), merged);
+            // Replaying a stale update whose intended value already exists is safe.
+            assert_eq!(
+                saved(
+                    save(
+                        &state,
+                        &db,
+                        vec![patch(
+                            &base,
+                            ConfigDomain::Server,
+                            json!({"url":"https://one.test"}),
+                        )],
+                    )
+                    .await
+                ),
+                merged
+            );
+
+            // Normalized configuration still protects newer edits from stale writers
+            sqlx::query("UPDATE config_domains SET value=? WHERE domain='voice'")
+                .bind(r#"{"vad":"broken-group","guidance":{"rules":"原来的规则"}}"#)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            let state_a = SettingsState::new();
+            let base_a = state_a.read_snapshot(&db).await.unwrap();
+            let stale_req = patch(
+                &base_a,
+                ConfigDomain::Voice,
+                json!({"guidance.rules":"stale draft"}),
+            );
+            let state_b = SettingsState::new();
+            let newer = saved(
+                save(
+                    &state_b,
+                    &db,
+                    vec![patch(
+                        &base_a,
+                        ConfigDomain::Voice,
+                        json!({"guidance.rules":"另一个操作保存的规则"}),
+                    )],
+                )
+                .await,
+            );
+            match save(&state_a, &db, vec![stale_req]).await {
+                ConfigSaveResult::Conflict {
+                    snapshot,
+                    conflicts,
+                } => {
+                    assert_eq!(conflicts[0].field, "guidance.rules");
+                    assert_eq!(conflicts[0].code, "fieldConflict");
+                    assert_eq!(snapshot, newer);
+                }
+                other => panic!("expected field conflict, got {other:?}"),
+            }
         }
     }
     #[tokio::test]
@@ -1070,7 +1075,11 @@ mod tests {
             save(
                 &state,
                 &db,
-                vec![patch(&ok, ConfigDomain::Hub, json!({"standaloneMode": true}))],
+                vec![patch(
+                    &ok,
+                    ConfigDomain::Hub,
+                    json!({"standaloneMode": true}),
+                )],
             )
             .await,
         );

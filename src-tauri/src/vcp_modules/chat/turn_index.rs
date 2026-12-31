@@ -396,10 +396,11 @@ pub(crate) async fn query_topic_turn_index(
     }
 
     // Offload heavy 16-regex protocol/Markdown stripping onto Tokio's blocking pool (Rust R3).
-    let index =
-        tokio::task::spawn_blocking(move || build_turn_index_from_segments(segment_rows, fully_synced))
-            .await
-            .map_err(|e| format!("轮次目录构建任务异常: {e}"))?;
+    let index = tokio::task::spawn_blocking(move || {
+        build_turn_index_from_segments(segment_rows, fully_synced)
+    })
+    .await
+    .map_err(|e| format!("轮次目录构建任务异常: {e}"))?;
 
     turn_index_cache()
         .lock()

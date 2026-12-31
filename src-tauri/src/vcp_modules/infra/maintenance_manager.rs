@@ -675,14 +675,13 @@ pub(crate) async fn purge_soft_deleted_records(
 
     let (purged_messages, purged_topics, purged_agents, purged_groups, purged_avatars) =
         if protection.is_empty {
-            let pm = sqlx::query(
-                "DELETE FROM messages WHERE deleted_at IS NOT NULL AND deleted_at < ?",
-            )
-            .bind(threshold)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?
-            .rows_affected();
+            let pm =
+                sqlx::query("DELETE FROM messages WHERE deleted_at IS NOT NULL AND deleted_at < ?")
+                    .bind(threshold)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .rows_affected();
 
             let pt = sqlx::query(
                 "DELETE FROM topics
@@ -728,14 +727,13 @@ pub(crate) async fn purge_soft_deleted_records(
             .map_err(|e| e.to_string())?
             .rows_affected();
 
-            let pav = sqlx::query(
-                "DELETE FROM avatars WHERE deleted_at IS NOT NULL AND deleted_at < ?",
-            )
-            .bind(threshold)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?
-            .rows_affected();
+            let pav =
+                sqlx::query("DELETE FROM avatars WHERE deleted_at IS NOT NULL AND deleted_at < ?")
+                    .bind(threshold)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .rows_affected();
 
             (pm, pt, pa, pg, pav)
         } else {

@@ -691,8 +691,7 @@ impl HubRuntime {
             let mut rx = self.subscribe_state();
             let _ = tokio::time::timeout(Duration::from_millis(1500), async {
                 loop {
-                    if rx.borrow_and_update().connection_state
-                        != HubConnectionState::HubReconciling
+                    if rx.borrow_and_update().connection_state != HubConnectionState::HubReconciling
                     {
                         break;
                     }
@@ -975,17 +974,19 @@ impl HubRuntime {
             if let Ok(auth_val) = HeaderValue::from_str(&format!("Bearer {}", client.token())) {
                 request.headers_mut().insert("Authorization", auth_val);
             } else {
-                self.on_auth_rejected(
-                    &app,
-                    generation,
-                    "中枢访问令牌包含非法字符".to_string(),
-                )
-                .await;
+                self.on_auth_rejected(&app, generation, "中枢访问令牌包含非法字符".to_string())
+                    .await;
                 continue 'outer;
             }
 
-            self.set_non_online_state(&app, generation, HubConnectionState::HubReconciling, None, None)
-                .await;
+            self.set_non_online_state(
+                &app,
+                generation,
+                HubConnectionState::HubReconciling,
+                None,
+                None,
+            )
+            .await;
 
             let connect_res = tokio::select! {
                 biased;

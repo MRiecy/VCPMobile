@@ -92,8 +92,7 @@ impl PersistentWorker {
 fn open_hub_rusqlite_connection(db_path: &Path) -> Result<Connection, String> {
     let _scope = db_health::MainRusqliteScope::enter();
     db_health::ensure_writable()?;
-    let conn =
-        Connection::open(db_path).map_err(|e| format!("打开 Hub rusqlite 连接失败: {e}"))?;
+    let conn = Connection::open(db_path).map_err(|e| format!("打开 Hub rusqlite 连接失败: {e}"))?;
     db_health::protect_rusqlite(&conn)
         .map_err(|e| format!("配置 Hub rusqlite 健康保护失败: {e}"))?;
     conn.busy_timeout(Duration::from_secs(5))
@@ -168,7 +167,12 @@ impl HubWriteExecutor {
         F: FnOnce(&Transaction<'_>) -> Result<TxControl<T>, String> + Send + 'static,
     {
         db_health::ensure_writable()?;
-        let mut lease = self.inner.db.write_coordinator().acquire_lease(operation).await;
+        let mut lease = self
+            .inner
+            .db
+            .write_coordinator()
+            .acquire_lease(operation)
+            .await;
         db_health::ensure_writable()?;
 
         let started = Instant::now();

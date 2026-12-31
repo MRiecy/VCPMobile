@@ -84,7 +84,7 @@ enum PostCommitEmit {
 }
 
 enum CompleteRowOutcome {
-    Committed(Option<PostCommitEmit>),
+    Committed(Option<Box<PostCommitEmit>>),
     GenerationExpired,
 }
 
@@ -94,7 +94,10 @@ struct ActiveScopeGuard {
 }
 
 impl ActiveScopeGuard {
-    fn try_register(active_scopes: &Arc<StdMutex<HashSet<String>>>, scope_key: &str) -> Option<Self> {
+    fn try_register(
+        active_scopes: &Arc<StdMutex<HashSet<String>>>,
+        scope_key: &str,
+    ) -> Option<Self> {
         let mut guard = active_scopes.lock().unwrap_or_else(|e| e.into_inner());
         if guard.insert(scope_key.to_string()) {
             Some(Self {
@@ -148,10 +151,7 @@ impl OutboxEngine {
 
     /// Leak-free per-scope mutex lookup backed by `Weak<Mutex<()>>`.
     fn scope_lock(&self, scope_key: &str) -> Arc<Mutex<()>> {
-        let mut map = self
-            .scope_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.scope_locks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(scope_key).and_then(Weak::upgrade) {
             return existing;
         }
@@ -304,11 +304,7 @@ impl OutboxEngine {
 
     /// Select ready scopes using true `MIN(seq)` scope heads and SQL owner-before-topic
     /// enforcement with zero `LIMIT 16` starvation.
-    async fn pick_ready_scopes(
-        &self,
-        pool: &SqlitePool,
-        now: i64,
-    ) -> Result<Vec<String>, String> {
+    async fn pick_ready_scopes(&self, pool: &SqlitePool, now: i64) -> Result<Vec<String>, String> {
         let candidate_scopes: Vec<String> = sqlx::query_scalar(
             "WITH scope_heads AS (
                  SELECT scope_key, MIN(seq) AS head_seq
@@ -335,10 +331,7 @@ impl OutboxEngine {
         .await
         .map_err(|e| e.to_string())?;
 
-        let active = self
-            .active_scopes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let active = self.active_scopes.lock().unwrap_or_else(|e| e.into_inner());
         let mut selected = Vec::with_capacity(MAX_CONCURRENT_SCOPES);
         for scope_key in candidate_scopes {
             if active.contains(&scope_key) {
@@ -509,9 +502,7 @@ impl OutboxEngine {
                         let _nested_active =
                             ActiveScopeGuard::try_register(&self.active_scopes, &src_scope);
                         let res = Box::pin(self.drain_single_scope(
-                            app,
-                            runtime,
-                            &src_scope,
+                            app, runtime, &src_scope,
                             true, // Always force_immediate across topic.branch barrier
                             cancel,
                         ))
@@ -572,7 +563,11 @@ impl OutboxEngine {
             // Cross-scope causal barrier 2: `owner.delete` blocks until all currently
             // `inflight` child topic scopes complete so in-flight topic HTTP writes cannot
             // race with or resurrect after `DELETE /hub/owners/...`.
-            if parsed_payload.op_type().spec().waits_for_inflight_child_topics {
+            if parsed_payload
+                .op_type()
+                .spec()
+                .waits_for_inflight_child_topics
+            {
                 if let Err(err) = self
                     .wait_inflight_child_topics(
                         db,
@@ -636,7 +631,7 @@ impl OutboxEngine {
                     {
                         Ok(CompleteRowOutcome::Committed(post_emit)) => {
                             if let Some(emit) = post_emit {
-                                self.emit_post_commit_events(app, runtime, emit).await;
+                                self.emit_post_commit_events(app, runtime, *emit).await;
                             }
                             completed_any = true;
                         }
@@ -1223,7 +1218,7 @@ impl OutboxEngine {
             &row.owner_id,
             &row.topic_id,
         );
-        Ok(CompleteRowOutcome::Committed(emit))
+        Ok(CompleteRowOutcome::Committed(emit.map(Box::new)))
     }
 
     async fn emit_post_commit_events(
@@ -1655,7 +1650,8 @@ impl OutboxEngine {
 }
 
 fn jittered_backoff_ms(retry_count: i32) -> i64 {
-    let base = (INITIAL_BACKOFF_MS.saturating_mul(1_i64 << retry_count.min(10))).min(MAX_BACKOFF_MS);
+    let base =
+        (INITIAL_BACKOFF_MS.saturating_mul(1_i64 << retry_count.min(10))).min(MAX_BACKOFF_MS);
     let factor: f64 = rand::thread_rng().gen_range(0.8..=1.2);
     ((base as f64) * factor).round().max(100.0) as i64
 }
@@ -1851,7 +1847,10 @@ mod tests {
         .unwrap();
         tx.commit().await.unwrap();
 
-        assert_eq!(outcome.promoted, 1, "soft-deleted row a1 must NOT be promoted");
+        assert_eq!(
+            outcome.promoted, 1,
+            "soft-deleted row a1 must NOT be promoted"
+        );
         assert!(
             outcome.compensation_enqueued,
             "mid-flight soft-deleted row a1 must record compensating message.delete"
@@ -1863,12 +1862,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(compensating_op, "message.delete");
-        let (a1_origin, a1_ord): (String, Option<i64>) = sqlx::query_as(
-            "SELECT sync_origin, remote_ordinal FROM messages WHERE msg_id = 'a1'",
-        )
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
+        let (a1_origin, a1_ord): (String, Option<i64>) =
+            sqlx::query_as("SELECT sync_origin, remote_ordinal FROM messages WHERE msg_id = 'a1'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
         assert_eq!(a1_origin, "local");
         assert_eq!(a1_ord, None);
 

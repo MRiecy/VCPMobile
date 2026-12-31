@@ -249,9 +249,8 @@ pub fn validate_vcp_mobile_cli_request(
         .find(|field| field.key == "action")
         .map(|field| field.value.trim())
         .unwrap_or("run");
-    let allowed_fields = allowed_fields(action_name).ok_or_else(|| {
-        VcpCliProtocolError::invalid("action", "expected run|poll|cancel|list")
-    })?;
+    let allowed_fields = allowed_fields(action_name)
+        .ok_or_else(|| VcpCliProtocolError::invalid("action", "expected run|poll|cancel|list"))?;
 
     let mut values = HashMap::<&str, &str>::new();
     let mut duplicates = HashSet::<&str>::new();
@@ -323,9 +322,8 @@ pub(crate) fn validate_distributed_vcp_cli_args(
             ));
         }
     };
-    let allowed = allowed_fields(&action_name).ok_or_else(|| {
-        VcpCliProtocolError::invalid("action", "expected run|poll|cancel|list")
-    })?;
+    let allowed = allowed_fields(&action_name)
+        .ok_or_else(|| VcpCliProtocolError::invalid("action", "expected run|poll|cancel|list"))?;
 
     let mut fields = Vec::with_capacity(object.len().saturating_add(1));
     if !object.contains_key("tool_name") {

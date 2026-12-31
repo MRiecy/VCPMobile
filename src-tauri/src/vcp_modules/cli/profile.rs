@@ -108,8 +108,8 @@ impl std::error::Error for ProfileValidationError {}
 
 /// 读取编译期内置的 runtime profile，并做最基本的非空与数值合法性检查。
 pub fn embedded_command_profile() -> Result<VcpCliCommandProfile, ProfileValidationError> {
-    let profile: VcpCliCommandProfile =
-        serde_json::from_str(EMBEDDED_COMMAND_PROFILE_JSON).map_err(|error| {
+    let profile: VcpCliCommandProfile = serde_json::from_str(EMBEDDED_COMMAND_PROFILE_JSON)
+        .map_err(|error| {
             ProfileValidationError::new(
                 ProfileValidationErrorKind::InvalidJson,
                 "embeddedCommandProfile",

@@ -158,7 +158,10 @@ impl HubEventEmitter {
     ) -> HubStatusSnapshot {
         snapshot.status_revision = self.next_status_revision();
         {
-            let mut guard = self.latest_status.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .latest_status
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             *guard = snapshot.clone();
         }
         if is_app_in_foreground(app) {
@@ -171,7 +174,10 @@ impl HubEventEmitter {
     /// when in foreground.
     pub fn publish_bulk_progress<R: Runtime>(&self, app: &AppHandle<R>, progress: HubBulkProgress) {
         {
-            let mut guard = self.latest_status.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .latest_status
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             guard.bulk = progress.clone();
         }
         if is_app_in_foreground(app) {

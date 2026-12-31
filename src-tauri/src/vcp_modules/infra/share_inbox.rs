@@ -72,7 +72,8 @@ impl ShareInboxState {
         share_attachment_hashes(share)
             .iter()
             .any(|item| item.eq_ignore_ascii_case(hash))
-    }}
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

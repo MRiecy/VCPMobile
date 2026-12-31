@@ -2,3 +2,5 @@ allowBuilds: {}
 overrides:
   # GHSA-ghv9-86vm-4v8m: cross-spawn <7.1.0 command injection (eslint chain, dev-only)
   cross-spawn: ^7.1.0
+  # GHSA-37g9-w4hg-h9qr / GHSA-rx28-c24h-x234 / GHSA-w7p6-25gg-jppr / GHSA-8862-65x6-997w / GHSA-25qv-j4h4-x525: ws <8.23.4 DoS (happy-dom chain, dev-only)
+  ws: ^8.23.4

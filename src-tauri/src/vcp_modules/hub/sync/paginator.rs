@@ -910,7 +910,11 @@ async fn fetch_paged_with_empty_retry(
 // Read-Only SQLite Helpers
 // ============================================================================
 
-async fn message_exists_live(pool: &SqlitePool, key: &TopicKey, msg_id: &str) -> Result<bool, String> {
+async fn message_exists_live(
+    pool: &SqlitePool,
+    key: &TopicKey,
+    msg_id: &str,
+) -> Result<bool, String> {
     sqlx::query_scalar(
         "SELECT EXISTS(
              SELECT 1 FROM messages

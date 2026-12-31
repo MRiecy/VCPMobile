@@ -410,9 +410,7 @@ impl TopicSyncScheduler {
                 NextWork::Park => {
                     let detached = {
                         let q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        q.session
-                            .as_ref()
-                            .is_none_or(|s| s.cancel.is_cancelled())
+                        q.session.as_ref().is_none_or(|s| s.cancel.is_cancelled())
                     };
                     if detached {
                         let mut p = self.inner.progress.write().await;
@@ -437,10 +435,13 @@ impl TopicSyncScheduler {
                     key,
                     cancel,
                 } => {
-                    let needs = find_pending_bulk_topics(&self.inner.pool, Some(std::slice::from_ref(&key)))
-                        .await
-                        .map(|v| !v.is_empty())
-                        .unwrap_or(false);
+                    let needs = find_pending_bulk_topics(
+                        &self.inner.pool,
+                        Some(std::slice::from_ref(&key)),
+                    )
+                    .await
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false);
                     if needs && !cancel.is_cancelled() {
                         let local_progress = Arc::new(RwLock::new(HubBulkProgress::default()));
                         let emit_app = app.clone();
@@ -501,7 +502,9 @@ impl TopicSyncScheduler {
                                 .queue
                                 .lock()
                                 .ok()
-                                .and_then(|g| g.observed_active_topic.as_ref().map(|k| k == committed_key))
+                                .and_then(|g| {
+                                    g.observed_active_topic.as_ref().map(|k| k == committed_key)
+                                })
                                 .unwrap_or(false);
                             if is_observed {
                                 emitter.emit(
@@ -552,7 +555,9 @@ impl TopicSyncScheduler {
                                 .queue
                                 .lock()
                                 .ok()
-                                .and_then(|g| g.observed_active_topic.as_ref().map(|k| k == committed_key))
+                                .and_then(|g| {
+                                    g.observed_active_topic.as_ref().map(|k| k == committed_key)
+                                })
                                 .unwrap_or(false);
                             if is_observed {
                                 commit_emitter.emit(

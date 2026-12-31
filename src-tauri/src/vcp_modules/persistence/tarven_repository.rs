@@ -8,10 +8,12 @@ use log::warn;
 use sqlx::{sqlite::SqliteRow, Pool, Row, Sqlite};
 use std::collections::{HashMap, HashSet};
 
-const USER_RULE_QUERY: &str = "SELECT id,name,rule_type,content,scope,wrap,role,depth,position,sort_order \
+const USER_RULE_QUERY: &str =
+    "SELECT id,name,rule_type,content,scope,wrap,role,depth,position,sort_order \
     FROM tarven_rules ORDER BY sort_order ASC, created_at ASC";
 
-const OFFICIAL_OVERRIDE_QUERY: &str = "SELECT preset_id,name,rule_type,content,scope,wrap,role,depth,position \
+const OFFICIAL_OVERRIDE_QUERY: &str =
+    "SELECT preset_id,name,rule_type,content,scope,wrap,role,depth,position \
     FROM tarven_official_overrides";
 
 fn validate_owner_type(owner_type: &str) -> Result<(), String> {
@@ -69,10 +71,7 @@ fn decode_user_rule_row(row: &SqliteRow) -> Result<TarvenRule, String> {
     Ok(rule)
 }
 
-fn decode_official_override_row(
-    row: &SqliteRow,
-    base: &TarvenRule,
-) -> Result<TarvenRule, String> {
+fn decode_official_override_row(row: &SqliteRow, base: &TarvenRule) -> Result<TarvenRule, String> {
     let mut rule = TarvenRule {
         id: base.id.clone(),
         name: stored_field(row, "name", base.name.clone())?,
@@ -154,7 +153,9 @@ pub(crate) async fn list_rules_for_owner(
     owner: Option<(&str, &str)>,
 ) -> Result<Vec<TarvenRule>, String> {
     let normalized_owner = match owner {
-        Some((owner_type, owner_id)) if !owner_type.trim().is_empty() && !owner_id.trim().is_empty() => {
+        Some((owner_type, owner_id))
+            if !owner_type.trim().is_empty() && !owner_id.trim().is_empty() =>
+        {
             let owner_type = owner_type.trim();
             let owner_id = owner_id.trim();
             validate_owner_type(owner_type)?;
@@ -186,7 +187,10 @@ pub(crate) async fn list_rules_for_owner(
     let mut combined = Vec::with_capacity(presets.len() + user_rules.len());
 
     for base in presets {
-        let mut rule = overrides.get(&base.id).cloned().unwrap_or_else(|| base.clone());
+        let mut rule = overrides
+            .get(&base.id)
+            .cloned()
+            .unwrap_or_else(|| base.clone());
         let applicable = is_scope_applicable(&rule.scope, owner_type_opt);
         rule.is_applicable = applicable;
         rule.is_enabled = applicable && enabled_ids.contains(&rule.id);
@@ -282,7 +286,8 @@ pub(crate) async fn fetch_active_rules_for_owner(
 
         for row in &rows {
             let mut rule = decode_user_rule_row(row)?;
-            if !is_official_preset_id(&rule.id) && is_scope_applicable(&rule.scope, Some(owner_type))
+            if !is_official_preset_id(&rule.id)
+                && is_scope_applicable(&rule.scope, Some(owner_type))
             {
                 rule.is_applicable = true;
                 rule.is_enabled = true;
@@ -493,13 +498,12 @@ pub(crate) async fn set_owner_rule_enabled(
     }
 
     let effective_scope: String = if let Some(base) = find_official_preset(rule_id) {
-        let override_scope: Option<String> = sqlx::query_scalar(
-            "SELECT scope FROM tarven_official_overrides WHERE preset_id = ?",
-        )
-        .bind(rule_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| format!("校验官方预设作用域失败: {e}"))?;
+        let override_scope: Option<String> =
+            sqlx::query_scalar("SELECT scope FROM tarven_official_overrides WHERE preset_id = ?")
+                .bind(rule_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("校验官方预设作用域失败: {e}"))?;
         override_scope.unwrap_or_else(|| base.scope.clone())
     } else {
         sqlx::query_scalar("SELECT scope FROM tarven_rules WHERE id = ?")
@@ -532,10 +536,7 @@ pub(crate) async fn set_owner_rule_enabled(
     Ok(())
 }
 
-pub(crate) async fn reorder_user_rules(
-    db: &DbState,
-    rule_ids: &[String],
-) -> Result<(), String> {
+pub(crate) async fn reorder_user_rules(db: &DbState, rule_ids: &[String]) -> Result<(), String> {
     let now = Local::now().timestamp_millis();
     let mut tx = db.write_transaction("context.rule.reorder").await?;
     let mut user_order: i32 = 0;

@@ -107,7 +107,10 @@ async fn resolve_local_plugin_prompts(
         let vcp_prompt = if references_vcp_token
             && (!summary.commands.is_empty() || summary.plugin_type != "static")
         {
-            match plugin_host.render_plugin_vcp_prompt(app, &summary.name).await {
+            match plugin_host
+                .render_plugin_vcp_prompt(app, &summary.name)
+                .await
+            {
                 Ok(prompt) => prompt,
                 Err(err) => {
                     log::warn!(
@@ -342,9 +345,7 @@ fn is_line_leading_blank_for_tool_result(text: &str, index: usize) -> bool {
             if let Some(after_role) = after_end.strip_prefix("ROLE_DIVIDE_") {
                 if let Some(end) = after_role.find("]>>>") {
                     if !after_role[..end].is_empty()
-                        && after_role[..end]
-                            .bytes()
-                            .all(|b| b.is_ascii_uppercase())
+                        && after_role[..end].bytes().all(|b| b.is_ascii_uppercase())
                     {
                         prefix = &after_role[end + 4..];
                         continue;
@@ -554,8 +555,7 @@ fn is_tool_result_hidden(raw: &str) -> bool {
             let v = val.trim_start_matches([' ', '\t']);
             if v.starts_with("隐藏")
                 || v.starts_with("否")
-                || v.get(..6)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("hidden"))
+                || v.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("hidden"))
                 || v.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("false"))
             {
                 return true;

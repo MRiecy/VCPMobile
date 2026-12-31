@@ -77,9 +77,7 @@ pub enum PageApplyOutcome {
     },
     /// Incremental or Older/Newer hit historyReset / tooManyChanges; local remote cache
     /// was already purged and reset to `Empty` in this transaction. Caller should fall back.
-    ResetAndFallback {
-        history_reset: bool,
-    },
+    ResetAndFallback { history_reset: bool },
     /// Skipped cleanly (rolled back without commit) due to stale version/seq or destructive shield.
     SkippedStaleOrShielded,
     /// Per-topic destructive gen changed while HTTP was in flight (rolled back; caller retries).
@@ -164,7 +162,8 @@ pub async fn read_hub_topic_cache_record(
     let Some(row) = row else {
         return Ok(None);
     };
-    let remote_msg_count: Option<i64> = row.try_get("remote_msg_count").map_err(|e| e.to_string())?;
+    let remote_msg_count: Option<i64> =
+        row.try_get("remote_msg_count").map_err(|e| e.to_string())?;
     let Some(remote_count) = remote_msg_count else {
         return Ok(None);
     };
@@ -179,7 +178,9 @@ pub async fn read_hub_topic_cache_record(
         row.try_get("around_lo").map_err(|e| e.to_string())?,
         row.try_get("around_hi").map_err(|e| e.to_string())?,
     );
-    let remote_change_seq: i64 = row.try_get("remote_change_seq").map_err(|e| e.to_string())?;
+    let remote_change_seq: i64 = row
+        .try_get("remote_change_seq")
+        .map_err(|e| e.to_string())?;
     let is_archived: i64 = row.try_get("is_archived").unwrap_or(0);
     Ok(Some(TopicCacheRecord {
         state,
@@ -272,7 +273,7 @@ pub async fn apply_topic_messages_page(
                         PageApplyOutcome::SkippedStaleOrShielded,
                     ));
                 }
-                TopicWriteGuardOutcome::Allowed(snap) => snap,
+                TopicWriteGuardOutcome::Allowed(snap) => *snap,
             };
 
             let transition_event = match mode {
@@ -397,8 +398,7 @@ pub async fn apply_topic_messages_page(
                     let remote_count = resp_owned.remote_msg_count.max(0);
                     if remote_count == 0 {
                         if !purge_before_upsert {
-                            deleted_messages +=
-                                purge_remote_messages_in_tx(tx, &key_owned, false)?;
+                            deleted_messages += purge_remote_messages_in_tx(tx, &key_owned, false)?;
                         }
                     } else {
                         let auth_range = match mode {
@@ -505,7 +505,7 @@ pub async fn apply_turn_end(
                         TurnEndApplyOutcome::SkippedStaleOrShielded,
                     ));
                 }
-                TopicWriteGuardOutcome::Allowed(snap) => snap,
+                TopicWriteGuardOutcome::Allowed(snap) => *snap,
             };
 
             let decision = decide_topic_transition(
@@ -613,7 +613,11 @@ pub async fn apply_turn_end(
                 )
                 .map_err(|e| e.to_string())?
                 .query_row(
-                    rusqlite::params![&key_owned.owner_type, &key_owned.owner_id, &key_owned.topic_id],
+                    rusqlite::params![
+                        &key_owned.owner_type,
+                        &key_owned.owner_id,
+                        &key_owned.topic_id
+                    ],
                     |r| r.get(0),
                 )
                 .unwrap_or(now);
@@ -874,7 +878,7 @@ pub async fn apply_bulk_messages_batch(
                         BulkBatchApplyOutcome::SkippedStaleOrShielded,
                     ));
                 }
-                TopicWriteGuardOutcome::Allowed(snap) => snap,
+                TopicWriteGuardOutcome::Allowed(snap) => *snap,
             };
 
             let refs: Vec<&HubMessageDto> = messages.iter().collect();
@@ -907,8 +911,7 @@ pub async fn apply_bulk_finish_topic(
         .execute_tx("hub.bulk.finish", move |tx| {
             let outcome = finish_bulk_topic_in_tx(tx, &input, &cas_map, gen_registry)?;
             match &outcome {
-                BulkTopicApplyOutcome::StaleGen
-                | BulkTopicApplyOutcome::SkippedStaleOrShielded => {
+                BulkTopicApplyOutcome::StaleGen | BulkTopicApplyOutcome::SkippedStaleOrShielded => {
                     Ok(TxControl::Rollback(outcome))
                 }
                 BulkTopicApplyOutcome::Committed { .. }
@@ -980,7 +983,7 @@ fn finish_bulk_topic_in_tx(
         | TopicWriteGuardOutcome::StaleVersionOrSeq => {
             return Ok(BulkTopicApplyOutcome::SkippedStaleOrShielded);
         }
-        TopicWriteGuardOutcome::Allowed(snap) => snap,
+        TopicWriteGuardOutcome::Allowed(snap) => *snap,
     };
 
     let event = if input.incremental {
@@ -1009,13 +1012,7 @@ fn finish_bulk_topic_in_tx(
             if purge_remote {
                 purge_remote_messages_in_tx(tx, &input.key, false)?;
             }
-            persist_topic_state_in_tx(
-                tx,
-                &input.key,
-                &next_state,
-                input.topic_seq.max(0),
-                None,
-            )?;
+            persist_topic_state_in_tx(tx, &input.key, &next_state, input.topic_seq.max(0), None)?;
             recompute_topic_activity_in_tx(tx, &input.key)?;
             Ok(BulkTopicApplyOutcome::FallbackFullNeeded { history_reset })
         }
@@ -1086,13 +1083,7 @@ fn finish_bulk_topic_in_tx(
                 }
             }
 
-            persist_topic_state_in_tx(
-                tx,
-                &input.key,
-                &next_state,
-                input.topic_seq.max(0),
-                None,
-            )?;
+            persist_topic_state_in_tx(tx, &input.key, &next_state, input.topic_seq.max(0), None)?;
             recompute_topic_activity_in_tx(tx, &input.key)?;
             Ok(BulkTopicApplyOutcome::Committed {
                 written_messages,
@@ -1312,7 +1303,11 @@ pub fn purge_remote_messages_in_tx(
     let deleted = tx
         .prepare_cached(sql)
         .map_err(|e| e.to_string())?
-        .execute(rusqlite::params![&key.owner_type, &key.owner_id, &key.topic_id])
+        .execute(rusqlite::params![
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id
+        ])
         .map_err(|e| format!("清理话题远端消息缓存失败 ({}): {e}", key.topic_id))?;
     Ok(deleted)
 }
@@ -1475,7 +1470,11 @@ fn prune_remote_messages_not_in_tx(
         )
         .map_err(|e| e.to_string())?;
     let mut rows = stmt
-        .query(rusqlite::params![&key.owner_type, &key.owner_id, &key.topic_id])
+        .query(rusqlite::params![
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id
+        ])
         .map_err(|e| e.to_string())?;
     let mut stale_ids = Vec::new();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
@@ -1835,9 +1834,8 @@ pub fn upsert_hub_messages_in_tx(
         let existing = existing_msgs.get(&msg.id);
         let is_new = existing.is_none();
         let was_deleted = existing.is_some_and(|e| e.deleted_at.is_some());
-        let content_changed = existing.map_or(true, |e| e.content != msg.content || was_deleted);
-        let hash_changed =
-            existing.map_or(true, |e| e.content_hash != content_hash || was_deleted);
+        let content_changed = existing.is_none_or(|e| e.content != msg.content || was_deleted);
+        let hash_changed = existing.is_none_or(|e| e.content_hash != content_hash || was_deleted);
 
         let valid_atts: Vec<(&HubAttachmentDto, String, &str, &str, &str)> = msg
             .attachments
@@ -1903,9 +1901,9 @@ pub fn upsert_hub_messages_in_tx(
 
         let effective_updated_at = match existing {
             None => msg.updated_at.max(msg.timestamp),
-            Some(prev) if hash_changed || attachments_changed || live_refs_changed => {
-                now.max(prev.updated_at.saturating_add(1)).max(msg.updated_at)
-            }
+            Some(prev) if hash_changed || attachments_changed || live_refs_changed => now
+                .max(prev.updated_at.saturating_add(1))
+                .max(msg.updated_at),
             Some(prev) => prev.updated_at.max(msg.updated_at),
         };
 
@@ -2013,7 +2011,9 @@ pub fn upsert_hub_messages_in_tx(
         }
     }
     if !remainder.is_empty() {
-        let mut stmt = tx.prepare_cached(single_msg_sql).map_err(|e| e.to_string())?;
+        let mut stmt = tx
+            .prepare_cached(single_msg_sql)
+            .map_err(|e| e.to_string())?;
         for item in remainder {
             let mut params: Vec<&dyn ToSql> = Vec::with_capacity(16);
             push_msg_params(&mut params, key, item, &is_group_i32, &group_id_val);
@@ -2088,7 +2088,9 @@ pub fn upsert_hub_messages_in_tx(
                 .map_err(|e| format!("批量写入 Hub FTS 失败: {e}"))?;
         }
         if !fts_rem.is_empty() {
-            let mut stmt = tx.prepare_cached(single_fts_sql).map_err(|e| e.to_string())?;
+            let mut stmt = tx
+                .prepare_cached(single_fts_sql)
+                .map_err(|e| e.to_string())?;
             for (rid, id, content) in fts_rem {
                 stmt.execute(rusqlite::params![
                     rid,
@@ -2178,7 +2180,9 @@ pub fn upsert_hub_messages_in_tx(
                 .map_err(|e| format!("批量写入消息附件关联失败: {e}"))?;
         }
         if !rem.is_empty() {
-            let mut stmt = tx.prepare_cached(single_ma_sql).map_err(|e| e.to_string())?;
+            let mut stmt = tx
+                .prepare_cached(single_ma_sql)
+                .map_err(|e| e.to_string())?;
             for item in rem {
                 stmt.execute(rusqlite::params![
                     &key.owner_type,
@@ -2242,7 +2246,9 @@ pub fn upsert_hub_messages_in_tx(
                 .map_err(|e| format!("批量写入实时引用失败: {e}"))?;
         }
         if !rem.is_empty() {
-            let mut stmt = tx.prepare_cached(single_lr_sql).map_err(|e| e.to_string())?;
+            let mut stmt = tx
+                .prepare_cached(single_lr_sql)
+                .map_err(|e| e.to_string())?;
             for item in rem {
                 stmt.execute(rusqlite::params![
                     &key.owner_type,
@@ -2361,7 +2367,8 @@ const MA_UPSERT_PREFIX: &str = "INSERT INTO message_attachments (
     owner_type, owner_id, topic_id, msg_id, hash, attachment_order,
     display_name, src, status, created_at, hidden_in_context
  ) VALUES ";
-const MA_UPSERT_SUFFIX: &str = " ON CONFLICT(owner_type, owner_id, topic_id, msg_id, attachment_order) DO UPDATE SET
+const MA_UPSERT_SUFFIX: &str =
+    " ON CONFLICT(owner_type, owner_id, topic_id, msg_id, attachment_order) DO UPDATE SET
     hash = excluded.hash,
     display_name = excluded.display_name,
     src = excluded.src,
@@ -2373,7 +2380,8 @@ const LR_UPSERT_PREFIX: &str = "INSERT INTO message_live_references (
     owner_type, owner_id, topic_id, msg_id, ref_order,
     display_name, source_path, live_source, hidden_in_context
  ) VALUES ";
-const LR_UPSERT_SUFFIX: &str = " ON CONFLICT(owner_type, owner_id, topic_id, msg_id, ref_order) DO UPDATE SET
+const LR_UPSERT_SUFFIX: &str =
+    " ON CONFLICT(owner_type, owner_id, topic_id, msg_id, ref_order) DO UPDATE SET
     display_name = excluded.display_name,
     source_path = excluded.source_path,
     live_source = excluded.live_source,
@@ -2393,7 +2401,9 @@ fn full_msg_upsert_sql() -> &'static str {
 
 fn single_msg_upsert_sql() -> &'static str {
     static SQL: OnceLock<String> = OnceLock::new();
-    SQL.get_or_init(|| build_multi_row_sql(MSG_UPSERT_PREFIX, MSG_UPSERT_TUPLE, 1, MSG_UPSERT_SUFFIX))
+    SQL.get_or_init(|| {
+        build_multi_row_sql(MSG_UPSERT_PREFIX, MSG_UPSERT_TUPLE, 1, MSG_UPSERT_SUFFIX)
+    })
 }
 
 fn full_fts_insert_sql() -> &'static str {

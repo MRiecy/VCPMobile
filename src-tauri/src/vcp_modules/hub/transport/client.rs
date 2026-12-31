@@ -194,10 +194,7 @@ pub enum HubMessagesQuery {
 pub enum HubAvatarFetch {
     NotModified,
     NotFound,
-    Fetched {
-        bytes: Vec<u8>,
-        mime_type: String,
-    },
+    Fetched { bytes: Vec<u8>, mime_type: String },
 }
 
 #[derive(Debug, Clone)]
@@ -515,7 +512,13 @@ impl HubClient {
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+            .map(|s| {
+                s.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            });
         let bytes = read_body_bounded(resp, MAX_AVATAR_BYTES).await?;
         if bytes.is_empty() {
             return Err(HubClientError::Decode("头像内容为空".to_string()));
@@ -527,9 +530,7 @@ impl HubClient {
             }
             _ => match header_mime.as_deref() {
                 Some("image/png" | "image/jpeg" | "image/gif" | "image/webp") => {
-                    return Err(HubClientError::Decode(
-                        "头像内容魔数校验未通过".to_string(),
-                    ));
+                    return Err(HubClientError::Decode("头像内容魔数校验未通过".to_string()));
                 }
                 _ => {
                     return Err(HubClientError::Decode(
@@ -548,7 +549,11 @@ impl HubClient {
         timeout: Duration,
     ) -> Result<HubSearchResponse, HubClientError> {
         let url = self.endpoint_url(&["hub", "search", "messages"])?;
-        let req = self.http.post(url).headers(self.auth_headers()?).json(request);
+        let req = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(request);
         self.send_json(req, timeout).await
     }
 
@@ -668,7 +673,9 @@ impl HubClient {
         let mut headers = self.auth_headers()?;
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
-        let resp = self.send_stream(self.http.get(url).headers(headers)).await?;
+        let resp = self
+            .send_stream(self.http.get(url).headers(headers))
+            .await?;
         let total_bytes = resp.content_length();
         if let Some(len) = total_bytes {
             if len == 0 {
@@ -684,15 +691,21 @@ impl HubClient {
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+            .map(|s| {
+                s.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
             .filter(|s| !s.is_empty());
 
         let dest_owned = dest_temp_path.to_path_buf();
         let expected_hash_owned = normalized_hash.clone();
         let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(8);
 
-        let writer_handle =
-            tokio::task::spawn_blocking(move || -> Result<(u64, String), HubClientError> {
+        let writer_handle = tokio::task::spawn_blocking(
+            move || -> Result<(u64, String), HubClientError> {
                 let file = std::fs::File::create(&dest_owned).map_err(|error| {
                     HubClientError::Transport(format!("无法创建附件下载暂存文件: {error}"))
                 })?;
@@ -725,7 +738,8 @@ impl HubClient {
                     )));
                 }
                 Ok((written, computed))
-            });
+            },
+        );
 
         let feed_result: Result<(), HubClientError> = async {
             let mut downloaded: u64 = 0;
@@ -784,7 +798,11 @@ impl HubClient {
         request: &HubChatSubmitRequest,
     ) -> Result<HubChatSubmitResponse, HubClientError> {
         let url = self.endpoint_url(&["hub", "chat", "submit"])?;
-        let req = self.http.post(url).headers(self.auth_headers()?).json(request);
+        let req = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(request);
         self.send_json(req, WRITE_REQUEST_TIMEOUT).await
     }
 
@@ -793,7 +811,11 @@ impl HubClient {
         request: &HubChatStopRequest,
     ) -> Result<HubChatStopResponse, HubClientError> {
         let url = self.endpoint_url(&["hub", "chat", "stop"])?;
-        let req = self.http.post(url).headers(self.auth_headers()?).json(request);
+        let req = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(request);
         self.send_json(req, DEFAULT_REQUEST_TIMEOUT).await
     }
 
@@ -802,7 +824,11 @@ impl HubClient {
         request: &HubChatWithdrawRequest,
     ) -> Result<HubOkResponse, HubClientError> {
         let url = self.endpoint_url(&["hub", "chat", "withdraw"])?;
-        let req = self.http.post(url).headers(self.auth_headers()?).json(request);
+        let req = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(request);
         self.send_json(req, DEFAULT_REQUEST_TIMEOUT).await
     }
 
@@ -1323,9 +1349,7 @@ impl HubClient {
                     message
                 },
             },
-            StatusCode::UNPROCESSABLE_ENTITY
-                if code.as_deref() == Some("attachment_missing") =>
-            {
+            StatusCode::UNPROCESSABLE_ENTITY if code.as_deref() == Some("attachment_missing") => {
                 HubClientError::AttachmentMissing {
                     missing_hashes,
                     message: if message.is_empty() {
@@ -1559,9 +1583,7 @@ pub fn sanitize_upload_filename(raw_name: &str, hash: &str, mime_type: &str) -> 
             .map(|(idx, c)| if idx > 0 && c == '.' { '_' } else { c })
             .collect();
         let flattened_stem = flattened_stem.trim_end_matches(['.', ' ']);
-        candidate = if flattened_stem.is_empty()
-            || flattened_stem == "."
-            || flattened_stem == ".."
+        candidate = if flattened_stem.is_empty() || flattened_stem == "." || flattened_stem == ".."
         {
             let final_ext = if ext.is_empty() {
                 fallback_ext

@@ -30,7 +30,6 @@ pub use terminal::{
     resize_vcp_mobile_cli_terminal, write_vcp_mobile_cli_terminal,
 };
 pub use workspace::{
-    create_vcp_cli_workspace_dir, delete_vcp_cli_workspace_entry,
-    import_file_to_vcp_cli_workspace, list_vcp_cli_workspace, read_vcp_cli_workspace_file,
-    stage_vcp_cli_workspace_file_for_chat,
+    create_vcp_cli_workspace_dir, delete_vcp_cli_workspace_entry, import_file_to_vcp_cli_workspace,
+    list_vcp_cli_workspace, read_vcp_cli_workspace_file, stage_vcp_cli_workspace_file_for_chat,
 };

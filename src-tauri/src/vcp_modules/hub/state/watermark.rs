@@ -801,15 +801,19 @@ fn decide_slice_page(
 
     let seq_floor = current.monotonic_seq_floor();
     let forward_reset = order == VersionOrder::ForwardReset;
-    if !forward_reset && !server_history_reset && seq_floor > 0 && topic_seq > 0 && topic_seq < seq_floor
+    if !forward_reset
+        && !server_history_reset
+        && seq_floor > 0
+        && topic_seq > 0
+        && topic_seq < seq_floor
     {
         return TopicTransitionDecision::IgnoreStale;
     }
 
     let adopted = current.version().adopt(&version);
     let reset_seq_advanced = seq_floor > 0 && version.reset_seq > seq_floor;
-    let needs_reset =
-        server_history_reset || (current.has_cached_remote() && (forward_reset || reset_seq_advanced));
+    let needs_reset = server_history_reset
+        || (current.has_cached_remote() && (forward_reset || reset_seq_advanced));
 
     if needs_reset && matches!(direction, SliceDirection::Older | SliceDirection::Newer) {
         // Older/Newer ordinal cursor belonged to the pre-reset history; purge & fall back to Latest.
@@ -824,7 +828,11 @@ fn decide_slice_page(
     }
 
     if remote_count == 0 {
-        let base_seq = if needs_reset { 0 } else { current.full_synced_seq() };
+        let base_seq = if needs_reset {
+            0
+        } else {
+            current.full_synced_seq()
+        };
         return TopicTransitionDecision::Apply {
             next_state: TopicCacheState::Full {
                 version: adopted,
@@ -1021,7 +1029,11 @@ fn decide_incremental_delta(
 
     let seq_floor = current.monotonic_seq_floor();
     let forward_reset = order == VersionOrder::ForwardReset;
-    if !forward_reset && !server_history_reset && seq_floor > 0 && topic_seq > 0 && topic_seq < seq_floor
+    if !forward_reset
+        && !server_history_reset
+        && seq_floor > 0
+        && topic_seq > 0
+        && topic_seq < seq_floor
     {
         return TopicTransitionDecision::IgnoreStale;
     }
@@ -1081,9 +1093,7 @@ fn decide_incremental_delta(
             }
             // Defensive hole check: if remote grew, the delta must contain at least one appended
             // ordinal at `>= old_count` (otherwise fall back cleanly rather than creating a gap).
-            if remote_count > *old_count
-                && !incoming_ordinals.iter().any(|&o| o >= *old_count)
-            {
+            if remote_count > *old_count && !incoming_ordinals.iter().any(|&o| o >= *old_count) {
                 return TopicTransitionDecision::ResetAndFallback {
                     next_state: TopicCacheState::Empty {
                         version: adopted,
@@ -1136,9 +1146,7 @@ fn decide_incremental_delta(
                     purge_remote: true,
                 };
             }
-            if remote_count > *old_count
-                && !incoming_ordinals.iter().any(|&o| o >= *old_count)
-            {
+            if remote_count > *old_count && !incoming_ordinals.iter().any(|&o| o >= *old_count) {
                 return TopicTransitionDecision::ResetAndFallback {
                     next_state: TopicCacheState::Empty {
                         version: adopted,
@@ -1216,13 +1224,9 @@ fn decide_bulk_full(
         (Some(lo), Some(hi)) if lo > 0 || hi + 1 < remote_count => {
             let clamped = OrdinalRange::new(lo, hi).and_then(|r| r.clamp(remote_count));
             match clamped {
-                Some(r) if r.hi + 1 >= remote_count => TopicCacheState::normalize(
-                    adopted,
-                    remote_count,
-                    Some(r.lo),
-                    topic_seq,
-                    None,
-                ),
+                Some(r) if r.hi + 1 >= remote_count => {
+                    TopicCacheState::normalize(adopted, remote_count, Some(r.lo), topic_seq, None)
+                }
                 Some(r) => TopicCacheState::normalize(adopted, remote_count, None, 0, Some(r)),
                 None => TopicCacheState::Empty {
                     version: adopted,
@@ -1377,13 +1381,7 @@ fn decide_turn_end(
             } else {
                 *tail_seq
             };
-            TopicCacheState::normalize(
-                adopted,
-                next_count,
-                next_tail_lo,
-                next_tail_seq,
-                *around,
-            )
+            TopicCacheState::normalize(adopted, next_count, next_tail_lo, next_tail_seq, *around)
         }
         TopicCacheState::Empty { .. } => {
             let next_tail_lo =
@@ -1431,8 +1429,8 @@ fn decide_local_continuation_fork(
         .map_or_else(|| current.version().clone(), |v| current.version().adopt(v));
 
     if remote_count == 0 {
-        let can_advance_empty = is_new_fork_topic
-            || (!forward_reset && current.is_tail_up_to_date(remote_change_seq));
+        let can_advance_empty =
+            is_new_fork_topic || (!forward_reset && current.is_tail_up_to_date(remote_change_seq));
         let prev_seq = current.full_synced_seq();
         return TopicTransitionDecision::Apply {
             next_state: TopicCacheState::Full {
@@ -1785,7 +1783,10 @@ mod tests {
                 ..
             } => {
                 assert!(needs_refresh);
-                assert_eq!(next_state.tail_range(), Some(OrdinalRange { lo: 70, hi: 101 }));
+                assert_eq!(
+                    next_state.tail_range(),
+                    Some(OrdinalRange { lo: 70, hi: 101 })
+                );
                 assert_eq!(next_state.effective_since_seq(), Some(50));
             }
             other => panic!("expected Apply, got {other:?}"),
@@ -1833,7 +1834,10 @@ mod tests {
             } => {
                 assert!(!needs_refresh);
                 assert!(!next_state.is_fully_loaded());
-                assert_eq!(next_state.tail_range(), Some(OrdinalRange { lo: 70, hi: 101 }));
+                assert_eq!(
+                    next_state.tail_range(),
+                    Some(OrdinalRange { lo: 70, hi: 101 })
+                );
                 assert_eq!(next_state.effective_since_seq(), Some(60));
             }
             other => panic!("expected Apply, got {other:?}"),

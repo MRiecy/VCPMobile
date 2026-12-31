@@ -123,7 +123,8 @@ struct CachedUploadReceipt {
 
 pub struct HubAttachmentCoordinator {
     download_inflight: SingleFlight<String, Result<HubAttachmentDownloadResult, String>>,
-    upload_inflight: SingleFlight<UploadKey, Result<HubAttachmentUploadResponse, HubAttachmentUploadError>>,
+    upload_inflight:
+        SingleFlight<UploadKey, Result<HubAttachmentUploadResponse, HubAttachmentUploadError>>,
     uploaded_cache: StdMutex<LruCache<UploadKey, CachedUploadReceipt>>,
     upload_semaphore: Arc<Semaphore>,
 }
@@ -154,7 +155,10 @@ impl HubAttachmentCoordinator {
 
     pub fn invalidate_uploaded_hash(&self, hash: &str) {
         let normalized = hash.trim().to_ascii_lowercase();
-        let mut cache = self.uploaded_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self
+            .uploaded_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let matching_keys: Vec<UploadKey> = cache
             .iter()
             .filter(|(k, _)| k.hash == normalized)
@@ -180,7 +184,10 @@ impl HubAttachmentCoordinator {
         if key.hub_epoch.is_empty() {
             return;
         }
-        let mut cache = self.uploaded_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self
+            .uploaded_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         cache.put(
             key,
             CachedUploadReceipt {
@@ -358,8 +365,7 @@ impl HubAttachmentCoordinator {
         tokio::fs::create_dir_all(staging_dir)
             .await
             .map_err(|e| format!("无法创建附件下载暂存目录: {e}"))?;
-        let temp_path =
-            staging_dir.join(format!(".hub-dl-{hash}-{}.tmp", uuid::Uuid::new_v4()));
+        let temp_path = staging_dir.join(format!(".hub-dl-{hash}-{}.tmp", uuid::Uuid::new_v4()));
         let mut temp_guard = TempFileGuard::new(temp_path.clone());
 
         let _ = app.emit(
@@ -606,11 +612,9 @@ impl HubAttachmentCoordinator {
         display_name: &str,
         effective_mime: &str,
     ) -> Result<HubAttachmentUploadResponse, HubAttachmentUploadError> {
-        let _permit = self
-            .upload_semaphore
-            .acquire()
-            .await
-            .map_err(|_| HubAttachmentUploadError::Internal("附件上传并发控制已关闭".to_string()))?;
+        let _permit = self.upload_semaphore.acquire().await.map_err(|_| {
+            HubAttachmentUploadError::Internal("附件上传并发控制已关闭".to_string())
+        })?;
         let _ = app.emit(
             EVENT_ATTACHMENT_UPLOAD_STATUS,
             HubAttachmentUploadStatusEvent {

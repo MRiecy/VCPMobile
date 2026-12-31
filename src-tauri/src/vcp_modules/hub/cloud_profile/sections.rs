@@ -706,9 +706,11 @@ impl ProfileSection for VoiceLibrarySection {
             if !is_safe_sample_id(&sample.id) || sample.file_hash.len() != 64 {
                 continue;
             }
-            let audio_path = root
-                .join("samples")
-                .join(format!("{}.{}", sample.id, voice_sample_extension(&sample)));
+            let audio_path = root.join("samples").join(format!(
+                "{}.{}",
+                sample.id,
+                voice_sample_extension(&sample)
+            ));
             if let Ok(meta) = fs::metadata(&audio_path) {
                 if meta.is_file() {
                     blobs.push(LocalBlobUpload {

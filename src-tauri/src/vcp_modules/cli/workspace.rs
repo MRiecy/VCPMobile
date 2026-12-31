@@ -271,7 +271,8 @@ fn list_workspace_blocking(
 
     let current_path = join_relative(&parts);
     let mut entries = Vec::new();
-    for entry in fs::read_dir(&target_dir).map_err(|error| format!("读取目录失败: {error}"))? {
+    for entry in fs::read_dir(&target_dir).map_err(|error| format!("读取目录失败: {error}"))?
+    {
         if entries.len() >= MAX_LIST_ENTRIES {
             break;
         }
@@ -530,8 +531,7 @@ fn delete_workspace_entry_blocking(
     let leaf = parts.last().cloned().unwrap_or_default();
     let parent_dir = resolve_existing_inside(&canonical_root, parent_parts)?;
     let target = parent_dir.join(&leaf);
-    let meta =
-        fs::symlink_metadata(&target).map_err(|error| format!("目标条目不存在: {error}"))?;
+    let meta = fs::symlink_metadata(&target).map_err(|error| format!("目标条目不存在: {error}"))?;
 
     if meta.file_type().is_symlink() {
         fs::remove_file(&target).map_err(|error| format!("删除链接失败: {error}"))?;

@@ -261,7 +261,9 @@ async fn select_members(
                     .push_bind(range.lo)
                     .push(" AND (COALESCE(remote_ordinal, 9223372036854775807) <= ")
                     .push_bind(range.hi)
-                    .push(" OR COALESCE(remote_ordinal, 9223372036854775807) = 9223372036854775807)");
+                    .push(
+                        " OR COALESCE(remote_ordinal, 9223372036854775807) = 9223372036854775807)",
+                    );
             }
             SegmentClamp::Range {
                 range,
@@ -731,17 +733,12 @@ async fn select_window(
         }
     }
 
-    let anchor_cursor = effective_anchor.as_deref().zip(anchor).map(
-        |(id, (ord, ts, _))| (ord.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY), ts, id),
-    );
-    let before_key = members
-        .first()
-        .map(Member::sort_key)
-        .or(anchor_cursor);
-    let after_key = members
-        .last()
-        .map(Member::sort_key)
-        .or(anchor_cursor);
+    let anchor_cursor = effective_anchor
+        .as_deref()
+        .zip(anchor)
+        .map(|(id, (ord, ts, _))| (ord.unwrap_or(NULL_REMOTE_ORDINAL_SORT_KEY), ts, id));
+    let before_key = members.first().map(Member::sort_key).or(anchor_cursor);
+    let after_key = members.last().map(Member::sort_key).or(anchor_cursor);
     let local_has_older = if let Some((ord, ts, id)) = before_key {
         !select_members(conn, key, active_clamp, Selection::Before(ord, ts, id), 1)
             .await

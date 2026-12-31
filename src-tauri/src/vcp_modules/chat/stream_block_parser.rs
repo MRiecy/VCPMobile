@@ -6,11 +6,11 @@ use crate::vcp_modules::content_parser::{
     parse_legacy_daily_note, scan_tool_batch_segments, strip_desktop_ephemeral_comments,
     summarize_desktop_push, summarize_flowlock, summarize_topic_river, summarize_vcp_chart,
     BatchInnerSegment, BlockType, ParsedDailyNote, ToolCallSummaryItem, ToolResultDetail,
-    BUTTON_CLICK, DESKTOP_PUSH_END, DESKTOP_PUSH_START, DIARY_END, DIARY_START,
-    FLOWLOCK_DIRECTIVE, GENERIC_CODE_FENCE_START, HTML_DOC_END, HTML_DOC_START, ROLE_DIVIDER,
-    STYLE_TAG_END, STYLE_TAG_START, THINK_END, THINK_START, THOUGHT_END, THOUGHT_START,
-    TOOL_BATCH_START, TOOL_RESULT_START, TOOL_START, TOPIC_RIVER_END, TOPIC_RIVER_START,
-    VOICE_GUIDANCE_END, VOICE_GUIDANCE_START,
+    BUTTON_CLICK, DESKTOP_PUSH_END, DESKTOP_PUSH_START, DIARY_END, DIARY_START, FLOWLOCK_DIRECTIVE,
+    GENERIC_CODE_FENCE_START, HTML_DOC_END, HTML_DOC_START, ROLE_DIVIDER, STYLE_TAG_END,
+    STYLE_TAG_START, THINK_END, THINK_START, THOUGHT_END, THOUGHT_START, TOOL_BATCH_START,
+    TOOL_RESULT_START, TOOL_START, TOPIC_RIVER_END, TOPIC_RIVER_START, VOICE_GUIDANCE_END,
+    VOICE_GUIDANCE_START,
 };
 use crate::vcp_modules::pre_renderer::MarkdownNode;
 
@@ -874,10 +874,7 @@ fn build_stream_block(
                 }
             } else {
                 let tool_name = extract_tool_name(trimmed_content);
-                let hash = compute_content_hash(&format!(
-                    "{}:{}",
-                    tool_name, trimmed_content
-                ));
+                let hash = compute_content_hash(&format!("{}:{}", tool_name, trimmed_content));
                 StreamBlock::tool(tool_name, trimmed_content.to_string(), hash)
             }
         }
@@ -890,8 +887,7 @@ fn build_stream_block(
                 .unwrap_or_else(|| "元思考链".to_string());
             let nodes =
                 crate::vcp_modules::chat::pre_renderer::parse_markdown_to_ast(inner_content);
-            let hash =
-                compute_content_hash(&format!("{}:{}", theme, inner_content));
+            let hash = compute_content_hash(&format!("{}:{}", theme, inner_content));
             StreamBlock::thought(theme, inner_content.to_string(), true, Some(nodes), hash)
         }
         BlockType::Think => {
@@ -975,7 +971,9 @@ fn build_stream_block(
                     full_text,
                 )
             {
-                if crate::vcp_modules::content_parser::is_previewable_html_or_svg_fence(&lang, &code) {
+                if crate::vcp_modules::content_parser::is_previewable_html_or_svg_fence(
+                    &lang, &code,
+                ) {
                     let hash = compute_content_hash(&code);
                     return StreamBlock::html_preview(code, hash);
                 }
@@ -1111,7 +1109,8 @@ fn extract_inline_buttons(mut blocks: Vec<StreamBlock>) -> Vec<StreamBlock> {
                 }
 
                 let code_spans = collect_inline_code_spans(&content);
-                let in_code_span = |pos: usize| code_spans.iter().any(|&(s, e)| pos >= s && pos < e);
+                let in_code_span =
+                    |pos: usize| code_spans.iter().any(|&(s, e)| pos >= s && pos < e);
                 let mut hits: Vec<(usize, usize, bool, String)> = Vec::new();
                 if has_button {
                     for cap in BUTTON_CLICK.captures_iter(&content) {
@@ -1167,8 +1166,7 @@ fn extract_inline_buttons(mut blocks: Vec<StreamBlock>) -> Vec<StreamBlock> {
                         result.push(StreamBlock::button_click(inner, hash));
                     } else {
                         let summary = summarize_flowlock(&inner);
-                        let hash =
-                            compute_content_hash(&format!("flowlock:{inner}"));
+                        let hash = compute_content_hash(&format!("flowlock:{inner}"));
                         result.push(StreamBlock::DesktopFold {
                             kind: "flowlock".to_string(),
                             title: "心流指令".to_string(),

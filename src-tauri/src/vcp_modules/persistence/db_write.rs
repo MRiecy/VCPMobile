@@ -102,8 +102,8 @@ impl Drop for WriteLease {
     fn drop(&mut self) {
         let hold_duration = self.acquired_at.elapsed();
         let is_failure = self.outcome.contains("failed");
-        let is_slow = self.wait_duration >= SLOW_WRITE_THRESHOLD
-            || hold_duration >= SLOW_WRITE_THRESHOLD;
+        let is_slow =
+            self.wait_duration >= SLOW_WRITE_THRESHOLD || hold_duration >= SLOW_WRITE_THRESHOLD;
 
         // Release the physical writer boundary first so logging never extends SQLite serialization.
         drop(self.guard.take());

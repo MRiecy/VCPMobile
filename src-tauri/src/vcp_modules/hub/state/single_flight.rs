@@ -70,10 +70,7 @@ impl<K, V> SingleFlight<K, V> {
 
     #[cfg(test)]
     pub fn inflight_len(&self) -> usize {
-        self.flights
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.flights.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 

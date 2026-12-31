@@ -724,14 +724,29 @@ foo@Alice.com 不应触发\n\
 @Carol 未闭合围栏内不应触发";
 
         let ids = extract_clean_group_mentions(text, &members);
-        assert_eq!(ids, vec!["agent_bob".to_string(), "agent_alice".to_string()]);
+        assert_eq!(
+            ids,
+            vec!["agent_bob".to_string(), "agent_alice".to_string()]
+        );
     }
 
     #[test]
     fn clean_mention_guard_for_everyone_ignores_noise_and_suffixes() {
-        assert!(!has_clean_mention(&strip_mention_noise("`@所有人`"), "所有人"));
-        assert!(!has_clean_mention(&strip_mention_noise("foo@所有人"), "所有人"));
-        assert!(!has_clean_mention(&strip_mention_noise("@所有人好"), "所有人"));
-        assert!(has_clean_mention(&strip_mention_noise("请 @所有人，注意查收"), "所有人"));
+        assert!(!has_clean_mention(
+            &strip_mention_noise("`@所有人`"),
+            "所有人"
+        ));
+        assert!(!has_clean_mention(
+            &strip_mention_noise("foo@所有人"),
+            "所有人"
+        ));
+        assert!(!has_clean_mention(
+            &strip_mention_noise("@所有人好"),
+            "所有人"
+        ));
+        assert!(has_clean_mention(
+            &strip_mention_noise("请 @所有人，注意查收"),
+            "所有人"
+        ));
     }
 }

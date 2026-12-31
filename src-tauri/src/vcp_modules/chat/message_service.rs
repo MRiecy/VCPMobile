@@ -92,10 +92,7 @@ async fn project_history_attachment(
             .and_then(|frames| serde_json::from_str(&frames).ok()),
         thumbnail_path: row.get("thumbnail_path"),
         created_at: Some(row.get::<i64, _>("created_at") as u64),
-        hidden_in_context: row
-            .try_get::<i64, _>("hidden_in_context")
-            .unwrap_or(0)
-            != 0,
+        hidden_in_context: row.try_get::<i64, _>("hidden_in_context").unwrap_or(0) != 0,
     };
     crate::vcp_modules::file_manager::refresh_attachment_paths(app, &mut attachment).await;
     if include_extracted_text && attachment.status.as_deref() == Some("ready") {
@@ -467,41 +464,42 @@ pub(super) async fn project_history_rows(
 
     // Bounded concurrent deserialization / cache-miss compilation (preserving input order)
     // followed by ONE single-transaction batched CAS write for all cache misses!
-    let compiled_results: Vec<
-        Result<(RawRow, Option<serde_json::Value>, String, Option<Vec<u8>>), String>,
-    > = futures_util::stream::iter(raw_rows.into_iter().map(|raw| async move {
-        let cached_blocks = decode_valid_render_cache(
-            raw.render_content.clone(),
-            raw.cache_content_hash.clone(),
-            raw.renderer_schema_version,
-            &raw.content_hash_raw,
-        )
-        .await;
+    type CompiledMessageRow = (RawRow, Option<serde_json::Value>, String, Option<Vec<u8>>);
 
-        if let Some(blocks) = cached_blocks {
-            let projected_content = if include_content {
-                raw.content.clone()
+    let compiled_results: Vec<Result<CompiledMessageRow, String>> =
+        futures_util::stream::iter(raw_rows.into_iter().map(|raw| async move {
+            let cached_blocks = decode_valid_render_cache(
+                raw.render_content.clone(),
+                raw.cache_content_hash.clone(),
+                raw.renderer_schema_version,
+                &raw.content_hash_raw,
+            )
+            .await;
+
+            if let Some(blocks) = cached_blocks {
+                let projected_content = if include_content {
+                    raw.content.clone()
+                } else {
+                    String::new()
+                };
+                Ok((raw, Some(blocks), projected_content, None))
+            } else if raw.content.is_empty() {
+                Ok((raw, None, String::new(), None))
             } else {
-                String::new()
-            };
-            Ok((raw, Some(blocks), projected_content, None))
-        } else if raw.content.is_empty() {
-            Ok((raw, None, String::new(), None))
-        } else {
-            let (compiled, serialized) =
-                compile_and_serialize_render_async(raw.content.clone()).await?;
-            let blocks_json = serde_json::to_value(&compiled).ok();
-            let projected_content = if include_content {
-                raw.content.clone()
-            } else {
-                String::new()
-            };
-            Ok((raw, blocks_json, projected_content, Some(serialized)))
-        }
-    }))
-    .buffered(4)
-    .collect()
-    .await;
+                let (compiled, serialized) =
+                    compile_and_serialize_render_async(raw.content.clone()).await?;
+                let blocks_json = serde_json::to_value(&compiled).ok();
+                let projected_content = if include_content {
+                    raw.content.clone()
+                } else {
+                    String::new()
+                };
+                Ok((raw, blocks_json, projected_content, Some(serialized)))
+            }
+        }))
+        .buffered(4)
+        .collect()
+        .await;
 
     let mut history = Vec::with_capacity(compiled_results.len());
     let mut cache_misses: Vec<RenderCacheCasEntry> = Vec::new();
@@ -755,8 +753,7 @@ pub async fn load_chat_text_history_for_context(
         std::collections::HashMap::new();
     if !msg_ids.is_empty() {
         let id_refs: Vec<&str> = msg_ids.iter().map(String::as_str).collect();
-        let att_rows =
-            history_attachment_rows(pool, key, &id_refs, include_extracted_text).await?;
+        let att_rows = history_attachment_rows(pool, key, &id_refs, include_extracted_text).await?;
         for ar in att_rows {
             let msg_id: String = ar.get("msg_id");
             let attachment =
@@ -2210,7 +2207,7 @@ async fn delete_message_attachment_in_db(
         return Ok(activity);
     }
 
-    let (role, name, content, timestamp, agent_id, old_hash, old_updated_at, remote_ordinal): (
+    type AttachmentMessageMetaRow = (
         String,
         Option<String>,
         String,
@@ -2219,7 +2216,10 @@ async fn delete_message_attachment_in_db(
         String,
         i64,
         Option<i64>,
-    ) = sqlx::query_as(
+    );
+
+    let (role, name, content, timestamp, agent_id, old_hash, old_updated_at, remote_ordinal): AttachmentMessageMetaRow =
+        sqlx::query_as(
         "SELECT role, name, content, timestamp, agent_id, content_hash, updated_at, remote_ordinal \
          FROM messages
          WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND msg_id = ?

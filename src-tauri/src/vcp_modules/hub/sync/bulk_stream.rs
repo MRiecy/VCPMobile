@@ -22,8 +22,7 @@ use crate::vcp_modules::hub::storage::{
 };
 use crate::vcp_modules::hub::transport::HubClient;
 use crate::vcp_modules::hub::types::{
-    HubBulkFrame, HubBulkProgress, HubBulkRequest, HubBulkStatus, HubBulkTopicTarget,
-    HubMessageDto,
+    HubBulkFrame, HubBulkProgress, HubBulkRequest, HubBulkStatus, HubBulkTopicTarget, HubMessageDto,
 };
 use crate::vcp_modules::topic_types::TopicKey;
 use bytes::Bytes;
@@ -710,8 +709,8 @@ fn handle_bulk_frame_line(
     state: &mut DecoderTopicState,
     outgoing: &mut Vec<BulkWriteItem>,
 ) -> Result<(), String> {
-    let frame: HubBulkFrame = serde_json::from_slice(line)
-        .map_err(|e| format!("解析 Bulk NDJSON 帧失败: {e}"))?;
+    let frame: HubBulkFrame =
+        serde_json::from_slice(line).map_err(|e| format!("解析 Bulk NDJSON 帧失败: {e}"))?;
     match frame {
         HubBulkFrame::TopicStart {
             owner_type,
@@ -1089,8 +1088,7 @@ where
     }
     let batch = std::mem::take(pending_whole);
     let all_msg_refs: Vec<&HubMessageDto> = batch.iter().flat_map(|t| t.messages.iter()).collect();
-    let cas_map =
-        resolve_cas_attachments_for_batch(pool, attachments_root, &all_msg_refs).await?;
+    let cas_map = resolve_cas_attachments_for_batch(pool, attachments_root, &all_msg_refs).await?;
 
     let inputs: Vec<BulkTopicCommitInput> = batch
         .into_iter()
@@ -1152,11 +1150,8 @@ where
     Ok(())
 }
 
-fn maybe_emit_progress<F>(
-    progress: &HubBulkProgress,
-    on_progress: &Arc<F>,
-    last_emit: &mut Instant,
-) where
+fn maybe_emit_progress<F>(progress: &HubBulkProgress, on_progress: &Arc<F>, last_emit: &mut Instant)
+where
     F: Fn(&HubBulkProgress),
 {
     let now = Instant::now();

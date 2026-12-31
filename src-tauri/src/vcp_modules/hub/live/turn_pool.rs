@@ -307,12 +307,7 @@ impl TurnPool {
         let key = MessageKey::new(topic.clone(), turn.reply_id.clone());
 
         let handle = self
-            .get_or_create_live_turn(
-                app,
-                &key,
-                turn.question_id.as_deref(),
-                turn.speaker.clone(),
-            )
+            .get_or_create_live_turn(app, &key, turn.question_id.as_deref(), turn.speaker.clone())
             .await;
 
         let needs_name = {
@@ -371,9 +366,10 @@ impl TurnPool {
         }
 
         if !live.has_emitted_thinking {
-            let _ = live
-                .output
-                .send(StreamEvent::thinking(turn.reply_id.clone(), live.ctx.clone()));
+            let _ = live.output.send(StreamEvent::thinking(
+                turn.reply_id.clone(),
+                live.ctx.clone(),
+            ));
             live.has_emitted_thinking = true;
         } else if from_snapshot {
             let _ = live.output.send(StreamEvent {
@@ -443,9 +439,10 @@ impl TurnPool {
         }
 
         if !live.has_emitted_thinking {
-            let _ = live
-                .output
-                .send(StreamEvent::thinking(evt.reply_id.clone(), live.ctx.clone()));
+            let _ = live.output.send(StreamEvent::thinking(
+                evt.reply_id.clone(),
+                live.ctx.clone(),
+            ));
             live.has_emitted_thinking = true;
         }
 
@@ -547,11 +544,7 @@ impl TurnPool {
                 None => {
                     let origin = st.resolve_origin(&topic, evt.question_id.as_deref());
                     let out = make_hub_request_output(app, origin.as_deref());
-                    let ctx = Some(build_turn_context(
-                        &key,
-                        effective_speaker.as_deref(),
-                        None,
-                    ));
+                    let ctx = Some(build_turn_context(&key, effective_speaker.as_deref(), None));
                     let created_at = evt
                         .message
                         .as_ref()
@@ -583,12 +576,9 @@ impl TurnPool {
             (out, acc, name)
         };
 
-        let effective_hub_epoch = evt
-            .hub_epoch
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                (!session_hub_epoch.trim().is_empty()).then(|| session_hub_epoch.to_string())
-            });
+        let effective_hub_epoch = evt.hub_epoch.filter(|s| !s.trim().is_empty()).or_else(|| {
+            (!session_hub_epoch.trim().is_empty()).then(|| session_hub_epoch.to_string())
+        });
 
         Some(DetachedTurnEnd {
             session_generation,
@@ -821,8 +811,11 @@ impl TurnPool {
             if live.ended {
                 continue;
             }
-            let ctx =
-                build_turn_context(&live.key, live.speaker.as_deref(), live.agent_name.as_deref());
+            let ctx = build_turn_context(
+                &live.key,
+                live.speaker.as_deref(),
+                live.agent_name.as_deref(),
+            );
             let _ = live.output.send(StreamEvent {
                 r#type: "reconnecting".to_string(),
                 message_id: live.key.msg_id.clone(),
@@ -1118,7 +1111,11 @@ impl TurnPool {
 pub(crate) fn emit_detached_end(live: &mut HubLiveTurn) {
     live.ended = true;
     live.dirty = false;
-    let mut ctx = build_turn_context(&live.key, live.speaker.as_deref(), live.agent_name.as_deref());
+    let mut ctx = build_turn_context(
+        &live.key,
+        live.speaker.as_deref(),
+        live.agent_name.as_deref(),
+    );
     if let Some(obj) = ctx.as_object_mut() {
         obj.insert("detached".to_string(), json!(true));
     }

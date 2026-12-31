@@ -155,8 +155,9 @@ pub async fn hub_get_cache_summary(
             fully_cached_topics += 1;
             continue;
         };
-        let remote_change_seq: i64 =
-            row.try_get("remote_change_seq").map_err(|e| e.to_string())?;
+        let remote_change_seq: i64 = row
+            .try_get("remote_change_seq")
+            .map_err(|e| e.to_string())?;
         let state = TopicCacheState::from_db(TopicDbColumns {
             remote_msg_count: remote_count,
             remote_epoch: row.try_get("remote_epoch").map_err(|e| e.to_string())?,
@@ -292,14 +293,16 @@ mod tests {
                     }
                     (
                         StatusCode::OK,
-                        Json(serde_json::to_value(HubInfoResponse {
-                            hub_epoch: "ep-test".into(),
-                            protocol_version: 1,
-                            latest_seq: 42,
-                            cds_ready: true,
-                            capabilities: vec!["hub.readonly.v1".into()],
-                        })
-                        .unwrap()),
+                        Json(
+                            serde_json::to_value(HubInfoResponse {
+                                hub_epoch: "ep-test".into(),
+                                protocol_version: 1,
+                                latest_seq: 42,
+                                cds_ready: true,
+                                capabilities: vec!["hub.readonly.v1".into()],
+                            })
+                            .unwrap(),
+                        ),
                     )
                 }),
             );

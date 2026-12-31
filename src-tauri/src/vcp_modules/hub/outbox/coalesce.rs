@@ -371,7 +371,8 @@ pub async fn enqueue_offline_turn_in_db(
         None => None,
     };
 
-    let enqueued = enqueue_turn_append_in_tx(&mut tx, key, &to_enqueue, base_msg_id.as_deref()).await?;
+    let enqueued =
+        enqueue_turn_append_in_tx(&mut tx, key, &to_enqueue, base_msg_id.as_deref()).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(enqueued)
 }

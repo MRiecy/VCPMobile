@@ -775,7 +775,11 @@ impl DiaryServiceState {
                 Err(error) => return Err(error),
             };
             if !status.is_success() {
-                return Err(map_status_for_target(status, Some(&body), human_tool_target));
+                return Err(map_status_for_target(
+                    status,
+                    Some(&body),
+                    human_tool_target,
+                ));
             }
             Ok(body)
         };
@@ -954,7 +958,10 @@ fn map_status_for_target(
 ) -> DiaryError {
     let base = map_http_status(status, body);
     if human_tool_target.is_some() {
-        DiaryError::new(base.code, human_tool::describe_http_status_error(status, body))
+        DiaryError::new(
+            base.code,
+            human_tool::describe_http_status_error(status, body),
+        )
     } else {
         base
     }

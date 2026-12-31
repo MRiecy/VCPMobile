@@ -149,7 +149,7 @@ pub enum TopicWriteGuardOutcome {
     StaleGen,
     ShieldedDestructive,
     StaleVersionOrSeq,
-    Allowed(TopicGuardSnapshot),
+    Allowed(Box<TopicGuardSnapshot>),
 }
 
 pub struct TopicWriteGuard;
@@ -211,13 +211,15 @@ impl TopicWriteGuard {
                 (HashSet::new(), HashSet::new(), HashSet::new())
             };
 
-        Ok(TopicWriteGuardOutcome::Allowed(TopicGuardSnapshot {
-            state,
-            remote_change_seq,
-            protected_msg_ids,
-            non_delete_protected_msg_ids,
-            active_generation_ids,
-        }))
+        Ok(TopicWriteGuardOutcome::Allowed(Box::new(
+            TopicGuardSnapshot {
+                state,
+                remote_change_seq,
+                protected_msg_ids,
+                non_delete_protected_msg_ids,
+                active_generation_ids,
+            },
+        )))
     }
 }
 
@@ -239,7 +241,11 @@ pub fn read_live_topic_state_and_seq_in_tx(
         )
         .map_err(|e| format!("查询话题水位失败: {e}"))?;
     let mut rows = stmt
-        .query(rusqlite::params![&key.owner_type, &key.owner_id, &key.topic_id])
+        .query(rusqlite::params![
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id
+        ])
         .map_err(|e| format!("读取话题水位失败: {e}"))?;
     let Some(row) = rows.next().map_err(|e| e.to_string())? else {
         return Ok(None);
@@ -411,7 +417,11 @@ pub fn active_generation_ids_in_tx(
         )
         .map_err(|e| e.to_string())?;
     let mut rows = stmt
-        .query(rusqlite::params![&key.owner_type, &key.owner_id, &key.topic_id])
+        .query(rusqlite::params![
+            &key.owner_type,
+            &key.owner_id,
+            &key.topic_id
+        ])
         .map_err(|e| e.to_string())?;
     let mut ids = HashSet::new();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {

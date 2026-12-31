@@ -219,8 +219,14 @@ impl HubMutationPort {
                 avatar_hash,
                 mime_type,
             } => {
-                outbox::enqueue_avatar_upload_in_tx(tx, owner_type, owner_id, avatar_hash, mime_type)
-                    .await
+                outbox::enqueue_avatar_upload_in_tx(
+                    tx,
+                    owner_type,
+                    owner_id,
+                    avatar_hash,
+                    mime_type,
+                )
+                .await
             }
             HubMutation::TopicCreate { key, title } => {
                 outbox::enqueue_topic_create_in_tx(tx, key, title).await

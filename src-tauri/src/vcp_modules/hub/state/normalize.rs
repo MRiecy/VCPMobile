@@ -222,10 +222,7 @@ pub fn normalize_agent_dto(owner: &HubOwnerDto, now_ms: i64) -> NormalizedAgentM
         .context_token_limit
         .filter(|&v| v > 0)
         .unwrap_or(1_000_000) as i32;
-    let max_output_tokens = raw
-        .max_output_tokens
-        .filter(|&v| v > 0)
-        .unwrap_or(64_000) as i32;
+    let max_output_tokens = raw.max_output_tokens.filter(|&v| v > 0).unwrap_or(64_000) as i32;
 
     NormalizedAgentMeta {
         agent_id: owner.owner_id.clone(),
@@ -255,7 +252,7 @@ pub fn normalize_group_dto(
         .unwrap_or(&owner.owner_id)
         .to_string();
     let raw_mode = non_empty_trimmed(Some(owner.owner_mode.as_str()))
-        .or_else(|| raw.mode.as_deref())
+        .or(raw.mode.as_deref())
         .unwrap_or("");
     let mode = normalize_group_mode(raw_mode).to_string();
 
@@ -314,9 +311,9 @@ pub fn normalize_group_dto(
     };
 
     let created_at = raw.created_at.filter(|&v| v > 0).unwrap_or(updated_at);
-    let enable_context_message_window = raw
-        .enable_context_message_window
-        .map(|b| if b { 1 } else { 0 });
+    let enable_context_message_window =
+        raw.enable_context_message_window
+            .map(|b| if b { 1 } else { 0 });
     let context_message_window_size = raw
         .context_message_window_size
         .filter(|&v| (1..=10_000).contains(&v))

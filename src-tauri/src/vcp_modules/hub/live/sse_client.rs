@@ -254,16 +254,12 @@ impl HubLiveRuntime {
                     }
                 }
                 Ok(Err(HubClientError::Unauthorized(msg))) => {
-                    log::warn!(
-                        "[HubLive] /hub/live/stream rejected authentication: {msg}"
-                    );
+                    log::warn!("[HubLive] /hub/live/stream rejected authentication: {msg}");
                     grace_attempt = None;
                     self.pool
                         .clear_all_detached(&app, runtime.emitter(), true)
                         .await;
-                    runtime
-                        .on_auth_rejected(&app, lease.generation, msg)
-                        .await;
+                    runtime.on_auth_rejected(&app, lease.generation, msg).await;
                     backoff = SSE_INITIAL_BACKOFF;
                     immediate_retry = true;
                     if lease_rx.changed().await.is_err() {
@@ -447,7 +443,9 @@ impl HubLiveRuntime {
             },
             "turn_start" => match serde_json::from_str::<HubLiveTurnSnapshotDto>(data) {
                 Ok(turn) => {
-                    self.pool.apply_turn_snapshot_or_start(app, turn, false).await;
+                    self.pool
+                        .apply_turn_snapshot_or_start(app, turn, false)
+                        .await;
                     true
                 }
                 Err(err) => {
@@ -578,7 +576,9 @@ impl HubLiveRuntime {
         }
 
         for turn in snap.active_turns {
-            self.pool.apply_turn_snapshot_or_start(app, turn, true).await;
+            self.pool
+                .apply_turn_snapshot_or_start(app, turn, true)
+                .await;
         }
 
         self.pool.bump_voice_epoch();
@@ -607,7 +607,11 @@ impl HubLiveRuntime {
         topic_id: &str,
         message_id: &str,
     ) -> bool {
-        if owner_type.is_empty() || owner_id.is_empty() || topic_id.is_empty() || message_id.is_empty() {
+        if owner_type.is_empty()
+            || owner_id.is_empty()
+            || topic_id.is_empty()
+            || message_id.is_empty()
+        {
             return false;
         }
         let key = MessageKey::new(TopicKey::new(owner_type, owner_id, topic_id), message_id);
@@ -740,7 +744,10 @@ impl HubLiveRuntime {
     ) -> Option<Result<Value, String>> {
         let (round_id, has_live, has_remote) = {
             let st = self.pool.state().lock().await;
-            let round_id = st.active_group_rounds.get(topic).map(|r| r.round.id.clone());
+            let round_id = st
+                .active_group_rounds
+                .get(topic)
+                .map(|r| r.round.id.clone());
             let has_live = st.live_turns.keys().any(|k| &k.topic == topic);
             let has_remote = st.topic_has_remote_activity(topic);
             (round_id, has_live, has_remote)
