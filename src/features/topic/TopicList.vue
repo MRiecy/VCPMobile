@@ -21,7 +21,6 @@ import {
   ArchiveRestore,
   ChevronRight,
   Edit3,
-  Eye,
   CheckCircle,
   Trash2,
   Copy,
@@ -296,16 +295,6 @@ const toggleArchivedSection = () => {
   }
 };
 
-const isArchivedPreviewActive = (topic: ArchivedTopicListItem) => {
-  const preview = topicListStore.archivedPreview;
-  return Boolean(
-    preview
-    && preview.topic.id === topic.id
-    && preview.topic.ownerId === topic.ownerId
-    && preview.topic.ownerType === topic.ownerType,
-  );
-};
-
 const isTopicGenerating = (topic: Topic) =>
   streamStore.isTopicGenerating(topic.ownerId, topic.ownerType, topic.id);
 
@@ -316,24 +305,8 @@ const formatArchivedDate = (ts: number) => {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 };
 
-const openArchivedTopic = async (topic: ArchivedTopicListItem) => {
-  layoutStore.setLeftDrawer(false);
-  if (router.currentRoute.value.path !== "/chat") {
-    await router.push("/chat");
-  }
-  emit("select-topic");
-  await topicListStore.openArchivedPreview(topic);
-};
-
 const showArchivedTopicContextMenu = (topic: ArchivedTopicListItem) => {
   const actions: OverlayActionItem[] = [
-    {
-      label: "只读预览",
-      icon: Eye,
-      handler: () => {
-        void openArchivedTopic(topic);
-      },
-    },
     {
       label: "取消归档",
       icon: ArchiveRestore,
@@ -385,7 +358,6 @@ const selectTopic = async (
   ownerType: "agent" | "group",
   topicId: string,
 ) => {
-  topicListStore.closeArchivedPreview();
   const intent = sessionStore.beginNavigation();
   pendingIntent = intent;
   const isCurrent = () => !disposed && sessionStore.isNavigationCurrent(intent);
@@ -480,10 +452,9 @@ onUnmounted(() => {
         <div
           v-else-if="item.data.kind === 'archived-topic'"
           data-testid="archived-topic-row"
-          @click="openArchivedTopic(item.data.topic)"
+          @click="showArchivedTopicContextMenu(item.data.topic)"
           v-longpress="() => showTopicRowContextMenu(item.data)"
-          class="h-[58px] px-3 rounded-lg border border-black/5 dark:border-white/10 border-l-2 bg-black/[0.02] dark:bg-white/[0.03] flex items-center justify-between gap-2.5 cursor-pointer opacity-75 active:opacity-100 transition-opacity select-none"
-          :class="isArchivedPreviewActive(item.data.topic) ? 'border-l-primary opacity-100 bg-primary/5' : 'border-l-transparent'"
+          class="h-[58px] px-3 rounded-lg border border-black/5 dark:border-white/10 border-l-2 border-l-transparent bg-black/[0.02] dark:bg-white/[0.03] flex items-center justify-between gap-2.5 cursor-pointer opacity-75 active:opacity-100 transition-opacity select-none"
         >
           <div class="flex flex-col min-w-0 flex-1">
             <div class="flex items-center gap-1.5 min-w-0">
@@ -510,7 +481,7 @@ onUnmounted(() => {
           <div class="relative p-3 glass-panel rounded-xl flex items-center gap-3 border shadow-sm cursor-pointer transition-[background-color,border-color,transform,box-shadow] duration-300 z-10 w-full active:scale-[0.98] origin-center"
             :aria-busy="isTopicGenerating(item.data.topic) ? 'true' : undefined"
             :class="[
-              !topicListStore.archivedPreview && sessionStore.currentTopicId === item.data.topic.id
+              sessionStore.currentTopicId === item.data.topic.id
                 ? 'glass-panel-active'
                 : 'border-transparent hover:bg-black/5 dark:hover:bg-white/5',
             ]">

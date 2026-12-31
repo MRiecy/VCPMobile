@@ -277,7 +277,6 @@ export function useChatWindow() {
     noteMessageChange(key, targetMessageId);
     streams.retireStreamProjection(key.ownerId, key.ownerType, key.topicId, targetMessageId);
     if (!canCommitConversation(key)) return;
-    const wasEvictedNewer = hasEvictedNewer.value;
     if (key.ownerType === 'agent') {
       const idx = baseRows.value.findIndex(row => row.id === targetMessageId);
       if (idx !== -1) {
@@ -288,23 +287,12 @@ export function useChatWindow() {
         }
         baseRows.value = baseRows.value.slice(0, idx);
       }
-      resetDetachedTailState();
-      bumpWindowCommitVersion();
-      bumpTopicTurnRevision();
     } else {
       baseRows.value = baseRows.value.filter(row => row.id !== targetMessageId);
-      pinned.value = false;
-      activeAnchorId.value = null;
-      anchorRemoved.value = false;
-      replacementAnchorId.value = null;
-      if (wasEvictedNewer) {
-        void read('latest', false, false);
-      } else {
-        hasEvictedNewer.value = false;
-        bumpWindowCommitVersion();
-        bumpTopicTurnRevision();
-      }
     }
+    resetDetachedTailState();
+    bumpWindowCommitVersion();
+    bumpTopicTurnRevision();
   };
 
   const updateMessage = (

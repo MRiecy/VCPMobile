@@ -1158,6 +1158,8 @@ pub async fn apply_changes(
 
                 let meta = normalize_topic_dto(topic, &payload_owned.hub_epoch, now);
                 let existing = read_topic_row_any_in_tx(tx, &key)?;
+                let was_archived_local =
+                    existing.as_ref().is_some_and(|(_, was_archived, ..)| *was_archived);
 
                 let (current_state, old_remote_count, prev_remote_change_seq, is_recovery) =
                     match existing {
@@ -1213,13 +1215,12 @@ pub async fn apply_changes(
                     && old_remote_count.is_some_and(|old| next_state.remote_count() < old);
 
                 if meta_shielded {
-                    // Never purge remote rows while a local topic metadata op is pending;
-                    // defer reset/recovery until the pending outbox op settles, while still
-                    // applying non-destructive watermark advances safely.
+                    // Preserve protected local metadata columns (`title`, `unread`, `is_archived`)
+                    // while keeping remote message cache and watermarks consistent with
+                    // `last_applied_seq` (matching `upsert_topic_bootstrap_in_tx`).
                     if purge_before_upsert {
-                        continue;
-                    }
-                    if shrank {
+                        purge_remote_messages_in_tx(tx, &key, false)?;
+                    } else if shrank {
                         let (_, non_delete_shield) = pending_outbox_message_ids_in_tx(tx, &key)?;
                         prune_out_of_bounds_hub_messages_in_tx(
                             tx,
@@ -1304,17 +1305,19 @@ pub async fn apply_changes(
 
                 recompute_topic_activity_in_tx(tx, &key)?;
 
-                if is_history_reset {
-                    outcome.history_reset_topics.push(key.clone());
-                }
-                if is_recovery {
-                    outcome.recovered_topics.push(key.clone());
-                }
-                if next_state.needs_full_catchup(meta.remote_change_seq)
-                    || is_history_reset
-                    || is_recovery
-                {
-                    outcome.dirty_topics.push(key);
+                if !(meta_shielded && was_archived_local) {
+                    if is_history_reset {
+                        outcome.history_reset_topics.push(key.clone());
+                    }
+                    if is_recovery {
+                        outcome.recovered_topics.push(key.clone());
+                    }
+                    if next_state.needs_full_catchup(meta.remote_change_seq)
+                        || is_history_reset
+                        || is_recovery
+                    {
+                        outcome.dirty_topics.push(key);
+                    }
                 }
             }
 

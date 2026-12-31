@@ -900,19 +900,6 @@ pub struct HubArchivedTopicsResponse {
     pub total: usize,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HubArchivedTopicMessagesResponse {
-    #[serde(default)]
-    pub remote_msg_count: i64,
-    #[serde(default)]
-    pub range_start: Option<i64>,
-    #[serde(default)]
-    pub range_end: Option<i64>,
-    #[serde(default)]
-    pub messages: Vec<HubMessageDto>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubOutboxItemDto {

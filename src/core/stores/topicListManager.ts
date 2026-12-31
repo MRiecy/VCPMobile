@@ -7,8 +7,6 @@ import {
 } from "./chatSessionStore";
 import { useAssistantStore } from "./assistant";
 import type { TopicDto } from "../types/assistant";
-import type { ChatMessage } from "../types/chat";
-import type { HubAttachmentDownloadResult } from "../hub/contracts";
 import { parseLocalPreferenceObject } from "../preferences/localPreference";
 
 import { useNotificationStore } from "./notification";
@@ -33,27 +31,6 @@ export interface ArchivedTopicsResponse {
   items: ArchivedTopicListItem[];
   total: number;
   source: "hub_merged" | "local";
-}
-
-export interface ArchivedTopicMessagesResponse {
-  remoteMsgCount: number;
-  rangeStart?: number | null;
-  rangeEnd?: number | null;
-  hasMoreOlder: boolean;
-  messages: ChatMessage[];
-  source: "hub" | "local";
-}
-
-export interface ArchivedTopicPreviewState {
-  topic: ArchivedTopicListItem;
-  targetMsgId: string | null;
-  messages: ChatMessage[];
-  hasMoreOlder: boolean;
-  rangeStart: number | null;
-  loading: boolean;
-  loadingOlder: boolean;
-  error: string | null;
-  source: "hub" | "local";
 }
 
 interface ArchiveTopicResultDto {
@@ -117,7 +94,6 @@ export const useTopicStore = defineStore("topic", () => {
   const archivedTotal = ref(0);
   const archivedLoading = ref(false);
   const archivedSource = ref<"hub_merged" | "local">("local");
-  const archivedPreview = ref<ArchivedTopicPreviewState | null>(null);
   const searchTerm = ref("");
   const sortMode = ref<TopicSortMode>("created");
   const pinnedTopicKeys = ref<string[]>([]);
@@ -126,7 +102,6 @@ export const useTopicStore = defineStore("topic", () => {
   let loadGeneration = 0;
   let silentRefreshGeneration = 0;
   let archivedLoadGeneration = 0;
-  let archivedPreviewGeneration = 0;
   let activeLoadKey: string | null = null;
   let activeLoadPromise: Promise<void> | null = null;
   let unreadMutationTail: Promise<void> = Promise.resolve();
@@ -339,10 +314,6 @@ export const useTopicStore = defineStore("topic", () => {
     if (ownerChanged || force) {
       archivedTopics.value = [];
       archivedTotal.value = 0;
-      if (force) {
-        archivedPreviewGeneration += 1;
-        archivedPreview.value = null;
-      }
     }
     void loadArchivedTopics(ownerId, owner_type).catch(() => {});
 
@@ -578,7 +549,7 @@ export const useTopicStore = defineStore("topic", () => {
       notificationStore.addNotification({
         type: "success",
         title: "话题已归档",
-        message: "可在话题列表底部「已归档」区只读查看或随时恢复",
+        message: "可在话题列表底部「已归档」区随时取消归档恢复",
         toastOnly: true,
       });
 
@@ -653,16 +624,6 @@ export const useTopicStore = defineStore("topic", () => {
       }
       await enqueueUnreadMutation(() => assistantStore.refreshUnreadCounts());
 
-      if (
-        archivedPreview.value
-        && archivedPreview.value.topic.id === item.id
-        && archivedPreview.value.topic.ownerId === item.ownerId
-        && archivedPreview.value.topic.ownerType === item.ownerType
-      ) {
-        archivedPreviewGeneration += 1;
-        archivedPreview.value = null;
-      }
-
       notificationStore.addNotification({
         type: "success",
         title: "已取消归档",
@@ -706,181 +667,7 @@ export const useTopicStore = defineStore("topic", () => {
   };
 
   /**
-   * 打开归档话题只读预览（按需拉取消息，零 SQLite 写入；携带归档话题自身 ownerType/ownerId 并支持定位目标消息）
-   */
-  const openArchivedPreview = async (
-    item: ArchivedTopicListItem,
-    options: { targetMsgId?: string | null } = {},
-  ): Promise<void> => {
-    const generation = ++archivedPreviewGeneration;
-    const targetMsgId = options.targetMsgId ?? null;
-    archivedPreview.value = {
-      topic: { ...item },
-      targetMsgId,
-      messages: [],
-      hasMoreOlder: false,
-      rangeStart: null,
-      loading: true,
-      loadingOlder: false,
-      error: null,
-      source: "local",
-    };
-    try {
-      const pageLimit = targetMsgId ? 100 : 50;
-      const response = await invoke<ArchivedTopicMessagesResponse>("get_archived_topic_messages", {
-        ownerId: item.ownerId,
-        ownerType: item.ownerType,
-        topicId: item.id,
-        limit: pageLimit,
-      });
-      if (generation !== archivedPreviewGeneration || !archivedPreview.value) return;
-      let messages = Array.isArray(response.messages) ? response.messages : [];
-      let hasMoreOlder = Boolean(response.hasMoreOlder);
-      let rangeStart = response.rangeStart ?? null;
-      const source: "hub" | "local" = response.source === "hub" ? "hub" : "local";
-
-      // 若来自全局搜索跳转且首屏未包含目标消息，按需向前翻页直至命中或达到安全上限。
-      if (targetMsgId && !messages.some((msg) => msg.id === targetMsgId)) {
-        const seenIds = new Set(messages.map((msg) => msg.id));
-        const MAX_TARGET_SEEK_PAGES = 10;
-        for (
-          let pageIdx = 0;
-          pageIdx < MAX_TARGET_SEEK_PAGES && hasMoreOlder && rangeStart !== null && rangeStart > 0;
-          pageIdx += 1
-        ) {
-          const olderResp = await invoke<ArchivedTopicMessagesResponse>(
-            "get_archived_topic_messages",
-            {
-              ownerId: item.ownerId,
-              ownerType: item.ownerType,
-              topicId: item.id,
-              limit: 100,
-              beforeOrdinal: rangeStart,
-            },
-          );
-          if (generation !== archivedPreviewGeneration || !archivedPreview.value) return;
-          const olderBatch = (olderResp.messages || []).filter((msg) => {
-            if (seenIds.has(msg.id)) return false;
-            seenIds.add(msg.id);
-            return true;
-          });
-          messages = [...olderBatch, ...messages];
-          hasMoreOlder = Boolean(olderResp.hasMoreOlder);
-          rangeStart = olderResp.rangeStart ?? rangeStart;
-          if (olderBatch.length === 0 || olderBatch.some((msg) => msg.id === targetMsgId)) {
-            break;
-          }
-        }
-      }
-
-      archivedPreview.value = {
-        ...archivedPreview.value,
-        messages,
-        hasMoreOlder,
-        rangeStart,
-        loading: false,
-        error: null,
-        source,
-      };
-    } catch (error) {
-      if (generation !== archivedPreviewGeneration || !archivedPreview.value) return;
-      archivedPreview.value = {
-        ...archivedPreview.value,
-        loading: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-  };
-
-  const clearArchivedPreviewTarget = () => {
-    if (!archivedPreview.value || archivedPreview.value.targetMsgId === null) return;
-    archivedPreview.value = {
-      ...archivedPreview.value,
-      targetMsgId: null,
-    };
-  };
-
-  const handleHubAttachmentReady = (payload: HubAttachmentDownloadResult) => {
-    const preview = archivedPreview.value;
-    if (!preview || !payload?.hash) return;
-    const targetHash = payload.hash.trim().toLowerCase();
-    if (!targetHash) return;
-    let mutated = false;
-    const nextMessages = preview.messages.map((msg) => {
-      if (!msg.attachments?.some((att) => att.hash?.trim().toLowerCase() === targetHash)) {
-        return msg;
-      }
-      mutated = true;
-      return {
-        ...msg,
-        updatedAt: (typeof msg.updatedAt === "number" ? msg.updatedAt : msg.timestamp) + 1,
-        attachments: msg.attachments.map((att) => {
-          if (att.hash?.trim().toLowerCase() !== targetHash) return att;
-          return {
-            ...att,
-            status: "ready" as const,
-            src: payload.src,
-            internalPath: payload.internalPath,
-            type: payload.mimeType || att.type,
-            size: payload.size || att.size,
-            thumbnailPath: payload.thumbnailPath ?? att.thumbnailPath,
-          };
-        }),
-      };
-    });
-    if (mutated) {
-      archivedPreview.value = {
-        ...preview,
-        messages: nextMessages,
-      };
-    }
-  };
-
-  const loadOlderArchivedMessages = async (): Promise<void> => {
-    const current = archivedPreview.value;
-    if (!current || current.loading || current.loadingOlder || !current.hasMoreOlder) return;
-    const generation = archivedPreviewGeneration;
-    archivedPreview.value = { ...current, loadingOlder: true };
-    try {
-      const response = await invoke<ArchivedTopicMessagesResponse>("get_archived_topic_messages", {
-        ownerId: current.topic.ownerId,
-        ownerType: current.topic.ownerType,
-        topicId: current.topic.id,
-        limit: 50,
-        beforeOrdinal: current.rangeStart ?? undefined,
-      });
-      if (generation !== archivedPreviewGeneration || !archivedPreview.value) return;
-      const existingIds = new Set(archivedPreview.value.messages.map((msg) => msg.id));
-      const older = (response.messages || []).filter((msg) => !existingIds.has(msg.id));
-      archivedPreview.value = {
-        ...archivedPreview.value,
-        messages: [...older, ...archivedPreview.value.messages],
-        hasMoreOlder: Boolean(response.hasMoreOlder),
-        rangeStart: response.rangeStart ?? archivedPreview.value.rangeStart,
-        loadingOlder: false,
-      };
-    } catch (error) {
-      if (generation !== archivedPreviewGeneration || !archivedPreview.value) return;
-      archivedPreview.value = {
-        ...archivedPreview.value,
-        loadingOlder: false,
-      };
-      notificationStore.addNotification({
-        type: "error",
-        title: "加载更早归档消息失败",
-        message: error instanceof Error ? error.message : String(error),
-        toastOnly: true,
-      });
-    }
-  };
-
-  const closeArchivedPreview = () => {
-    archivedPreviewGeneration += 1;
-    archivedPreview.value = null;
-  };
-
-  /**
-   * 处理中枢推送的远端归档变更：刷新归档目录，并在当前活跃话题被远端归档时切入只读预览
+   * 处理中枢推送的远端归档变更：刷新归档目录，并在当前活跃话题被远端归档时对齐当前会话焦点
    */
   const handleArchivedTopicsEvent = async (
     ownerId: string,
@@ -893,12 +680,6 @@ export const useTopicStore = defineStore("topic", () => {
     );
     const archivedIds = new Set(archivedForOwner.map((key) => key.topicId));
     const currentKey = sessionStore.currentConversationKey;
-    const activeTopicSnapshot = currentKey
-      && currentKey.ownerId === ownerId
-      && currentKey.ownerType === ownerType
-      && archivedIds.has(currentKey.topicId)
-      ? topics.value.find((topic) => topic.id === currentKey.topicId) ?? null
-      : null;
 
     if (isCurrentOwner(ownerId, ownerType) && archivedIds.size > 0) {
       topics.value = topics.value.filter((topic) => !archivedIds.has(topic.id));
@@ -909,24 +690,29 @@ export const useTopicStore = defineStore("topic", () => {
     }
 
     if (currentKey && currentKey.ownerId === ownerId && currentKey.ownerType === ownerType && archivedIds.has(currentKey.topicId)) {
-      const matched = archivedTopics.value.find((item) => item.id === currentKey.topicId) ?? {
-        id: currentKey.topicId,
-        name: activeTopicSnapshot?.name || currentKey.topicId,
-        ownerId,
-        ownerType,
-        createdAt: activeTopicSnapshot?.createdAt ?? Date.now(),
-        archivedAt: Date.now(),
-        updatedAt: activeTopicSnapshot?.updatedAt ?? Date.now(),
-        msgCount: activeTopicSnapshot?.msgCount ?? 0,
-        remoteMsgCount: null,
-      };
       notificationStore.addNotification({
         type: "info",
         title: "话题已归档",
-        message: "当前话题已在桌面端归档，已切换为只读预览",
+        message: "当前话题已在桌面端归档，取消归档后可继续查看",
         toastOnly: true,
       });
-      await openArchivedPreview(matched);
+      const fallbackTarget = isCurrentOwner(ownerId, ownerType) ? topics.value[0] ?? null : null;
+      if (fallbackTarget) {
+        const intent = sessionStore.beginNavigation();
+        try {
+          const navResult = await sessionStore.selectTopicById(
+            ownerId,
+            ownerType,
+            fallbackTarget.id,
+            intent,
+          );
+          sessionStore.notifyNavigationResult(navResult);
+        } catch {
+          sessionStore.reconcileCurrentConversation();
+        }
+      } else {
+        sessionStore.reconcileCurrentConversation();
+      }
     }
   };
 
@@ -1310,7 +1096,6 @@ export const useTopicStore = defineStore("topic", () => {
     archivedTotal,
     archivedLoading,
     archivedSource,
-    archivedPreview,
     searchTerm,
     sortMode,
     effectiveSortMode,
@@ -1328,11 +1113,6 @@ export const useTopicStore = defineStore("topic", () => {
     loadArchivedTopics,
     archiveTopic,
     unarchiveTopic,
-    openArchivedPreview,
-    clearArchivedPreviewTarget,
-    handleHubAttachmentReady,
-    loadOlderArchivedMessages,
-    closeArchivedPreview,
     handleArchivedTopicsEvent,
     createTopic,
     createBranchTopic,

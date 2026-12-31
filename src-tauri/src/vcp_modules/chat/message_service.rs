@@ -1139,6 +1139,7 @@ pub async fn edit_resend_message<R: tauri::Runtime>(
         .await?;
     }
     tx.commit().await.map_err(|error| error.to_string())?;
+    super::chat_window::unpin_topic_window(app_handle, key).await;
     HubMutationPort::notify_if_recorded(app_handle, recorded);
     Ok((
         MessageWriteResultDto {

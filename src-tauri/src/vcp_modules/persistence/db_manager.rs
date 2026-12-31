@@ -709,7 +709,7 @@ pub async fn search_messages_fts_local(
              INNER JOIN topics t ON m.owner_type = t.owner_type
                 AND m.owner_id = t.owner_id
                 AND m.topic_id = t.topic_id
-             WHERE messages_fts.content MATCH ? AND m.deleted_at IS NULL AND t.deleted_at IS NULL",
+             WHERE messages_fts.content MATCH ? AND m.deleted_at IS NULL AND t.deleted_at IS NULL AND t.is_archived = 0",
         )
     } else {
         String::from(
@@ -728,7 +728,7 @@ pub async fn search_messages_fts_local(
              INNER JOIN topics t ON m.owner_type = t.owner_type
                 AND m.owner_id = t.owner_id
                 AND m.topic_id = t.topic_id
-             WHERE m.deleted_at IS NULL AND t.deleted_at IS NULL",
+             WHERE m.deleted_at IS NULL AND t.deleted_at IS NULL AND t.is_archived = 0",
         )
     };
 

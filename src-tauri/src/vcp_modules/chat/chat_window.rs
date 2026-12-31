@@ -140,6 +140,42 @@ impl Navigation {
         self.window_anchor(document, &window.id)?;
         Ok(self.window_reads.window.replace(window.clone()))
     }
+
+    pub(super) fn release_pinned_window(&mut self, key: &TopicKey) -> bool {
+        let matches_focus = self.clear_topic_anchor(key);
+        if self
+            .window_reads
+            .window
+            .as_ref()
+            .is_some_and(|w| w.id.key == *key && (w.pinned || w.anchor.is_some()))
+        {
+            self.window_reads.window = None;
+        }
+        matches_focus
+    }
+}
+
+/// Authoritative transition from a detached/anchored window back to tail-following `Latest`
+/// whenever a tail-creating mutation (`edit_resend_message` / `regenerate_topic_response`) commits.
+pub(in crate::vcp_modules::chat) async fn unpin_topic_window<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    key: &TopicKey,
+) {
+    let is_active_focus = app
+        .try_state::<VoiceCallState>()
+        .and_then(|calls| calls.release_pinned_window(key).ok())
+        .unwrap_or(false);
+    if is_active_focus {
+        HubReadPort::set_active_topic_view(
+            app,
+            Some(ActiveTopicView {
+                key: key.clone(),
+                pinned: false,
+                anchor_id: None,
+            }),
+        )
+        .await;
+    }
 }
 
 #[derive(Deserialize)]
@@ -347,7 +383,7 @@ async fn select_window(
                 remote_msg_count, remote_epoch, remote_reset_seq, last_synced_seq,
                 tail_lo, tail_seq, around_lo, around_hi
          FROM topics
-         WHERE owner_type=? AND owner_id=? AND topic_id=? AND deleted_at IS NULL",
+         WHERE owner_type=? AND owner_id=? AND topic_id=? AND deleted_at IS NULL AND is_archived = 0",
     )
     .bind(&key.owner_type)
     .bind(&key.owner_id)

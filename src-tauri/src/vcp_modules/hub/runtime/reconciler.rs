@@ -417,6 +417,9 @@ impl HubReconciler {
         for key in &outcome.soft_deleted_topics {
             observe_target_deletion(app, &DeleteScope::Topic(key.clone())).await;
         }
+        for key in &outcome.archived_topics {
+            observe_target_deletion(app, &DeleteScope::Topic(key.clone())).await;
+        }
         for owner in &outcome.soft_deleted_owners {
             observe_target_deletion(app, &DeleteScope::Owner(owner.clone())).await;
         }
@@ -473,6 +476,7 @@ impl HubReconciler {
 
         if let Some(view) = active {
             let was_soft_deleted = outcome.soft_deleted_topics.contains(&view.key)
+                || outcome.archived_topics.contains(&view.key)
                 || outcome.soft_deleted_owners.iter().any(|o| {
                     o.owner_type == view.key.owner_type && o.owner_id == view.key.owner_id
                 });

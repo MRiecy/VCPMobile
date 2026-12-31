@@ -234,6 +234,14 @@ impl Navigation {
         self.snapshot.anchor_id = anchor;
     }
 
+    pub(super) fn clear_topic_anchor(&mut self, key: &TopicKey) -> bool {
+        let matches = self.snapshot.target.matches_topic(key);
+        if matches {
+            self.snapshot.anchor_id = None;
+        }
+        matches
+    }
+
     pub(crate) fn check_call(
         &self,
         document: u64,

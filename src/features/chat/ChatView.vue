@@ -3,8 +3,6 @@ import { ref, computed, nextTick, onMounted, onUnmounted, watch } from "vue";
 import { useChatSessionStore, type ConversationKey } from "../../core/stores/chatSessionStore";
 import { useChatHistoryStore } from "../../core/stores/chatHistoryStore";
 import { useTopicStore } from "../../core/stores/topicListManager";
-import { useAssistantStore } from "../../core/stores/assistant";
-import type { ConversationOwnerItem } from "../../core/types/assistant";
 import { useThemeStore } from "../../core/stores/theme";
 import { useChatPreferencesStore } from "./preferences/store";
 import { useOverlayStore } from "../../core/stores/overlay";
@@ -22,11 +20,6 @@ import VoiceCallControls from "./voice/VoiceCallControls.vue";
 import { useVoiceCallStore } from "./voice/voiceCallStore";
 import { useKeyboardInsets } from "../../core/composables/useKeyboardInsets";
 import { useChatScroll } from "../../core/composables/useChatScroll";
-import {
-  computeMessageScrollTop,
-  findMessageElement,
-  flashMessageElement,
-} from "../../core/composables/chatScrollGeometry";
 import { openPresentationMenu } from "./presentationMenu";
 import TurnJumpRail from "./components/TurnJumpRail.vue";
 import { useTopicTurnIndex } from "./composables/useTopicTurnIndex";
@@ -41,7 +34,6 @@ let viewDisposed = false;
 const sessionStore = useChatSessionStore();
 const historyStore = useChatHistoryStore();
 const topicStore = useTopicStore();
-const assistantStore = useAssistantStore();
 const themeStore = useThemeStore();
 const chatPreferences = useChatPreferencesStore();
 const lifecycleStore = useAppLifecycleStore();
@@ -54,7 +46,6 @@ const { keyboardHeight, forceRecalculate } = useKeyboardInsets();
 
 // 容器 refs
 const messageListRef = ref<HTMLElement | null>(null);
-const archivedListRef = ref<HTMLElement | null>(null);
 const chatViewContainerRef = ref<HTMLElement | null>(null);
 const inputRef = ref<InstanceType<typeof InputEnhancer> | null>(null);
 const footerRef = ref<HTMLElement | null>(null);
@@ -63,93 +54,6 @@ let footerObserver: ResizeObserver | null = null;
 
 const isConversationReady = computed(() => historyStore.ready);
 const scrollActivityToken = ref(0);
-const archivedPreview = computed(() => topicStore.archivedPreview);
-const isArchivedPreview = computed(() => archivedPreview.value !== null);
-const unarchivingPreview = ref(false);
-
-const archivedPreviewOwner = computed<ConversationOwnerItem | null>(() => {
-  const preview = archivedPreview.value;
-  if (!preview) return null;
-  const { ownerType, ownerId } = preview.topic;
-  const owner = ownerType === "agent"
-    ? assistantStore.agents.find((agent) => agent.id === ownerId)
-    : assistantStore.groups.find((group) => group.id === ownerId);
-  return {
-    id: ownerId,
-    type: ownerType,
-    name: owner?.name || ownerId,
-    avatarCalculatedColor: owner?.avatarCalculatedColor ?? null,
-  };
-});
-
-const effectiveHeaderItem = computed<ConversationOwnerItem | null>(
-  () => archivedPreviewOwner.value ?? sessionStore.currentSelectedItem,
-);
-
-const effectiveHeaderTitle = computed(() =>
-  archivedPreview.value
-    ? (archivedPreview.value.topic.name || archivedPreviewOwner.value?.name || "归档预览")
-    : sessionStore.headerTitle,
-);
-
-watch(
-  [
-    () => archivedPreview.value?.topic.id,
-    () => archivedPreview.value?.loading,
-    () => archivedPreview.value?.targetMsgId,
-  ],
-  async ([, loading, targetMsgId], previous) => {
-    const preview = archivedPreview.value;
-    if (!preview || loading || preview.messages.length === 0) return;
-    await nextTick();
-    if (viewDisposed || !archivedPreview.value || archivedPreview.value.loading) return;
-    const list = archivedListRef.value;
-    if (!list) return;
-    if (targetMsgId) {
-      const el = findMessageElement(list, targetMsgId);
-      if (el) {
-        const { targetTop } = computeMessageScrollTop(list, el, "center");
-        list.scrollTo({ top: targetTop, behavior: "auto" });
-        flashMessageElement(el);
-      }
-      topicStore.clearArchivedPreviewTarget();
-    } else if (previous?.[1] === true) {
-      list.scrollTo({ top: list.scrollHeight, behavior: "auto" });
-    }
-  },
-  { flush: "post" },
-);
-
-const handleUnarchivePreview = async () => {
-  const preview = archivedPreview.value;
-  if (!preview || unarchivingPreview.value) return;
-  unarchivingPreview.value = true;
-  try {
-    await topicStore.unarchiveTopic(preview.topic, { openAfter: true });
-  } catch {
-    // Error toast handled inside topicStore.unarchiveTopic
-  } finally {
-    unarchivingPreview.value = false;
-  }
-};
-
-watch(
-  () => sessionStore.sessionEpoch,
-  () => {
-    if (topicStore.archivedPreview) {
-      topicStore.closeArchivedPreview();
-    }
-  },
-);
-
-watch(
-  () => voiceCall.active,
-  (active) => {
-    if (active && topicStore.archivedPreview) {
-      topicStore.closeArchivedPreview();
-    }
-  },
-);
 
 // 滚动管理 composable（场景状态机 + 统一视口锚点几何 + ResizeObserver）
 const {
@@ -295,10 +199,30 @@ const handleContainerTouchMove = (e: TouchEvent) => {
   e.preventDefault();
 };
 
+const handleComposerSend = (content: string, onCommitted?: () => void) => {
+  const shouldSnapToLatest = historyStore.isDetachedFromLatest || !followingLatest.value;
+  const releaseGuard = shouldSnapToLatest ? beginJumpGuard() : undefined;
+  let guardReleased = false;
+  const releaseOnce = () => {
+    if (!guardReleased) {
+      guardReleased = true;
+      releaseGuard?.();
+    }
+  };
+  void historyStore.sendMessage(content, () => {
+    onCommitted?.();
+    if (shouldSnapToLatest) {
+      releaseOnce();
+      void nextTick(() => {
+        if (!viewDisposed) scrollToBottom(false, { follow: true });
+      });
+    }
+  }).finally(releaseOnce);
+};
+
 const handleVcpButtonClick = (e: any) => {
-  if (isArchivedPreview.value) return;
   if (e.detail && e.detail.text) {
-    historyStore.sendMessage(e.detail.text);
+    handleComposerSend(e.detail.text);
   }
 };
 
@@ -374,10 +298,10 @@ onUnmounted(() => {
           </span>
         </button>
 
-        <!-- 头像展示（归档预览时展示该归档话题自身归属的助手/群组头像） -->
+        <!-- 头像展示 -->
         <VcpAvatar 
-          v-if="effectiveHeaderItem"
-          :target="effectiveHeaderItem"
+          v-if="sessionStore.currentSelectedItem"
+          :target="sessionStore.currentSelectedItem"
           size="w-10 h-10"
           rounded="rounded-full"
           class="shrink-0"
@@ -389,9 +313,9 @@ onUnmounted(() => {
         >
           <span
             class="font-bold text-sm truncate w-full leading-tight"
-            :style="{ color: effectiveHeaderItem?.avatarCalculatedColor || 'var(--primary-text)' }"
+            :style="{ color: sessionStore.currentSelectedItem?.avatarCalculatedColor || 'var(--primary-text)' }"
           >
-            {{ effectiveHeaderTitle }}
+            {{ sessionStore.headerTitle }}
           </span>
         </CoreStatusIndicator>
 </div>
@@ -449,97 +373,8 @@ onUnmounted(() => {
 
     <div class="chat-conversation-surface flex-1 min-h-0 min-w-0 flex flex-col relative"
       :data-voice-active="voiceCall.active || undefined">
-    <!-- 归档话题只读预览顶部提示条（零毛玻璃 / 紧凑等宽 / 一键取消归档） -->
-    <div
-      v-if="archivedPreview"
-      data-testid="archived-preview-banner"
-      class="shrink-0 flex items-center justify-between gap-2 px-4 py-2 border-b border-black/10 dark:border-white/10 border-l-2 border-l-amber-500 bg-[var(--secondary-bg)] text-[var(--primary-text)] select-none"
-    >
-      <div class="flex items-center gap-2 min-w-0">
-        <span class="px-1.5 py-0.5 rounded font-mono text-[10px] font-bold bg-black/5 dark:bg-white/10 text-secondary-text shrink-0">
-          归档
-        </span>
-        <span class="text-[11px] font-mono text-secondary-text truncate">
-          {{ archivedPreviewOwner?.name ? `${archivedPreviewOwner.name} · 归档话题 · 只读预览` : '归档话题 · 只读预览' }}
-        </span>
-      </div>
-      <div class="flex items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          :disabled="unarchivingPreview"
-          class="px-2.5 py-1 rounded-md text-[11px] font-bold bg-primary text-white active:opacity-80 disabled:opacity-40 transition-opacity cursor-pointer"
-          @click="handleUnarchivePreview"
-        >
-          {{ unarchivingPreview ? '恢复中...' : '取消归档' }}
-        </button>
-        <button
-          type="button"
-          class="px-2 py-1 rounded-md text-[11px] font-mono text-secondary-text border border-black/10 dark:border-white/15 bg-transparent active:opacity-70 transition-opacity cursor-pointer"
-          @click="topicStore.closeArchivedPreview()"
-        >
-          返回
-        </button>
-      </div>
-    </div>
-
-    <!-- 2A. 归档只读预览消息区 -->
-    <div
-      v-if="archivedPreview"
-      ref="archivedListRef"
-      data-testid="archived-preview-list"
-      class="flex-1 min-h-0 overflow-y-auto relative no-rubber-band"
-    >
-      <div v-if="archivedPreview.loading" class="h-full flex flex-col items-center justify-center gap-2 text-secondary-text opacity-60">
-        <svg class="animate-spin h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-          <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-        </svg>
-        <span class="text-[11px] font-mono">正在加载归档预览...</span>
-      </div>
-
-      <div v-else-if="archivedPreview.error" class="h-full flex flex-col items-center justify-center gap-3 px-8 text-center">
-        <span class="text-xs font-mono text-red-500 dark:text-red-400 break-words">
-          {{ archivedPreview.error }}
-        </span>
-        <button
-          type="button"
-          class="px-3 py-1.5 rounded-md text-xs font-mono border border-black/10 dark:border-white/15 bg-transparent text-primary-text active:opacity-70 cursor-pointer"
-          @click="topicStore.openArchivedPreview(archivedPreview.topic)"
-        >
-          重试加载
-        </button>
-      </div>
-
-      <div v-else-if="archivedPreview.messages.length === 0" class="h-full flex flex-col items-center justify-center gap-2 px-8 text-center text-secondary-text opacity-60">
-        <span class="text-xs font-mono">该归档话题暂无可预览消息</span>
-      </div>
-
-      <div v-else class="messages-inner-container py-4 space-y-2 flex flex-col min-h-full">
-        <div v-if="archivedPreview.hasMoreOlder" class="px-4 pb-2 flex justify-center">
-          <button
-            type="button"
-            :disabled="archivedPreview.loadingOlder"
-            class="px-3 py-1 rounded-md text-[11px] font-mono text-secondary-text border border-black/10 dark:border-white/15 bg-transparent active:opacity-70 disabled:opacity-40 cursor-pointer"
-            @click="topicStore.loadOlderArchivedMessages()"
-          >
-            {{ archivedPreview.loadingOlder ? '正在加载更早消息...' : '加载更早消息' }}
-          </button>
-        </div>
-        <MessageRenderer
-          v-for="msg in archivedPreview.messages"
-          :key="msg.id"
-          :message="msg"
-          :agent-id="archivedPreview.topic.ownerId"
-          :is-background="lifecycleStore.isBackground"
-          :read-only="true"
-          :data-message-id="msg.id"
-        />
-        <div class="h-[calc(var(--vcp-safe-bottom,24px)+16px)]"></div>
-      </div>
-    </div>
-
-    <!-- 2B. 活跃会话消息展示区 (确保 flex-1 撑开) -->
-    <div v-show="!isArchivedPreview" ref="messageListRef" class="flex-1 min-h-0 overflow-y-auto relative no-rubber-band">
+    <!-- 2. 活跃会话消息展示区 (确保 flex-1 撑开) -->
+    <div ref="messageListRef" class="flex-1 min-h-0 overflow-y-auto relative no-rubber-band">
       <!-- 零数据引导状态 -->
       <div v-if="historyStore.currentChatHistory.length === 0 && !historyStore.offlineGapBefore"
         class="absolute inset-0 flex flex-col items-center justify-center text-center px-10">
@@ -591,7 +426,7 @@ onUnmounted(() => {
 
     <!-- 一键置底按钮 -->
     <Transition name="fade-slide-up">
-      <button v-if="!isArchivedPreview && (showScrollToBottom || historyStore.isDetachedFromLatest)" @click="scrollToLatest(true)"
+      <button v-if="showScrollToBottom || historyStore.isDetachedFromLatest" @click="scrollToLatest(true)"
         class="absolute right-4 w-10 h-10 bg-white/80 dark:bg-gray-800/80 rounded-full shadow-lg border border-black/10 dark:border-white/10 flex items-center justify-center text-primary-text z-local active:scale-90 transition-[transform,opacity] duration-200 ease-out"
         :style="{ bottom: `${footerHeight + 12}px` }"
       >
@@ -608,12 +443,12 @@ onUnmounted(() => {
       :active-turn-index="activeTurnIndex"
       :scroll-activity-token="scrollActivityToken"
       :footer-height="footerHeight"
-      :disabled="isArchivedPreview || voiceCall.active || keyboardHeight > 0 || isJumpRailWaitingForSync"
+      :disabled="voiceCall.active || keyboardHeight > 0 || isJumpRailWaitingForSync"
       @jump="jumpToTurn"
     />
 
     <!-- 3. 输入增强区 (固定底部：底边锚定双向柔和淡入淡出，零叠影、零溢截、零重排循环) -->
-    <footer v-show="!isArchivedPreview" :inert="isArchivedPreview" :aria-hidden="isArchivedPreview || undefined" ref="footerRef" class="vcp-input-footer relative px-4 py-1.5 shrink-0"
+    <footer ref="footerRef" class="vcp-input-footer relative px-4 py-1.5 shrink-0"
       :class="voiceCall.active ? 'voice-footer' : 'border-t border-white/5'">
       <div class="voice-footer-stage relative">
         <Transition name="voice-fade">
@@ -621,7 +456,7 @@ onUnmounted(() => {
             <InputEnhancer ref="inputRef"
               :disabled="!sessionStore.currentTopicId || !isConversationReady"
               :suspended="voiceCall.active"
-              @send="historyStore.sendMessage"
+              @send="handleComposerSend"
               @start-call="startVoiceCall"
             />
           </div>

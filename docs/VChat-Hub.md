@@ -169,7 +169,7 @@ VCPMobile 2.0 视作全新应用从零建库，全部结构收口为单一 `0001
 
 - **双通道状态指示（`src/components/ui/CoreStatusIndicator.vue`）**：非单机模式下解除 VCPLog 红灯覆盖，顶栏静态 6px 圆点按优先级显示 `Core Error`（红）>`HUB ONLINE`（绿）>`HUB SYNCING`（黄）>`LOCAL · READY / OFFLINE`（灰），同时叠加 Outbox 待发/被拒微标。点击原位展开实底双通道状态卡（零 `backdrop-blur`，使用 `z-local`），并列展示 VChat 中枢、本地直连、Outbox 操作与中枢同步中心入口。
 - **同步与连接入口（`HubSyncCenterView.vue` / `ConnectionSettingsPage.vue` / `HubSettingsSection.vue`）**：`HubSettingsSection.vue` 提供 `hub.standaloneMode` 开关、根地址（实时推导预览 HTTP/WS 端点并校验反代子路径与禁查参）、脱敏令牌、连通测试、`autoCacheHistory` 开关与一键全量缓存/取消按钮；`HubSyncCenterView.vue` 提供统一的中枢状态、全量进度、本地缓存统计与 `offline_outbox` 被拒项重试/清理面板。旧手动同步页 `SyncSettingsSection.vue` 与 `vcp_modules/{sync, sync_executor}/` 已在 Step 5 彻底移除。
-- **话题归档入口（`topicListManager.ts` / 话题列表）**：接入 `get_archived_topics`、`get_archived_topic_messages`、`archive_topic` 与 `unarchive_topic`，支持移动端查看归档话题历史并触发归档/解档（伴随 `topic.archive` / `topic.unarchive` Outbox 同步）。
+- **话题归档入口（`topicListManager.ts` / 话题列表）**：接入 `get_archived_topics`、`archive_topic` 与 `unarchive_topic`，支持移动端展示归档目录并触发归档/取消归档（伴随 `topic.archive` / `topic.unarchive` Outbox 同步；归档话题处于封存态，须取消归档后方可打开查看）。
 - **桌面附件按需下载卡片（`AttachmentCard.vue` / `AttachmentPreview.vue`）**：`desktop_only` 卡片按中枢态区分展示（在线可点 `点击下载 · <格式> · <大小>`、启用但离线 `需连接中枢` + 轻提示、单机模式维持 `桌面专用 · 未同步`），下载期间显示等宽进度并支持跨气泡共享进度，升级 `ready` 后若仍在原会话自动打开预览。
 - **只读实时引用芯片（`MessageRenderer.vue` / `AttachmentPreview.vue`）**：桌面 `liveReferences` 作为独立只读路径芯片展示，不改写消息正文。
 - **离线空洞提示（`ChatView.vue`）**：当 `ChatWindowProjection.offlineGapBefore == true` 时，在消息流顶部展示等宽紧凑提示，明示更早历史未缓存于本机，连上 VChat 中枢即可继续上滑加载。

@@ -4,18 +4,14 @@
 use super::chat_focus::DeleteScope;
 use super::chat_navigation::observe_target_deletion;
 use super::voice_service::VoiceCallState;
-use crate::vcp_modules::agent_types::AgentConfig;
-use crate::vcp_modules::chat_manager::{Attachment, ChatMessage, LiveReferenceMeta};
+use crate::vcp_modules::chat_manager::ChatMessage;
 use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::group_types::GroupChatMode;
 use crate::vcp_modules::hub::ports::{
     HubChatAction, HubChatPort, HubChatSubmitOutcome, HubMutation, HubMutationPort, HubReadPort,
     TopicCacheState, TopicDbColumns,
 };
-use crate::vcp_modules::hub::HubMessageDto;
 use crate::vcp_modules::infra::vcp_http_endpoint::ChatRequestPurpose;
-use crate::vcp_modules::message_repository::compile_render_async;
-use crate::vcp_modules::pre_renderer::precompute_shell;
 use crate::vcp_modules::settings_manager::SettingsState;
 use crate::vcp_modules::topic_types::{refresh_topic_activity, MessageKey, Topic, TopicKey};
 use serde_json::{json, Map, Value};
@@ -95,17 +91,6 @@ pub struct ArchivedTopicListItemDto {
 pub struct ArchivedTopicsResponseDto {
     pub items: Vec<ArchivedTopicListItemDto>,
     pub total: usize,
-    pub source: String,
-}
-
-#[derive(Debug, serde::Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct ArchivedTopicMessagesDto {
-    pub remote_msg_count: i64,
-    pub range_start: Option<i64>,
-    pub range_end: Option<i64>,
-    pub has_more_older: bool,
-    pub messages: Vec<ChatMessage>,
     pub source: String,
 }
 
@@ -1256,6 +1241,7 @@ pub async fn regenerate_topic_response(
     )
     .await?
     {
+        super::chat_window::unpin_topic_window(&app_handle, &key).await;
         return Ok(val);
     }
 
@@ -1355,6 +1341,7 @@ pub async fn regenerate_topic_response(
         hub_tracking,
     )
     .await?;
+    super::chat_window::unpin_topic_window(&app_handle, &key).await;
     HubMutationPort::notify_if_recorded(&app_handle, hub_tracking);
     if let Err(error) = crate::vcp_modules::chat::voice_service::stop_bubble_for_messages(
         &app_handle,
@@ -1908,342 +1895,5 @@ pub async fn get_archived_topics(
         items,
         total,
         source,
-    })
-}
-
-async fn load_readonly_shell_context(
-    app_handle: &AppHandle,
-    pool: &sqlx::SqlitePool,
-) -> Result<(Vec<AgentConfig>, String, Option<String>), String> {
-    let agent_rows = sqlx::query(
-        "SELECT a.agent_id, a.name, av.dominant_color
-         FROM agents a
-         LEFT JOIN avatars av
-           ON av.owner_id = a.agent_id AND av.owner_type = 'agent' AND av.deleted_at IS NULL
-         WHERE a.owner_type = 'agent' AND a.deleted_at IS NULL",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let mut agents = Vec::with_capacity(agent_rows.len());
-    for row in agent_rows {
-        let mut cfg = AgentConfig::default();
-        cfg.id = row.try_get("agent_id").map_err(|e| e.to_string())?;
-        cfg.name = row.try_get("name").map_err(|e| e.to_string())?;
-        cfg.avatar_calculated_color = row.try_get("dominant_color").ok().flatten();
-        agents.push(cfg);
-    }
-
-    let settings =
-        crate::vcp_modules::settings_manager::read_config(app_handle.clone(), app_handle.state())
-            .await?;
-    let user_name = settings.identity.user_name.clone();
-    let user_avatar_color: Option<String> = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT dominant_color FROM avatars
-         WHERE owner_type = 'user' AND owner_id = 'user_avatar' AND deleted_at IS NULL",
-    )
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .flatten();
-
-    Ok((agents, user_name, user_avatar_color))
-}
-
-async fn build_readonly_archived_chat_message(
-    key: &TopicKey,
-    dto: HubMessageDto,
-    local_ready_hashes: &HashSet<String>,
-    agents: &[AgentConfig],
-    user_name: &str,
-    user_avatar_color: Option<&str>,
-) -> Result<ChatMessage, String> {
-    let blocks = if dto.content.trim().is_empty() {
-        None
-    } else {
-        let compiled = compile_render_async(dto.content.clone()).await?;
-        serde_json::to_value(&compiled).ok()
-    };
-
-    let attachments = if dto.attachments.is_empty() {
-        None
-    } else {
-        Some(
-            dto.attachments
-                .into_iter()
-                .enumerate()
-                .map(|(idx, att)| {
-                    let normalized = att.hash.trim().to_ascii_lowercase();
-                    let status = if local_ready_hashes.contains(&normalized) {
-                        "ready"
-                    } else {
-                        "desktop_only"
-                    };
-                    Attachment {
-                        r#type: att.mime_type,
-                        src: String::new(),
-                        name: att.name,
-                        size: att.size,
-                        hash: Some(normalized),
-                        status: Some(status.to_string()),
-                        attachment_order: Some(idx as i32),
-                        internal_path: String::new(),
-                        extracted_text: None,
-                        image_frames: None,
-                        thumbnail_path: None,
-                        created_at: att.created_at.and_then(|v| u64::try_from(v).ok()),
-                        hidden_in_context: att.hidden_in_context,
-                    }
-                })
-                .collect(),
-        )
-    };
-
-    let live_references = if dto.live_references.is_empty() {
-        None
-    } else {
-        Some(
-            dto.live_references
-                .into_iter()
-                .enumerate()
-                .map(|(idx, lr)| LiveReferenceMeta {
-                    ref_order: idx as i32,
-                    display_name: lr.name,
-                    source_path: lr.source_path,
-                    live_source: lr.live_source,
-                    hidden_in_context: lr.hidden_in_context,
-                })
-                .collect(),
-        )
-    };
-
-    let mut msg = ChatMessage {
-        id: dto.id,
-        role: dto.role,
-        name: dto.name,
-        content: dto.content,
-        timestamp: u64::try_from(dto.timestamp).unwrap_or(0),
-        updated_at: u64::try_from(dto.updated_at).ok(),
-        is_thinking: Some(false),
-        agent_id: dto.speaker_agent_id.or_else(|| {
-            (key.owner_type == "agent").then(|| key.owner_id.clone())
-        }),
-        group_id: dto
-            .group_id
-            .or_else(|| (key.owner_type == "group").then(|| key.owner_id.clone())),
-        topic_id: Some(key.topic_id.clone()),
-        is_group_message: Some(dto.is_group_message || key.owner_type == "group"),
-        finish_reason: dto.finish_reason,
-        attachments,
-        remote_ordinal: Some(dto.remote_ordinal),
-        sync_origin: Some("hub".to_string()),
-        live_references,
-        blocks,
-        shell: None,
-        content_hash: (!dto.content_hash.is_empty()).then_some(dto.content_hash),
-    };
-    msg.shell = Some(precompute_shell(&msg, agents, user_name, user_avatar_color));
-    Ok(msg)
-}
-
-/// 严格只读的归档话题预览（不向本地 SQLite 写入任何消息或 render_cache）。
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn get_archived_topic_messages(
-    app_handle: AppHandle,
-    db_state: State<'_, DbState>,
-    owner_id: String,
-    owner_type: String,
-    topic_id: String,
-    limit: Option<usize>,
-    before_ordinal: Option<i64>,
-) -> Result<ArchivedTopicMessagesDto, String> {
-    if !matches!(owner_type.as_str(), "agent" | "group") {
-        return Err(format!("不支持预览该会话类型: {owner_type}"));
-    }
-    let key = TopicKey::new(&owner_type, &owner_id, &topic_id);
-    if !key.is_valid() {
-        return Err("归档预览需要完整的会话与话题标识".to_string());
-    }
-
-    let clamped_limit = limit.unwrap_or(50).clamp(1, 100);
-    let pool = &db_state.pool;
-    let (agents, user_name, user_avatar_color) =
-        load_readonly_shell_context(&app_handle, pool).await?;
-
-    // 1. 在线时优先走桌面只读端点 GET /hub/archived-topics/{type}/{owner}/{topic}/messages
-    match HubReadPort::fetch_archived_topic_messages(
-        &app_handle,
-        &key,
-        clamped_limit,
-        before_ordinal,
-    )
-    .await
-    {
-        Ok(Some(resp)) => {
-            // 只读检查哪些附件哈希已在本地 CAS 就绪，避免误显示下载按钮
-            let mut all_hashes: HashSet<String> = HashSet::new();
-            for msg in &resp.messages {
-                for att in &msg.attachments {
-                    let h = att.hash.trim().to_ascii_lowercase();
-                    if !h.is_empty() {
-                        all_hashes.insert(h);
-                    }
-                }
-            }
-            let mut local_ready_hashes = HashSet::new();
-            for h in all_hashes {
-                if let Ok(Some(path)) = sqlx::query_scalar::<_, String>(
-                    "SELECT internal_path FROM attachments WHERE hash = ?",
-                )
-                .bind(&h)
-                .fetch_optional(pool)
-                .await
-                {
-                    if !path.trim().is_empty() {
-                        local_ready_hashes.insert(h);
-                    }
-                }
-            }
-
-            let mut messages = Vec::with_capacity(resp.messages.len());
-            for dto in resp.messages {
-                messages.push(
-                    build_readonly_archived_chat_message(
-                        &key,
-                        dto,
-                        &local_ready_hashes,
-                        &agents,
-                        &user_name,
-                        user_avatar_color.as_deref(),
-                    )
-                    .await?,
-                );
-            }
-            let has_more_older = resp.range_start.is_some_and(|start| start > 0);
-            return Ok(ArchivedTopicMessagesDto {
-                remote_msg_count: resp.remote_msg_count,
-                range_start: resp.range_start,
-                range_end: resp.range_end,
-                has_more_older,
-                messages,
-                source: "hub".to_string(),
-            });
-        }
-        Ok(None) => {}
-        Err(err) => {
-            log::info!(
-                "[TopicService] Remote archived preview unavailable for {}/{}/{}, trying local read-only fallback: {err}",
-                key.owner_type,
-                key.owner_id,
-                key.topic_id
-            );
-        }
-    }
-
-    // 2. 离线或本地归档话题：严格只读读取 SQLite 已有缓存消息（零写入）。
-    let total_local: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM messages
-         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
-    )
-    .bind(&key.owner_type)
-    .bind(&key.owner_id)
-    .bind(&key.topic_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let local_rows = if let Some(before) = before_ordinal {
-        sqlx::query(
-            "SELECT msg_id, role, name, agent_id, content, timestamp, updated_at,
-                    is_group_message, group_id, finish_reason, content_hash, remote_ordinal, sync_origin
-             FROM messages
-             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL
-               AND COALESCE(remote_ordinal, 0) < ?
-             ORDER BY COALESCE(remote_ordinal, 9223372036854775807) DESC, timestamp DESC, msg_id DESC
-             LIMIT ?",
-        )
-        .bind(&key.owner_type)
-        .bind(&key.owner_id)
-        .bind(&key.topic_id)
-        .bind(before)
-        .bind(clamped_limit as i64)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| e.to_string())?
-    } else {
-        sqlx::query(
-            "SELECT msg_id, role, name, agent_id, content, timestamp, updated_at,
-                    is_group_message, group_id, finish_reason, content_hash, remote_ordinal, sync_origin
-             FROM messages
-             WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL
-             ORDER BY COALESCE(remote_ordinal, 9223372036854775807) DESC, timestamp DESC, msg_id DESC
-             LIMIT ?",
-        )
-        .bind(&key.owner_type)
-        .bind(&key.owner_id)
-        .bind(&key.topic_id)
-        .bind(clamped_limit as i64)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| e.to_string())?
-    };
-
-    let mut messages = Vec::with_capacity(local_rows.len());
-    for row in local_rows.into_iter().rev() {
-        let content: String = row.get("content");
-        let blocks = if content.trim().is_empty() {
-            None
-        } else {
-            let compiled = compile_render_async(content.clone()).await?;
-            serde_json::to_value(&compiled).ok()
-        };
-        let content_hash_raw: String = row.get("content_hash");
-        let mut msg = ChatMessage {
-            id: row.get("msg_id"),
-            role: row.get("role"),
-            name: row.get("name"),
-            content,
-            timestamp: u64::try_from(row.get::<i64, _>("timestamp")).unwrap_or(0),
-            updated_at: u64::try_from(row.get::<i64, _>("updated_at")).ok(),
-            is_thinking: Some(false),
-            agent_id: row.get("agent_id"),
-            group_id: row.get("group_id"),
-            topic_id: Some(key.topic_id.clone()),
-            is_group_message: Some(row.get::<i64, _>("is_group_message") != 0),
-            finish_reason: row.get("finish_reason"),
-            attachments: None,
-            remote_ordinal: row.try_get("remote_ordinal").ok().flatten(),
-            sync_origin: row.try_get("sync_origin").ok(),
-            live_references: None,
-            blocks,
-            shell: None,
-            content_hash: (!content_hash_raw.is_empty()).then_some(content_hash_raw),
-        };
-        msg.shell = Some(precompute_shell(
-            &msg,
-            &agents,
-            &user_name,
-            user_avatar_color.as_deref(),
-        ));
-        messages.push(msg);
-    }
-
-    let range_start = messages.first().and_then(|m| m.remote_ordinal);
-    let range_end = messages.last().and_then(|m| m.remote_ordinal);
-    let has_more_older = match range_start {
-        Some(start) => start > 0,
-        None => (messages.len() as i64) < total_local,
-    };
-
-    Ok(ArchivedTopicMessagesDto {
-        remote_msg_count: total_local,
-        range_start,
-        range_end,
-        has_more_older,
-        messages,
-        source: "local".to_string(),
     })
 }

@@ -367,6 +367,7 @@ export const useHubBridge = defineStore('hubBridge', () => {
       && snapshot.hub
       && !snapshot.hub.standaloneMode
     ) {
+      void hubStore.refreshOutboxStatus();
       const epochChanged = Boolean(
         snapshot.hub.hubEpoch
         && lastReconciledUiEpoch
@@ -472,6 +473,9 @@ export const useHubBridge = defineStore('hubBridge', () => {
             lastReconciledUiSeq = preloadingBaselineSeq;
             lastReconciledUiEpoch = preloadingBaselineEpoch;
           }
+          if (!hubStore.isStandalone) {
+            void hubStore.refreshOutboxStatus();
+          }
           flushPendingBeforeReady();
         }
       },
@@ -575,7 +579,6 @@ export const useHubBridge = defineStore('hubBridge', () => {
       registerListener(HUB_EVENTS.ATTACHMENT_READY, (payload: HubAttachmentDownloadResult) => {
         attachmentStore.handleHubAttachmentReady(payload);
         historyStore.handleHubAttachmentReady(payload);
-        topicStore.handleHubAttachmentReady(payload);
       }),
       registerListener(
         HUB_EVENTS.ATTACHMENT_UPLOAD_STATUS,

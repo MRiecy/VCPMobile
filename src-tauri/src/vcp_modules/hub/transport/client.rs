@@ -12,14 +12,13 @@
 
 use crate::vcp_modules::agent::avatar_service::MAX_AVATAR_BYTES;
 use crate::vcp_modules::hub::types::{
-    HubArchivedTopicMessagesResponse, HubArchivedTopicsResponse, HubAttachmentUploadResponse,
-    HubAvatarUploadResponse, HubBootstrapResponse, HubBulkRequest, HubChangesResponse,
-    HubChatStopRequest, HubChatStopResponse, HubChatSubmitRequest, HubChatSubmitResponse,
-    HubChatWithdrawRequest, HubErrorEnvelope, HubForkAppendRequest, HubForkAppendResponse,
-    HubHealthResponse, HubInfoResponse, HubMutateResponse, HubOkResponse, HubOwnerCreateResponse,
-    HubSearchRequest, HubSearchResponse, HubTopicArchiveResponse, HubTopicBranchResponse,
-    HubTopicCreateResponse, HubTopicDeleteResponse, HubTopicMessagesResponse, HubTurnAppendRequest,
-    HubTurnAppendResponse,
+    HubArchivedTopicsResponse, HubAttachmentUploadResponse, HubAvatarUploadResponse,
+    HubBootstrapResponse, HubBulkRequest, HubChangesResponse, HubChatStopRequest,
+    HubChatStopResponse, HubChatSubmitRequest, HubChatSubmitResponse, HubChatWithdrawRequest,
+    HubErrorEnvelope, HubForkAppendRequest, HubForkAppendResponse, HubHealthResponse,
+    HubInfoResponse, HubMutateResponse, HubOkResponse, HubOwnerCreateResponse, HubSearchRequest,
+    HubSearchResponse, HubTopicArchiveResponse, HubTopicBranchResponse, HubTopicCreateResponse,
+    HubTopicDeleteResponse, HubTopicMessagesResponse, HubTurnAppendRequest, HubTurnAppendResponse,
 };
 use crate::vcp_modules::infra::utils::{calculate_sha256, finalize_sha256_hex, is_valid_cas_hash};
 use crate::vcp_modules::infra::vcp_http_endpoint::{append_url_segments, validate_http_url};
@@ -1224,32 +1223,6 @@ impl HubClient {
         }
         if let Some(o) = offset {
             params.push(("offset", o.to_string()));
-        }
-        let req = self
-            .http
-            .get(url)
-            .headers(self.auth_headers()?)
-            .query(&params);
-        self.send_json(req, DEFAULT_REQUEST_TIMEOUT).await
-    }
-
-    pub async fn archived_topic_messages(
-        &self,
-        key: &TopicKey,
-        limit: usize,
-        before_ordinal: Option<i64>,
-    ) -> Result<HubArchivedTopicMessagesResponse, HubClientError> {
-        let url = self.endpoint_url(&[
-            "hub",
-            "archived-topics",
-            &key.owner_type,
-            &key.owner_id,
-            &key.topic_id,
-            "messages",
-        ])?;
-        let mut params: Vec<(&str, String)> = vec![("limit", limit.clamp(1, 100).to_string())];
-        if let Some(before) = before_ordinal {
-            params.push(("before_ordinal", before.to_string()));
         }
         let req = self
             .http

@@ -331,6 +331,13 @@ impl VoiceCallState {
         Ok(())
     }
 
+    pub(in crate::vcp_modules::chat) fn release_pinned_window(
+        &self,
+        key: &TopicKey,
+    ) -> Result<bool, String> {
+        Ok(self.registry()?.navigation.release_pinned_window(key))
+    }
+
     pub(crate) fn begin_restore(
         &self,
         document: u64,

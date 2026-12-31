@@ -317,7 +317,7 @@ pub(crate) async fn query_topic_turn_index(
                 remote_msg_count, remote_epoch, remote_reset_seq, last_synced_seq,
                 tail_lo, tail_seq, around_lo, around_hi
          FROM topics
-         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL",
+         WHERE owner_type = ? AND owner_id = ? AND topic_id = ? AND deleted_at IS NULL AND is_archived = 0",
     )
     .bind(owner_type)
     .bind(owner_id)

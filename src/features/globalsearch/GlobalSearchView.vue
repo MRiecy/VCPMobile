@@ -8,17 +8,12 @@
  * Rust 接受目标窗口后关闭搜索页，ChatView 负责定位锚点。
  */
 import { computed, nextTick, ref, watch } from 'vue';
-import { invoke } from '@tauri-apps/api/core';
 import { ArrowLeft, ArrowUpDown, ChevronDown, Clock, Search, SlidersHorizontal, X } from '@lucide/vue';
 import SlidePage from '../../components/ui/SlidePage.vue';
 import { useOverlayStore } from '../../core/stores/overlay';
 import { useChatSessionStore } from '../../core/stores/chatSessionStore';
 import { useAssistantStore } from '../../core/stores/assistant';
-import {
-  useTopicStore,
-  type ArchivedTopicListItem,
-  type ArchivedTopicsResponse,
-} from '../../core/stores/topicListManager';
+import { useTopicStore } from '../../core/stores/topicListManager';
 import { useHubStore } from '../../core/stores/hubStore';
 import { useNotificationStore } from '../../core/stores/notification';
 import { useGlobalSearchStore } from './globalSearchStore';
@@ -294,47 +289,6 @@ const fmtTime = (ts: number): string => {
 const resultItemKey = (item: FtsSearchResultItem) =>
   `${item.ownerType}:${item.ownerId}:${item.topicId}:${item.msgId}`;
 
-const findArchivedTopicForResult = async (
-  item: Pick<FtsSearchResultItem, 'ownerType' | 'ownerId' | 'topicId'>,
-  ownerFilter?: { ownerType: 'agent' | 'group'; ownerId: string },
-): Promise<ArchivedTopicListItem | null> => {
-  const targetOwnerType = ownerFilter?.ownerType ?? item.ownerType;
-  const targetOwnerId = ownerFilter?.ownerId ?? item.ownerId;
-  const localMatch = topicStore.archivedTopics.find(
-    (candidate) =>
-      candidate.ownerType === targetOwnerType
-      && candidate.ownerId === targetOwnerId
-      && candidate.id === item.topicId,
-  );
-  if (localMatch) return localMatch;
-
-  try {
-    const PAGE_LIMIT = 500;
-    const MAX_SCAN_OFFSET = 2000;
-    for (let offset = 0; offset < MAX_SCAN_OFFSET; ) {
-      const response = await invoke<ArchivedTopicsResponse>('get_archived_topics', {
-        ownerId: targetOwnerId,
-        ownerType: targetOwnerType,
-        limit: PAGE_LIMIT,
-        offset,
-      });
-      const hit = response.items.find(
-        (candidate) =>
-          candidate.id === item.topicId
-          && candidate.ownerType === targetOwnerType
-          && candidate.ownerId === targetOwnerId,
-      );
-      if (hit) return hit;
-      const fetched = response.items.length;
-      if (fetched === 0 || offset + fetched >= response.total) break;
-      offset += fetched;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-};
-
 const jumpToResult = async (item: FtsSearchResultItem) => {
   if (jumpingKey.value !== null) return;
   const key = resultItemKey(item);
@@ -346,28 +300,12 @@ const jumpToResult = async (item: FtsSearchResultItem) => {
     if (result === 'accepted') {
       emit('close');
     } else if (result === 'missing') {
-      const archivedTopic = await findArchivedTopicForResult(item, {
-        ownerType: item.ownerType,
-        ownerId: item.ownerId,
+      notificationStore.addNotification({
+        type: 'warning',
+        title: '全局搜索',
+        message: '目标消息已不存在，或所属话题已归档/删除',
+        toastOnly: true,
       });
-      if (!sessionStore.isNavigationCurrent(intent)) return;
-      if (archivedTopic) {
-        notificationStore.addNotification({
-          type: 'info',
-          title: '该话题已归档',
-          message: `「${archivedTopic.name}」已在桌面归档，已切换为只读预览`,
-          toastOnly: true,
-        });
-        void topicStore.openArchivedPreview(archivedTopic, { targetMsgId: item.msgId });
-        emit('close');
-      } else {
-        notificationStore.addNotification({
-          type: 'warning',
-          title: '全局搜索',
-          message: '目标消息已不存在或所属话题已删除',
-          toastOnly: true,
-        });
-      }
     } else {
       sessionStore.notifyNavigationResult(result);
     }

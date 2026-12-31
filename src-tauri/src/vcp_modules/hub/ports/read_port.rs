@@ -12,8 +12,7 @@ use crate::vcp_modules::hub::storage::{
     TopicCacheRecord,
 };
 use crate::vcp_modules::hub::types::{
-    HubArchivedTopicMessagesResponse, HubArchivedTopicsResponse, HubSearchCursor,
-    HubSearchRequest, HubSearchResponse,
+    HubArchivedTopicsResponse, HubSearchCursor, HubSearchRequest, HubSearchResponse,
 };
 use crate::vcp_modules::infra::file_manager;
 use crate::vcp_modules::topic_types::TopicKey;
@@ -206,25 +205,5 @@ impl HubReadPort {
         };
         let executor = runtime.ensure_executor(app)?;
         storage_prune_archived(&executor, owner_type, owner_id, remote_archived_ids).await
-    }
-
-    pub async fn fetch_archived_topic_messages(
-        app: &AppHandle,
-        key: &TopicKey,
-        limit: usize,
-        before_ordinal: Option<i64>,
-    ) -> Result<Option<HubArchivedTopicMessagesResponse>, String> {
-        let Some(runtime) = app.try_state::<HubRuntime>() else {
-            return Ok(None);
-        };
-        let Some(lease) = runtime.session_lease() else {
-            return Ok(None);
-        };
-        lease
-            .client
-            .archived_topic_messages(key, limit, before_ordinal)
-            .await
-            .map(Some)
-            .map_err(|e| e.to_string())
     }
 }
