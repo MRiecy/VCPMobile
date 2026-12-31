@@ -2,7 +2,45 @@
 import { ref, watch, computed, onUnmounted } from 'vue';
 import { useThemeStore } from '../../../core/stores/theme';
 import { useModalHistory } from '../../../core/composables/useModalHistory';
+import { openRenderedImageViewer } from '../../../core/composables/useRenderedImageViewer';
+import { useNotificationStore } from '../../../core/stores/notification';
 import { sandboxImageBridge } from '../../../core/utils/sandboxImageBridge';
+
+const SVG_DOC_RE = /^(?:<\?xml[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg(?:\s[^>]*)?>[\s\S]*<\/svg>\s*$/i;
+const SVG_ANIMATED_RE = /<(?:animate|animateTransform|animateMotion|set)\b|@keyframes|\banimation\s*:/i;
+
+function parseSvgAspectRatio(source: string): number | null {
+  const openTag = /<svg\b[^>]*>/i.exec(source)?.[0];
+  if (!openTag) return null;
+  const vb = /\bviewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']/i.exec(openTag);
+  if (vb) {
+    const w = Number(vb[1]);
+    const h = Number(vb[2]);
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      return Math.min(5, Math.max(0.45, w / h));
+    }
+  }
+  const wAttr = /\bwidth\s*=\s*["']?\s*([\d.]+)\s*(?:px)?\s*["'\s/>]/i.exec(openTag);
+  const hAttr = /\bheight\s*=\s*["']?\s*([\d.]+)\s*(?:px)?\s*["'\s/>]/i.exec(openTag);
+  if (wAttr && hAttr) {
+    const w = Number(wAttr[1]);
+    const h = Number(hAttr[1]);
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      return Math.min(5, Math.max(0.45, w / h));
+    }
+  }
+  return null;
+}
+
+function normalizeSvgForStage(source: string): { markup: string; hasExplicitWidth: boolean } {
+  const stripped = source.trim().replace(/^<\?xml[\s\S]*?\?>\s*/i, '');
+  const withXmlns = /<svg\b[^>]*\sxmlns\s*=/i.test(stripped)
+    ? stripped
+    : stripped.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  const openTag = /<svg\b[^>]*>/i.exec(withXmlns)?.[0] || '';
+  const hasExplicitWidth = /\bwidth\s*=/i.test(openTag);
+  return { markup: withXmlns, hasExplicitWidth };
+}
 
 const props = withDefaults(defineProps<{
   content: string;
@@ -14,9 +52,19 @@ const props = withDefaults(defineProps<{
 });
 
 const themeStore = useThemeStore();
-const isPreviewing = ref(false); // 默认开启代码模式，减小开销
+const notificationStore = useNotificationStore();
+const isSvgDocument = computed(() => SVG_DOC_RE.test(props.content.trim()));
+const hasSvgAnimation = computed(() => isSvgDocument.value && SVG_ANIMATED_RE.test(props.content));
+const svgAspectRatio = computed(() => (isSvgDocument.value ? parseSvgAspectRatio(props.content) : null));
+const blockLabel = computed(() => (isSvgDocument.value ? 'svg' : 'html'));
+
+const userManuallySwitchedMode = ref(false);
+const isPreviewing = ref(isSvgDocument.value && !props.isStreaming);
+const isSvgPaused = ref(false);
+const copied = ref(false);
+let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 const isFullScreen = ref(false);
-const fullScreenTab = ref<'code' | 'preview'>('code');
+const fullScreenTab = ref<'code' | 'preview'>(isPreviewing.value ? 'preview' : 'code');
 const inlineFrame = ref<HTMLIFrameElement | null>(null);
 const fullScreenFrame = ref<HTMLIFrameElement | null>(null);
 const surfaceRef = ref<HTMLElement | null>(null);
@@ -25,13 +73,25 @@ const frameGeneration = ref(0);
 watch(
   () => props.isStreaming,
   (streaming) => {
-    if (!streaming) return;
-    isPreviewing.value = false;
-    isFullScreen.value = false;
-    fullScreenTab.value = 'code';
+    if (streaming) {
+      isPreviewing.value = false;
+      isFullScreen.value = false;
+      fullScreenTab.value = 'code';
+      isSvgPaused.value = false;
+      return;
+    }
+    if (isSvgDocument.value && !userManuallySwitchedMode.value) {
+      isPreviewing.value = true;
+    }
   },
   { immediate: true },
 );
+
+watch(isSvgDocument, (svg) => {
+  if (svg && !props.isStreaming && !userManuallySwitchedMode.value) {
+    isPreviewing.value = true;
+  }
+});
 
 const { registerModal, unregisterModal } = useModalHistory();
 const modalId = `HtmlPreviewBlockFullScreen_${Math.random().toString(36).substring(2, 9)}`;
@@ -65,13 +125,77 @@ const highlightedCode = computed(() => {
 const copyCode = async () => {
   if (props.isStreaming) return;
   try {
+    if (!navigator.clipboard?.writeText) {
+      throw new Error('当前环境无法访问剪贴板');
+    }
     await navigator.clipboard.writeText(props.content);
-    // 这里如果以后有 Toast 提示可以加上
-    console.log('[HTML Block] Code copied');
+    copied.value = true;
+    if (copiedTimer) clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => {
+      copied.value = false;
+      copiedTimer = null;
+    }, 1600);
   } catch (err) {
     console.error('[HTML Block] Copy failed', err);
+    notificationStore.addNotification({
+      type: 'error',
+      title: '复制失败',
+      message: err instanceof Error ? err.message : String(err),
+      toastOnly: true,
+    });
   }
 };
+
+const setPreviewMode = (preview: boolean) => {
+  userManuallySwitchedMode.value = true;
+  isPreviewing.value = preview;
+};
+
+const setFullScreenTab = (tab: 'code' | 'preview') => {
+  userManuallySwitchedMode.value = true;
+  fullScreenTab.value = tab;
+};
+
+const toggleSvgPause = () => {
+  if (!isSvgDocument.value || !isPreviewing.value || props.isStreaming) return;
+  const nextPaused = !isSvgPaused.value;
+  isSvgPaused.value = nextPaused;
+  const iframe = isFullScreen.value ? fullScreenFrame.value : inlineFrame.value;
+  iframe?.contentWindow?.postMessage(
+    {
+      source: 'vcp-mobile',
+      type: 'svg-toggle-pause',
+      nonce: imageNonce.value,
+      paused: nextPaused,
+    },
+    '*',
+  );
+};
+
+const openSvgInViewer = () => {
+  if (!isSvgDocument.value || props.isStreaming) return;
+  const { markup } = normalizeSvgForStage(props.content);
+  const src = URL.createObjectURL(new Blob([markup], { type: 'image/svg+xml;charset=utf-8' }));
+  openRenderedImageViewer({
+    src,
+    ownedObjectUrl: true,
+    fileName: 'vcp-svg.svg',
+    sourceLabel: 'SVG 矢量图',
+  });
+};
+
+const inlinePreviewStyle = computed(() => {
+  if (!isPreviewing.value) return undefined;
+  if (!isSvgDocument.value) return undefined;
+  if (svgAspectRatio.value) {
+    return {
+      aspectRatio: String(svgAspectRatio.value),
+      minHeight: '140px',
+      maxHeight: '380px',
+    };
+  }
+  return { height: '260px' };
+});
 
 // 构造沙箱 HTML
 // 统一门禁基线（见 plan/vcpmobile-widget-system-research/01 §6.1）：
@@ -79,6 +203,27 @@ const copyCode = async () => {
 const sandboxHtml = computed(() => {
   const content = props.content;
   const isDark = themeStore.isDarkResolved;
+
+  if (isSvgDocument.value) {
+    const { markup, hasExplicitWidth } = normalizeSvgForStage(content);
+    const widthRule = hasExplicitWidth ? 'width: auto;' : 'width: 100%;';
+    const pauseBridge = `
+      window.addEventListener('message', function (event) {
+        if (event.source !== window.parent || event.data?.source !== 'vcp-mobile' || event.data?.type !== 'svg-toggle-pause' || event.data?.nonce !== ${JSON.stringify(imageNonce.value)}) return;
+        const paused = Boolean(event.data.paused);
+        document.documentElement.classList.toggle('vcp-svg-paused', paused);
+        document.querySelectorAll('svg').forEach(function (el) {
+          try { if (paused) el.pauseAnimations?.(); else el.unpauseAnimations?.(); } catch (_) {}
+        });
+      });
+    `;
+    return `<!DOCTYPE html><html><head><style>
+      html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: transparent !important; color: ${isDark ? '#d1d5db' : '#374151'}; overflow: hidden; }
+      .vcp-svg-stage { width: 100%; height: 100%; padding: 12px; box-sizing: border-box; display: flex; align-items: center; justify-content: center; }
+      .vcp-svg-stage > svg { display: block; ${widthRule} max-width: 100%; max-height: 100%; height: auto; }
+      html.vcp-svg-paused, html.vcp-svg-paused * { animation-play-state: paused !important; }
+    </style><` + `script>${sandboxImageBridge(imageNonce.value)}${pauseBridge}<` + `/script></head><body><div class="vcp-svg-stage">${markup}</div></body></html>`;
+  }
 
   const vcpInjections = `
     <style>
@@ -106,19 +251,25 @@ const sandboxHtml = computed(() => {
 
 const openFullScreen = () => {
   if (props.isStreaming) return;
+  isSvgPaused.value = false;
   isFullScreen.value = true;
   fullScreenTab.value = isPreviewing.value ? 'preview' : 'code';
 };
 
 const refreshPreview = () => {
   if (props.isStreaming) return;
+  isSvgPaused.value = false;
   const iframe = isFullScreen.value ? fullScreenFrame.value : inlineFrame.value;
   if (iframe) frameGeneration.value++;
 };
-watch([() => props.content, () => props.messageId, () => themeStore.isDarkResolved], () => { frameGeneration.value++; });
+watch([() => props.content, () => props.messageId, () => themeStore.isDarkResolved], () => {
+  isSvgPaused.value = false;
+  frameGeneration.value++;
+});
 
 // 同步普通视图与全屏视图的状态
 watch(isPreviewing, (val) => {
+  isSvgPaused.value = false;
   if (isFullScreen.value) {
     fullScreenTab.value = val ? 'preview' : 'code';
   }
@@ -129,6 +280,7 @@ watch(fullScreenTab, (val) => {
 });
 
 onUnmounted(() => {
+  if (copiedTimer) clearTimeout(copiedTimer);
   frameGeneration.value++;
   unregisterModal(modalId);
 });
@@ -159,23 +311,29 @@ onUnmounted(() => {
                 <div class="i-ph:caret-left-bold w-5 h-5" :class="themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600'"></div>
               </button>
               <div class="flex flex-col">
-                <span class="text-sm font-bold uppercase tracking-wider" :class="themeStore.isDarkResolved ? 'text-gray-200' : 'text-gray-800'">html</span>
+                <span class="text-sm font-bold uppercase tracking-wider" :class="themeStore.isDarkResolved ? 'text-gray-200' : 'text-gray-800'">{{ blockLabel }}</span>
               </div>
             </div>
 
-            <div class="flex items-center gap-4">
+            <div class="flex items-center gap-3">
+              <button v-if="fullScreenTab === 'preview' && hasSvgAnimation" :disabled="isStreaming" @click="toggleSvgPause" class="p-2 active:scale-90 transition-transform disabled:opacity-30" :aria-label="isSvgPaused ? '继续播放动画' : '暂停动画'">
+                <div :class="isSvgPaused ? 'i-ph:play-bold' : 'i-ph:pause-bold'" class="w-5 h-5 text-gray-400"></div>
+              </button>
+              <button v-if="fullScreenTab === 'preview' && isSvgDocument" :disabled="isStreaming" @click="openSvgInViewer" class="p-2 active:scale-90 transition-transform disabled:opacity-30" aria-label="缩放与导出图片">
+                <div class="i-ph:download-simple-bold w-5 h-5 text-gray-400"></div>
+              </button>
               <button v-if="fullScreenTab === 'preview'" :disabled="isStreaming" @click="refreshPreview" class="p-2 active:rotate-180 transition-transform duration-500 disabled:opacity-30">
                 <div class="i-ph:arrow-clockwise-bold w-5 h-5 text-gray-400"></div>
               </button>
-              <button v-else :disabled="isStreaming" @click="copyCode" class="p-2 active:scale-90 transition-transform disabled:opacity-30">
-                <div class="i-ph:copy-bold w-5 h-5 text-gray-400"></div>
+              <button v-else :disabled="isStreaming" @click="copyCode" class="p-2 active:scale-90 transition-transform disabled:opacity-30" aria-label="复制源码">
+                <div :class="copied ? 'i-ph:check-bold text-emerald-500' : 'i-ph:copy-bold text-gray-400'" class="w-5 h-5"></div>
               </button>
               
               <div v-if="!isStreaming" class="flex p-1 rounded-xl border transition-colors duration-300" :class="themeStore.isDarkResolved ? 'bg-white/5 border-white/5' : 'bg-black/5 border-black/5'">
-                <button @click="fullScreenTab = 'code'"
+                <button @click="setFullScreenTab('code')"
                   :class="[fullScreenTab === 'code' ? (themeStore.isDarkResolved ? 'bg-white/10 text-white shadow-md border-white/5' : 'bg-white text-gray-900 shadow-sm border-black/5') : (themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-500')]"
                   class="px-4 py-1 text-[11px] font-bold rounded-lg transition-all border border-transparent">代码</button>
-                <button @click="fullScreenTab = 'preview'"
+                <button @click="setFullScreenTab('preview')"
                   :class="[fullScreenTab === 'preview' ? (themeStore.isDarkResolved ? 'bg-white/10 text-white shadow-md border-white/5' : 'bg-white text-gray-900 shadow-sm border-black/5') : (themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-500')]"
                   class="px-4 py-1 text-[11px] font-bold rounded-lg transition-all border border-transparent">预览</button>
               </div>
@@ -215,19 +373,36 @@ onUnmounted(() => {
     <div class="h-12 flex items-center justify-between px-3.5 border-b relative z-10 box-content transition-colors duration-300"
       :class="themeStore.isDarkResolved ? 'bg-[#161b22] border-white/5' : 'bg-[#f6f8fa] border-black/5'">
       <div class="flex items-center gap-2.5">
-        <div class="i-ph:code-block-bold w-4 h-4 text-emerald-500"></div>
-        <span class="text-xs font-bold uppercase tracking-wider" :class="themeStore.isDarkResolved ? 'text-gray-200' : 'text-gray-800'">html</span>
+        <div
+          class="w-4 h-4"
+          :class="isSvgDocument ? 'i-ph:polygon-bold text-sky-500' : 'i-ph:code-block-bold text-emerald-500'"
+        ></div>
+        <span class="text-xs font-bold uppercase tracking-wider" :class="themeStore.isDarkResolved ? 'text-gray-200' : 'text-gray-800'">{{ blockLabel }}</span>
       </div>
       
-      <div class="flex items-center gap-3">
+      <div class="flex items-center gap-2.5">
         <!-- 功能按钮：尺寸适中 -->
+        <button v-if="isPreviewing && hasSvgAnimation" :disabled="isStreaming" @click.stop="toggleSvgPause"
+          class="p-1.5 active:scale-90 transition-transform opacity-60 hover:opacity-100 disabled:opacity-30"
+          :aria-label="isSvgPaused ? '继续播放动画' : '暂停动画'">
+          <div :class="[isSvgPaused ? 'i-ph:play-bold' : 'i-ph:pause-bold', themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600']" class="w-4.5 h-4.5"></div>
+        </button>
+        <button v-if="isPreviewing && isSvgDocument" :disabled="isStreaming" @click.stop="openSvgInViewer"
+          class="p-1.5 active:scale-90 transition-transform opacity-60 hover:opacity-100 disabled:opacity-30"
+          aria-label="缩放与导出图片">
+          <div class="i-ph:download-simple-bold w-4.5 h-4.5" :class="themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600'"></div>
+        </button>
         <button v-if="isPreviewing" :disabled="isStreaming" @click.stop="refreshPreview"
           class="p-1.5 active:rotate-180 transition-transform duration-500 opacity-60 hover:opacity-100 disabled:opacity-30">
           <div class="i-ph:arrow-clockwise-bold w-5 h-5" :class="themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600'"></div>
         </button>
         <button v-else :disabled="isStreaming" @click.stop="copyCode"
-          class="p-1.5 active:scale-90 transition-transform opacity-60 hover:opacity-100 disabled:opacity-30">
-          <div class="i-ph:copy-bold w-5 h-5" :class="themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600'"></div>
+          class="p-1.5 active:scale-90 transition-transform opacity-60 hover:opacity-100 disabled:opacity-30"
+          aria-label="复制源码">
+          <div
+            :class="copied ? 'i-ph:check-bold text-emerald-500' : ['i-ph:copy-bold', themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-600']"
+            class="w-5 h-5"
+          ></div>
         </button>
 
         <button :disabled="isStreaming" @click.stop="openFullScreen"
@@ -237,19 +412,20 @@ onUnmounted(() => {
 
         <div v-if="!isStreaming" class="flex p-0.8 rounded-xl border transition-colors duration-300"
           :class="themeStore.isDarkResolved ? 'bg-white/5 border-white/5' : 'bg-black/5 border-black/5'">
-          <button @click.stop="isPreviewing = false"
+          <button @click.stop="setPreviewMode(false)"
             :class="[!isPreviewing ? (themeStore.isDarkResolved ? 'bg-white/10 text-white shadow-md border-white/5' : 'bg-white text-gray-900 shadow-sm border-black/5') : (themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-500')]"
             class="px-3 py-1 text-[10px] font-bold rounded-lg transition-all border border-transparent">代码</button>
-          <button @click.stop="isPreviewing = true"
+          <button @click.stop="setPreviewMode(true)"
             :class="[isPreviewing ? (themeStore.isDarkResolved ? 'bg-white/10 text-white shadow-md border-white/5' : 'bg-white text-gray-900 shadow-sm border-black/5') : (themeStore.isDarkResolved ? 'text-gray-400' : 'text-gray-500')]"
             class="px-3 py-1 text-[10px] font-bold rounded-lg transition-all border border-transparent">预览</button>
         </div>
       </div>
     </div>
 
-    <!-- 普通视图内容 (自适应优化：预览时保持 380px，展示代码时根据内容自适应收缩) -->
+    <!-- 普通视图内容 (HTML 预览维持 380px，SVG 预览按 viewBox 自适应高度，代码态随内容收缩) -->
     <div class="relative transition-all duration-300 overflow-hidden no-swipe"
-      :class="[isPreviewing ? 'h-[380px]' : 'h-auto']">
+      :class="[isPreviewing ? (isSvgDocument ? 'w-full' : 'h-[380px]') : 'h-auto']"
+      :style="inlinePreviewStyle">
       <div v-show="!isPreviewing"
         class="w-full overflow-auto max-h-[380px] p-3 text-[10px] font-mono leading-relaxed vcp-scrollable no-swipe"
         :class="[

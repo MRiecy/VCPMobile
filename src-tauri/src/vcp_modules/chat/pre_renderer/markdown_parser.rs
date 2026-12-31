@@ -18,6 +18,17 @@ lazy_static! {
     static ref HTML_CONTAINER_PLACEHOLDER_RE: Regex =
         Regex::new(r"<!--VCP_HTML_CONTAINER:(\d+)-->").unwrap();
 
+    // SVG / MathML 为 HTML5 Foreign Content（异构 XML 命名空间），内部严禁走 Markdown
+    // 解析（空行会截断 CommonMark Type 7 HTML 块并插入 <p>/<pre>，触发 HTML5 强制逃逸关闭 <svg>）。
+    static ref OPAQUE_FOREIGN_OPEN_RE: Regex =
+        Regex::new(r"(?is)<(svg|math)(?:\s[^>]*)?>").unwrap();
+
+    static ref OPAQUE_FOREIGN_PLACEHOLDER_RE: Regex =
+        Regex::new(r"<!--VCP_OPAQUE_FOREIGN:(\d+)-->").unwrap();
+
+    static ref INDENTED_OPAQUE_PLACEHOLDER_RE: Regex =
+        Regex::new(r"(?m)^[ \t]{4,}(<!--VCP_OPAQUE_FOREIGN:\d+-->)").unwrap();
+
     static ref TAG_SCANNER: Regex = Regex::new(r"(?i)(</?)([a-z0-9\-]+)(\s[^>]*)?>").unwrap();
 
     static ref INLINE_CODE_RE: Regex = Regex::new(r"(?m)`+[^`\n\r]+`+").unwrap();
@@ -813,6 +824,166 @@ pub(crate) fn find_matching_close_tag(
     None
 }
 
+/// 快速字节预检：跳过不含 `<svg` / `<math` 的绝大多数普通消息，避免额外正则扫描。
+fn has_opaque_foreign_tag(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'<' {
+            continue;
+        }
+        let rest = &bytes[idx + 1..];
+        if (rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"svg"))
+            || (rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"math"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 在任何 Markdown 预处理和 pulldown-cmark 解析之前，将 `<svg>...</svg>` / `<math>...</math>`
+/// 异构 XML 块原样摘出为不透明占位符，避免空行、4 空格缩进或公式/星号预处理破坏 SVG/MathML 命名空间。
+fn extract_opaque_foreign_blocks(text: &str, is_streaming: bool) -> (Cow<'_, str>, Vec<String>) {
+    if !has_opaque_foreign_tag(text) {
+        return (Cow::Borrowed(text), Vec::new());
+    }
+
+    let fences = get_fence_ranges(text);
+    let inline_codes: Vec<(usize, usize)> = INLINE_CODE_RE
+        .find_iter(text)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    let comment_ranges: Vec<std::ops::Range<usize>> = COMMENT_RE
+        .find_iter(text)
+        .map(|m| m.start()..m.end())
+        .collect();
+
+    let mut result = String::with_capacity(text.len());
+    let mut blocks: Vec<String> = Vec::new();
+    let mut last_pos = 0;
+
+    for cap in OPAQUE_FOREIGN_OPEN_RE.captures_iter(text) {
+        let (Some(m), Some(tag_match)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        if m.start() < last_pos {
+            continue;
+        }
+        if m.as_str().trim_end().ends_with("/>") {
+            continue;
+        }
+        if fences.iter().any(|range| range.contains(&m.start())) {
+            continue;
+        }
+        if inline_codes
+            .iter()
+            .any(|&(start, end)| m.start() >= start && m.end() <= end)
+        {
+            continue;
+        }
+        if comment_ranges
+            .iter()
+            .any(|range| range.contains(&m.start()))
+        {
+            continue;
+        }
+
+        let tag = tag_match.as_str().to_ascii_lowercase();
+        let close_end = match find_matching_close_tag(text, m.end(), &tag) {
+            Some((_, end)) => Some(end),
+            None if is_streaming && !fences.iter().any(|range| range.start >= m.end()) => {
+                Some(text.len())
+            }
+            None => None,
+        };
+
+        if let Some(end) = close_end {
+            result.push_str(&text[last_pos..m.start()]);
+            let idx = blocks.len();
+            blocks.push(text[m.start()..end].to_string());
+            result.push_str(&format!("<!--VCP_OPAQUE_FOREIGN:{idx}-->"));
+            last_pos = end;
+        }
+    }
+
+    if blocks.is_empty() {
+        return (Cow::Borrowed(text), Vec::new());
+    }
+
+    result.push_str(&text[last_pos..]);
+    (Cow::Owned(result), blocks)
+}
+
+fn restore_opaque_placeholder_str(content: &mut String, blocks: &[String]) {
+    if !content.contains("VCP_OPAQUE_FOREIGN:") {
+        return;
+    }
+    let replaced = OPAQUE_FOREIGN_PLACEHOLDER_RE.replace_all(content, |caps: &regex::Captures| {
+        caps.get(1)
+            .and_then(|m| m.as_str().parse::<usize>().ok())
+            .and_then(|idx| blocks.get(idx))
+            .cloned()
+            .unwrap_or_else(|| {
+                caps.get(0)
+                    .map_or_else(String::new, |m| m.as_str().to_string())
+            })
+    });
+    if let Cow::Owned(updated) = replaced {
+        *content = updated;
+    }
+}
+
+fn replace_opaque_in_inlines(inlines: &mut [InlineNode], blocks: &[String]) {
+    for inline in inlines {
+        match inline {
+            InlineNode::RawHtmlInline { content, .. } => {
+                restore_opaque_placeholder_str(content, blocks);
+            }
+            InlineNode::Strong { children, .. }
+            | InlineNode::Emphasis { children, .. }
+            | InlineNode::Strikethrough { children, .. }
+            | InlineNode::Link { children, .. }
+            | InlineNode::VcpCustom {
+                children: Some(children),
+                ..
+            } => replace_opaque_in_inlines(children, blocks),
+            _ => {}
+        }
+    }
+}
+
+fn replace_opaque_foreign_placeholders(nodes: &mut [MarkdownNode], blocks: &[String]) {
+    for node in nodes {
+        match node {
+            MarkdownNode::RawHtml { content, .. } => {
+                restore_opaque_placeholder_str(content, blocks);
+            }
+            MarkdownNode::Paragraph { children, .. } | MarkdownNode::Heading { children, .. } => {
+                replace_opaque_in_inlines(children, blocks);
+            }
+            MarkdownNode::Blockquote { children, .. } => {
+                replace_opaque_foreign_placeholders(children, blocks);
+            }
+            MarkdownNode::List { items, .. } => {
+                for item in items {
+                    replace_opaque_foreign_placeholders(item, blocks);
+                }
+            }
+            MarkdownNode::Table { header, rows, .. } => {
+                for cell in header {
+                    replace_opaque_in_inlines(cell, blocks);
+                }
+                for row in rows {
+                    for cell in row {
+                        replace_opaque_in_inlines(cell, blocks);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// 后处理：将 AST 中的占位符替换为开标签 + 子节点 + 闭标签
 fn replace_container_placeholders(
     nodes: &mut Vec<MarkdownNode>,
@@ -943,12 +1114,25 @@ fn parse_markdown_to_ast_impl(
     is_streaming: bool,
     container_depth: usize,
 ) -> Vec<MarkdownNode> {
-    let text = source_text;
-    let text_fixed = fix_flanking_delimiters(text);
+    let (text_opaque, opaque_blocks) = if container_depth == 0 {
+        extract_opaque_foreign_blocks(source_text, is_streaming)
+    } else {
+        (Cow::Borrowed(source_text), Vec::new())
+    };
+    let text_fixed = fix_flanking_delimiters(text_opaque.as_ref());
     let text = preprocess_latex_math(&text_fixed);
     let text = strip_display_math_indent(text.as_ref());
     let (text, containers) = extract_html_containers(text.as_ref(), is_streaming, container_depth);
     let text = neutralize_display_math_setext_heading(text.as_ref());
+    let text = if text.contains("VCP_OPAQUE_FOREIGN:") {
+        Cow::Owned(
+            INDENTED_OPAQUE_PLACEHOLDER_RE
+                .replace_all(text.as_ref(), "$1")
+                .into_owned(),
+        )
+    } else {
+        text
+    };
 
     let mut nodes = Vec::new();
     let parser = Parser::new_ext(
@@ -1141,14 +1325,21 @@ fn parse_markdown_to_ast_impl(
     // 后处理：将 HTML 容器占位符替换为实际的开标签 + 解析后的子节点 + 闭标签
     replace_container_placeholders(&mut nodes, &containers);
 
+    // 还原不透明异构块（<svg> / <math>），保持内部 XML 与 SMIL 动效零损
+    if !opaque_blocks.is_empty() {
+        replace_opaque_foreign_placeholders(&mut nodes, &opaque_blocks);
+    }
+
     // 运行引号 AST 合并逻辑
     for node in &mut nodes {
         apply_quote_merging(node);
     }
 
-    // 计算全量 AST 节点的稳定哈希指纹
-    for node in &mut nodes {
-        node.compute_hashes_recursively();
+    // 仅在根层统一计算全量 AST 节点的稳定哈希指纹（避免嵌套容器在占位符还原前锁死哈希）
+    if container_depth == 0 {
+        for node in &mut nodes {
+            node.compute_hashes_recursively();
+        }
     }
 
     nodes

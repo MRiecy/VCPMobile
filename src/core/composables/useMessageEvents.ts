@@ -5,6 +5,14 @@ import { openRenderedImageViewer } from "./useRenderedImageViewer";
 import { findRenderedImagePayload } from '../utils/renderedImage';
 import { useNotificationStore } from '../stores/notification';
 import { MERMAID_CONTENT_SELECTOR } from '../utils/astRenderer';
+import {
+  CODE_BLOCK_SHELL_CLASS,
+  CODE_COPY_BUTTON_SELECTOR,
+  copyCodeFromShell,
+  ensureCodeBlockShell,
+  hideActiveCodeBlockCopy,
+  toggleCodeBlockCopyReveal,
+} from '../../features/chat/utils/codeBlockCopy';
 
 export function useMessageEvents(
   containerRef: Ref<HTMLElement | null>,
@@ -34,11 +42,33 @@ export function useMessageEvents(
     // 图表身份先于按钮、链接和图片；交互不依赖异步渲染是否安装了 wrapper。
     const diagram = closestContent<HTMLElement>(MERMAID_CONTENT_SELECTOR);
     if (diagram) {
+      hideActiveCodeBlockCopy();
       e.preventDefault();
       e.stopPropagation();
       const svg = diagram.querySelector('svg');
       if (svg && diagram.closest('[data-message-render-region]')?.getAttribute('data-message-render-region') === 'stable') {
         openMermaid(svg.outerHTML, diagram.dataset.mermaidSource ?? '');
+      }
+      return;
+    }
+
+    // 0.5 稳态代码块轻量复制按钮（必须先于 AI 生成 <button> 拦截，防止触发 [[点击按钮:...]]）
+    const codeCopyBtn = closestContent<HTMLButtonElement>(CODE_COPY_BUTTON_SELECTOR);
+    if (codeCopyBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const shell = codeCopyBtn.closest<HTMLElement>(`.${CODE_BLOCK_SHELL_CLASS}`);
+      if (shell && content.contains(shell)) {
+        try {
+          await copyCodeFromShell(shell, codeCopyBtn);
+        } catch (error) {
+          notification.addNotification({
+            type: 'error',
+            title: '复制失败',
+            message: error instanceof Error ? error.message : String(error),
+            toastOnly: true,
+          });
+        }
       }
       return;
     }
@@ -137,6 +167,20 @@ export function useMessageEvents(
         return;
       }
     }
+
+    // 5. 稳态代码块轻点浮现复制图标（划词选中期间不弹出；点击非代码块区域顺手收起）
+    const codeBlock = closestContent<HTMLPreElement>('pre.vcp-code-block');
+    if (codeBlock) {
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed) return;
+      if (codeBlock.closest('[data-message-render-region]')?.getAttribute('data-message-render-region') === 'stable') {
+        const shell = ensureCodeBlockShell(codeBlock);
+        if (shell) toggleCodeBlockCopyReveal(shell);
+      }
+      return;
+    }
+
+    hideActiveCodeBlockCopy();
   };
 
   const handleDoubleClick = (e: MouseEvent) => {
@@ -155,6 +199,7 @@ export function useMessageEvents(
 
   onUnmounted(() => {
     imageController?.abort();
+    hideActiveCodeBlockCopy(eventContainer);
     eventContainer?.removeEventListener("click", handleClick);
     eventContainer?.removeEventListener("dblclick", handleDoubleClick);
     eventContainer = null;

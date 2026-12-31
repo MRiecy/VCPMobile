@@ -206,7 +206,9 @@ fn classify_tail_block(nodes: &[MarkdownNode]) -> TailBlockType {
     match nodes {
         [MarkdownNode::CodeBlock {
             lang: Some(lang), ..
-        }] if lang.eq_ignore_ascii_case("html") => TailBlockType::HtmlPreview,
+        }] if lang.eq_ignore_ascii_case("html") || lang.eq_ignore_ascii_case("svg") => {
+            TailBlockType::HtmlPreview
+        }
         _ => TailBlockType::Markdown,
     }
 }

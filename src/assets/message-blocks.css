@@ -211,6 +211,67 @@ html.dark pre.vcp-code-block {
   color: #c9d1d9;
 }
 
+/* 稳态代码块外层定位壳与轻量复制按钮（按钮为 pre 兄弟节点，横滑代码不漂移、零 backdrop-filter） */
+.vcp-code-block-shell {
+  position: relative;
+  margin: 8px 0;
+  max-width: 100%;
+}
+
+.vcp-code-block-shell > pre.vcp-code-block {
+  margin: 0;
+}
+
+.vcp-code-copy-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  background: rgba(255, 255, 255, 0.88);
+  color: #57606a;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+  transition: opacity 160ms ease, color 160ms ease, border-color 160ms ease, background-color 160ms ease;
+}
+
+html.dark .vcp-code-copy-btn {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(24, 27, 34, 0.88);
+  color: #9ca3af;
+}
+
+.vcp-code-block-shell[data-copy-visible="true"] > .vcp-code-copy-btn,
+.vcp-code-copy-btn[data-copy-state="copied"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .vcp-code-block-shell:hover > .vcp-code-copy-btn {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+.vcp-code-copy-btn:active {
+  opacity: 0.72;
+}
+
+.vcp-code-copy-btn[data-copy-state="copied"] {
+  color: #10b981;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
 /* Code typography */
 .vcp-markdown-block code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;

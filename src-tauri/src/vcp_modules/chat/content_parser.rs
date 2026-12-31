@@ -493,6 +493,43 @@ fn is_vcp_marker(s: &str) -> bool {
         || (s.len() >= 7 && s.is_char_boundary(7) && s[..7].eq_ignore_ascii_case("</think"))
 }
 
+/// 判断围栏正文是否为单个完整 `<svg>...</svg>` 文档（允许前置 `<?xml ...?>` 与 HTML 注释）。
+pub(crate) fn is_single_svg_document(code: &str) -> bool {
+    let mut rest = code.trim();
+    loop {
+        if let Some(after_xml) = rest.strip_prefix("<?xml") {
+            let Some(end) = after_xml.find("?>") else {
+                return false;
+            };
+            rest = after_xml[end + 2..].trim_start();
+        } else if let Some(after_comment) = rest.strip_prefix("<!--") {
+            let Some(end) = after_comment.find("-->") else {
+                return false;
+            };
+            rest = after_comment[end + 3..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let starts_svg = rest.len() >= 4
+        && rest[..4].eq_ignore_ascii_case("<svg")
+        && rest
+            .as_bytes()
+            .get(4)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>');
+    let ends_svg = rest.len() >= 6 && rest[rest.len() - 6..].eq_ignore_ascii_case("</svg>");
+    starts_svg && ends_svg
+}
+
+/// 闭合代码围栏是否应转交 HtmlPreview 卡片渲染：
+/// - `html` 围栏一律进入 HtmlPreview；
+/// - `svg` / `xml` 围栏仅当正文为单个完整 `<svg>...</svg>` 时进入 HtmlPreview，其余保持普通代码块。
+pub(crate) fn is_previewable_html_or_svg_fence(lang: &str, code: &str) -> bool {
+    lang.eq_ignore_ascii_case("html")
+        || ((lang.eq_ignore_ascii_case("svg") || lang.eq_ignore_ascii_case("xml"))
+            && is_single_svg_document(code))
+}
+
 pub fn de_indent_misinterpreted_code_blocks(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
 
@@ -750,7 +787,7 @@ fn parse_content_internal(raw_text: &str, capture_raw: bool) -> Vec<ContentSegme
                 BlockType::HtmlContainer
             };
 
-            // 代码围栏（含 html / vcp-chart 围栏）不进入正则定界流程：定界与内容提取统一交给
+            // 代码围栏（含 html / svg / vcp-chart 围栏）不进入正则定界流程：定界与内容提取统一交给
             // pulldown（CommonMark 语义，嵌套围栏按反引号数配对，天然无换行工件）。
             if matches!(block_type, BlockType::CodeFence) {
                 let fence_region = &remaining[start_idx..];
@@ -759,7 +796,7 @@ fn parse_content_internal(raw_text: &str, capture_raw: bool) -> Vec<ContentSegme
                         fence_region,
                     )
                 {
-                    let block = if lang.eq_ignore_ascii_case("html") {
+                    let block = if is_previewable_html_or_svg_fence(&lang, &code) {
                         ContentBlock::html_preview(code)
                     } else if lang.eq_ignore_ascii_case("vcp-chart") {
                         let summary = summarize_vcp_chart(&code);
@@ -2287,4 +2324,115 @@ mod tests {
             .raw
             .contains("<<<[VCP_TOOL_BATCH_END:b1]>>>"));
         assert!(batch_results[1].raw.is_empty());
-    }}
+    }
+
+    #[test]
+    fn inline_svg_with_blank_lines_and_smil_survives_settled_parse() {
+        let raw = r##"<div style="padding: 18px;">
+  <div style="border: 1px solid #38bdf8;">
+    <svg viewBox="0 0 600 130" width="100%" style="display: block;">
+      <defs>
+        <linearGradient id="g1" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%" stop-color="#f472b6" />
+        </linearGradient>
+      </defs>
+
+      <!-- 流动信号波形 -->
+      <path d="M 0 65 Q 75 20, 150 65" fill="none" stroke="url(#g1)">
+        <animate attributeName="d" dur="3.6s" repeatCount="indefinite"
+          values="M 0 65 Q 75 20, 150 65;
+                  M 0 65 Q 75 110, 150 65" />
+      </path>
+
+      <circle r="4" fill="#fde047">
+        <animateMotion dur="2.2s" repeatCount="indefinite" path="M 99 65 L 501 65" />
+      </circle>
+    </svg>
+  </div>
+</div>
+
+公式：
+
+$$\mathcal{S}_{\text{sync}}(t) = \sum_{k=1}^{N} \alpha_k$$
+
+```html
+<svg viewBox="0 0 10 10">
+  <rect width="10" height="10" />
+</svg>
+```
+
+```svg
+<!-- icon -->
+<svg viewBox="0 0 24 24">
+  <circle cx="12" cy="12" r="8" />
+</svg>
+```
+
+```xml
+<manifest><application /></manifest>
+```"##;
+
+        let blocks = parse_content(raw);
+        let first_nodes = match &blocks[0] {
+            ContentBlock::Markdown {
+                nodes: Some(nodes), ..
+            } => nodes,
+            other => panic!("expected first block to be Markdown HTML container, got {other:?}"),
+        };
+
+        let svg_raw = first_nodes
+            .iter()
+            .find_map(|n| match n {
+                crate::vcp_modules::pre_renderer::MarkdownNode::RawHtml { content, .. }
+                    if content.contains("<svg ") =>
+                {
+                    Some(content.as_str())
+                }
+                _ => None,
+            })
+            .expect("complete <svg> must stay inside a single RawHtml node");
+
+        assert!(
+            svg_raw.contains("</svg>"),
+            "svg must stay intact through closing tag"
+        );
+        assert!(svg_raw.contains("<animate attributeName=\"d\""));
+        assert!(svg_raw.contains("<animateMotion dur=\"2.2s\""));
+        assert!(
+            !first_nodes.iter().any(|n| matches!(
+                n,
+                crate::vcp_modules::pre_renderer::MarkdownNode::CodeBlock { .. }
+            ) || matches!(
+                n,
+                crate::vcp_modules::pre_renderer::MarkdownNode::Paragraph { children, .. }
+                    if !children.is_empty()
+            )),
+            "SVG blank lines / indented attributes must not produce <p> or <pre> inside container: {first_nodes:?}"
+        );
+
+        let serialized = serde_json::to_string(&blocks).unwrap();
+        assert!(serialized.contains("\"display_mode\":true"));
+        let html_previews: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::HtmlPreview { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(html_previews.len(), 2, "html and svg fences should both map to HtmlPreview");
+        assert!(html_previews[0].contains("<rect"));
+        assert!(html_previews[1].contains("<circle"));
+        assert!(
+            blocks.iter().any(|b| matches!(
+                b,
+                ContentBlock::Markdown { nodes: Some(nodes), .. }
+                    if nodes.iter().any(|n| matches!(
+                        n,
+                        crate::vcp_modules::pre_renderer::MarkdownNode::CodeBlock { lang: Some(l), code, .. }
+                            if l == "xml" && code.contains("<manifest>")
+                    ))
+            )),
+            "non-svg xml fence must stay a regular code block"
+        );
+    }
+}

@@ -975,7 +975,7 @@ fn build_stream_block(
                     full_text,
                 )
             {
-                if lang.eq_ignore_ascii_case("html") {
+                if crate::vcp_modules::content_parser::is_previewable_html_or_svg_fence(&lang, &code) {
                     let hash = compute_content_hash(&code);
                     return StreamBlock::html_preview(code, hash);
                 }

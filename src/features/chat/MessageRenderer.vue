@@ -33,6 +33,7 @@ import { useMessageTailRenderer } from './composables/useMessageTailRenderer';
 import { separateMessageStyles, stableMessageStyles, standaloneStyleSource } from './utils/messageStyles';
 import { createMarkdownPresentation } from './utils/markdownPresentation';
 import { instantiateMermaidSvg, renderMermaidTemplate } from './utils/mermaidRenderer';
+import { decorateCodeBlocksInRoot } from './utils/codeBlockCopy';
 import { allowChatMutation, chatMutationBlockReason } from "./chatMutationPolicy";
 import type { OverlayActionItem } from "../../core/types/overlay";
 import { isIOS } from "../../core/utils/platform";
@@ -754,6 +755,9 @@ const renderHeavyContent = async (refreshMermaid = false) => {
       console.error('[MessageRenderer] Mermaid load failed:', e);
     }
   }
+
+  // 2.5 代码块轻量复制按钮装饰（仅稳态区域，幂等包裹）
+  decorateCodeBlocksInRoot(stableRegions);
 
   // 3. 保留尾部图片的 URL 修复与表情标识；等待 AST 的 post 更新完成。
   await nextTick();
