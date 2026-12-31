@@ -15,8 +15,7 @@ use crate::vcp_modules::topic_types::{
     refresh_topic_activity, MessageKey, OwnerKey, Topic, TopicKey,
 };
 use dashmap::DashMap;
-use sqlx::{Row, SqliteConnection};
-use std::collections::BTreeMap;
+use sqlx::Row;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as CacheCommitMutex};
 use tauri::{AppHandle, Manager, Runtime, State};
@@ -290,99 +289,6 @@ where
         if changed { on_repaired(); }
         Ok(changed)
     }).await.map_err(|error| format!("群组配置修复任务异常：{error}"))?
-}
-
-/// Export group behavior preferences directly from the unified `groups` table.
-pub async fn export_group_local_settings(
-    db: &DbState,
-) -> Result<BTreeMap<String, GroupLocalSettings>, String> {
-    let rows = sqlx::query(
-        "SELECT group_id, mode, mode_settings_json, enable_context_message_window, context_message_window_size
-         FROM groups WHERE owner_type = 'group' AND deleted_at IS NULL ORDER BY group_id",
-    )
-    .fetch_all(&db.pool)
-    .await
-    .map_err(|error| error.to_string())?;
-    let mut out = BTreeMap::new();
-    for row in rows {
-        let group_id: String = row.try_get("group_id").map_err(|error| error.to_string())?;
-        let mode: String = row.try_get("mode").unwrap_or_else(|_| "sequential".into());
-        let mut ignored = false;
-        let settings = decode_group_local_settings_from_row(&row, &mode, &mut ignored)?;
-        out.insert(group_id, settings);
-    }
-    Ok(out)
-}
-
-pub fn parse_group_local_settings_backup(
-    value: &serde_json::Value,
-) -> Result<BTreeMap<String, GroupLocalSettingsPatch>, String> {
-    let mut preferences = BTreeMap::new();
-    let Some(source) = value.as_object() else {
-        return Ok(preferences);
-    };
-    for (group_id, value) in source {
-        if group_id.trim().is_empty() {
-            continue;
-        }
-        let patch = GroupLocalSettingsPatch::parse(value)?;
-        if !patch.is_empty() {
-            preferences.insert(group_id.clone(), patch);
-        }
-    }
-    Ok(preferences)
-}
-
-/// 调用者持有 settings 导入事务；本函数不提交，提交后须失效 GroupManagerState 缓存。
-/// 缺失字段保留原值；仅恢复本机已有存活群。返回是否有尚未同步的群，墓碑静默跳过。
-pub async fn import_group_local_settings(
-    connection: &mut SqliteConnection,
-    preferences: &BTreeMap<String, GroupLocalSettingsPatch>,
-) -> Result<bool, String> {
-    let mut missing_groups = false;
-    for (group_id, patch) in preferences {
-        if group_id.trim().is_empty() || patch.is_empty() {
-            continue;
-        }
-        let row = sqlx::query(
-            "SELECT deleted_at, mode, mode_settings_json, enable_context_message_window, context_message_window_size
-             FROM groups WHERE owner_type='group' AND group_id=?",
-        )
-        .bind(group_id)
-        .fetch_optional(&mut *connection)
-        .await
-        .map_err(|error| error.to_string())?;
-        let Some(row) = row else {
-            missing_groups = true;
-            continue;
-        };
-        let deleted_at: Option<i64> = row.try_get("deleted_at").map_err(|e| e.to_string())?;
-        if deleted_at.is_some() {
-            continue;
-        }
-        let mode: String = row.try_get("mode").unwrap_or_else(|_| "sequential".into());
-        let mut ignored = false;
-        let current = decode_group_local_settings_from_row(&row, &mode, &mut ignored)?;
-        let mut restored = patch.apply(&current)?;
-        restored.normalize();
-        let mode_settings_json =
-            serde_json::to_string(&restored.mode_settings).map_err(|e| e.to_string())?;
-        sqlx::query(
-            "UPDATE groups
-             SET mode = ?, mode_settings_json = ?,
-                 enable_context_message_window = ?, context_message_window_size = ?
-             WHERE owner_type = 'group' AND group_id = ? AND deleted_at IS NULL",
-        )
-        .bind(restored.chat_mode.as_str())
-        .bind(&mode_settings_json)
-        .bind(i32::from(restored.enable_context_message_window))
-        .bind(restored.context_message_window_size as i32)
-        .bind(group_id)
-        .execute(&mut *connection)
-        .await
-        .map_err(|error| error.to_string())?;
-    }
-    Ok(missing_groups)
 }
 
 #[tauri::command]

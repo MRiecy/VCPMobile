@@ -22,7 +22,8 @@ export const SETTINGS_DEFAULTS: Settings = {
     "key": ""
   },
   "hub": {
-    "standaloneMode": false,
+    "standaloneMode": true,
+    "onboardingSettled": false,
     "url": "",
     "token": ""
   },
@@ -84,5 +85,36 @@ export const SETTINGS_DEFAULTS: Settings = {
   "navigation": {
     "agentOrder": [],
     "groupOrder": []
+  },
+  "preferences": {
+    "theme": {
+      "themeKey": "themes-star-abyss.ts",
+      "mode": "light"
+    },
+    "chat": {
+      "presentationMode": "panel",
+      "smoothStreamingEnabled": false,
+      "messageHapticsEnabled": true,
+      "toolPresentation": "inline",
+      "toolExpansion": "attention"
+    },
+    "topic": {
+      "sortMode": "created",
+      "pinnedTopicKeys": []
+    },
+    "diary": {
+      "hiddenFolders": [],
+      "folderOrder": [],
+      "collapsedCategories": []
+    },
+    "guide": {
+      "completed": [],
+      "lastSeenAppVersion": ""
+    },
+    "client": {
+      "autoCheckUpdate": true,
+      "skippedUpdateVersion": "",
+      "developerMode": false
+    }
   }
 }

@@ -242,6 +242,7 @@ export function useSettingsEditSession<const Keys extends readonly SettingsEdita
     }
     draftState.value = nextDraft;
     errorState.value = null;
+    rebase();
   };
 
   const dispose = (): void => {

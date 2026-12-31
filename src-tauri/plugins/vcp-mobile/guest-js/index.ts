@@ -31,7 +31,7 @@ export interface PickedFiles {
   errors: { name: string; message: string }[];
 }
 
-export type PickFileMode = 'file' | 'camera' | 'gallery' | 'avatar' | 'config' | 'voiceSample';
+export type PickFileMode = 'file' | 'camera' | 'gallery' | 'avatar' | 'voiceSample';
 
 export function pickFile(
   mode?: PickFileMode,

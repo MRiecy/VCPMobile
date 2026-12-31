@@ -1,9 +1,9 @@
 import { defineStore } from 'pinia';
-import { computed, onScopeDispose, ref } from 'vue';
+import { computed, onScopeDispose, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { isAndroid } from '../utils/platform';
-import { readLocalPreference, writeLocalPreference } from '../preferences/localPreference';
+import { useSettingsStore } from './settings';
 import {
   UPDATE_STATUS_EVENT,
   type UpdateState,
@@ -18,25 +18,11 @@ const IDLE_STATUS: UpdateStatus = {
   error: null,
 };
 
-const AUTO_CHECK_KEY = 'vcp_auto_update_check';
 const AUTO_CHECK_DEFAULT = true;
 
 export type AutoCheckPreferenceResult =
   | { ok: true; changed: boolean; enabled: boolean }
   | { ok: false; changed: false; enabled: boolean; error: string };
-
-const readAutoCheckEnabled = (): boolean => {
-  const result = readLocalPreference(AUTO_CHECK_KEY);
-  if (!result.ok) {
-    console.warn('[UpdateStore] Failed to read auto-check preference:', result.error);
-    return AUTO_CHECK_DEFAULT;
-  }
-  if (result.raw === 'off') return false;
-  if (result.raw === 'on' || result.raw === null) return AUTO_CHECK_DEFAULT;
-  const repaired = writeLocalPreference(AUTO_CHECK_KEY, AUTO_CHECK_DEFAULT ? 'on' : 'off');
-  if (!repaired.ok) console.warn('[UpdateStore] Failed to repair auto-check preference:', repaired.error);
-  return AUTO_CHECK_DEFAULT;
-};
 
 /**
  * OTA 更新状态的唯一前端入口。
@@ -47,8 +33,18 @@ const readAutoCheckEnabled = (): boolean => {
  * 自动检查偏好独立保存在本地，不写入 Rust 更新状态。
  */
 export const useUpdateStore = defineStore('update', () => {
+  const settingsStore = useSettingsStore();
   const status = ref<UpdateStatus>({ ...IDLE_STATUS });
-  const autoCheckPreference = ref(readAutoCheckEnabled());
+  const autoCheckPreference = ref(
+    settingsStore.settings?.preferences.client.autoCheckUpdate ?? AUTO_CHECK_DEFAULT,
+  );
+  watch(
+    () => settingsStore.settings?.preferences.client.autoCheckUpdate,
+    (value) => {
+      if (typeof value === 'boolean') autoCheckPreference.value = value;
+    },
+    { immediate: true },
+  );
   const autoCheckEnabled = computed(() => autoCheckPreference.value);
   const isPromptOpen = ref(false);
   let initialized = false;
@@ -87,11 +83,8 @@ export const useUpdateStore = defineStore('update', () => {
     if (enabled === autoCheckPreference.value) {
       return { ok: true, changed: false, enabled };
     }
-    const result = writeLocalPreference(AUTO_CHECK_KEY, enabled ? 'on' : 'off');
-    if (!result.ok) {
-      return { ok: false, changed: false, enabled: autoCheckPreference.value, error: result.error };
-    }
     autoCheckPreference.value = enabled;
+    settingsStore.patchPreferences({ 'preferences.client.autoCheckUpdate': enabled });
     return { ok: true, changed: true, enabled };
   };
 

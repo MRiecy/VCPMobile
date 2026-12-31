@@ -18,12 +18,11 @@ use crate::vcp_modules::hub::events::{
     HubAvatarsUpdatedEvent, HubDirectoryUpdateKind, HubDirectoryUpdatedEvent, HubEvent,
     HubTopicUpdatedEvent,
 };
+use crate::vcp_modules::hub::state::TopicCacheState;
 use crate::vcp_modules::hub::storage::{
     apply_bootstrap, apply_changes, read_hub_sync_state, read_hub_topic_cache_record,
 };
-use crate::vcp_modules::hub::sync::{
-    find_pending_bulk_topics, EnsureOutcome, WindowReadIntent, DEFAULT_PAGE_LIMIT,
-};
+use crate::vcp_modules::hub::sync::{EnsureOutcome, WindowReadIntent, DEFAULT_PAGE_LIMIT};
 use crate::vcp_modules::hub::transport::HubClient;
 use crate::vcp_modules::hub::types::HubConnectionState;
 use crate::vcp_modules::infra::file_manager;
@@ -514,33 +513,34 @@ impl HubReconciler {
             }
         }
 
-        let closed_dirty: Vec<TopicKey> = outcome
+        let closed_dirty_candidates: Vec<TopicKey> = outcome
             .dirty_topics
             .into_iter()
             .filter(|k| active_key.as_ref() != Some(k))
             .collect();
-        if !closed_dirty.is_empty() {
-            if let Ok(scheduler) = runtime.ensure_scheduler(app) {
-                scheduler.enqueue_dirty_topics(closed_dirty);
+        if !closed_dirty_candidates.is_empty() {
+            // Only incrementally follow up topics already cached on device (Partial/Full);
+            // cold Empty topics that were never opened on mobile stay metadata-only until opened.
+            let mut cached_dirty = Vec::with_capacity(closed_dirty_candidates.len());
+            for key in closed_dirty_candidates {
+                if let Ok(Some(record)) = read_hub_topic_cache_record(&db.pool, &key).await {
+                    if !record.is_archived && !matches!(record.state, TopicCacheState::Empty { .. }) {
+                        cached_dirty.push(key);
+                    }
+                }
+            }
+            if !cached_dirty.is_empty() {
+                if let Ok(scheduler) = runtime.ensure_scheduler(app) {
+                    scheduler.enqueue_dirty_topics(cached_dirty);
+                }
             }
         }
 
-        // P0-5 offline hit-top deadlock fix:
-        // On reconnect `Hello` taking the `/hub/changes` branch, even if the currently open
-        // topic was NOT in `dirty_topics`, check `needs_full_catchup` and trigger
-        // `TopicSyncScheduler` (+ tail refresh if needed) plus background full catchup!
-        if is_hello {
-            if !active_handled {
-                self.reconcile_post_hello_catchup(app, runtime, db, client, &changes.hub_epoch)
-                    .await;
-            } else if let Ok(scheduler) = runtime.ensure_scheduler(app) {
-                if find_pending_bulk_topics(&db.pool, None)
-                    .await
-                    .is_ok_and(|pending| !pending.is_empty())
-                {
-                    let _ = scheduler.request_full_catchup().await;
-                }
-            }
+        // On reconnect `Hello` taking the `/hub/changes` branch, hydrate only the
+        // currently viewed topic if it still needs full catchup (never trigger global all-topics bulk).
+        if is_hello && !active_handled {
+            self.reconcile_post_hello_catchup(app, runtime, db, client, &changes.hub_epoch)
+                .await;
         }
 
         ReconcileStepOutcome::Success
@@ -693,21 +693,13 @@ impl HubReconciler {
             }
         }
 
-        if let Ok(scheduler) = runtime.ensure_scheduler(app) {
-            if find_pending_bulk_topics(&db.pool, None)
-                .await
-                .is_ok_and(|pending| !pending.is_empty())
-            {
-                let _ = scheduler.request_full_catchup().await;
-            }
-        }
-
         ReconcileStepOutcome::Success
     }
 
-    /// P0-5 helper: after any reconnect `Hello` reaches `HubOnline`, check the currently
+    /// After any reconnect `Hello` reaches `HubOnline`, check only the currently
     /// viewed topic's `needs_full_catchup` even when it wasn't listed in `dirty_topics`,
-    /// hydrate it with highest priority via `TopicSyncScheduler`, and queue background catchup.
+    /// and hydrate it with highest priority via `TopicSyncScheduler`. Global all-topics
+    /// bulk catchup is strictly manual via HubSyncCenterView (`hub_start_bulk_cache`).
     async fn reconcile_post_hello_catchup(
         &self,
         app: &AppHandle,
@@ -736,15 +728,6 @@ impl HubReconciler {
                         scheduler.request_active_topic(view.key, false);
                     }
                 }
-            }
-        }
-
-        if let Ok(scheduler) = runtime.ensure_scheduler(app) {
-            if find_pending_bulk_topics(&db.pool, None)
-                .await
-                .is_ok_and(|pending| !pending.is_empty())
-            {
-                let _ = scheduler.request_full_catchup().await;
             }
         }
     }

@@ -1,6 +1,7 @@
 import { defineStore, acceptHMRUpdate } from 'pinia';
 import { nextTick, onScopeDispose, ref, watch } from 'vue';
 import { readLocalPreference, writeLocalPreference } from '../preferences/localPreference';
+import { useSettingsStore } from './settings';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 
@@ -121,6 +122,8 @@ const errorMessage = (error: unknown): string => {
 };
 
 export const useThemeStore = defineStore('theme', () => {
+  const settingsStore = useSettingsStore();
+  let syncingFromSettings = false;
   const readStoredValue = (key: string): string | null => {
     try {
       return localStorage.getItem(key);
@@ -436,8 +439,7 @@ export const useThemeStore = defineStore('theme', () => {
         }
         styleTag.textContent = mod.extraCss || '';
 
-        // Persist only after the complete visual state has been prepared. A storage
-        // failure rolls the DOM and refs back to the previously applied theme.
+        // Persist first-paint CSS mirror locally and sync authoritative preference to Rust ConfigDomain::Preferences.
         if (persist) {
           localStorage.setItem(THEME_NAME_STORAGE_KEY, themeKey);
           themePersisted = true;
@@ -449,6 +451,12 @@ export const useThemeStore = defineStore('theme', () => {
           }
           restoringMode = true;
           try { mode.value = restoredMode; } finally { restoringMode = false; }
+        }
+        if (persist && !syncingFromSettings) {
+          settingsStore.patchPreferences({
+            'preferences.theme.themeKey': themeKey,
+            ...(restoredMode !== undefined ? { 'preferences.theme.mode': restoredMode } : {}),
+          });
         }
         return { ok: true, themeKey };
       } catch (error) {
@@ -510,24 +518,28 @@ export const useThemeStore = defineStore('theme', () => {
 
   const applyThemeFile = (fileName: string) => applyThemeSelection(fileName);
 
-  // Backup restore is a persisted operation, independent of tap debouncing.
-  const restorePreferences = (candidate: unknown): Promise<ThemeApplyResult> => {
-    const preferences = normalizeThemePreferencePatch(candidate);
-    if (!Object.keys(preferences).length) return Promise.resolve({ ok: true, themeKey: currentTheme.value });
-    return applyThemeSelection(preferences.themeKey ?? currentTheme.value, preferences.mode);
-  };
-
   const initTheme = async () => {
+    const cloudTheme = settingsStore.settings?.preferences.theme;
     const stored = readLocalPreference(THEME_NAME_STORAGE_KEY);
     if (!stored.ok) console.warn('[themeStore] Failed to read theme:', stored.error);
-    const savedTheme = normalizeThemeModuleKey(stored.ok ? stored.raw : null) ?? DEFAULT_THEME;
+    const savedTheme =
+      normalizeThemeModuleKey(cloudTheme?.themeKey) ??
+      normalizeThemeModuleKey(stored.ok ? stored.raw : null) ??
+      DEFAULT_THEME;
+    const savedMode = cloudTheme ? normalizeThemeMode(cloudTheme.mode) : undefined;
 
     try {
       // 1. 优先只加载当前主题，确保背景和基础样式瞬间呈现
-      const result = await applyThemeSelection(savedTheme, undefined, false);
-      if (result.ok && stored.ok && stored.raw !== null && stored.raw !== savedTheme) {
-        const repair = writeLocalPreference(THEME_NAME_STORAGE_KEY, savedTheme);
-        if (!repair.ok) console.warn('[themeStore] Failed to repair theme:', repair.error);
+      syncingFromSettings = true;
+      const result = await applyThemeSelection(savedTheme, savedMode, false);
+      syncingFromSettings = false;
+      if (result.ok) {
+        const mirror = writeLocalPreference(THEME_NAME_STORAGE_KEY, savedTheme);
+        if (!mirror.ok) console.warn('[themeStore] Failed to mirror theme:', mirror.error);
+        if (savedMode !== undefined) {
+          const modeMirror = writeLocalPreference('vcp-theme-mode', savedMode);
+          if (!modeMirror.ok) console.warn('[themeStore] Failed to mirror mode:', modeMirror.error);
+        }
       }
       if (!result.ok && savedTheme !== DEFAULT_THEME) {
         await applyThemeSelection(DEFAULT_THEME, undefined, false);
@@ -539,9 +551,24 @@ export const useThemeStore = defineStore('theme', () => {
         fetchThemes().catch(console.error);
       });
     } finally {
+      syncingFromSettings = false;
       isInitializing = false;
     }
   };
+
+  watch(
+    () => settingsStore.settings?.preferences.theme,
+    (pref) => {
+      if (!pref || isInitializing) return;
+      const nextTheme = normalizeThemeModuleKey(pref.themeKey) ?? DEFAULT_THEME;
+      const nextMode = normalizeThemeMode(pref.mode);
+      if (nextTheme === currentTheme.value && nextMode === mode.value) return;
+      syncingFromSettings = true;
+      void applyThemeSelection(nextTheme, nextMode, true).finally(() => {
+        syncingFromSettings = false;
+      });
+    },
+  );
 
   const applyTheme = (newMode: ThemeMode) => {
     const isDark =
@@ -554,6 +581,9 @@ export const useThemeStore = defineStore('theme', () => {
     if (!isInitializing || (storedMode.ok && storedMode.raw !== null && storedMode.raw !== newMode)) {
       const saved = writeLocalPreference('vcp-theme-mode', newMode);
       if (!saved.ok) console.warn('[themeStore] Failed to save mode:', saved.error);
+    }
+    if (!isInitializing && !syncingFromSettings) {
+      settingsStore.patchPreferences({ 'preferences.theme.mode': newMode });
     }
 
     // Re-inject variables for the new mode if a theme is already loaded
@@ -634,7 +664,6 @@ export const useThemeStore = defineStore('theme', () => {
     themeThumbnails,
     fetchThemes,
     applyThemeFile,
-    restorePreferences,
     initTheme,
     toggleTheme,
     setMode,

@@ -206,12 +206,12 @@ const showFeatures = () => {
   lastFeatureTapAt = now;
   if (featureTapCount === 6) {
     featureTapCount = 0;
-    const result = developerSettings.setEnabled(true);
+    developerSettings.setEnabled(true);
     notificationStore.addNotification({
       id: 'developer-mode-unlock',
-      type: result.ok ? 'success' : 'error',
-      title: result.ok ? '已开启开发者模式' : '开发者模式开启失败',
-      message: result.ok ? '再次点击功能介绍，进入开发者选项。' : result.error,
+      type: 'success',
+      title: '已开启开发者模式',
+      message: '再次点击功能介绍，进入开发者选项。',
       toastOnly: true,
     });
     return;

@@ -1,24 +1,25 @@
 import { defineStore } from 'pinia';
-import { readonly, ref } from 'vue';
-import { readLocalPreference, writeLocalPreference } from '../../../core/preferences/localPreference';
+import { readonly, ref, watch } from 'vue';
+import { useSettingsStore } from '../../../core/stores/settings';
 
-const STORAGE_KEY = 'vcp-developer-mode';
-
-/** Device-local access to explicit diagnostic tools; never part of config backups. */
 export const useDeveloperSettingsStore = defineStore('developerSettings', () => {
-  const stored = readLocalPreference(STORAGE_KEY);
-  const enabled = ref(stored.ok && stored.raw === 'true');
-  if (!stored.ok) {
-    console.warn('[DeveloperSettings] Failed to read preference:', stored.error);
-  } else if (stored.raw !== null && stored.raw !== 'true' && stored.raw !== 'false') {
-    const repaired = writeLocalPreference(STORAGE_KEY, 'false');
-    if (!repaired.ok) console.warn('[DeveloperSettings] Failed to repair preference:', repaired.error);
-  }
+  const settingsStore = useSettingsStore();
+  const enabled = ref(Boolean(settingsStore.settings?.preferences.client.developerMode));
+
+  watch(
+    () => settingsStore.settings?.preferences.client.developerMode,
+    (value) => {
+      if (typeof value === 'boolean') {
+        enabled.value = value;
+      }
+    },
+    { immediate: true },
+  );
 
   function setEnabled(value: boolean) {
-    const result = writeLocalPreference(STORAGE_KEY, String(value));
-    if (result.ok) enabled.value = value;
-    return result;
+    enabled.value = value;
+    settingsStore.patchPreferences({ 'preferences.client.developerMode': value });
+    return { ok: true as const };
   }
 
   return { enabled: readonly(enabled), setEnabled };

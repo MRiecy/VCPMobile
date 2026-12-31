@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { ref, computed } from "vue";
+import { ref, computed, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import {
   useChatSessionStore,
@@ -7,7 +7,7 @@ import {
 } from "./chatSessionStore";
 import { useAssistantStore } from "./assistant";
 import type { TopicDto } from "../types/assistant";
-import { parseLocalPreferenceObject } from "../preferences/localPreference";
+import { useSettingsStore } from "./settings";
 
 import { useNotificationStore } from "./notification";
 import { allowChatMutation, notifyCallDeletionBlocked } from "../../features/chat/chatMutationPolicy";
@@ -86,6 +86,7 @@ export const useTopicStore = defineStore("topic", () => {
   const sessionStore = useChatSessionStore();
   const assistantStore = useAssistantStore();
   const notificationStore = useNotificationStore();
+  const settingsStore = useSettingsStore();
 
   // --- 状态 (State) ---
   const topics = ref<Topic[]>([]);
@@ -95,8 +96,54 @@ export const useTopicStore = defineStore("topic", () => {
   const archivedLoading = ref(false);
   const archivedSource = ref<"hub_merged" | "local">("local");
   const searchTerm = ref("");
-  const sortMode = ref<TopicSortMode>("created");
-  const pinnedTopicKeys = ref<string[]>([]);
+  const sortMode = ref<TopicSortMode>(
+    normalizeSortMode(settingsStore.settings?.preferences.topic.sortMode),
+  );
+  const pinnedTopicKeys = ref<string[]>(
+    [...(settingsStore.settings?.preferences.topic.pinnedTopicKeys ?? [])],
+  );
+  let syncingTopicPrefs = false;
+
+  watch(
+    () => settingsStore.settings?.preferences.topic,
+    (pref) => {
+      if (!pref) return;
+      syncingTopicPrefs = true;
+      const nextSort = normalizeSortMode(pref.sortMode);
+      const nextPins = Array.isArray(pref.pinnedTopicKeys)
+        ? pref.pinnedTopicKeys.filter((k) => typeof k === "string")
+        : [];
+      if (sortMode.value !== nextSort) sortMode.value = nextSort;
+      if (JSON.stringify(pinnedTopicKeys.value) !== JSON.stringify(nextPins)) {
+        pinnedTopicKeys.value = [...nextPins];
+      }
+      syncingTopicPrefs = false;
+    },
+    { immediate: true },
+  );
+
+  watch(sortMode, (next) => {
+    if (syncingTopicPrefs) return;
+    const normalized = normalizeSortMode(next);
+    if (settingsStore.settings?.preferences.topic.sortMode === normalized) return;
+    settingsStore.patchPreferences({ "preferences.topic.sortMode": normalized });
+  });
+
+  watch(
+    pinnedTopicKeys,
+    (next) => {
+      if (syncingTopicPrefs) return;
+      const clean = Array.isArray(next) ? next.filter((k) => typeof k === "string") : [];
+      if (
+        JSON.stringify(settingsStore.settings?.preferences.topic.pinnedTopicKeys ?? [])
+        === JSON.stringify(clean)
+      ) {
+        return;
+      }
+      settingsStore.patchPreferences({ "preferences.topic.pinnedTopicKeys": clean });
+    },
+    { deep: true },
+  );
   const currentAgentId = ref<string | null>(null);
   const currentOwnerType = ref<string | null>(null);
   let loadGeneration = 0;
@@ -1126,20 +1173,4 @@ export const useTopicStore = defineStore("topic", () => {
     setTopicMsgCount,
     markTopicAsRead,
   };
-}, {
-  persist: {
-    pick: ["sortMode", "pinnedTopicKeys"],
-    serializer: {
-      serialize: JSON.stringify,
-      deserialize(raw) {
-        const value = parseLocalPreferenceObject(raw);
-        return {
-          sortMode: normalizeSortMode(value.sortMode),
-          pinnedTopicKeys: Array.isArray(value.pinnedTopicKeys) && value.pinnedTopicKeys.every(key => typeof key === "string")
-            ? value.pinnedTopicKeys : [],
-        };
-      },
-    },
-    afterHydrate: ({ store }) => store.$persist(),
-  },
 });

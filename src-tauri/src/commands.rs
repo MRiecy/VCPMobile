@@ -23,7 +23,7 @@ macro_rules! app_command_handler {
         use crate::distributed;
         use crate::vcp_modules::agent_chat_application_service::handle_agent_chat_message;
         use crate::vcp_modules::agent_service::{
-            create_agent, delete_agent, export_agent_preferences, get_agents, get_assistants_snapshot, read_agent_config,
+            create_agent, delete_agent, get_agents, get_assistants_snapshot, read_agent_config,
             save_agent_config, update_agent_config,
         };
         use crate::vcp_modules::agentmgr::{
@@ -102,9 +102,10 @@ macro_rules! app_command_handler {
             open_android_takeover_settings,
         };
         use crate::vcp_modules::hub::{
-            hub_cancel_bulk_cache, hub_clear_rejected_outbox, hub_download_attachment,
-            hub_get_cache_summary, hub_get_outbox_status,
-            hub_retry_rejected_outbox, hub_start_bulk_cache, hub_sync_now, hub_test_connection,
+            hub_account_login, hub_cancel_bulk_cache, hub_clear_rejected_outbox,
+            hub_download_attachment, hub_get_cache_summary, hub_get_outbox_status,
+            hub_retry_rejected_outbox, hub_skip_login_onboarding, hub_start_bulk_cache,
+            hub_switch_to_standalone, hub_sync_now, hub_test_connection,
         };
         use crate::vcp_modules::plugin_host::{
             delete_user_plugin, import_user_plugin_zip, list_installed_plugins,
@@ -133,8 +134,7 @@ macro_rules! app_command_handler {
             toggle_favorite_model,
         };
         use crate::vcp_modules::settings_manager::{
-            export_config_domains, export_group_preferences, import_settings_backup,
-            parse_config_backup, read_settings,
+            read_settings,
             update_settings,
         };
         use crate::vcp_modules::infra::share_inbox::{
@@ -274,7 +274,6 @@ macro_rules! app_command_handler {
                 batch_get_avatars,
                 create_agent,
                 delete_agent,
-                export_agent_preferences,
                 get_agents,
                 get_assistants_snapshot,
                 get_avatar,
@@ -301,10 +300,6 @@ macro_rules! app_command_handler {
                 save_tarven_rule,
                 set_tarven_rule_enabled,
                 // ── 设置（settings_manager）──
-                export_config_domains,
-                export_group_preferences,
-                import_settings_backup,
-                parse_config_backup,
                 read_settings,
                 update_settings,
                 // ── 日记（diary）──
@@ -435,13 +430,16 @@ macro_rules! app_command_handler {
 
 
                 // ── VChat Hub（hub）──
+                hub_account_login,
                 hub_cancel_bulk_cache,
                 hub_clear_rejected_outbox,
                 hub_download_attachment,
                 hub_get_cache_summary,
                 hub_get_outbox_status,
                 hub_retry_rejected_outbox,
+                hub_skip_login_onboarding,
                 hub_start_bulk_cache,
+                hub_switch_to_standalone,
                 hub_sync_now,
                 hub_test_connection,
                 // ── 分布式（distributed；reconcile 寄居 lifecycle_manager）──

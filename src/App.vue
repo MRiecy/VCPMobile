@@ -35,6 +35,7 @@ const releaseNativeInsetsBridge = retainNativeInsetsBridge();
 
 // Layout Components
 import PermissionGate from "./components/layout/PermissionGate.vue";
+import VChatLoginView from "./components/layout/VChatLoginView.vue";
 import BootScreen from "./components/layout/BootScreen.vue";
 import AgentSidebar from "./components/layout/AgentSidebar.vue";
 import RightSidebar from "./components/layout/RightSidebar.vue";
@@ -374,7 +375,7 @@ const backgroundStyle = computed(() => wallpaperUrl.value
 
 useWebViewResume({
   root: appRootRef,
-  ready: () => lifecycleStore.state === 'PERMISSIONS' || lifecycleStore.state === 'ERROR'
+  ready: () => lifecycleStore.state === 'PERMISSIONS' || lifecycleStore.state === 'LOGIN' || lifecycleStore.state === 'ERROR'
     || lifecycleStore.state === 'READY' && (!sessionStore.currentConversationKey
       || renderedConversationEpoch.value === sessionStore.currentConversationKey.epoch),
   appearance: () => `${themeStore.currentTheme}:${themeStore.isDarkResolved}`,
@@ -574,6 +575,9 @@ onUnmounted(() => {
   <div ref="appRootRef" class="vcp-app-root vcp-viewport-surface h-full w-full overflow-hidden flex flex-col select-none relative">
     <!-- 0. 权限门禁（仅在 PERMISSIONS 状态显示；保活核心权限缺失时阻断进入） -->
     <PermissionGate v-if="lifecycleStore.state === 'PERMISSIONS'" />
+
+    <!-- 0.25. 首次启动 VChat 账号登录引导（跳过即进入单机模式） -->
+    <VChatLoginView v-else-if="lifecycleStore.state === 'LOGIN'" />
 
     <!-- 0.5. 全局初始化加载层 & 错误看板；存储等非核心权限仍由对应功能按需申请 -->
     <BootScreen v-else />

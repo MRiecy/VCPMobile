@@ -15,6 +15,14 @@ const edit = (patch: Partial<IdentityFields>) => {
     if (value !== undefined) session.edit(key, value);
   }
 };
+const syncAccountBaseline = () => {
+  if (!props.active) return;
+  session.acceptImport(IDENTITY_FIELDS);
+};
+const flushProfileBeforeDisconnect = async () => {
+  if (!props.active || !session.dirty.value) return;
+  await session.save();
+};
 defineExpose({ beforeLeave: () => session.prepareLeave() });
 </script>
 
@@ -24,7 +32,15 @@ defineExpose({ beforeLeave: () => session.prepareLeave() });
       {{ error }}
       <button v-if="!draft" type="button" class="ml-2 underline" :disabled="loading" @click="reload">重试</button>
     </p>
-    <UserProfileSection v-if="draft" :settings="draft" :active="active" :disabled="disabled" @edit="edit" />
+    <UserProfileSection
+      v-if="draft"
+      :settings="draft"
+      :active="active"
+      :disabled="disabled"
+      :sync-account-baseline="syncAccountBaseline"
+      :flush-profile-before-disconnect="flushProfileBeforeDisconnect"
+      @edit="edit"
+    />
     <p v-else-if="loading" class="text-sm opacity-60">正在加载设置...</p>
   </div>
 </template>

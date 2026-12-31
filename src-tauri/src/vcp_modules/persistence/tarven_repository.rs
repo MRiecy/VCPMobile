@@ -5,7 +5,7 @@ use crate::vcp_modules::chat::context_injection::{
 use crate::vcp_modules::topic_types::TopicKey;
 use chrono::{Local, TimeZone};
 use log::warn;
-use sqlx::{sqlite::SqliteRow, Pool, Row, Sqlite, SqliteConnection};
+use sqlx::{sqlite::SqliteRow, Pool, Row, Sqlite};
 use std::collections::{HashMap, HashSet};
 
 const USER_RULE_QUERY: &str = "SELECT id,name,rule_type,content,scope,wrap,role,depth,position,sort_order \
@@ -556,56 +556,6 @@ pub(crate) async fn reorder_user_rules(
     }
 
     tx.commit().await?;
-    Ok(())
-}
-
-pub(crate) async fn import_user_rules_in_tx(
-    connection: &mut SqliteConnection,
-    rules: &[TarvenRule],
-) -> Result<(), String> {
-    let now = Local::now().timestamp_millis();
-    for rule in rules {
-        let id = rule.id.trim();
-        if id.is_empty() || is_official_preset_id(id) {
-            continue;
-        }
-        let mut normalized = rule.clone();
-        normalized.id = id.to_string();
-        normalized.normalize();
-        let wrap_int = i64::from(normalized.wrap);
-
-        sqlx::query(
-            "INSERT INTO tarven_rules \
-             (id, name, rule_type, content, scope, wrap, role, depth, position, sort_order, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(id) DO UPDATE SET \
-                name = excluded.name, \
-                rule_type = excluded.rule_type, \
-                content = excluded.content, \
-                scope = excluded.scope, \
-                wrap = excluded.wrap, \
-                role = excluded.role, \
-                depth = excluded.depth, \
-                position = excluded.position, \
-                sort_order = excluded.sort_order, \
-                updated_at = excluded.updated_at",
-        )
-        .bind(&normalized.id)
-        .bind(&normalized.name)
-        .bind(&normalized.rule_type)
-        .bind(&normalized.content)
-        .bind(&normalized.scope)
-        .bind(wrap_int)
-        .bind(&normalized.role)
-        .bind(normalized.depth)
-        .bind(&normalized.position)
-        .bind(normalized.sort_order)
-        .bind(now)
-        .bind(now)
-        .execute(&mut *connection)
-        .await
-        .map_err(|e| format!("导入注入规则失败 {}: {}", normalized.id, e))?;
-    }
     Ok(())
 }
 

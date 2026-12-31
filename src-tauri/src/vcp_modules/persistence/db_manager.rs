@@ -1061,7 +1061,7 @@ mod tests {
             ("messages", "sync_origin"),
             ("messages", "remote_ordinal"),
             ("message_attachments", "hidden_in_context"),
-            ("agents", "voice_config"),
+            ("agent_local_preferences", "voice_config"),
             ("attachments", "extraction_version"),
             ("active_generations", "stop_requested"),
         ] {

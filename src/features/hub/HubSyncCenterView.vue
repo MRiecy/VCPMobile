@@ -2,7 +2,9 @@
 import { computed, onUnmounted, ref, watch } from 'vue';
 import { ChevronLeft, RefreshCw, RotateCcw, Trash2 } from '@lucide/vue';
 import SlidePage from '../../components/ui/SlidePage.vue';
+import SettingsSwitch from '../../components/settings/SettingsSwitch.vue';
 import { useHubStore } from '../../core/stores/hubStore';
+import { useOverlayStore } from '../../core/stores/overlay';
 import type { HubCacheSummary } from '../../core/hub/contracts';
 
 const props = withDefaults(
@@ -21,12 +23,14 @@ const emit = defineEmits<{
 }>();
 
 const hubStore = useHubStore();
+const overlayStore = useOverlayStore();
 
 const cacheSummary = ref<HubCacheSummary | null>(null);
 const summaryLoading = ref(false);
 const syncNowBusy = ref(false);
 const bulkActionBusy = ref(false);
 const outboxBusy = ref(false);
+const standaloneBusy = ref(false);
 const actionError = ref('');
 
 let disposed = false;
@@ -296,6 +300,33 @@ const handleClearOutbox = async () => {
     if (!disposed) outboxBusy.value = false;
   }
 };
+
+const handleToggleStandalone = async (nextStandalone: boolean) => {
+  if (standaloneBusy.value) return;
+  actionError.value = '';
+  if (!nextStandalone) {
+    emit('close');
+    overlayStore.openSettings('identity');
+    return;
+  }
+  const confirmed = await overlayStore.showConfirm({
+    title: '切换至单机模式？',
+    message: '开启单机模式将退出 VChat 登录并停用中枢与云配置同步，本机已有缓存与配置会保留。',
+    isDanger: true,
+  });
+  if (!confirmed || disposed) return;
+  standaloneBusy.value = true;
+  try {
+    await hubStore.switchToStandalone();
+    if (!disposed) {
+      await refreshCacheSummary();
+    }
+  } catch (err) {
+    if (!disposed) actionError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (!disposed) standaloneBusy.value = false;
+  }
+};
 </script>
 
 <template>
@@ -357,6 +388,21 @@ const handleClearOutbox = async () => {
           <p class="pl-[18px] text-[12px] text-[var(--secondary-text)] leading-relaxed break-words">
             {{ overviewState.subtitle }}
           </p>
+        </section>
+
+        <!-- 1.5. 单机模式开关（防误触二次确认） -->
+        <section class="py-3.5 border-t border-black/8 dark:border-white/8 flex items-center justify-between gap-4">
+          <div class="min-w-0">
+            <div class="text-[13px] font-semibold text-[var(--primary-text)]">单机模式</div>
+            <p class="text-[11.5px] text-[var(--secondary-text)] leading-snug mt-0.5">
+              {{ isStandalone ? '当前未登录 VChat，关闭可前往登录账号' : '开启后将断开 VChat 中枢并保留本机数据' }}
+            </p>
+          </div>
+          <SettingsSwitch
+            :model-value="isStandalone"
+            :loading="standaloneBusy"
+            @update:model-value="handleToggleStandalone"
+          />
         </section>
 
         <!-- 2. 核心指标带（3 列线性分割） -->

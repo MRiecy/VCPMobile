@@ -28,7 +28,6 @@ private final class FilePickerDelegate: NSObject, UIDocumentPickerDelegate, PHPi
     let owner: NativePresentation
     let operation: NativeFileOperation
     let args: PickArgs
-    var configDirectoryAccess: NativeConfigBackupDirectory.Access?
     init(_ owner: NativePresentation, _ operation: NativeFileOperation, _ args: PickArgs) {
         self.owner = owner; self.operation = operation; self.args = args
     }
@@ -198,23 +197,6 @@ extension VcpMobilePlugin {
                     }
                     let delegate = FilePickerDelegate(self.presentation, operation, args)
                     operation.delegate = delegate
-                    if args.mode == "config" {
-                        NativeConfigBackupDirectory.prepare(owner: self.presentation, operation: operation, create: false) { access in
-                            delegate.configDirectoryAccess = access
-                            operation.delegate = delegate
-                            let types: [UTType] = [
-                                .json, UTType(exportedAs: "com.vcp.avatar.configuration", conformingTo: .json)
-                            ]
-                            let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: false)
-                            picker.directoryURL = access.directory
-                            picker.shouldShowFileExtensions = true
-                            picker.allowsMultipleSelection = false
-                            picker.delegate = delegate
-                            do { try self.presentation.present(picker, for: operation); picker.presentationController?.delegate = delegate }
-                            catch { self.presentation.fail(operation, error.localizedDescription) }
-                        }
-                        return
-                    }
                     let controller: UIViewController
                     if args.mode == "avatar" {
                         var configuration = PHPickerConfiguration()

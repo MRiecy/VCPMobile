@@ -111,6 +111,12 @@ impl PluginHostState {
         self.reload_locked(app).await
     }
 
+    /// Force reload user plugins and allowlist from disk (e.g. after CloudProfile restore).
+    pub async fn reload_from_disk(&self, app: &AppHandle) -> Result<(), String> {
+        let _guard = self.inner.load_lock.lock().await;
+        self.reload_locked(app).await
+    }
+
     async fn reload_locked(&self, app: &AppHandle) -> Result<(), String> {
         let plugins_root = plugins_root_dir(app)?;
         let allowlist_path = allowlist_file_path(app)?;
@@ -239,6 +245,9 @@ impl PluginHostState {
             diff
         };
         self.set_allowlist_status(AllowlistStatus::ready());
+        if changed {
+            crate::vcp_modules::hub::cloud_profile::notify_changed(app);
+        }
         Ok(changed)
     }
 
@@ -257,6 +266,7 @@ impl PluginHostState {
             guard.clear();
         }
         self.set_allowlist_status(AllowlistStatus::ready());
+        crate::vcp_modules::hub::cloud_profile::notify_changed(app);
         Ok(())
     }
 
@@ -872,7 +882,9 @@ pub async fn upsert_user_plugin(
     state: State<'_, PluginHostState>,
     request: UpsertUserPluginRequest,
 ) -> Result<InstalledPluginSummary, String> {
-    state.upsert_user_plugin_internal(&app, request).await
+    let res = state.upsert_user_plugin_internal(&app, request).await?;
+    crate::vcp_modules::hub::cloud_profile::notify_changed(&app);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -881,7 +893,9 @@ pub async fn delete_user_plugin(
     state: State<'_, PluginHostState>,
     name: String,
 ) -> Result<(), String> {
-    state.delete_user_plugin_internal(&app, &name).await
+    state.delete_user_plugin_internal(&app, &name).await?;
+    crate::vcp_modules::hub::cloud_profile::notify_changed(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -891,9 +905,11 @@ pub async fn update_plugin_config(
     name: String,
     config_values: BTreeMap<String, Value>,
 ) -> Result<InstalledPluginSummary, String> {
-    state
+    let res = state
         .update_plugin_config_internal(&app, &name, config_values)
-        .await
+        .await?;
+    crate::vcp_modules::hub::cloud_profile::notify_changed(&app);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -903,5 +919,7 @@ pub async fn import_user_plugin_zip(
     zip_path: Option<String>,
     zip_base64: Option<String>,
 ) -> Result<InstalledPluginSummary, String> {
-    state.import_zip_internal(&app, zip_path, zip_base64).await
+    let res = state.import_zip_internal(&app, zip_path, zip_base64).await?;
+    crate::vcp_modules::hub::cloud_profile::notify_changed(&app);
+    Ok(res)
 }

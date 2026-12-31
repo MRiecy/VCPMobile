@@ -24,24 +24,30 @@ CREATE TABLE IF NOT EXISTS avatars (
     PRIMARY KEY (owner_type, owner_id)
 );
 
--- 智能体配置表（含本机专属 prompt / temperature 开关 / 音色配置）
+-- 智能体配置表（纯 Hub 共享本体；本机专属偏好已拆至 agent_local_preferences）
 CREATE TABLE IF NOT EXISTS agents (
     owner_type TEXT NOT NULL CHECK (owner_type = 'agent'),
     agent_id TEXT NOT NULL,
     name TEXT NOT NULL,
     system_prompt TEXT NOT NULL DEFAULT '',
-    mobile_system_prompt TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL,
     temperature REAL NOT NULL DEFAULT 1,
     context_token_limit INTEGER NOT NULL DEFAULT 0,
     max_output_tokens INTEGER NOT NULL DEFAULT 0,
     stream_output INTEGER NOT NULL DEFAULT 1,
-    use_temperature INTEGER NOT NULL DEFAULT 0,
-    voice_config TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(voice_config)),
     updated_at BIGINT NOT NULL,
     deleted_at BIGINT,
     PRIMARY KEY (owner_type, agent_id)
 );
+
+-- 智能体本机专属偏好表（纯 MobileCloud 主权：按 agent_id 解耦，空机恢复无需等待 agents 同步）
+CREATE TABLE IF NOT EXISTS agent_local_preferences (
+    agent_id TEXT PRIMARY KEY,
+    mobile_system_prompt TEXT NOT NULL DEFAULT '',
+    use_temperature INTEGER NOT NULL DEFAULT 0,
+    voice_config TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(voice_config)),
+    updated_at BIGINT NOT NULL
+) WITHOUT ROWID;
 
 -- 群组配置表（统一共享群配置：mode / modeSettings / 上下文窗口与桌面完全双向对齐）
 CREATE TABLE IF NOT EXISTS groups (
@@ -369,6 +375,21 @@ AFTER DELETE ON agents
 BEGIN
     DELETE FROM tarven_owner_rule_states
     WHERE owner_type = 'agent' AND owner_id = old.agent_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS after_agents_logical_delete_local_prefs
+AFTER UPDATE OF deleted_at ON agents
+WHEN old.deleted_at IS NULL AND new.deleted_at IS NOT NULL
+BEGIN
+    DELETE FROM agent_local_preferences
+    WHERE agent_id = new.agent_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS after_agents_physical_delete_local_prefs
+AFTER DELETE ON agents
+BEGIN
+    DELETE FROM agent_local_preferences
+    WHERE agent_id = old.agent_id;
 END;
 
 CREATE TRIGGER IF NOT EXISTS after_groups_logical_delete_tarven

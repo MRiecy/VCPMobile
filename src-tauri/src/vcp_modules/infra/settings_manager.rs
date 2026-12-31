@@ -1,12 +1,10 @@
 //! Typed configuration domains, one durable owner, and post-commit runtime effects.
 
-mod backup;
 mod repository;
 pub mod schema;
 pub mod types;
 
-pub use backup::{export_config_domains, export_group_preferences, parse_config_backup};
-pub use repository::{BackupImportPayload, SettingsState};
+pub use repository::SettingsState;
 pub use types::*;
 
 use crate::vcp_modules::db_manager::DbState;
@@ -51,70 +49,42 @@ pub async fn update_settings<R: Runtime>(
         .apply(
             app_handle.state::<DbState>().inner(),
             request,
-            move |old, snapshot| settings_committed(app, old, snapshot),
+            move |old, snapshot, should_notify_cloud| {
+                settings_committed(app, old, snapshot, should_notify_cloud)
+            },
         )
         .await
 }
 
-#[tauri::command]
-pub async fn import_settings_backup<R: Runtime>(
-    app_handle: AppHandle<R>,
-    state: State<'_, SettingsState>,
-    request: ConfigUpdate,
-    group_preferences: Option<serde_json::Value>,
-    agent_preferences: Option<serde_json::Value>,
-    standalone_data: Option<serde_json::Value>,
-) -> Result<ConfigBackupImportResult, String> {
-    let group_patches = match group_preferences {
-        Some(val) => {
-            crate::vcp_modules::group::group_service::parse_group_local_settings_backup(&val)?
-        }
-        None => std::collections::BTreeMap::new(),
-    };
-    let agent_patches = match agent_preferences {
-        Some(val) => {
-            crate::vcp_modules::agent::agent_service::parse_agent_local_settings_backup(&val)?
-        }
-        None => std::collections::BTreeMap::new(),
-    };
-    let (model_favorites, tarven_rules) = match standalone_data {
-        Some(val) => backup::parse_standalone_data_backup(&val)?,
-        None => (Vec::new(), Vec::new()),
-    };
-
-    let group_ids: Vec<_> = group_patches.keys().cloned().collect();
-    let payload = BackupImportPayload {
-        group_preferences: group_patches,
-        agent_preferences: agent_patches,
-        model_favorites,
-        tarven_rules,
-    };
-
+pub(crate) async fn replace_config_domains(
+    app_handle: &AppHandle,
+    domains: std::collections::BTreeMap<ConfigDomain, serde_json::Value>,
+    should_notify_cloud: bool,
+) -> Result<ConfigSnapshot, String> {
     let app = app_handle.clone();
+    let state = app_handle.state::<SettingsState>();
     state
-        .import_backup(
+        .replace_domains(
             app_handle.state::<DbState>().inner(),
-            request,
-            payload,
-            move |old, snapshot| {
-                if let Some(groups) =
-                    app.try_state::<crate::vcp_modules::group::group_service::GroupManagerState>()
-                {
-                    groups.invalidate_cache();
-                }
-                if let Some(agents) =
-                    app.try_state::<crate::vcp_modules::agent::agent_service::AgentConfigState>()
-                {
-                    agents.invalidate_cache();
-                }
-                if let Some(turns) =
-                    app.try_state::<crate::vcp_modules::vcp_client::ActiveGroupTurns>()
-                {
-                    for id in &group_ids {
-                        turns.notify_group_changed(id);
-                    }
-                }
-                settings_committed(app, old, snapshot);
+            domains,
+            move |old, snapshot, _| {
+                settings_committed(app, old, snapshot, should_notify_cloud);
+            },
+        )
+        .await
+}
+
+pub(crate) async fn reload_config_from_db(
+    app_handle: &AppHandle,
+    should_notify_cloud: bool,
+) -> Result<ConfigSnapshot, String> {
+    let app = app_handle.clone();
+    let state = app_handle.state::<SettingsState>();
+    state
+        .reload_from_db(
+            app_handle.state::<DbState>().inner(),
+            move |old, snapshot, _| {
+                settings_committed(app, old, snapshot, should_notify_cloud);
             },
         )
         .await
@@ -124,8 +94,14 @@ fn settings_committed<R: Runtime>(
     app: AppHandle<R>,
     old: Arc<Settings>,
     snapshot: Arc<ConfigSnapshot>,
+    should_notify_cloud: bool,
 ) {
     let _ = app.emit("vcp-config-changed", snapshot.as_ref());
+    if should_notify_cloud {
+        if let Some(concrete) = app.try_state::<tauri::AppHandle>() {
+            crate::vcp_modules::hub::cloud_profile::notify_changed(concrete.inner());
+        }
+    }
     let changes = classify_runtime_settings_changes(Some(&old), &snapshot.data);
     let flags = u8::from(changes.vcp_log_changed)
         | (u8::from(changes.distributed_reconcile_required) << 1)

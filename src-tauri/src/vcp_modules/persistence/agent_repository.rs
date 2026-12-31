@@ -35,6 +35,7 @@ pub(crate) struct DecodedAgent {
     pub config: AgentConfig,
     repaired: bool,
     shared_repaired: bool,
+    local_repaired: bool,
 }
 
 /// A row's configuration leaves may recover; its identity and query failures
@@ -43,11 +44,16 @@ pub(crate) fn decode_agent_row(row: &SqliteRow, agent_id: &str) -> Result<Decode
     let defaults = AgentConfig::default();
     let mut repaired = false;
     let mut shared_repaired = false;
+    let mut local_repaired = false;
     macro_rules! field {
         ($column:literal, $default:expr, $valid:expr, $shared:expr) => {{
             let (value, changed) = stored_field(row, $column, $default, $valid)?;
             repaired |= changed;
-            shared_repaired |= changed && $shared;
+            if $shared {
+                shared_repaired |= changed;
+            } else {
+                local_repaired |= changed;
+            }
             value
         }};
     }
@@ -91,13 +97,16 @@ pub(crate) fn decode_agent_row(row: &SqliteRow, agent_id: &str) -> Result<Decode
         |value| matches!(*value, 0 | 1),
         false
     ) == 1;
-    let (raw, raw_repaired) = stored_field(row, "voice_config", String::new(), |_| true)?;
+    let (raw, raw_repaired) = stored_field(row, "voice_config", "{}".to_string(), |_| true)?;
     let voice = decode_voice_config(&raw);
-    repaired |= raw_repaired
-        || serde_json::from_str::<serde_json::Value>(&raw)
-            .ok()
-            .as_ref()
-            != Some(&serde_json::json!(voice));
+    let voice_repaired = raw_repaired
+        || (raw != "{}"
+            && serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .as_ref()
+                != Some(&serde_json::json!(voice)));
+    repaired |= voice_repaired;
+    local_repaired |= voice_repaired;
     Ok(DecodedAgent {
         config: AgentConfig {
             id: agent_id.to_owned(),
@@ -119,6 +128,7 @@ pub(crate) fn decode_agent_row(row: &SqliteRow, agent_id: &str) -> Result<Decode
         },
         repaired,
         shared_repaired,
+        local_repaired,
     })
 }
 
@@ -129,8 +139,21 @@ async fn stored_agent_rows<'a, E>(
 where
     E: sqlx::Executor<'a, Database = Sqlite>,
 {
-    sqlx::query("SELECT * FROM agents WHERE owner_type='agent' AND deleted_at IS NULL AND (? IS NULL OR agent_id=?)")
-        .bind(agent_id).bind(agent_id).fetch_all(executor).await.map_err(|error| error.to_string())
+    sqlx::query(
+        "SELECT a.agent_id, a.name, a.system_prompt, a.model, a.temperature,
+                a.context_token_limit, a.max_output_tokens, a.stream_output,
+                COALESCE(alp.mobile_system_prompt, '') AS mobile_system_prompt,
+                COALESCE(alp.use_temperature, 0) AS use_temperature,
+                COALESCE(alp.voice_config, '{}') AS voice_config
+         FROM agents a
+         LEFT JOIN agent_local_preferences alp ON alp.agent_id = a.agent_id
+         WHERE a.owner_type='agent' AND a.deleted_at IS NULL AND (? IS NULL OR a.agent_id=?)",
+    )
+    .bind(agent_id)
+    .bind(agent_id)
+    .fetch_all(executor)
+    .await
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) async fn normalize_agent_configs<F>(
@@ -156,28 +179,66 @@ where
     tokio::spawn(async move {
         let mut tx = db.write_transaction("identity.agent.normalize").await?;
         let mut changed = false;
+        let now = crate::vcp_modules::infra::utils::now_millis();
         for row in stored_agent_rows(&mut *tx, agent_id.as_deref()).await? {
             let id: String = row.try_get("agent_id").map_err(|error| error.to_string())?;
             let decoded = decode_agent_row(&row, &id)?;
-            if !decoded.repaired { continue; }
+            if !decoded.repaired {
+                continue;
+            }
             let config = decoded.config;
-            sqlx::query("UPDATE agents SET name=?,system_prompt=?,mobile_system_prompt=?,model=?,temperature=?,
-                context_token_limit=?,max_output_tokens=?,stream_output=?,use_temperature=?,voice_config=?,
-                updated_at=CASE WHEN ? THEN ? ELSE updated_at END
-                WHERE owner_type='agent' AND agent_id=? AND deleted_at IS NULL")
-                .bind(config.name).bind(config.system_prompt).bind(config.mobile_system_prompt).bind(config.model)
-                .bind(config.temperature).bind(config.context_token_limit).bind(config.max_output_tokens)
-                .bind(config.stream_output).bind(config.use_temperature)
-                .bind(serde_json::to_string(&config.voice).map_err(|error| error.to_string())?)
-                .bind(decoded.shared_repaired)
-                .bind(crate::vcp_modules::infra::utils::now_millis()).bind(id)
-                .execute(&mut *tx).await.map_err(|error| error.to_string())?;
+            if decoded.shared_repaired {
+                sqlx::query(
+                    "UPDATE agents SET name=?,system_prompt=?,model=?,temperature=?,
+                        context_token_limit=?,max_output_tokens=?,stream_output=?,
+                        updated_at=?
+                     WHERE owner_type='agent' AND agent_id=? AND deleted_at IS NULL",
+                )
+                .bind(&config.name)
+                .bind(&config.system_prompt)
+                .bind(&config.model)
+                .bind(config.temperature)
+                .bind(config.context_token_limit)
+                .bind(config.max_output_tokens)
+                .bind(config.stream_output)
+                .bind(now)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| error.to_string())?;
+            }
+            if decoded.local_repaired {
+                let voice_json =
+                    serde_json::to_string(&config.voice).map_err(|error| error.to_string())?;
+                sqlx::query(
+                    "INSERT INTO agent_local_preferences
+                        (agent_id, mobile_system_prompt, use_temperature, voice_config, updated_at)
+                     VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT(agent_id) DO UPDATE SET
+                        mobile_system_prompt = excluded.mobile_system_prompt,
+                        use_temperature = excluded.use_temperature,
+                        voice_config = excluded.voice_config,
+                        updated_at = excluded.updated_at",
+                )
+                .bind(&id)
+                .bind(&config.mobile_system_prompt)
+                .bind(i64::from(config.use_temperature))
+                .bind(voice_json)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| error.to_string())?;
+            }
             changed = true;
         }
         tx.commit().await.map_err(|error| error.to_string())?;
-        if changed { on_repaired(); }
+        if changed {
+            on_repaired();
+        }
         Ok(changed)
-    }).await.map_err(|error| format!("助手配置修复任务异常：{error}"))?
+    })
+    .await
+    .map_err(|error| format!("助手配置修复任务异常：{error}"))?
 }
 
 fn merge_agent_edit(
@@ -225,6 +286,11 @@ fn merge_agent_edit(
     Ok(())
 }
 
+pub(crate) struct SaveAgentEditOutcome {
+    pub enqueued_hub_mutation: bool,
+    pub local_changed: bool,
+}
+
 /// Voice handles are device-local selections. Missing/deleted library entries
 /// remain stored and are resolved as unavailable by the narration owner.
 pub(crate) async fn save_agent_edit(
@@ -232,13 +298,17 @@ pub(crate) async fn save_agent_edit(
     draft: &AgentConfig,
     baseline: &AgentConfig,
     hub_enabled: bool,
-) -> Result<bool, String> {
+) -> Result<SaveAgentEditOutcome, String> {
     let mut tx = db.write_transaction("identity.agent.save").await?;
     let row = sqlx::query(
-        "SELECT name, system_prompt, mobile_system_prompt, model, temperature,
-                context_token_limit, max_output_tokens, stream_output,
-                use_temperature, voice_config
-         FROM agents WHERE owner_type = 'agent' AND agent_id = ? AND deleted_at IS NULL",
+        "SELECT a.name, a.system_prompt, a.model, a.temperature,
+                a.context_token_limit, a.max_output_tokens, a.stream_output,
+                COALESCE(alp.mobile_system_prompt, '') AS mobile_system_prompt,
+                COALESCE(alp.use_temperature, 0) AS use_temperature,
+                COALESCE(alp.voice_config, '{}') AS voice_config
+         FROM agents a
+         LEFT JOIN agent_local_preferences alp ON alp.agent_id = a.agent_id
+         WHERE a.owner_type = 'agent' AND a.agent_id = ? AND a.deleted_at IS NULL",
     )
     .bind(&draft.id)
     .fetch_optional(&mut *tx)
@@ -255,36 +325,57 @@ pub(crate) async fn save_agent_edit(
         || current.context_token_limit != before.context_token_limit
         || current.max_output_tokens != before.max_output_tokens
         || current.stream_output != before.stream_output;
-    let voice = serde_json::to_string(&current.voice).map_err(|error| error.to_string())?;
-    // system_prompt and topics are never editable through this mobile form.
-    // Shared updated_at advances only when a shared field actually changes.
-    sqlx::query(
-        "UPDATE agents SET name = ?, system_prompt = ?, mobile_system_prompt = ?, model = ?, temperature = ?,
-            context_token_limit = ?, max_output_tokens = ?, stream_output = ?,
-            use_temperature = ?, voice_config = ?,
-            updated_at = CASE WHEN ? THEN ? ELSE updated_at END
-         WHERE owner_type = 'agent' AND agent_id = ? AND deleted_at IS NULL",
-    )
-    .bind(&current.name)
-    .bind(&current.system_prompt)
-    .bind(&current.mobile_system_prompt)
-    .bind(&current.model)
-    .bind(current.temperature)
-    .bind(current.context_token_limit)
-    .bind(current.max_output_tokens)
-    .bind(current.stream_output)
-    .bind(current.use_temperature)
-    .bind(voice)
-    .bind(shared_changed)
-    .bind(crate::vcp_modules::infra::utils::now_millis())
-    .bind(&current.id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|error| error.to_string())?;
+    let local_changed = current.mobile_system_prompt != before.mobile_system_prompt
+        || current.use_temperature != before.use_temperature
+        || current.voice != before.voice;
+    let now = crate::vcp_modules::infra::utils::now_millis();
+
+    if shared_changed {
+        sqlx::query(
+            "UPDATE agents SET name = ?, system_prompt = ?, model = ?, temperature = ?,
+                context_token_limit = ?, max_output_tokens = ?, stream_output = ?,
+                updated_at = ?
+             WHERE owner_type = 'agent' AND agent_id = ? AND deleted_at IS NULL",
+        )
+        .bind(&current.name)
+        .bind(&current.system_prompt)
+        .bind(&current.model)
+        .bind(current.temperature)
+        .bind(current.context_token_limit)
+        .bind(current.max_output_tokens)
+        .bind(current.stream_output)
+        .bind(now)
+        .bind(&current.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+
+    if local_changed {
+        let voice = serde_json::to_string(&current.voice).map_err(|error| error.to_string())?;
+        sqlx::query(
+            "INSERT INTO agent_local_preferences
+                (agent_id, mobile_system_prompt, use_temperature, voice_config, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(agent_id) DO UPDATE SET
+                mobile_system_prompt = excluded.mobile_system_prompt,
+                use_temperature = excluded.use_temperature,
+                voice_config = excluded.voice_config,
+                updated_at = excluded.updated_at",
+        )
+        .bind(&current.id)
+        .bind(&current.mobile_system_prompt)
+        .bind(i64::from(current.use_temperature))
+        .bind(voice)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    }
 
     // Only enqueue changed shared fields (exclude mobile_system_prompt / use_temperature / voice).
     let mut enqueued = false;
-    if hub_enabled {
+    if hub_enabled && shared_changed {
         let mut patch = serde_json::Map::new();
         if current.name != before.name {
             patch.insert("name".into(), serde_json::json!(current.name));
@@ -328,5 +419,8 @@ pub(crate) async fn save_agent_edit(
     }
 
     tx.commit().await.map_err(|error| error.to_string())?;
-    Ok(enqueued)
+    Ok(SaveAgentEditOutcome {
+        enqueued_hub_mutation: enqueued,
+        local_changed,
+    })
 }

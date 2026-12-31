@@ -2,6 +2,7 @@ import type { SettingsFieldValues, SettingsFieldPath } from "../../../core/confi
 
 export const IDENTITY_FIELDS = [
   "identity.userName",
+  "hub.url",
   "server.adminUsername",
   "server.adminPassword",
 ] as const;
@@ -14,9 +15,6 @@ export const CONNECTION_FIELDS = [
   "server.humanToolUrl",
   "log.url",
   "log.key",
-  "hub.standaloneMode",
-  "hub.url",
-  "hub.token",
   "server.fileKey",
 ] as const;
 

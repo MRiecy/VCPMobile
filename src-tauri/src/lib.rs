@@ -49,6 +49,9 @@ pub fn run() {
             app.manage(vcp_modules::group_service::GroupManagerState::new());
             app.manage(vcp_modules::settings_manager::SettingsState::new());
             app.manage(vcp_modules::hub::HubRuntime::new());
+            let cloud_profile_engine = vcp_modules::hub::CloudProfileEngine::new();
+            cloud_profile_engine.bind_app(app.handle().clone());
+            app.manage(cloud_profile_engine);
             app.manage(
                 DiaryServiceState::new()
                     .map_err(|error| std::io::Error::other(error.command_string()))?,

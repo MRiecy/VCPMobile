@@ -2,16 +2,17 @@ import { watch, computed, onScopeDispose, ref } from 'vue';
 import { useAppLifecycleStore } from '../stores/appLifecycle';
 import { useUpdateDownloader } from './useUpdateDownloader';
 import { useUpdateStore } from '../stores/update';
+import { useSettingsStore } from '../stores/settings';
 import { isAndroid } from '../utils/platform';
 import { readLocalPreference, writeLocalPreference } from '../preferences/localPreference';
 
 const LAST_CHECK_KEY = 'vcp_last_update_check';
-const SKIPPED_VERSION_KEY = 'vcp_update_skipped_version';
 const COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 export function useAutoUpdate() {
   const lifecycleStore = useAppLifecycleStore();
   const updateStore = useUpdateStore();
+  const settingsStore = useSettingsStore();
   const { downloadAndInstall } = useUpdateDownloader();
 
   let checkTimer: ReturnType<typeof setTimeout> | null = null;
@@ -62,9 +63,8 @@ export function useAutoUpdate() {
       const hasUpdate =
         status.info?.hasUpdate &&
         (status.state === 'available' || status.state === 'readyToInstall');
-      const skipped = readLocalPreference(SKIPPED_VERSION_KEY);
-      if (!skipped.ok) console.warn('[AutoUpdate] Failed to read skipped version:', skipped.error);
-      if (hasUpdate && latest && latest !== (skipped.ok ? skipped.raw : null)) {
+      const skippedVersion = settingsStore.settings?.preferences.client.skippedUpdateVersion || null;
+      if (hasUpdate && latest && latest !== skippedVersion) {
         updateStore.openPrompt();
       }
     } catch (e) {
@@ -125,8 +125,7 @@ export function useAutoUpdate() {
   const handleSkipVersion = () => {
     const latest = updateStore.info?.latestVersion;
     if (latest) {
-      const saved = writeLocalPreference(SKIPPED_VERSION_KEY, latest);
-      if (!saved.ok) console.warn('[AutoUpdate] Failed to save skipped version:', saved.error);
+      settingsStore.patchPreferences({ 'preferences.client.skippedUpdateVersion': latest });
     }
     updateStore.closePrompt();
   };

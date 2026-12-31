@@ -1,6 +1,7 @@
 import { acceptHMRUpdate, defineStore } from 'pinia';
-import { readonly, ref, type Ref } from 'vue';
+import { readonly, ref, watch, type Ref } from 'vue';
 import {
+  CHAT_PREFERENCE_DEFAULTS,
   normalizeChatPresentationMode,
   normalizeToolExpansionMode,
   normalizeToolPresentationStyle,
@@ -9,46 +10,62 @@ import {
   type ToolExpansionChangeResult,
   type ToolPresentationChangeResult,
 } from './model';
-import { readChatPreferences, writeChatPreference } from './storage';
+import { useSettingsStore } from '../../../core/stores/settings';
 
 export const useChatPreferencesStore = defineStore('chatPreferences', () => {
-  const restored = readChatPreferences();
-  const presentationMode = ref(restored.presentationMode);
-  const smoothStreamingEnabled = ref(restored.smoothStreamingEnabled);
-  const messageHapticsEnabled = ref(restored.messageHapticsEnabled);
-  const toolPresentation = ref(restored.toolPresentation);
-  const toolExpansion = ref(restored.toolExpansion);
+  const settingsStore = useSettingsStore();
+
+  const initial = settingsStore.settings?.preferences.chat;
+  const presentationMode = ref(
+    normalizeChatPresentationMode(initial?.presentationMode ?? CHAT_PREFERENCE_DEFAULTS.presentationMode),
+  );
+  const smoothStreamingEnabled = ref(
+    initial?.smoothStreamingEnabled ?? CHAT_PREFERENCE_DEFAULTS.smoothStreamingEnabled,
+  );
+  const messageHapticsEnabled = ref(
+    initial?.messageHapticsEnabled ?? CHAT_PREFERENCE_DEFAULTS.messageHapticsEnabled,
+  );
+  const toolPresentation = ref(
+    normalizeToolPresentationStyle(initial?.toolPresentation ?? CHAT_PREFERENCE_DEFAULTS.toolPresentation),
+  );
+  const toolExpansion = ref(
+    normalizeToolExpansionMode(initial?.toolExpansion ?? CHAT_PREFERENCE_DEFAULTS.toolExpansion),
+  );
+
+  watch(
+    () => settingsStore.settings?.preferences.chat,
+    (chat) => {
+      if (!chat) return;
+      presentationMode.value = normalizeChatPresentationMode(chat.presentationMode);
+      smoothStreamingEnabled.value = Boolean(chat.smoothStreamingEnabled);
+      messageHapticsEnabled.value = Boolean(chat.messageHapticsEnabled);
+      toolPresentation.value = normalizeToolPresentationStyle(chat.toolPresentation);
+      toolExpansion.value = normalizeToolExpansionMode(chat.toolExpansion);
+    },
+    { immediate: true },
+  );
 
   const setPresentationMode = (candidate: unknown): PresentationChangeResult => {
     const mode = normalizeChatPresentationMode(candidate);
     if (presentationMode.value === mode) return { ok: true, changed: false, mode };
-    const saved = writeChatPreference('presentationMode', mode);
-    if (!saved.ok) {
-      return { ok: false, changed: false, mode: presentationMode.value, error: `消息呈现设置保存失败：${saved.error}` };
-    }
     presentationMode.value = mode;
+    settingsStore.patchPreferences({ 'preferences.chat.presentationMode': mode });
     return { ok: true, changed: true, mode };
   };
 
   const setToolPresentation = (candidate: unknown): ToolPresentationChangeResult => {
     const style = normalizeToolPresentationStyle(candidate);
     if (toolPresentation.value === style) return { ok: true, changed: false, style };
-    const saved = writeChatPreference('toolPresentation', style);
-    if (!saved.ok) {
-      return { ok: false, changed: false, style: toolPresentation.value, error: `工具显示样式设置保存失败：${saved.error}` };
-    }
     toolPresentation.value = style;
+    settingsStore.patchPreferences({ 'preferences.chat.toolPresentation': style });
     return { ok: true, changed: true, style };
   };
 
   const setToolExpansion = (candidate: unknown): ToolExpansionChangeResult => {
     const mode = normalizeToolExpansionMode(candidate);
     if (toolExpansion.value === mode) return { ok: true, changed: false, mode };
-    const saved = writeChatPreference('toolExpansion', mode);
-    if (!saved.ok) {
-      return { ok: false, changed: false, mode: toolExpansion.value, error: `工具默认展开设置保存失败：${saved.error}` };
-    }
     toolExpansion.value = mode;
+    settingsStore.patchPreferences({ 'preferences.chat.toolExpansion': mode });
     return { ok: true, changed: true, mode };
   };
 
@@ -56,21 +73,21 @@ export const useChatPreferencesStore = defineStore('chatPreferences', () => {
     key: 'smoothStreamingEnabled' | 'messageHapticsEnabled',
     state: Ref<boolean>,
     enabled: boolean,
-    label: string,
   ): BooleanPreferenceChangeResult => {
     if (state.value === enabled) return { ok: true, changed: false, enabled };
-    const saved = writeChatPreference(key, enabled);
-    if (!saved.ok) {
-      return { ok: false, changed: false, enabled: state.value, error: `${label}设置保存失败：${saved.error}` };
-    }
     state.value = enabled;
+    settingsStore.patchPreferences(
+      key === 'smoothStreamingEnabled'
+        ? { 'preferences.chat.smoothStreamingEnabled': enabled }
+        : { 'preferences.chat.messageHapticsEnabled': enabled },
+    );
     return { ok: true, changed: true, enabled };
   };
 
   const setSmoothStreamingEnabled = (enabled: boolean) =>
-    setBoolean('smoothStreamingEnabled', smoothStreamingEnabled, enabled, '流式平滑动效');
+    setBoolean('smoothStreamingEnabled', smoothStreamingEnabled, enabled);
   const setMessageHapticsEnabled = (enabled: boolean) =>
-    setBoolean('messageHapticsEnabled', messageHapticsEnabled, enabled, '消息震动');
+    setBoolean('messageHapticsEnabled', messageHapticsEnabled, enabled);
 
   return {
     presentationMode: readonly(presentationMode),

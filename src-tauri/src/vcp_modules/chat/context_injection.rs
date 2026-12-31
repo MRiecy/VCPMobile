@@ -2,7 +2,7 @@ use crate::vcp_modules::db_manager::DbState;
 use crate::vcp_modules::persistence::tarven_repository;
 use crate::vcp_modules::topic_types::TopicKey;
 use serde::{Deserialize, Serialize};
-use sqlx::{Pool, Sqlite, SqliteConnection};
+use sqlx::{Pool, Sqlite};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use tauri::State;
@@ -712,27 +712,40 @@ pub async fn get_tarven_rules(
 
 #[tauri::command]
 pub async fn save_tarven_rule(
+    app: tauri::AppHandle,
     db_state: State<'_, DbState>,
     rule: TarvenRule,
 ) -> Result<(), String> {
-    tarven_repository::save_rule(&db_state, rule).await
+    tarven_repository::save_rule(&db_state, rule).await?;
+    crate::vcp_modules::hub::cloud_profile::notify_changed(&app);
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn reset_official_tarven_rule(
+    app: tauri::AppHandle,
     db_state: State<'_, DbState>,
     id: String,
 ) -> Result<(), String> {
-    tarven_repository::reset_official_rule(&db_state, &id).await
+    tarven_repository::reset_official_rule(&db_state, &id).await?;
+    crate::vcp_modules::hub::cloud_profile::notify_changed(&app);
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn delete_tarven_rule(db_state: State<'_, DbState>, id: String) -> Result<(), String> {
-    tarven_repository::delete_user_rule(&db_state, &id).await
+pub async fn delete_tarven_rule(
+    app: tauri::AppHandle,
+    db_state: State<'_, DbState>,
+    id: String,
+) -> Result<(), String> {
+    tarven_repository::delete_user_rule(&db_state, &id).await?;
+    crate::vcp_modules::hub::cloud_profile::notify_changed(&app);
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn set_tarven_rule_enabled(
+    app: tauri::AppHandle,
     db_state: State<'_, DbState>,
     owner_type: String,
     owner_id: String,
@@ -740,22 +753,20 @@ pub async fn set_tarven_rule_enabled(
     enabled: bool,
 ) -> Result<(), String> {
     tarven_repository::set_owner_rule_enabled(&db_state, &owner_type, &owner_id, &rule_id, enabled)
-        .await
+        .await?;
+    crate::vcp_modules::hub::cloud_profile::notify_changed(&app);
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn reorder_rules(
+    app: tauri::AppHandle,
     db_state: State<'_, DbState>,
     rule_ids: Vec<String>,
 ) -> Result<(), String> {
-    tarven_repository::reorder_user_rules(&db_state, &rule_ids).await
-}
-
-pub async fn import_tarven_rules(
-    connection: &mut SqliteConnection,
-    rules: &[TarvenRule],
-) -> Result<(), String> {
-    tarven_repository::import_user_rules_in_tx(connection, rules).await
+    tarven_repository::reorder_user_rules(&db_state, &rule_ids).await?;
+    crate::vcp_modules::hub::cloud_profile::notify_changed(&app);
+    Ok(())
 }
 
 #[cfg(test)]

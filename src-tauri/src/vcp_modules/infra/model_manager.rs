@@ -228,39 +228,6 @@ pub async fn get_favorite_models<R: Runtime>(
     export_favorite_models(&db_state).await
 }
 
-pub async fn import_favorite_models(
-    connection: &mut sqlx::SqliteConnection,
-    models: &[String],
-) -> Result<(), String> {
-    if models.is_empty() {
-        return Ok(());
-    }
-    let base_time = crate::vcp_modules::infra::utils::now_millis();
-    let mut seen = std::collections::HashSet::new();
-    let deduped: Vec<&str> = models
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && seen.insert(*s))
-        .collect();
-
-    let total = deduped.len();
-    for (idx, model_id) in deduped.iter().enumerate() {
-        let assigned_time = base_time + ((total - idx) as i64) * 1000;
-        sqlx::query(
-            "INSERT INTO model_favorites (model_id, created_at) VALUES (?, ?)
-             ON CONFLICT(model_id) DO UPDATE SET created_at = excluded.created_at",
-        )
-        .bind(model_id)
-        .bind(assigned_time)
-        .execute(&mut *connection)
-        .await
-        .map_err(|e| format!("导入模型收藏失败 {model_id}: {e}"))?;
-    }
-    Ok(())
-}
-
-pub use import_favorite_models as import_model_favorites;
-
 #[tauri::command]
 pub async fn toggle_favorite_model<R: Runtime>(
     app: AppHandle<R>,
@@ -296,6 +263,9 @@ pub async fn toggle_favorite_model<R: Runtime>(
     };
 
     tx.commit().await.map_err(|e| e.to_string())?;
+    if let Some(concrete) = app.try_state::<tauri::AppHandle>() {
+        crate::vcp_modules::hub::cloud_profile::notify_changed(concrete.inner());
+    }
 
     Ok(favorited)
 }
@@ -322,6 +292,9 @@ pub async fn record_model_usage<R: Runtime>(
     .await
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
+    if let Some(concrete) = app.try_state::<tauri::AppHandle>() {
+        crate::vcp_modules::hub::cloud_profile::notify_changed(concrete.inner());
+    }
 
     Ok(())
 }

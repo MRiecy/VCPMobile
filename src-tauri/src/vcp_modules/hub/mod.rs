@@ -5,6 +5,7 @@
 //! Layer 3b: `runtime` / `live` / `outbox`;
 //! Layer 4: `ports` / `commands`).
 
+pub mod cloud_profile;
 pub mod commands;
 pub mod events;
 pub mod live;
@@ -18,6 +19,10 @@ pub mod sync;
 pub mod transport;
 pub mod types;
 
+#[allow(unused_imports)] // Exposed for IPC commands.rs
+pub use cloud_profile::{
+    hub_account_login, hub_skip_login_onboarding, hub_switch_to_standalone, CloudProfileEngine,
+};
 #[allow(unused_imports)] // Exposed for IPC commands.rs
 pub use commands::{
     hub_cancel_bulk_cache, hub_clear_rejected_outbox, hub_download_attachment,

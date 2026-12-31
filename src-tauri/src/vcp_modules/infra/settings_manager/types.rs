@@ -160,7 +160,8 @@ config_struct!(LogConfig {
     key: String = String::new()
 });
 config_struct!(HubConfig {
-    standalone_mode: bool = false,
+    standalone_mode: bool = true,
+    onboarding_settled: bool = false,
     url: String = String::new(),
     token: String = String::new(),
 });
@@ -217,6 +218,43 @@ config_struct!(NavigationConfig {
     agent_order: Vec<String> = Vec::new(),
     group_order: Vec<String> = Vec::new(),
 });
+config_struct!(ThemeUiConfig {
+    theme_key: String = "themes-star-abyss.ts".into(),
+    mode: String = "light".into(),
+});
+config_struct!(ChatUiConfig {
+    presentation_mode: String = "panel".into(),
+    smooth_streaming_enabled: bool = false,
+    message_haptics_enabled: bool = true,
+    tool_presentation: String = "inline".into(),
+    tool_expansion: String = "attention".into(),
+});
+config_struct!(TopicUiConfig {
+    sort_mode: String = "created".into(),
+    pinned_topic_keys: Vec<String> = Vec::new(),
+});
+config_struct!(DiaryUiConfig {
+    hidden_folders: Vec<String> = Vec::new(),
+    folder_order: Vec<String> = Vec::new(),
+    collapsed_categories: Vec<String> = Vec::new(),
+});
+config_struct!(GuideUiConfig {
+    completed: Vec<String> = Vec::new(),
+    last_seen_app_version: String = String::new(),
+});
+config_struct!(ClientUiConfig {
+    auto_check_update: bool = true,
+    skipped_update_version: String = String::new(),
+    developer_mode: bool = false,
+});
+config_struct!(PreferencesConfig {
+    theme: ThemeUiConfig = ThemeUiConfig::default(),
+    chat: ChatUiConfig = ChatUiConfig::default(),
+    topic: TopicUiConfig = TopicUiConfig::default(),
+    diary: DiaryUiConfig = DiaryUiConfig::default(),
+    guide: GuideUiConfig = GuideUiConfig::default(),
+    client: ClientUiConfig = ClientUiConfig::default(),
+});
 config_struct!(JevConfig {
     enabled: bool = false,
     provider: JevProvider = JevProvider::default(),
@@ -249,6 +287,7 @@ config_struct!(Settings {
     voice: VoiceConfig = VoiceConfig::default(),
     jev: JevConfig = JevConfig::default(),
     navigation: NavigationConfig = NavigationConfig::default(),
+    preferences: PreferencesConfig = PreferencesConfig::default(),
 });
 
 impl Settings {
@@ -270,10 +309,11 @@ pub enum ConfigDomain {
     Voice,
     Jev,
     Navigation,
+    Preferences,
 }
 
 impl ConfigDomain {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Identity,
         Self::Server,
         Self::Log,
@@ -283,6 +323,7 @@ impl ConfigDomain {
         Self::Voice,
         Self::Jev,
         Self::Navigation,
+        Self::Preferences,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -296,6 +337,7 @@ impl ConfigDomain {
             Self::Voice => "voice",
             Self::Jev => "jev",
             Self::Navigation => "navigation",
+            Self::Preferences => "preferences",
         }
     }
 
@@ -383,18 +425,6 @@ pub enum ConfigSaveResult {
         conflicts: Vec<FieldIssue>,
     },
 }
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "config-export", derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub struct ConfigBackupImportResult {
-    pub result: ConfigSaveResult,
-    pub missing_groups: bool,
-    pub missing_agents: bool,
-}
-
-#[allow(dead_code)]
-pub type SettingsImportRequest = ConfigUpdate;
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "config-export", derive(ts_rs::TS))]

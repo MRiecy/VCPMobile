@@ -3,10 +3,8 @@ import { computed, shallowRef, ref, onScopeDispose } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useNotificationStore } from "./notification";
-import type { ConfigSnapshot, ConfigUpdate, ConfigSaveResult, ConfigBackupImportResult, Settings } from "../config/generated/config";
-import { buildSettingsUpdate, cloneConfig, type SettingsFieldValues } from "../config/fields";
-import type { GroupLocalSettingsPatch } from '../types/assistant';
-import type { AgentLocalSettingsPatch, StandaloneDataImport } from '../../features/settings/types';
+import type { ConfigSnapshot, ConfigUpdate, ConfigSaveResult, Settings } from "../config/generated/config";
+import { applySettingsFields, buildSettingsUpdate, cloneConfig, type SettingsFieldValues } from "../config/fields";
 export type { ChatEndpointMode } from "../config/generated/config";
 export type AppSettings = Settings;
 
@@ -66,37 +64,19 @@ export const useSettingsStore = defineStore("settings", () => {
     }
   });
 
-  function submitSettingsChange(command: 'update_settings', request: ConfigUpdate): Promise<ConfigSaveResult>;
-  function submitSettingsChange(
-    command: 'import_settings_backup',
+  const submitSettingsChange = (
     request: ConfigUpdate,
-    groupPreferences?: Record<string, GroupLocalSettingsPatch>,
-    agentPreferences?: Record<string, AgentLocalSettingsPatch>,
-    standaloneData?: StandaloneDataImport,
-  ): Promise<ConfigBackupImportResult>;
-  function submitSettingsChange(
-    command: 'update_settings' | 'import_settings_backup',
-    request: ConfigUpdate,
-    groupPreferences?: Record<string, GroupLocalSettingsPatch>,
-    agentPreferences?: Record<string, AgentLocalSettingsPatch>,
-    standaloneData?: StandaloneDataImport,
-  ): Promise<ConfigSaveResult | ConfigBackupImportResult> {
+    silent = false,
+  ): Promise<ConfigSaveResult> => {
     const captured = cloneConfig(request);
-    const capturedGroups = groupPreferences === undefined ? undefined : cloneConfig(groupPreferences);
-    const capturedAgents = agentPreferences === undefined ? undefined : cloneConfig(agentPreferences);
-    const capturedStandalone = standaloneData === undefined ? undefined : cloneConfig(standaloneData);
     return enqueueOperation(async () => {
       error.value = null;
       try {
-        const response = await invoke<ConfigSaveResult | ConfigBackupImportResult>(command, {
+        const result = await invoke<ConfigSaveResult>('update_settings', {
           request: captured,
-          ...(capturedGroups === undefined ? {} : { groupPreferences: capturedGroups }),
-          ...(capturedAgents === undefined ? {} : { agentPreferences: capturedAgents }),
-          ...(capturedStandalone === undefined ? {} : { standaloneData: capturedStandalone }),
         });
-        const result = 'result' in response ? response.result : response;
         if (result.status === "saved" || result.status === "conflict") acceptSnapshot(result.snapshot);
-        if (result.status === "saved" && command === 'update_settings') {
+        if (result.status === "saved" && !silent) {
           notificationStore.addNotification({
             type: "success", toastOnly: true,
             title: '设置已保存',
@@ -106,21 +86,36 @@ export const useSettingsStore = defineStore("settings", () => {
           const issues = result.status === "rejected" ? result.issues : result.conflicts;
           error.value = issues.map(issue => issue.message).join("；");
         }
-        return response;
+        return result;
       } catch {
         error.value = '设置保存失败，请重试';
         throw new Error(error.value);
       }
     });
-  }
+  };
 
-  const updateSettings = (request: ConfigUpdate) => submitSettingsChange('update_settings', request);
-  const importBackup = (
-    request: ConfigUpdate,
-    groupPreferences: Record<string, GroupLocalSettingsPatch> = {},
-    agentPreferences?: Record<string, AgentLocalSettingsPatch>,
-    standaloneData?: StandaloneDataImport,
-  ) => submitSettingsChange('import_settings_backup', request, groupPreferences, agentPreferences, standaloneData);
+  const updateSettings = (request: ConfigUpdate) => submitSettingsChange(request, false);
+
+  const patchPreferences = (changes: Partial<SettingsFieldValues>): void => {
+    const captured = cloneConfig(changes);
+    if (snapshot.value) {
+      snapshot.value = {
+        ...snapshot.value,
+        data: applySettingsFields(snapshot.value.data, captured),
+      };
+    }
+    void enqueueOperation(async () => {
+      if (!snapshot.value) return;
+      const req = buildSettingsUpdate(snapshot.value, captured);
+      if (!req.patches.length) return;
+      const result = await invoke<ConfigSaveResult>('update_settings', { request: req });
+      if (result.status === 'saved' || result.status === 'conflict') {
+        acceptSnapshot(result.snapshot);
+      }
+    }).catch((err) => {
+      console.warn('[SettingsStore] Silent preference save failed:', err);
+    });
+  };
 
   const updateFields = (changes: Partial<SettingsFieldValues>): Promise<ConfigSaveResult> => {
     if (!snapshot.value) return Promise.reject(new Error("设置尚未加载"));
@@ -135,9 +130,10 @@ export const useSettingsStore = defineStore("settings", () => {
     snapshot,
     loading,
     error,
+    acceptSnapshot,
     fetchSettings,
     updateSettings,
-    importBackup,
+    patchPreferences,
     updateFields,
   };
 });

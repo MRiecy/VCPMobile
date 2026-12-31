@@ -36,7 +36,7 @@ pub use input::invalidate_document;
 pub use input::{close_voice_microphone, start_voice_microphone, VoiceServiceState};
 pub use samples::{
     delete_voice_clone_sample, get_voice_clone_sample, import_voice_clone_sample,
-    list_voice_clone_samples,
+    list_voice_clone_samples, CloneSampleFormat, VoiceCloneModelDto,
 };
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub use tts::handle_playback_event;

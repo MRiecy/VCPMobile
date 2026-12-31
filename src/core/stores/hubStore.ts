@@ -3,6 +3,7 @@ import { computed, ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import {
   HUB_COMMANDS,
+  type HubAccountLoginOutcome,
   type HubActivityItem,
   type HubAttachmentDownloadMode,
   type HubBulkProgress,
@@ -11,7 +12,10 @@ import {
   type HubOutboxStatusDto,
   type HubStatusSnapshot,
   type HubStatusState,
+  type LoginConflictPolicy,
 } from '../hub/contracts';
+import type { ConfigSnapshot } from '../config/generated/config';
+import { useSettingsStore } from './settings';
 
 export interface HubConnectionBadge {
   dot: string;
@@ -53,9 +57,9 @@ export const createDefaultHubBulkProgress = (): HubBulkProgress => ({
 });
 
 export const createDefaultHubStatus = (): HubStatusState => ({
-  standaloneMode: false,
+  standaloneMode: true,
   configured: false,
-  state: 'fallback',
+  state: 'disabled',
   cdsReady: false,
   hubEpoch: null,
   lastAppliedSeq: 0,
@@ -358,6 +362,36 @@ export const useHubStore = defineStore('hub', () => {
     return invoke<HubCacheSummary>(HUB_COMMANDS.GET_CACHE_SUMMARY);
   };
 
+  const accountLogin = async (
+    url: string,
+    username: string,
+    password: string,
+    conflictPolicy?: LoginConflictPolicy,
+  ): Promise<HubAccountLoginOutcome> => {
+    const outcome = await invoke<HubAccountLoginOutcome>(HUB_COMMANDS.ACCOUNT_LOGIN, {
+      url,
+      username,
+      password,
+      conflictPolicy: conflictPolicy ?? null,
+    });
+    if (outcome.status === 'applied') {
+      useSettingsStore().acceptSnapshot(outcome.snapshot);
+    }
+    return outcome;
+  };
+
+  const switchToStandalone = async (): Promise<ConfigSnapshot> => {
+    const snapshot = await invoke<ConfigSnapshot>(HUB_COMMANDS.SWITCH_TO_STANDALONE);
+    useSettingsStore().acceptSnapshot(snapshot);
+    return snapshot;
+  };
+
+  const skipLoginOnboarding = async (): Promise<ConfigSnapshot> => {
+    const snapshot = await invoke<ConfigSnapshot>(HUB_COMMANDS.SKIP_LOGIN_ONBOARDING);
+    useSettingsStore().acceptSnapshot(snapshot);
+    return snapshot;
+  };
+
   return {
     status,
     outboxStatus,
@@ -389,5 +423,8 @@ export const useHubStore = defineStore('hub', () => {
     clearRejectedOutbox,
     testConnection,
     getCacheSummary,
+    accountLogin,
+    switchToStandalone,
+    skipLoginOnboarding,
   };
 });

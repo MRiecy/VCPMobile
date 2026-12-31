@@ -21,6 +21,9 @@ export const HUB_EVENTS = {
 export type HubEventName = (typeof HUB_EVENTS)[keyof typeof HUB_EVENTS];
 
 export const HUB_COMMANDS = {
+  ACCOUNT_LOGIN: 'hub_account_login',
+  SWITCH_TO_STANDALONE: 'hub_switch_to_standalone',
+  SKIP_LOGIN_ONBOARDING: 'hub_skip_login_onboarding',
   SYNC_NOW: 'hub_sync_now',
   START_BULK_CACHE: 'hub_start_bulk_cache',
   CANCEL_BULK_CACHE: 'hub_cancel_bulk_cache',
@@ -31,6 +34,21 @@ export const HUB_COMMANDS = {
   TEST_CONNECTION: 'hub_test_connection',
   DOWNLOAD_ATTACHMENT: 'hub_download_attachment',
 } as const;
+
+export type LoginConflictPolicy = 'use_cloud' | 'overwrite_cloud';
+
+export type HubAccountLoginOutcome =
+  | {
+      status: 'applied';
+      snapshot: import('../config/generated/config').ConfigSnapshot;
+      restoredFromCloud: boolean;
+      seededFromDesktop: boolean;
+      pendingBlobDownloads: number;
+    }
+  | {
+      status: 'conflict';
+      cloudUpdatedAt: number;
+    };
 
 export type HubOwnerType = 'agent' | 'group';
 

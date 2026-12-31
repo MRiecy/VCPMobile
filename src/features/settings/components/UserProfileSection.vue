@@ -1,5 +1,11 @@
 <script setup lang="ts">
-import { onUnmounted, ref, watch } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
+import { useChatSessionStore } from "../../../core/stores/chatSessionStore";
+import { useHubStore } from "../../../core/stores/hubStore";
+import { useOverlayStore } from "../../../core/stores/overlay";
+import { useSettingsStore } from "../../../core/stores/settings";
+import { useThemeStore } from "../../../core/stores/theme";
+import type { LoginConflictPolicy } from "../../../core/hub/contracts";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { deleteTempFile } from "tauri-plugin-vcp-mobile";
 import { cancelFileOperation, pickFile } from "../../../core/utils/nativeFilePicker";
@@ -16,11 +22,113 @@ const props = defineProps<{
   settings: Readonly<IdentityFields>;
   active: boolean;
   disabled?: boolean;
+  syncAccountBaseline?: () => void;
+  flushProfileBeforeDisconnect?: () => Promise<void>;
 }>();
 const emit = defineEmits<{ edit: [patch: Partial<IdentityFields>] }>();
 
 const assistantStore = useAssistantStore();
 const notificationStore = useNotificationStore();
+const chatSessionStore = useChatSessionStore();
+const hubStore = useHubStore();
+const overlayStore = useOverlayStore();
+const settingsStore = useSettingsStore();
+const themeStore = useThemeStore();
+
+const isLoggedIn = computed(() => !(settingsStore.settings?.hub.standaloneMode ?? true));
+const accountBusy = ref(false);
+const accountError = ref("");
+const conflictCloudAt = ref<number | null>(null);
+
+const canLogin = computed(
+  () =>
+    !props.disabled
+    && !accountBusy.value
+    && !isLoggedIn.value
+    && props.settings["hub.url"].trim().length > 0
+    && props.settings["server.adminUsername"].trim().length > 0
+    && props.settings["server.adminPassword"].length > 0,
+);
+
+const formattedConflictTime = computed(() => {
+  if (!conflictCloudAt.value) return "未知时间";
+  try {
+    return new Date(conflictCloudAt.value).toLocaleString();
+  } catch {
+    return String(conflictCloudAt.value);
+  }
+});
+
+const runLogin = async (policy?: LoginConflictPolicy) => {
+  if (disposed || props.disabled || accountBusy.value || isLoggedIn.value) return;
+  accountError.value = "";
+  conflictCloudAt.value = null;
+  accountBusy.value = true;
+  try {
+    const outcome = await hubStore.accountLogin(
+      props.settings["hub.url"].trim(),
+      props.settings["server.adminUsername"].trim(),
+      props.settings["server.adminPassword"],
+      policy,
+    );
+    if (disposed) return;
+    if (outcome.status === "conflict") {
+      conflictCloudAt.value = outcome.cloudUpdatedAt;
+      return;
+    }
+    props.syncAccountBaseline?.();
+    await Promise.all([
+      assistantStore.fetchAgentsAndGroups(),
+      themeStore.initTheme(),
+    ]);
+    if (disposed) return;
+    chatSessionStore.reconcileCurrentConversation();
+    notificationStore.addNotification({
+      type: "success",
+      title: "已登录 VChat",
+      message: outcome.restoredFromCloud
+        ? "已从 VChat 云端恢复配置并接入实时同步。"
+        : "已绑定 VChat 账号并接入实时同步。",
+      toastOnly: true,
+    });
+  } catch (error) {
+    if (!disposed) {
+      accountError.value = error instanceof Error ? error.message : String(error);
+    }
+  } finally {
+    if (!disposed) accountBusy.value = false;
+  }
+};
+
+const handleSwitchToStandalone = async () => {
+  if (disposed || props.disabled || accountBusy.value || !isLoggedIn.value) return;
+  accountError.value = "";
+  const confirmed = await overlayStore.showConfirm({
+    title: "切换至单机模式？",
+    message: "将断开 VChat 实时同步与云配置同步，并清除本机登录凭据；现有聊天缓存与本机配置会保留。",
+    isDanger: true,
+  });
+  if (!confirmed || disposed) return;
+  accountBusy.value = true;
+  try {
+    await props.flushProfileBeforeDisconnect?.();
+    await hubStore.switchToStandalone();
+    if (disposed) return;
+    props.syncAccountBaseline?.();
+    notificationStore.addNotification({
+      type: "info",
+      title: "已切换至单机模式",
+      message: "VChat 账号已断开，本机数据已保留。",
+      toastOnly: true,
+    });
+  } catch (error) {
+    if (!disposed) {
+      accountError.value = error instanceof Error ? error.message : String(error);
+    }
+  } finally {
+    if (!disposed) accountBusy.value = false;
+  }
+};
 
 // Avatar Logic
 const isCropping = ref(false);
@@ -144,17 +252,32 @@ onUnmounted(deactivate);
         </div>
       </div>
       <div class="flex-1 min-w-0">
+        <div v-if="isLoggedIn" class="flex items-center justify-end mb-1.5">
+          <span class="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-semibold px-2 py-0.5 rounded bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+            VCHAT 已登录
+          </span>
+        </div>
         <SettingsTextField :model-value="settings['identity.userName']" :disabled="disabled" label="用户名" placeholder="输入你的名字..."
           @update:model-value="emit('edit', { 'identity.userName': $event })" />
       </div>
     </div>
     
     <div class="mt-4 pt-4 border-t border-black/5 dark:border-white/5 space-y-4">
+      <SettingsTextField
+        :model-value="settings['hub.url']"
+        :disabled="disabled || isLoggedIn || accountBusy"
+        @update:model-value="emit('edit', { 'hub.url': $event })"
+        label="VChat 地址"
+        placeholder="http://192.168.1.10:5976"
+        mono
+      />
+
       <div class="flex gap-4">
         <div class="flex-1">
           <SettingsTextField 
             :model-value="settings['server.adminUsername']"
-            :disabled="disabled"
+            :disabled="disabled || isLoggedIn || accountBusy"
             @update:model-value="emit('edit', { 'server.adminUsername': $event })"
             label="管理员账号" 
             placeholder="VCP 管理员用户名" 
@@ -164,7 +287,7 @@ onUnmounted(deactivate);
         <div class="flex-1">
           <SettingsTextField 
             :model-value="settings['server.adminPassword']"
-            :disabled="disabled"
+            :disabled="disabled || isLoggedIn || accountBusy"
             @update:model-value="emit('edit', { 'server.adminPassword': $event })"
             label="管理员密码" 
             placeholder="鉴权密码" 
@@ -173,9 +296,65 @@ onUnmounted(deactivate);
           />
         </div>
       </div>
-      <p class="text-[10px] opacity-40 px-1 italic">
-        * 用于远程获取表情包库等管理接口鉴权 (Basic Auth)
+
+      <p
+        v-if="accountError"
+        role="alert"
+        class="relative pl-3 pr-2 py-2 bg-red-500/8 text-[11px] font-mono text-red-600 dark:text-red-400 break-words"
+      >
+        <span class="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-red-500" aria-hidden="true" />
+        {{ accountError }}
       </p>
+
+      <div
+        v-if="conflictCloudAt !== null"
+        class="relative pl-3.5 pr-3 py-3 bg-black/3 dark:bg-white/5 border border-black/10 dark:border-white/12 rounded-xl space-y-2.5"
+      >
+        <span class="absolute left-0 top-2 bottom-2 w-[2px] rounded-r bg-[var(--highlight-text)]" aria-hidden="true" />
+        <p class="text-[12px] font-semibold text-[var(--primary-text)]">检测到 VChat 云端已有配置档案</p>
+        <p class="text-[11px] text-[var(--secondary-text)] leading-relaxed">
+          云端更新于 <span class="font-mono">{{ formattedConflictTime }}</span>，当前设备存在本地修改，请选择合并方向：
+        </p>
+        <div class="flex flex-col gap-2">
+          <button
+            type="button"
+            :disabled="accountBusy"
+            class="w-full py-2 px-3 rounded-lg bg-[var(--primary-text)] text-[var(--primary-bg)] text-[12px] font-semibold active:opacity-80 cursor-pointer"
+            @click="runLogin('use_cloud')"
+          >
+            使用 VChat 云端配置覆盖本机
+          </button>
+          <button
+            type="button"
+            :disabled="accountBusy"
+            class="w-full py-2 px-3 rounded-lg border border-black/12 dark:border-white/15 bg-transparent text-[var(--primary-text)] text-[12px] font-semibold active:opacity-65 cursor-pointer"
+            @click="runLogin('overwrite_cloud')"
+          >
+            以本机当前配置更新到云端
+          </button>
+        </div>
+      </div>
+
+      <div class="pt-1">
+        <button
+          v-if="!isLoggedIn"
+          type="button"
+          :disabled="!canLogin"
+          class="w-full py-2.5 px-4 rounded-xl bg-[var(--primary-text)] text-[var(--primary-bg)] text-[13px] font-semibold active:opacity-80 disabled:opacity-35 transition-opacity cursor-pointer"
+          @click="runLogin()"
+        >
+          {{ accountBusy ? "正在登录并同步..." : "登录 VChat" }}
+        </button>
+        <button
+          v-else
+          type="button"
+          :disabled="disabled || accountBusy"
+          class="w-full py-2.5 px-4 rounded-xl border border-black/12 dark:border-white/15 bg-transparent text-[13px] font-semibold text-[var(--secondary-text)] active:opacity-60 disabled:opacity-35 transition-opacity cursor-pointer"
+          @click="handleSwitchToStandalone"
+        >
+          {{ accountBusy ? "正在切换..." : "切换至单机模式" }}
+        </button>
+      </div>
     </div>
 
   </SettingsCard>

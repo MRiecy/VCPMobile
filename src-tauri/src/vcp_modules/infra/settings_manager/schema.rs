@@ -91,7 +91,7 @@ fn collect_fields(
         domain,
         path: prefix.into(),
         kind,
-        backup: true,
+        backup: domain != ConfigDomain::Hub,
         secret: matches!(
             (domain, prefix),
             (
@@ -115,7 +115,7 @@ fn collect_fields(
             | ConfigDomain::Server
             | ConfigDomain::Conversation
             | ConfigDomain::Jev => ConfigEffect::NextRequest,
-            ConfigDomain::Navigation => ConfigEffect::Immediate,
+            ConfigDomain::Navigation | ConfigDomain::Preferences => ConfigEffect::Immediate,
             ConfigDomain::Voice if prefix.starts_with("vad.") => ConfigEffect::NextCall,
             ConfigDomain::Voice if prefix.starts_with("connection.") => ConfigEffect::NextVoiceTask,
             ConfigDomain::Voice if prefix.starts_with("asr.") => ConfigEffect::NextInput,
@@ -200,6 +200,36 @@ fn collect_fields(
         }
         (ConfigDomain::Hub, "token") => {
             field.max_chars = Some(32_768);
+        }
+        (ConfigDomain::Preferences, "theme.mode") => {
+            field.options = ["light", "dark", "system"]
+                .iter()
+                .map(|v| (*v).into())
+                .collect();
+        }
+        (ConfigDomain::Preferences, "chat.presentationMode") => {
+            field.options = ["bubble", "panel", "immersive"]
+                .iter()
+                .map(|v| (*v).into())
+                .collect();
+        }
+        (ConfigDomain::Preferences, "chat.toolPresentation") => {
+            field.options = ["inline", "process", "grouped", "legacy"]
+                .iter()
+                .map(|v| (*v).into())
+                .collect();
+        }
+        (ConfigDomain::Preferences, "chat.toolExpansion") => {
+            field.options = ["attention", "none", "all"]
+                .iter()
+                .map(|v| (*v).into())
+                .collect();
+        }
+        (ConfigDomain::Preferences, "topic.sortMode") => {
+            field.options = ["created", "updated"]
+                .iter()
+                .map(|v| (*v).into())
+                .collect();
         }
         _ => {}
     }
@@ -466,6 +496,7 @@ pub fn normalize_changes(domain: ConfigDomain, changes: &Map<String, Value>) -> 
         .collect()
 }
 
+#[cfg(test)]
 pub fn settings_to_domains(settings: &Settings) -> Result<BTreeMap<ConfigDomain, Value>, String> {
     let serialized = serde_json::to_value(settings).map_err(|_| "无法序列化配置".to_string())?;
     ConfigDomain::ALL

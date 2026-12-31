@@ -90,16 +90,6 @@ extension VcpMobilePlugin {
         do {
             let args = try invoke.parseArgs(ExportBytesArgs.self)
             guard args.contentBase64.utf8.count <= 28 * 1024 * 1024 else { throw NativeFileError.failure("file_too_large: export exceeds byte budget") }
-            if args.purpose == "config" {
-                DispatchQueue.main.async {
-                    do {
-                        let operation = try self.presentation.beginPicker(args.operationId, reservationToken: args.reservationToken, invoke)
-                        NativeConfigBackupDirectory.export(contentBase64: args.contentBase64, fileName: args.fileName,
-                                                           mimeType: args.mimeType, owner: self.presentation, operation: operation)
-                    } catch { invoke.reject(error.localizedDescription) }
-                }
-                return
-            }
             NativeFileIO.queue.async {
                 let source = NativeFileIO.temporary(args.fileName)
                 do {

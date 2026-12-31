@@ -184,16 +184,6 @@ internal class NativeFilePicker(
                                 "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"
                             ))
                         }
-                        if (args.mode == "config") {
-                            // Providers may classify the legacy .vcpcfg extension as binary.
-                            // Both backup generations use this picker and the same content validator.
-                            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
-                                "application/json", "application/vnd.vcp.config+json", "application/octet-stream"
-                            ))
-                            putExtra(DocumentsContract.EXTRA_INITIAL_URI, DocumentsContract.buildDocumentUri(
-                                "com.android.externalstorage.documents", "primary:${Environment.DIRECTORY_DOWNLOADS}/VCPMobile"
-                            ))
-                        }
                     }
                     launchActivity(invoke, intent, "onPickFileResult")
                 }

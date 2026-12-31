@@ -371,7 +371,7 @@ pub async fn import_voice_clone_sample<R: Runtime>(
     let source = picked_path(&staging, Path::new(&path)).await?;
     let guard = lock_voice_library(&app).await?;
     // Publication and cleanup remain owned even if the requesting page leaves.
-    tokio::spawn(async move {
+    let result = tokio::spawn(async move {
         let guard = guard;
         let result = async {
             registry::finish_deletions(&guard.root).await?;
@@ -383,7 +383,11 @@ pub async fn import_voice_clone_sample<R: Runtime>(
         result
     })
     .await
-    .map_err(|_| "声音模型导入任务异常结束。".to_string())?
+    .map_err(|_| "声音模型导入任务异常结束。".to_string())??;
+    if let Some(concrete) = app.try_state::<tauri::AppHandle>() {
+        crate::vcp_modules::hub::cloud_profile::notify_changed(concrete.inner());
+    }
+    Ok(result)
 }
 
 async fn read_metadata(root: &Path, id: &str) -> Result<Option<VoiceCloneModelDto>, String> {
@@ -446,12 +450,18 @@ pub async fn delete_voice_clone_sample<R: Runtime>(
 ) -> Result<bool, String> {
     let guard = lock_voice_library(&app).await?;
     sample_path(&guard.root, &sample_id)?;
-    tokio::spawn(async move {
+    let deleted = tokio::spawn(async move {
         let guard = guard;
         registry::delete(&guard.root, &sample_id).await
     })
     .await
-    .map_err(|_| "声音模型删除任务异常结束。".to_string())?
+    .map_err(|_| "声音模型删除任务异常结束。".to_string())??;
+    if deleted {
+        if let Some(concrete) = app.try_state::<tauri::AppHandle>() {
+            crate::vcp_modules::hub::cloud_profile::notify_changed(concrete.inner());
+        }
+    }
+    Ok(deleted)
 }
 
 fn encode_sample(

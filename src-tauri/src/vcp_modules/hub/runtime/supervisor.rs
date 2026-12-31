@@ -641,6 +641,7 @@ impl HubRuntime {
         if !entered {
             return;
         }
+        crate::vcp_modules::hub::cloud_profile::notify_hub_online(app);
         if epoch_changed {
             self.inner.attachments.clear_uploaded_cache();
         }
@@ -809,8 +810,12 @@ impl HubRuntime {
             }
         }
         self.notify_outbox();
-        let scheduler = self.ensure_scheduler(&app)?;
-        scheduler.request_full_catchup().await
+        if let Some(view) = self.active_topic_view().await {
+            if let Ok(scheduler) = self.ensure_scheduler(&app) {
+                scheduler.request_active_topic(view.key, false);
+            }
+        }
+        Ok(self.inner.emitter.latest_status().bulk)
     }
 
     pub async fn start_bulk_cache(&self, app: AppHandle) -> Result<HubBulkProgress, String> {

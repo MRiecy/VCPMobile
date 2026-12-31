@@ -10,11 +10,10 @@ use super::schema::{
     set_value_at_path, settings_from_domains, value_at_path,
 };
 use super::types::{
-    ConfigBackupImportResult, ConfigDomain, ConfigSaveResult, ConfigSnapshot, ConfigUpdate,
-    DomainStatus, FieldIssue, Settings,
+    ConfigDomain, ConfigSaveResult, ConfigSnapshot, ConfigUpdate, DomainStatus, FieldIssue,
+    Settings,
 };
 use crate::vcp_modules::db_manager::DbState;
-use crate::vcp_modules::group::group_types::GroupLocalSettingsPatch;
 use crate::vcp_modules::infra::vcp_ws_endpoint::{
     compile_distributed_connection, compile_log_connection, resolve_distributed_connection,
     BaseKind, EndpointField,
@@ -53,38 +52,9 @@ struct DomainRecord {
     value: Value,
 }
 
-#[derive(Default, Clone, Debug)]
-pub struct BackupImportPayload {
-    pub group_preferences: BTreeMap<String, GroupLocalSettingsPatch>,
-    pub agent_preferences:
-        BTreeMap<String, crate::vcp_modules::agent::agent_types::AgentLocalSettingsPatch>,
-    pub model_favorites: Vec<String>,
-    pub tarven_rules: Vec<crate::vcp_modules::chat::context_injection::TarvenRule>,
-}
-
-impl BackupImportPayload {
-    pub fn is_empty(&self) -> bool {
-        self.group_preferences.is_empty()
-            && self.agent_preferences.is_empty()
-            && self.model_favorites.is_empty()
-            && self.tarven_rules.is_empty()
-    }
-}
-
-impl From<BTreeMap<String, GroupLocalSettingsPatch>> for BackupImportPayload {
-    fn from(group_preferences: BTreeMap<String, GroupLocalSettingsPatch>) -> Self {
-        Self {
-            group_preferences,
-            agent_preferences: BTreeMap::new(),
-            model_favorites: Vec::new(),
-            tarven_rules: Vec::new(),
-        }
-    }
-}
-
 enum ConfigMutation {
     Update(ConfigUpdate),
-    Import(ConfigUpdate, BackupImportPayload),
+    ReplaceDomains(BTreeMap<ConfigDomain, Value>),
 }
 
 impl Default for SettingsState {
@@ -164,30 +134,48 @@ impl SettingsState {
         on_committed: F,
     ) -> Result<ConfigSaveResult, String>
     where
-        F: FnOnce(Arc<Settings>, Arc<ConfigSnapshot>) + Send + 'static,
+        F: FnOnce(Arc<Settings>, Arc<ConfigSnapshot>, bool) + Send + 'static,
     {
         self.mutate(db, ConfigMutation::Update(request), on_committed)
             .await
-            .map(|response| response.result)
     }
 
-    pub(crate) async fn import_backup<F, P>(
+    /// Internal atomic domain replacement used by CloudProfileEngine (login restore,
+    /// desktop seed application, standalone mode switch, onboarding skip).
+    /// Bypasses revision conflict checks and normalizes every supplied domain.
+    pub(crate) async fn replace_domains<F>(
         &self,
         db: &DbState,
-        request: ConfigUpdate,
-        payload: P,
+        domains: BTreeMap<ConfigDomain, Value>,
         on_committed: F,
-    ) -> Result<ConfigBackupImportResult, String>
+    ) -> Result<ConfigSnapshot, String>
     where
-        P: Into<BackupImportPayload> + Send + 'static,
-        F: FnOnce(Arc<Settings>, Arc<ConfigSnapshot>) + Send + 'static,
+        F: FnOnce(Arc<Settings>, Arc<ConfigSnapshot>, bool) + Send + 'static,
     {
-        self.mutate(
-            db,
-            ConfigMutation::Import(request, payload.into()),
-            on_committed,
-        )
-        .await
+        match self
+            .mutate(db, ConfigMutation::ReplaceDomains(domains), on_committed)
+            .await?
+        {
+            ConfigSaveResult::Saved { snapshot } => Ok(snapshot),
+            ConfigSaveResult::Rejected { issues } => Err(issues
+                .into_iter()
+                .map(|i| format!("{}.{}: {}", i.domain, i.field, i.message))
+                .collect::<Vec<_>>()
+                .join("; ")),
+            ConfigSaveResult::Conflict { .. } => Err("内部配置替换发生意外冲突".to_string()),
+        }
+    }
+
+    /// Invalidate cached config snapshot after an external SQLite transaction wrote `config_domains`.
+    pub(crate) async fn reload_from_db<F>(
+        &self,
+        db: &DbState,
+        on_committed: F,
+    ) -> Result<ConfigSnapshot, String>
+    where
+        F: FnOnce(Arc<Settings>, Arc<ConfigSnapshot>, bool) + Send + 'static,
+    {
+        self.replace_domains(db, BTreeMap::new(), on_committed).await
     }
 
     async fn mutate<F>(
@@ -195,9 +183,9 @@ impl SettingsState {
         db: &DbState,
         request: ConfigMutation,
         on_committed: F,
-    ) -> Result<ConfigBackupImportResult, String>
+    ) -> Result<ConfigSaveResult, String>
     where
-        F: FnOnce(Arc<Settings>, Arc<ConfigSnapshot>) + Send + 'static,
+        F: FnOnce(Arc<Settings>, Arc<ConfigSnapshot>, bool) + Send + 'static,
     {
         let guard = self.inner.writer.clone().lock_owned().await;
         let state = self.clone();
@@ -213,9 +201,9 @@ impl SettingsState {
         request: ConfigMutation,
         guard: OwnedMutexGuard<()>,
         on_committed: F,
-    ) -> Result<ConfigBackupImportResult, String>
+    ) -> Result<ConfigSaveResult, String>
     where
-        F: FnOnce(Arc<Settings>, Arc<ConfigSnapshot>),
+        F: FnOnce(Arc<Settings>, Arc<ConfigSnapshot>, bool),
     {
         let mut transaction = db.write_transaction("settings.save-domains").await?;
         // Read under the same physical transaction as writes. Revision conflict
@@ -230,118 +218,86 @@ impl SettingsState {
         let mut records = read_records(&mut transaction).await?;
         let normalized = normalize_records(&mut transaction, &mut records).await?;
         let current = Arc::new(project_records(&records)?);
-        let (prepared, import_payload) = match request {
-            ConfigMutation::Update(request) => (
-                prepare_update(&records, &current.snapshot, request)?,
-                BackupImportPayload::default(),
-            ),
-            ConfigMutation::Import(request, payload) => (
-                prepare_update(&records, &current.snapshot, request)?,
-                payload,
-            ),
-        };
-        let writes = match prepared {
-            PreparedUpdate::Rejected(issues) => {
-                transaction.commit().await?;
-                *self.inner.cache.write().await = Some(current.clone());
-                drop(guard);
-                if normalized {
-                    on_committed(
-                        previous_settings.unwrap_or_else(|| current.settings.clone()),
-                        current.snapshot.clone(),
-                    );
+
+        let (writes, is_internal_replace) = match request {
+            ConfigMutation::Update(request) => match prepare_update(&records, &current.snapshot, request)? {
+                PreparedUpdate::Rejected(issues) => {
+                    transaction.commit().await?;
+                    *self.inner.cache.write().await = Some(current.clone());
+                    drop(guard);
+                    if normalized {
+                        on_committed(
+                            previous_settings.unwrap_or_else(|| current.settings.clone()),
+                            current.snapshot.clone(),
+                            false,
+                        );
+                    }
+                    return Ok(ConfigSaveResult::Rejected { issues });
                 }
-                return Ok(ConfigBackupImportResult {
-                    result: ConfigSaveResult::Rejected { issues },
-                    missing_groups: false,
-                    missing_agents: false,
-                });
-            }
-            PreparedUpdate::Conflict(conflicts) => {
-                transaction.commit().await?;
-                *self.inner.cache.write().await = Some(current.clone());
-                drop(guard);
-                if normalized {
-                    on_committed(
-                        previous_settings.unwrap_or_else(|| current.settings.clone()),
-                        current.snapshot.clone(),
-                    );
-                }
-                return Ok(ConfigBackupImportResult {
-                    result: ConfigSaveResult::Conflict {
+                PreparedUpdate::Conflict(conflicts) => {
+                    transaction.commit().await?;
+                    *self.inner.cache.write().await = Some(current.clone());
+                    drop(guard);
+                    if normalized {
+                        on_committed(
+                            previous_settings.unwrap_or_else(|| current.settings.clone()),
+                            current.snapshot.clone(),
+                            false,
+                        );
+                    }
+                    return Ok(ConfigSaveResult::Conflict {
                         snapshot: current.snapshot.as_ref().clone(),
                         conflicts,
-                    },
-                    missing_groups: false,
-                    missing_agents: false,
-                });
+                    });
+                }
+                PreparedUpdate::Ready(writes) => (writes, false),
+            },
+            ConfigMutation::ReplaceDomains(replacements) => {
+                let mut writes = Vec::new();
+                for (domain, raw) in replacements {
+                    let next = normalize_domain(domain, &raw);
+                    let existing = records.get(&domain);
+                    if existing.is_some_and(|r| r.value == next && r.schema_version == domain.schema_version()) {
+                        continue;
+                    }
+                    let revision = existing
+                        .map_or(0, |r| r.revision)
+                        .checked_add(1)
+                        .ok_or_else(|| "配置版本号已达到上限".to_string())?;
+                    writes.push(DomainWrite {
+                        domain,
+                        record: DomainRecord {
+                            schema_version: domain.schema_version(),
+                            revision,
+                            value: next,
+                        },
+                    });
+                }
+                (writes, true)
             }
-            PreparedUpdate::Ready(writes) => writes,
         };
-        if writes.is_empty() && import_payload.is_empty() {
+
+        let non_hub_changed = writes.iter().any(|w| w.domain != ConfigDomain::Hub);
+        if writes.is_empty() {
             transaction.commit().await?;
             *self.inner.cache.write().await = Some(current.clone());
             drop(guard);
-            if normalized {
+            if normalized || is_internal_replace {
                 on_committed(
                     previous_settings.unwrap_or_else(|| current.settings.clone()),
                     current.snapshot.clone(),
+                    false,
                 );
             }
-            return Ok(ConfigBackupImportResult {
-                result: ConfigSaveResult::Saved {
-                    snapshot: current.snapshot.as_ref().clone(),
-                },
-                missing_groups: false,
-                missing_agents: false,
+            return Ok(ConfigSaveResult::Saved {
+                snapshot: current.snapshot.as_ref().clone(),
             });
         }
 
-        // 1. Domains: write config_domains
         let mut next_records = records;
         for write in writes {
             persist_record(&mut transaction, write.domain, &write.record).await?;
             next_records.insert(write.domain, write.record);
-        }
-
-        // 2. Group local settings
-        let missing_groups = if !import_payload.group_preferences.is_empty() {
-            crate::vcp_modules::group::group_service::import_group_local_settings(
-                &mut transaction,
-                &import_payload.group_preferences,
-            )
-            .await?
-        } else {
-            false
-        };
-
-        // 3. Agent local settings
-        let missing_agents = if !import_payload.agent_preferences.is_empty() {
-            crate::vcp_modules::agent::agent_service::import_agent_local_settings(
-                &mut transaction,
-                &import_payload.agent_preferences,
-            )
-            .await?
-        } else {
-            false
-        };
-
-        // 4. Model favorites
-        if !import_payload.model_favorites.is_empty() {
-            crate::vcp_modules::infra::model_manager::import_model_favorites(
-                &mut transaction,
-                &import_payload.model_favorites,
-            )
-            .await?;
-        }
-
-        // 5. Tarven rules
-        if !import_payload.tarven_rules.is_empty() {
-            crate::vcp_modules::chat::context_injection::import_tarven_rules(
-                &mut transaction,
-                &import_payload.tarven_rules,
-            )
-            .await?;
         }
 
         // Projection is fallible; finish it before committing so an internal
@@ -355,13 +311,10 @@ impl SettingsState {
         on_committed(
             previous_settings.unwrap_or_else(|| current.settings.clone()),
             next.snapshot.clone(),
+            !is_internal_replace && non_hub_changed,
         );
-        Ok(ConfigBackupImportResult {
-            result: ConfigSaveResult::Saved {
-                snapshot: next.snapshot.as_ref().clone(),
-            },
-            missing_groups,
-            missing_agents,
+        Ok(ConfigSaveResult::Saved {
+            snapshot: next.snapshot.as_ref().clone(),
         })
     }
 }
@@ -608,7 +561,7 @@ fn connection_issues(settings: &Settings, edits: &ConnectionEdits) -> Vec<FieldI
                             ConfigDomain::Hub,
                             "url",
                             "invalidUrl",
-                            "中枢地址不能包含查询参数，访问令牌请填写在下方令牌栏。",
+                            "中枢地址不能包含查询参数。",
                         ));
                     }
                 }
@@ -835,7 +788,7 @@ mod tests {
         patches: Vec<DomainPatch>,
     ) -> ConfigSaveResult {
         state
-            .apply(db, ConfigUpdate { patches }, |_, _| {})
+            .apply(db, ConfigUpdate { patches }, |_, _, _| {})
             .await
             .unwrap()
     }
@@ -1041,16 +994,32 @@ mod tests {
         let db = database().await;
         let state = SettingsState::new();
         let base = state.read_snapshot(&db).await.unwrap();
-        assert!(!base.data.hub.standalone_mode);
+        assert!(base.data.hub.standalone_mode);
 
-        // Filling URL without token in non-standalone mode is rejected
+        // Saving URL while in standalone mode succeeds without token
+        let standalone_url = saved(
+            save(
+                &state,
+                &db,
+                vec![patch(
+                    &base,
+                    ConfigDomain::Hub,
+                    json!({"url": "https://example.com/vcp"}),
+                )],
+            )
+            .await,
+        );
+        assert!(standalone_url.data.hub.standalone_mode);
+        assert_eq!(standalone_url.data.hub.url, "https://example.com/vcp");
+
+        // Disabling standalone mode without token is rejected
         let missing_token = save(
             &state,
             &db,
             vec![patch(
-                &base,
+                &standalone_url,
                 ConfigDomain::Hub,
-                json!({"url": "https://example.com/vcp"}),
+                json!({"standaloneMode": false}),
             )],
         )
         .await;
@@ -1059,30 +1028,14 @@ mod tests {
             vec![(ConfigDomain::Hub, "token".into())]
         );
 
-        // Filling token without URL in non-standalone mode is rejected
-        let missing_url = save(
-            &state,
-            &db,
-            vec![patch(
-                &base,
-                ConfigDomain::Hub,
-                json!({"token": "secret-token"}),
-            )],
-        )
-        .await;
-        assert_eq!(
-            rejected_fields(missing_url),
-            vec![(ConfigDomain::Hub, "url".into())]
-        );
-
         // Query parameters in hub URL (e.g. ?token=...) are rejected
         let bad_query = save(
             &state,
             &db,
             vec![patch(
-                &base,
+                &standalone_url,
                 ConfigDomain::Hub,
-                json!({"url": "http://192.168.1.5:5976?token=abc", "token": "secret"}),
+                json!({"standaloneMode": false, "url": "http://192.168.1.5:5976?token=abc", "token": "secret"}),
             )],
         )
         .await;
@@ -1091,15 +1044,16 @@ mod tests {
             vec![(ConfigDomain::Hub, "url".into())]
         );
 
-        // Valid subpath URL + token succeeds
+        // Valid subpath URL + token + non-standalone succeeds
         let ok = saved(
             save(
                 &state,
                 &db,
                 vec![patch(
-                    &base,
+                    &standalone_url,
                     ConfigDomain::Hub,
                     json!({
+                        "standaloneMode": false,
                         "url": "https://example.com/vcp",
                         "token": "secret-token"
                     }),

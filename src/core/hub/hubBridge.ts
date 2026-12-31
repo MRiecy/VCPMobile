@@ -24,7 +24,6 @@ import { useChatHistoryStore } from '../stores/chatHistoryStore';
 import { useChatStreamStore } from '../stores/chatStreamStore';
 import { useAttachmentStore } from '../stores/attachmentStore';
 import { useNotificationStore } from '../stores/notification';
-import { checkAndPromptPendingConfigRestore } from '../../features/settings/useConfigBackup';
 
 interface PendingDirectoryDirty {
   hasPending: boolean;
@@ -196,7 +195,6 @@ export const useHubBridge = defineStore('hubBridge', () => {
         .fetchAgentsAndGroups()
         .then(() => {
           sessionStore.reconcileCurrentConversation();
-          return checkAndPromptPendingConfigRestore();
         })
         .catch((err) => console.warn('[HubBridge] Directory owner refresh failed:', err));
     } else {

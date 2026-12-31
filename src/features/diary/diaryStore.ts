@@ -1,8 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { defineStore } from "pinia";
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { SETTINGS_DEFAULTS } from "../../core/config/generated/defaults";
-import { parseLocalPreferenceObject } from "../../core/preferences/localPreference";
 import { useSettingsStore } from "../../core/stores/settings";
 import type {
   DiaryBatchOutcome,
@@ -138,11 +137,99 @@ export const useDiaryStore = defineStore("diary", () => {
   const mutationError = ref<DiaryUiError | null>(null);
   const lastBatchOutcome = ref<DiaryBatchOutcome | null>(null);
 
+  const settingsStore = useSettingsStore();
   // Local discovery preferences only. They never alter server authorization or
   // LightMemo's authoritative exclusion policy.
-  const hiddenFolders = ref<string[]>([]);
-  const collapsedCategories = ref<DiaryFolderCategory[]>([]);
-  const folderOrder = ref<string[]>([]);
+  const hiddenFolders = ref<string[]>([
+    ...(settingsStore.settings?.preferences.diary.hiddenFolders ?? []),
+  ]);
+  const collapsedCategories = ref<DiaryFolderCategory[]>(
+    (settingsStore.settings?.preferences.diary.collapsedCategories ?? []).filter(
+      (c): c is DiaryFolderCategory => c === "diary" || c === "cluster",
+    ),
+  );
+  const folderOrder = ref<string[]>([
+    ...(settingsStore.settings?.preferences.diary.folderOrder ?? []),
+  ]);
+  let syncingDiaryPrefs = false;
+
+  watch(
+    () => settingsStore.settings?.preferences.diary,
+    (pref) => {
+      if (!pref) return;
+      syncingDiaryPrefs = true;
+      const nextHidden = Array.isArray(pref.hiddenFolders)
+        ? pref.hiddenFolders.filter((f) => typeof f === "string")
+        : [];
+      const nextOrder = Array.isArray(pref.folderOrder)
+        ? pref.folderOrder.filter((f) => typeof f === "string")
+        : [];
+      const nextCollapsed = Array.isArray(pref.collapsedCategories)
+        ? pref.collapsedCategories.filter(
+            (c): c is DiaryFolderCategory => c === "diary" || c === "cluster",
+          )
+        : [];
+      if (JSON.stringify(hiddenFolders.value) !== JSON.stringify(nextHidden)) {
+        hiddenFolders.value = [...nextHidden];
+      }
+      if (JSON.stringify(folderOrder.value) !== JSON.stringify(nextOrder)) {
+        folderOrder.value = [...nextOrder];
+      }
+      if (JSON.stringify(collapsedCategories.value) !== JSON.stringify(nextCollapsed)) {
+        collapsedCategories.value = [...nextCollapsed];
+      }
+      syncingDiaryPrefs = false;
+    },
+    { immediate: true },
+  );
+
+  watch(
+    hiddenFolders,
+    (next) => {
+      if (syncingDiaryPrefs) return;
+      const clean = next.filter((f) => typeof f === "string");
+      if (
+        JSON.stringify(settingsStore.settings?.preferences.diary.hiddenFolders ?? [])
+        === JSON.stringify(clean)
+      ) {
+        return;
+      }
+      settingsStore.patchPreferences({ "preferences.diary.hiddenFolders": clean });
+    },
+    { deep: true },
+  );
+
+  watch(
+    folderOrder,
+    (next) => {
+      if (syncingDiaryPrefs) return;
+      const clean = next.filter((f) => typeof f === "string");
+      if (
+        JSON.stringify(settingsStore.settings?.preferences.diary.folderOrder ?? [])
+        === JSON.stringify(clean)
+      ) {
+        return;
+      }
+      settingsStore.patchPreferences({ "preferences.diary.folderOrder": clean });
+    },
+    { deep: true },
+  );
+
+  watch(
+    collapsedCategories,
+    (next) => {
+      if (syncingDiaryPrefs) return;
+      const clean = next.filter((c) => c === "diary" || c === "cluster");
+      if (
+        JSON.stringify(settingsStore.settings?.preferences.diary.collapsedCategories ?? [])
+        === JSON.stringify(clean)
+      ) {
+        return;
+      }
+      settingsStore.patchPreferences({ "preferences.diary.collapsedCategories": clean });
+    },
+    { deep: true },
+  );
 
   let foldersGeneration = 0;
   let notesGeneration = 0;
@@ -1031,24 +1118,4 @@ export const useDiaryStore = defineStore("diary", () => {
     setFolderOrder,
     clearOperationMessages,
   };
-}, {
-  persist: {
-    pick: ["hiddenFolders", "collapsedCategories", "folderOrder"],
-    serializer: {
-      serialize: JSON.stringify,
-      deserialize(raw) {
-        const value = parseLocalPreferenceObject(raw);
-        const strings = (candidate: unknown): string[] =>
-          Array.isArray(candidate) && candidate.every(item => typeof item === "string") ? candidate : [];
-        return {
-          hiddenFolders: strings(value.hiddenFolders),
-          folderOrder: strings(value.folderOrder),
-          collapsedCategories: Array.isArray(value.collapsedCategories)
-            && value.collapsedCategories.every(item => item === "diary" || item === "cluster")
-            ? value.collapsedCategories : [],
-        };
-      },
-    },
-    afterHydrate: ({ store }) => store.$persist(),
-  },
 });

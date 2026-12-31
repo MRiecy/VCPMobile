@@ -131,9 +131,20 @@ export const SETTINGS_FIELDS: FieldDescriptor[] = [
   },
   {
     "domain": "hub",
+    "path": "onboardingSettled",
+    "kind": "boolean",
+    "backup": false,
+    "secret": false,
+    "validationGroup": "onboardingSettled",
+    "effect": "reconnect",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "hub",
     "path": "standaloneMode",
     "kind": "boolean",
-    "backup": true,
+    "backup": false,
     "secret": false,
     "validationGroup": "connection",
     "effect": "reconnect",
@@ -144,7 +155,7 @@ export const SETTINGS_FIELDS: FieldDescriptor[] = [
     "domain": "hub",
     "path": "token",
     "kind": "string",
-    "backup": true,
+    "backup": false,
     "secret": true,
     "validationGroup": "connection",
     "effect": "reconnect",
@@ -156,7 +167,7 @@ export const SETTINGS_FIELDS: FieldDescriptor[] = [
     "domain": "hub",
     "path": "url",
     "kind": "string",
-    "backup": true,
+    "backup": false,
     "secret": false,
     "validationGroup": "connection",
     "effect": "reconnect",
@@ -604,6 +615,213 @@ export const SETTINGS_FIELDS: FieldDescriptor[] = [
     "validationGroup": "groupOrder",
     "effect": "immediate",
     "options": [],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "chat.messageHapticsEnabled",
+    "kind": "boolean",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "chat.messageHapticsEnabled",
+    "effect": "immediate",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "chat.presentationMode",
+    "kind": "string",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "chat.presentationMode",
+    "effect": "immediate",
+    "options": [
+      "bubble",
+      "panel",
+      "immersive"
+    ],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "chat.smoothStreamingEnabled",
+    "kind": "boolean",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "chat.smoothStreamingEnabled",
+    "effect": "immediate",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "chat.toolExpansion",
+    "kind": "string",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "chat.toolExpansion",
+    "effect": "immediate",
+    "options": [
+      "attention",
+      "none",
+      "all"
+    ],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "chat.toolPresentation",
+    "kind": "string",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "chat.toolPresentation",
+    "effect": "immediate",
+    "options": [
+      "inline",
+      "process",
+      "grouped",
+      "legacy"
+    ],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "client.autoCheckUpdate",
+    "kind": "boolean",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "client.autoCheckUpdate",
+    "effect": "immediate",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "client.developerMode",
+    "kind": "boolean",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "client.developerMode",
+    "effect": "immediate",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "client.skippedUpdateVersion",
+    "kind": "string",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "client.skippedUpdateVersion",
+    "effect": "immediate",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "diary.collapsedCategories",
+    "kind": "stringArray",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "diary.collapsedCategories",
+    "effect": "immediate",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "diary.folderOrder",
+    "kind": "stringArray",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "diary.folderOrder",
+    "effect": "immediate",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "diary.hiddenFolders",
+    "kind": "stringArray",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "diary.hiddenFolders",
+    "effect": "immediate",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "guide.completed",
+    "kind": "stringArray",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "guide.completed",
+    "effect": "immediate",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "guide.lastSeenAppVersion",
+    "kind": "string",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "guide.lastSeenAppVersion",
+    "effect": "immediate",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "theme.mode",
+    "kind": "string",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "theme.mode",
+    "effect": "immediate",
+    "options": [
+      "light",
+      "dark",
+      "system"
+    ],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "theme.themeKey",
+    "kind": "string",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "theme.themeKey",
+    "effect": "immediate",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "topic.pinnedTopicKeys",
+    "kind": "stringArray",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "topic.pinnedTopicKeys",
+    "effect": "immediate",
+    "options": [],
+    "required": false
+  },
+  {
+    "domain": "preferences",
+    "path": "topic.sortMode",
+    "kind": "string",
+    "backup": true,
+    "secret": false,
+    "validationGroup": "topic.sortMode",
+    "effect": "immediate",
+    "options": [
+      "created",
+      "updated"
+    ],
     "required": false
   }
 ]

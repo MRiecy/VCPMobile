@@ -21,7 +21,7 @@ export type ServerConfig = { url: string, apiKey: string, endpointMode: ChatEndp
 
 export type LogConfig = { url: string, key: string, };
 
-export type HubConfig = { standaloneMode: boolean, url: string, token: string, };
+export type HubConfig = { standaloneMode: boolean, onboardingSettled: boolean, url: string, token: string, };
 
 export type DistributedConfig = { enabled: boolean, wsUrl: string, vcpKey: string, deviceName: string, };
 
@@ -45,9 +45,23 @@ export type JevConfig = { enabled: boolean, provider: JevProvider, typesafe: Jev
 
 export type NavigationConfig = { agentOrder: Array<string>, groupOrder: Array<string>, };
 
-export type Settings = { identity: IdentityConfig, server: ServerConfig, log: LogConfig, hub: HubConfig, distributed: DistributedConfig, conversation: ConversationConfig, voice: VoiceConfig, jev: JevConfig, navigation: NavigationConfig, };
+export type ThemeUiConfig = { themeKey: string, mode: string, };
 
-export type ConfigDomain = "identity" | "server" | "log" | "hub" | "distributed" | "conversation" | "voice" | "jev" | "navigation";
+export type ChatUiConfig = { presentationMode: string, smoothStreamingEnabled: boolean, messageHapticsEnabled: boolean, toolPresentation: string, toolExpansion: string, };
+
+export type TopicUiConfig = { sortMode: string, pinnedTopicKeys: Array<string>, };
+
+export type DiaryUiConfig = { hiddenFolders: Array<string>, folderOrder: Array<string>, collapsedCategories: Array<string>, };
+
+export type GuideUiConfig = { completed: Array<string>, lastSeenAppVersion: string, };
+
+export type ClientUiConfig = { autoCheckUpdate: boolean, skippedUpdateVersion: string, developerMode: boolean, };
+
+export type PreferencesConfig = { theme: ThemeUiConfig, chat: ChatUiConfig, topic: TopicUiConfig, diary: DiaryUiConfig, guide: GuideUiConfig, client: ClientUiConfig, };
+
+export type Settings = { identity: IdentityConfig, server: ServerConfig, log: LogConfig, hub: HubConfig, distributed: DistributedConfig, conversation: ConversationConfig, voice: VoiceConfig, jev: JevConfig, navigation: NavigationConfig, preferences: PreferencesConfig, };
+
+export type ConfigDomain = "identity" | "server" | "log" | "hub" | "distributed" | "conversation" | "voice" | "jev" | "navigation" | "preferences";
 
 export type FieldIssue = { domain: ConfigDomain, field: string, code: string, message: string, };
 
@@ -60,8 +74,6 @@ export type DomainPatch = { domain: ConfigDomain, expectedRevision: string, chan
 export type ConfigUpdate = { patches: Array<DomainPatch>, };
 
 export type ConfigSaveResult = { "status": "saved", snapshot: ConfigSnapshot, } | { "status": "rejected", issues: Array<FieldIssue>, } | { "status": "conflict", snapshot: ConfigSnapshot, conflicts: Array<FieldIssue>, };
-
-export type ConfigBackupImportResult = { result: ConfigSaveResult, missingGroups: boolean, missingAgents: boolean, };
 
 export type FieldKind = "string" | "boolean" | "integer" | "stringArray";
 

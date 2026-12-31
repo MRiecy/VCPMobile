@@ -10,9 +10,9 @@ const error = ref('');
 
 function disableDeveloperMode() {
   if (!props.active) return;
-  const result = developerSettings.setEnabled(false);
-  error.value = result.ok ? '' : `关闭失败：${result.error}`;
-  if (result.ok) emit('back');
+  developerSettings.setEnabled(false);
+  error.value = '';
+  emit('back');
 }
 </script>
 

@@ -2,13 +2,10 @@
 import { computed, ref, watch } from 'vue';
 import SettingsSection from '../../../components/settings/SettingsSection.vue';
 import VcpCoreSettingsSection from '../components/VcpCoreSettingsSection.vue';
-import HubSettingsSection from '../components/HubSettingsSection.vue';
 import EmoticonSettingsSection from '../components/EmoticonSettingsSection.vue';
-import ConfigBackupSection from '../components/ConfigBackupSection.vue';
 import { CONNECTION_FIELDS, type ConnectionFields } from '../editing/fieldSets';
 import { useSettingsPageSession } from '../editing/useSettingsPageSession';
 import type { SettingsSaveResult } from '../editing/useSettingsEditSession';
-import { applyImport as importConfigBackup, type BackupImportResult, type ParsedConfigBackup } from '../useConfigBackup';
 
 const props = defineProps<{ active: boolean }>();
 const { session, loading, error, reload } = useSettingsPageSession(CONNECTION_FIELDS, () => props.active);
@@ -61,24 +58,6 @@ const commitForAction = async (): Promise<SettingsSaveResult> => {
   }
 };
 
-const applyImport = async (backup: ParsedConfigBackup): Promise<BackupImportResult> => {
-  if (disabled.value || actionBusy.value) throw new Error('设置页面当前不可操作');
-  focusSaveError = true;
-  actionBusy.value = true;
-  try {
-    const settled = await session.settlePending();
-    if (!settled.ok) throw new Error(settled.error);
-    if (!props.active) throw new Error('设置页面已关闭');
-    return await importConfigBackup(backup, (changes) => {
-      if (props.active) {
-        session.acceptImport(CONNECTION_FIELDS.filter((key) => Object.prototype.hasOwnProperty.call(changes, key)));
-      }
-    });
-  } finally {
-    actionBusy.value = false;
-  }
-};
-
 defineExpose({
   beforeLeave: () => {
     if (actionBusy.value) return Promise.resolve(false);
@@ -98,14 +77,8 @@ defineExpose({
       <SettingsSection title="核心连接">
         <VcpCoreSettingsSection :settings="draft" :active="active" :disabled="disabled" :commit="commitForAction" @edit="edit" @blur="saveOnBlur" />
       </SettingsSection>
-      <SettingsSection title="VChat 中枢">
-        <HubSettingsSection :settings="draft" :active="active" :disabled="disabled" :commit="commitForAction" @edit="edit" @blur="saveOnBlur" />
-      </SettingsSection>
       <SettingsSection title="表情包与图床">
         <EmoticonSettingsSection :settings="draft" :active="active" :disabled="disabled" :commit="commitForAction" @edit="edit" @blur="saveOnBlur" />
-      </SettingsSection>
-      <SettingsSection title="配置备份">
-        <ConfigBackupSection :active="active" :disabled="disabled" :commit="commitForAction" :apply-import="applyImport" />
       </SettingsSection>
     </template>
     <p v-else-if="loading" class="text-sm opacity-60">正在加载设置...</p>

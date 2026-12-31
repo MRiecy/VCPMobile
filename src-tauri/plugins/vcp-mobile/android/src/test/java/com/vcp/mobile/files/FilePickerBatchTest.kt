@@ -161,15 +161,6 @@ class FilePickerBatchTest {
         assertFalse(launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
         assertTrue(launched.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)!!.toSet().containsAll(listOf("audio/mpeg", "audio/wav")))
         picker.onPickFileResult(voice, ActivityResult(Activity.RESULT_CANCELED, null))
-
-        val config = start(mode = "config", maxFiles = 16)
-        val response = slot<JSObject>()
-        every { config.resolve(capture(response)) } just Runs
-        assertFalse(launched.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
-        picker.onPickFileResult(config, ActivityResult(Activity.RESULT_OK, Intent().setData(source("config", byteArrayOf(1)))))
-        drain()
-        assertTrue(response.captured.has("path"))
-        assertFalse(response.captured.has("files"))
     }
 
     @Test fun batchCopyKeepsSuccessesOnPartialFailureDeduplicatesAndEnforcesMaxFiles() {

@@ -494,7 +494,7 @@ pub async fn pick_file<R: Runtime>(
         let mode = mode.unwrap_or_else(|| "file".into());
         if !matches!(
             mode.as_str(),
-            "file" | "camera" | "gallery" | "avatar" | "config" | "voiceSample"
+            "file" | "camera" | "gallery" | "avatar" | "voiceSample"
         ) {
             return Err("invalid_picker_mode".into());
         }
@@ -510,11 +510,7 @@ pub async fn pick_file<R: Runtime>(
         if reservation_token.as_deref().is_none_or(str::is_empty) {
             return Err("cancelled: picker must be prepared before starting".into());
         }
-        let max_bytes = max_bytes.unwrap_or(if mode == "config" {
-            1024 * 1024
-        } else {
-            512 * 1024 * 1024
-        });
+        let max_bytes = max_bytes.unwrap_or(512 * 1024 * 1024);
         if max_bytes == 0 || max_bytes > 512 * 1024 * 1024 {
             return Err("invalid_file_budget".into());
         }
@@ -1315,7 +1311,7 @@ pub fn save_to_downloads<R: Runtime>(
     operation_id: Option<String>,
     reservation_token: Option<String>,
 ) -> Result<DownloadsSaveResult, String> {
-    if purpose.as_deref().is_some_and(|value| value != "config") {
+    if purpose.is_some() {
         return Err("invalid_export_purpose".into());
     }
     #[cfg(target_os = "android")]
@@ -1340,11 +1336,6 @@ pub fn save_to_downloads<R: Runtime>(
     {
         let operation_id = operation_id.unwrap_or_else(native_operation_id);
         validate_operation_id(&operation_id)?;
-        if purpose.as_deref() == Some("config")
-            && reservation_token.as_deref().is_none_or(str::is_empty)
-        {
-            return Err("cancelled: config export must be prepared before starting".into());
-        }
         crate::ios::run(
             app,
             "saveToDownloads",

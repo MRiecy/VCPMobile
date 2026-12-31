@@ -4,11 +4,11 @@ import type { SettingsPageEntry } from './contracts';
 // Stable, lazy page components. Importing the directory never starts a store or task.
 export const settingsPages: readonly SettingsPageEntry[] = [
   {
-    id: 'identity', title: '用户身份', description: '头像、用户名与管理员账号', frame: 'list',
+    id: 'identity', title: '用户身份与账号', description: '头像、昵称与 VChat 账号绑定', frame: 'list',
     component: defineAsyncComponent(() => import('./pages/IdentitySettingsPage.vue')),
   },
   {
-    id: 'connection', title: '服务器连接', description: 'VCP 服务器与 VChat 中枢连接', frame: 'list',
+    id: 'connection', title: '服务器连接', description: 'VCP 主服务器与图床连接', frame: 'list',
     component: defineAsyncComponent(() => import('./pages/ConnectionSettingsPage.vue')),
   },
   {

@@ -18,7 +18,7 @@ import { bootMark, reportBootTrace, trackBootStage } from '../utils/bootTrace';
 import { useNotificationProcessor } from '../composables/useNotificationProcessor';
 import { useVoiceDocumentStore } from '../../features/chat/voice/voiceDocument';
 
-export type AppState = 'PERMISSIONS' | 'BOOTING' | 'CONNECTING' | 'PRELOADING' | 'READY' | 'ERROR' | 'OPTIMIZING';
+export type AppState = 'PERMISSIONS' | 'LOGIN' | 'BOOTING' | 'CONNECTING' | 'PRELOADING' | 'READY' | 'ERROR' | 'OPTIMIZING';
 
 export interface CoreStatus {
   status: 'initializing' | 'ready' | 'error' | 'none';
@@ -97,6 +97,8 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
     switch (state.value) {
       case 'PERMISSIONS':
         return '正在检查系统权限...';
+      case 'LOGIN':
+        return '等待登录 VChat 账号...';
       case 'BOOTING':
         return '正在初始化界面资源...';
       case 'CONNECTING':
@@ -462,6 +464,17 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
         ]);
         bootMark('fe:core_ready');
         console.log('[Lifecycle] Theme init + core ready complete');
+        await settingsStore.fetchSettings();
+        if (
+          (isAndroid || isIOS)
+          && settingsStore.settings?.hub.standaloneMode
+          && !settingsStore.settings?.hub.onboardingSettled
+        ) {
+          setState('LOGIN', '首次安装待绑定 VChat 账号或跳过进入单机模式');
+          bootstrapPromise = null;
+          isBootstrapping.value = false;
+          return;
+        }
         await startPreloading();
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -487,6 +500,10 @@ export const useAppLifecycleStore = defineStore('appLifecycle', () => {
     coreStatus: computed(() => notificationStore.vcpCoreStatus),
     bootstrap,
     continueFromPermissionGuide: () => bootstrap(true),
+    continueAfterLoginOnboarding: async () => {
+      await hydrateSystemStatus();
+      await startPreloading();
+    },
     hydrateSystemStatus,
     registerSnapshotConsumer,
   };

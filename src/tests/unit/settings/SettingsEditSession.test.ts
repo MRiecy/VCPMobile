@@ -189,7 +189,7 @@ describe("settings edit session", () => {
     expect(editor.leaving.value).toBe(false);
     expect(editor.ready.value).toBe(true);
     expect(editor.dirty.value).toBe(true);
-    expect(editor.error.value).toBe('用户身份 · 用户名：用户名过长');
+    expect(editor.error.value).toBe('用户身份与账号 · 用户名：用户名过长');
     expect(invokeMock.mock.calls.filter(([command]) => command === 'read_settings')).toHaveLength(1);
     editor.edit("identity.userName", "corrected-name");
     expect(editor.draft.value?.["identity.userName"]).toBe("corrected-name");
@@ -235,7 +235,7 @@ describe("settings Store queue", () => {
     expect(write.request.patches[0]).toMatchObject({ expectedRevision: '1', baseValues: { userName: 'original' } });
     write.respond({ status: 'conflict', snapshot: remote, conflicts: [{ domain: 'identity', field: 'userName', code: 'conflict', message: '用户名已被其他操作修改' }] });
     expect(await saving).toMatchObject({ ok: false });
-    expect(editor.error.value).toBe('用户身份 · 用户名：用户名已被其他操作修改');
+    expect(editor.error.value).toBe('用户身份与账号 · 用户名：用户名已被其他操作修改');
     expect(editor.draft.value?.['identity.userName']).toBe('local');
     editor.edit('identity.userName', 'explicit-new-intent');
     const retry = editor.save();

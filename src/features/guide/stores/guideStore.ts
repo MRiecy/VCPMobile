@@ -24,7 +24,7 @@ import { useOverlayStore } from '../../../core/stores/overlay';
 import { useNotificationStore } from '../../../core/stores/notification';
 import { allGuides, getGuide } from '../registry';
 import type { GuideDefinition } from '../types';
-import { parseLocalPreferenceObject } from '../../../core/preferences/localPreference';
+import { useSettingsStore } from '../../../core/stores/settings';
 
 export const DEFAULT_SETTLE_MS = 600;
 export const QUEUE_RESUME_DELAY_MS = 250;
@@ -51,12 +51,63 @@ export function compareVersions(a: string, b: string): number {
 
 export const useGuideStore = defineStore('guide', () => {
   const { registerModal, unregisterModal } = useModalHistory();
+  const settingsStore = useSettingsStore();
 
   const activeGuideId = ref<string | null>(null);
   const activeStepIndex = ref(0);
   const pendingQueue = ref<string[]>([]);
-  const completed = ref<string[]>([]);
-  const lastSeenAppVersion = ref<string | null>(null);
+  const completed = ref<string[]>([
+    ...(settingsStore.settings?.preferences.guide.completed ?? []),
+  ]);
+  const lastSeenAppVersion = ref<string | null>(
+    settingsStore.settings?.preferences.guide.lastSeenAppVersion || null,
+  );
+  let syncingGuidePrefs = false;
+
+  watch(
+    () => settingsStore.settings?.preferences.guide,
+    (pref) => {
+      if (!pref) return;
+      syncingGuidePrefs = true;
+      const nextCompleted = Array.isArray(pref.completed)
+        ? pref.completed.filter((id) => typeof id === 'string')
+        : [];
+      const nextVersion = pref.lastSeenAppVersion ? pref.lastSeenAppVersion : null;
+      if (JSON.stringify(completed.value) !== JSON.stringify(nextCompleted)) {
+        completed.value = [...nextCompleted];
+      }
+      if (lastSeenAppVersion.value !== nextVersion) {
+        lastSeenAppVersion.value = nextVersion;
+      }
+      syncingGuidePrefs = false;
+    },
+    { immediate: true },
+  );
+
+  watch(
+    completed,
+    (next) => {
+      if (syncingGuidePrefs) return;
+      const clean = next.filter((id) => typeof id === 'string');
+      if (
+        JSON.stringify(settingsStore.settings?.preferences.guide.completed ?? [])
+        === JSON.stringify(clean)
+      ) {
+        return;
+      }
+      settingsStore.patchPreferences({ 'preferences.guide.completed': clean });
+    },
+    { deep: true },
+  );
+
+  watch(lastSeenAppVersion, (next) => {
+    if (syncingGuidePrefs) return;
+    const normalized = next ?? '';
+    if ((settingsStore.settings?.preferences.guide.lastSeenAppVersion ?? '') === normalized) {
+      return;
+    }
+    settingsStore.patchPreferences({ 'preferences.guide.lastSeenAppVersion': normalized });
+  });
 
   let initialized = false;
   /** guideId → settle 定时器（触发评估期间的条件稳定期）。 */
@@ -344,20 +395,4 @@ export const useGuideStore = defineStore('guide', () => {
     isCompleted,
     isPlaying,
   };
-}, {
-  persist: {
-    pick: ['completed', 'lastSeenAppVersion'],
-    serializer: {
-      serialize: JSON.stringify,
-      deserialize(raw) {
-        const value = parseLocalPreferenceObject(raw);
-        return {
-          completed: Array.isArray(value.completed) && value.completed.every(id => typeof id === 'string')
-            ? value.completed : [],
-          lastSeenAppVersion: typeof value.lastSeenAppVersion === 'string' ? value.lastSeenAppVersion : null,
-        };
-      },
-    },
-    afterHydrate: ({ store }) => store.$persist(),
-  },
 });

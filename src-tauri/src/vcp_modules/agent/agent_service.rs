@@ -1,9 +1,7 @@
 // AgentService: 处理智能体(Agent)配置的核心模块 (Facade 层)
 // 职责: 作为应用层 Facade，协调数据库存储与业务逻辑，完全面向 SQLite 存储。
 
-use crate::vcp_modules::agent_types::{
-    AgentConfig, AgentListItem, AgentLocalPreferences, AgentLocalSettingsPatch,
-};
+use crate::vcp_modules::agent_types::{AgentConfig, AgentListItem};
 use crate::vcp_modules::chat::{
     chat_focus::DeleteScope, chat_navigation::observe_target_deletion,
     voice_service::VoiceCallState,
@@ -18,8 +16,6 @@ use crate::vcp_modules::topic_types::{
 };
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use sqlx::SqliteConnection;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as CacheCommitMutex};
@@ -150,10 +146,15 @@ pub async fn load_group_members<R: Runtime>(
         if let Some(db_state) = app_handle.try_state::<DbState>() {
             if let Ok(ids_json) = serde_json::to_string(&missing_ids) {
                 let query_res = sqlx::query(
-                    "SELECT a.agent_id, a.name, a.system_prompt, a.mobile_system_prompt, a.model,
+                    "SELECT a.agent_id, a.name, a.system_prompt, a.model,
                             a.temperature, a.context_token_limit, a.max_output_tokens,
-                            a.stream_output, a.use_temperature, a.voice_config, av.dominant_color
+                            a.stream_output,
+                            COALESCE(alp.mobile_system_prompt, '') AS mobile_system_prompt,
+                            COALESCE(alp.use_temperature, 0) AS use_temperature,
+                            COALESCE(alp.voice_config, '{}') AS voice_config,
+                            av.dominant_color
                      FROM agents a
+                     LEFT JOIN agent_local_preferences alp ON alp.agent_id = a.agent_id
                      LEFT JOIN avatars av
                        ON av.owner_id = a.agent_id AND av.owner_type = 'agent' AND av.deleted_at IS NULL
                      WHERE a.owner_type = 'agent'
@@ -207,8 +208,13 @@ async fn read_agent_config_locked<R: Runtime>(
     let pool = &db_state.pool;
 
     let agent_row = sqlx::query(
-        "SELECT a.name, a.system_prompt, a.mobile_system_prompt, a.model, a.temperature, a.context_token_limit, a.max_output_tokens, a.stream_output, a.use_temperature, a.voice_config, av.dominant_color
+        "SELECT a.name, a.system_prompt, a.model, a.temperature, a.context_token_limit, a.max_output_tokens, a.stream_output,
+                COALESCE(alp.mobile_system_prompt, '') AS mobile_system_prompt,
+                COALESCE(alp.use_temperature, 0) AS use_temperature,
+                COALESCE(alp.voice_config, '{}') AS voice_config,
+                av.dominant_color
          FROM agents a
+         LEFT JOIN agent_local_preferences alp ON alp.agent_id = a.agent_id
          LEFT JOIN avatars av ON av.owner_id = a.agent_id AND av.owner_type = 'agent' AND av.deleted_at IS NULL
          WHERE a.owner_type = 'agent' AND a.agent_id = ? AND a.deleted_at IS NULL"
     )
@@ -274,9 +280,15 @@ pub async fn save_agent_config(
         let db = app_handle.state::<DbState>();
         let hub_tracking =
             crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(&app_handle);
-        let enqueued =
+        let outcome =
             agent_repository::save_agent_edit(&db, &agent, &baseline, hub_tracking).await?;
-        crate::vcp_modules::hub::ports::HubMutationPort::notify_if_recorded(&app_handle, enqueued);
+        crate::vcp_modules::hub::ports::HubMutationPort::notify_if_recorded(
+            &app_handle,
+            outcome.enqueued_hub_mutation,
+        );
+        if outcome.local_changed {
+            crate::vcp_modules::hub::cloud_profile::notify_changed(&app_handle);
+        }
         state.caches.remove(&agent.id);
         let mut canonical =
             read_agent_config_locked(&app_handle, &state, &agent.id, Some(false)).await?;
@@ -304,8 +316,13 @@ pub async fn get_agents(
     let start_agents = std::time::Instant::now();
     // 1. 一次性查询所有未删除的 agents 基础配置 (包括 avatars 主色)
     let agent_rows = sqlx::query(
-        "SELECT a.agent_id, a.name, a.system_prompt, a.mobile_system_prompt, a.model, a.temperature, a.context_token_limit, a.max_output_tokens, a.stream_output, a.use_temperature, a.voice_config, av.dominant_color
+        "SELECT a.agent_id, a.name, a.system_prompt, a.model, a.temperature, a.context_token_limit, a.max_output_tokens, a.stream_output,
+                COALESCE(alp.mobile_system_prompt, '') AS mobile_system_prompt,
+                COALESCE(alp.use_temperature, 0) AS use_temperature,
+                COALESCE(alp.voice_config, '{}') AS voice_config,
+                av.dominant_color
          FROM agents a
+         LEFT JOIN agent_local_preferences alp ON alp.agent_id = a.agent_id
          LEFT JOIN avatars av ON av.owner_id = a.agent_id AND av.owner_type = 'agent' AND av.deleted_at IS NULL
          WHERE a.owner_type = 'agent' AND a.deleted_at IS NULL"
     )
@@ -384,14 +401,20 @@ pub async fn update_agent_config<R: Runtime>(
             serde_json::from_value(value).map_err(|error| error.to_string())?;
         let hub_tracking =
             crate::vcp_modules::hub::ports::HubMutationPort::is_tracking_enabled(&app_handle);
-        let enqueued = agent_repository::save_agent_edit(
+        let save_outcome = agent_repository::save_agent_edit(
             &app_handle.state::<DbState>(),
             &draft,
             &baseline,
             hub_tracking,
         )
         .await?;
-        crate::vcp_modules::hub::ports::HubMutationPort::notify_if_recorded(&app_handle, enqueued);
+        crate::vcp_modules::hub::ports::HubMutationPort::notify_if_recorded(
+            &app_handle,
+            save_outcome.enqueued_hub_mutation,
+        );
+        if save_outcome.local_changed {
+            crate::vcp_modules::hub::cloud_profile::notify_changed(&app_handle);
+        }
         state.caches.remove(&agent_id);
         let mut canonical =
             read_agent_config_locked(&app_handle, &state, &agent_id, Some(false)).await?;
@@ -622,21 +645,39 @@ pub async fn create_agent(
 
     let mut tx = db_state.write_transaction("identity.agent.create").await?;
 
-    // 1. 插入 agents 表
+    // 1. 插入纯共享 agents 表 + 独立 agent_local_preferences 表
     sqlx::query(
-        "INSERT INTO agents (owner_type, agent_id, name, system_prompt, mobile_system_prompt, model, temperature, context_token_limit, max_output_tokens, stream_output, use_temperature, updated_at)
-         VALUES ('agent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO agents (owner_type, agent_id, name, system_prompt, model, temperature, context_token_limit, max_output_tokens, stream_output, updated_at)
+         VALUES ('agent', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .bind(&agent_id)
     .bind(&config.name)
     .bind(&config.system_prompt)
-    .bind(&config.mobile_system_prompt)
     .bind(&config.model)
     .bind(config.temperature)
     .bind(config.context_token_limit)
     .bind(config.max_output_tokens)
     .bind(if config.stream_output { 1 } else { 0 })
+    .bind(timestamp)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let voice_json = serde_json::to_string(&config.voice).map_err(|e| e.to_string())?;
+    sqlx::query(
+        "INSERT INTO agent_local_preferences
+            (agent_id, mobile_system_prompt, use_temperature, voice_config, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET
+            mobile_system_prompt = excluded.mobile_system_prompt,
+            use_temperature = excluded.use_temperature,
+            voice_config = excluded.voice_config,
+            updated_at = excluded.updated_at",
+    )
+    .bind(&agent_id)
+    .bind(&config.mobile_system_prompt)
     .bind(if config.use_temperature { 1 } else { 0 })
+    .bind(&voice_json)
     .bind(timestamp)
     .execute(&mut *tx)
     .await
@@ -709,6 +750,7 @@ pub async fn create_agent(
     }
     tx.commit().await.map_err(|e| e.to_string())?;
     crate::vcp_modules::hub::ports::HubMutationPort::notify_if_recorded(&app_handle, recorded);
+    crate::vcp_modules::hub::cloud_profile::notify_changed(&app_handle);
     state.insert_cache_if_current(agent_id.clone(), config.clone(), cache_generation);
 
     Ok(config)
@@ -910,140 +952,4 @@ async fn build_assistants_snapshot(pool: &sqlx::SqlitePool) -> Result<Assistants
         groups: groups_list,
         unread_counts,
     })
-}
-
-/// 导出非删除智能体的本机专属配置（移动端提示词、温度开关、音色）。
-pub async fn export_agent_local_settings(
-    db: &DbState,
-) -> Result<BTreeMap<String, AgentLocalPreferences>, String> {
-    use sqlx::Row;
-    let rows = sqlx::query(
-        "SELECT agent_id, mobile_system_prompt, use_temperature, voice_config
-         FROM agents
-         WHERE owner_type = 'agent' AND deleted_at IS NULL
-         ORDER BY agent_id ASC",
-    )
-    .fetch_all(&db.pool)
-    .await
-    .map_err(|error| error.to_string())?;
-
-    let mut preferences = BTreeMap::new();
-    for row in rows {
-        let agent_id: String = row.try_get("agent_id").map_err(|e| e.to_string())?;
-        let mobile_system_prompt: String = row.try_get("mobile_system_prompt").unwrap_or_default();
-        let use_temperature = match row.try_get::<i64, _>("use_temperature") {
-            Ok(val) => val != 0,
-            Err(_) => false,
-        };
-        let voice_raw: String = row.try_get("voice_config").unwrap_or_default();
-        let voice = agent_repository::decode_voice_config(&voice_raw);
-
-        preferences.insert(
-            agent_id,
-            AgentLocalPreferences {
-                mobile_system_prompt,
-                use_temperature,
-                voice,
-            },
-        );
-    }
-    Ok(preferences)
-}
-
-#[tauri::command]
-pub async fn export_agent_preferences(
-    app_handle: AppHandle,
-) -> Result<BTreeMap<String, AgentLocalPreferences>, String> {
-    let db = app_handle.state::<DbState>();
-    export_agent_local_settings(&db).await
-}
-
-pub fn parse_agent_local_settings_backup(
-    value: &serde_json::Value,
-) -> Result<BTreeMap<String, AgentLocalSettingsPatch>, String> {
-    let mut preferences = BTreeMap::new();
-    let Some(source) = value.as_object() else {
-        return Ok(preferences);
-    };
-    for (agent_id, val) in source {
-        if agent_id.trim().is_empty() {
-            continue;
-        }
-        let patch = AgentLocalSettingsPatch::parse(val)?;
-        if !patch.is_empty() {
-            preferences.insert(agent_id.clone(), patch);
-        }
-    }
-    Ok(preferences)
-}
-
-/// 调用者持有 settings 导入事务；本函数不提交。
-/// 缺失字段保留原值；仅恢复本机已有存活 Agent。
-/// 返回是否有尚未同步的智能体 (missing_agents: bool)，墓碑静默跳过。
-pub async fn import_agent_local_settings(
-    connection: &mut SqliteConnection,
-    preferences: &BTreeMap<String, AgentLocalSettingsPatch>,
-) -> Result<bool, String> {
-    let mut missing_agents = false;
-
-    for (agent_id, patch) in preferences {
-        if agent_id.trim().is_empty() || patch.is_empty() {
-            continue;
-        }
-
-        use sqlx::Row;
-        let row = sqlx::query(
-            "SELECT deleted_at, mobile_system_prompt, use_temperature, voice_config
-             FROM agents WHERE owner_type = 'agent' AND agent_id = ?",
-        )
-        .bind(agent_id)
-        .fetch_optional(&mut *connection)
-        .await
-        .map_err(|error| error.to_string())?;
-
-        let row = match row {
-            None => {
-                missing_agents = true;
-                continue;
-            }
-            Some(r) => r,
-        };
-
-        let deleted_at: Option<i64> = row.try_get("deleted_at").map_err(|e| e.to_string())?;
-        if deleted_at.is_some() {
-            continue;
-        }
-
-        let current = AgentLocalPreferences {
-            mobile_system_prompt: row.try_get("mobile_system_prompt").unwrap_or_default(),
-            use_temperature: match row.try_get::<i64, _>("use_temperature") {
-                Ok(val) => val != 0,
-                Err(_) => false,
-            },
-            voice: {
-                let raw: String = row.try_get("voice_config").unwrap_or_default();
-                agent_repository::decode_voice_config(&raw)
-            },
-        };
-
-        let restored = patch.apply(&current)?;
-        let voice_json = serde_json::to_string(&restored.voice).map_err(|e| e.to_string())?;
-
-        sqlx::query(
-            "UPDATE agents SET
-                mobile_system_prompt = ?,
-                use_temperature = ?,
-                voice_config = ?
-             WHERE owner_type = 'agent' AND agent_id = ? AND deleted_at IS NULL",
-        )
-        .bind(&restored.mobile_system_prompt)
-        .bind(if restored.use_temperature { 1i64 } else { 0i64 })
-        .bind(&voice_json)
-        .bind(agent_id)
-        .execute(&mut *connection)
-        .await
-        .map_err(|error| error.to_string())?;
-    }
-
-    Ok(missing_agents)
 }
