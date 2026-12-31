@@ -943,7 +943,7 @@ fn map_human_tool_transport_error(
     };
     DiaryError::new(
         code,
-        human_tool::describe_transport_error(&target.url, error.is_timeout(), target.legacy_compat),
+        human_tool::describe_transport_error(&target.url, error.is_timeout()),
     )
 }
 
@@ -953,11 +953,8 @@ fn map_status_for_target(
     human_tool_target: Option<&human_tool::HumanToolTarget>,
 ) -> DiaryError {
     let base = map_http_status(status, body);
-    if let Some(target) = human_tool_target {
-        DiaryError::new(
-            base.code,
-            human_tool::describe_http_status_error(status, body, target.legacy_compat),
-        )
+    if human_tool_target.is_some() {
+        DiaryError::new(base.code, human_tool::describe_http_status_error(status, body))
     } else {
         base
     }

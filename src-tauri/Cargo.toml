@@ -7,12 +7,11 @@ edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[package.metadata.android.build_targets]
+targets = ["aarch64-linux-android"]
+
 [workspace]
 members = [".", "plugins/vcp-mobile", "crates/voice-mp3", "crates/vcp-quickjs", "crates/config-export"]
-
-[features]
-# Explicit host development tooling, never enabled by mobile builds.
-config-export = ["dep:ts-rs", "tauri-plugin-vcp-mobile/config-export"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -20,6 +19,10 @@ serde_json = { version = "1", features = ["raw_value"] }
 log = { version = "0.4", features = ["release_max_level_info"] }
 jni = "0.21"
 tauri = { version = "2.12.4" }
+
+[features]
+# Explicit host development tooling, never enabled by mobile builds.
+config-export = ["dep:ts-rs", "tauri-plugin-vcp-mobile/config-export"]
 
 [lib]
 # The `_lib` suffix may seem redundant but it is necessary
@@ -30,9 +33,6 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2.7.3", features = [] }
-
-[package.metadata.android.build_targets]
-targets = ["aarch64-linux-android"]
 
 [dependencies]
 tauri = { version = "2.12.4", features = ["protocol-asset"] }

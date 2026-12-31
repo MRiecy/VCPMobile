@@ -7,8 +7,6 @@ import type { SettingsSaveResult } from '../editing/useSettingsEditSession';
 import SettingsTextField from '../../../components/settings/SettingsTextField.vue';
 import SettingsActionWithStatus from '../../../components/settings/SettingsActionWithStatus.vue';
 import SettingsInlineStatus from '../../../components/settings/SettingsInlineStatus.vue';
-import SettingsRow from '../../../components/settings/SettingsRow.vue';
-import SettingsSwitch from '../../../components/settings/SettingsSwitch.vue';
 
 const props = defineProps<{
   settings: Readonly<ConnectionFields>;
@@ -52,7 +50,6 @@ interface ChatEndpointPreview {
 interface HumanToolEndpointPreview {
   finalUrl: string;
   derivedFromMain: boolean;
-  legacyCompat: boolean;
 }
 
 const endpointPreview = ref<ChatEndpointPreview | null>(null);
@@ -100,10 +97,9 @@ const scheduleHumanToolPreview = () => {
   const vcpUrl = props.settings['server.url'];
   const chatEndpointMode = props.settings['server.endpointMode'];
   const humanToolUrl = props.settings['server.humanToolUrl'];
-  const humanToolLegacyCompat = props.settings['server.humanToolLegacyCompat'];
   if (!props.active || disposed) return;
   humanToolPreviewError.value = '';
-  if (!vcpUrl && (humanToolLegacyCompat || !humanToolUrl)) {
+  if (!vcpUrl && !humanToolUrl) {
     humanToolPreview.value = null;
     return;
   }
@@ -114,7 +110,6 @@ const scheduleHumanToolPreview = () => {
         vcpUrl,
         chatEndpointMode,
         humanToolUrl,
-        humanToolLegacyCompat,
       });
       if (generation !== humanToolPreviewGeneration) return;
       humanToolPreview.value = preview;
@@ -137,7 +132,6 @@ watch(
     () => props.settings['server.url'],
     () => props.settings['server.endpointMode'],
     () => props.settings['server.humanToolUrl'],
-    () => props.settings['server.humanToolLegacyCompat'],
     () => props.active,
   ],
   scheduleHumanToolPreview,
@@ -160,7 +154,6 @@ watch(
     () => props.settings['server.endpointMode'],
     () => props.settings['server.humanToolUrl'],
     () => props.settings['server.humanToolToken'],
-    () => props.settings['server.humanToolLegacyCompat'],
     () => props.active,
   ],
   () => {
@@ -186,11 +179,6 @@ interface HumanToolTestResult {
   message: string;
   resolvedUrl: string;
 }
-
-const toggleHumanToolLegacyCompat = (enabled: boolean) => {
-  emit('edit', { 'server.humanToolLegacyCompat': enabled });
-  emit('blur');
-};
 
 const checkConnections = async () => {
   if (disposed || !props.active || props.disabled || checkLoading.value) return;
@@ -231,21 +219,18 @@ const checkConnections = async () => {
     };
 
     const humanToolProbe = async (): Promise<ProbeRow> => {
-      if (!server.humanToolLegacyCompat && !server.humanToolToken.trim()) {
+      if (!server.humanToolToken.trim()) {
         return { label: 'HumanTool', type: 'info', message: '未配置独立令牌' };
       }
       try {
         const res = await invoke<HumanToolTestResult>('test_human_tool_connection', {
           vcpUrl: server.url,
-          vcpApiKey: server.apiKey,
           chatEndpointMode: server.endpointMode,
           humanToolUrl: server.humanToolUrl,
           humanToolToken: server.humanToolToken,
-          humanToolLegacyCompat: server.humanToolLegacyCompat,
         });
         if (res.success) {
-          const suffix = server.humanToolLegacyCompat ? '旧版兼容' : '令牌有效';
-          return { label: 'HumanTool', type: 'success', message: `已连通 · ${suffix}` };
+          return { label: 'HumanTool', type: 'success', message: '已连通 · 令牌有效' };
         }
         return { label: 'HumanTool', type: 'error', message: res.message };
       } catch (error: unknown) {
@@ -323,49 +308,32 @@ const checkConnections = async () => {
       @update:model-value="emit('edit', { 'server.apiKey': $event })" is-secure label="API Key" placeholder="输入 API Key" />
 
     <div class="border-t border-black/5 dark:border-white/5 pt-3 space-y-3.5">
-      <SettingsRow
-        title="兼容旧版 HumanTool"
-        description="复用主地址与 API Key"
+      <SettingsTextField
+        :model-value="settings['server.humanToolToken']"
         :disabled="disabled"
-      >
-        <template #action>
-          <SettingsSwitch
-            :model-value="settings['server.humanToolLegacyCompat']"
-            :disabled="disabled"
-            aria-label="兼容旧版 HumanTool"
-            @update:model-value="toggleHumanToolLegacyCompat"
-          />
-        </template>
-      </SettingsRow>
+        @blur="emit('blur')"
+        @update:model-value="emit('edit', { 'server.humanToolToken': $event })"
+        is-secure
+        mono
+        label="HumanTool 令牌"
+        placeholder="输入独立令牌（非主 API Key）"
+      />
 
-      <template v-if="!settings['server.humanToolLegacyCompat']">
-        <SettingsTextField
-          :model-value="settings['server.humanToolToken']"
-          :disabled="disabled"
-          @blur="emit('blur')"
-          @update:model-value="emit('edit', { 'server.humanToolToken': $event })"
-          is-secure
-          mono
-          label="HumanTool 令牌"
-          placeholder="输入独立令牌（非主 API Key）"
-        />
-
-        <SettingsTextField
-          :model-value="settings['server.humanToolUrl']"
-          :disabled="disabled"
-          @blur="emit('blur')"
-          @update:model-value="emit('edit', { 'server.humanToolUrl': $event })"
-          mono
-          label="HumanTool 地址（可选）"
-          placeholder="留空自动推导，反代可填独立 URL"
-        />
-      </template>
+      <SettingsTextField
+        :model-value="settings['server.humanToolUrl']"
+        :disabled="disabled"
+        @blur="emit('blur')"
+        @update:model-value="emit('edit', { 'server.humanToolUrl': $event })"
+        mono
+        label="HumanTool 地址（可选）"
+        placeholder="留空自动推导，反代可填独立 URL"
+      />
 
       <div class="border-l-2 border-blue-500/70 bg-black/[0.025] dark:bg-white/[0.025] px-3 py-2">
         <div class="flex items-center justify-between gap-2">
           <span class="text-[10px] font-black uppercase tracking-[0.12em] opacity-45">HumanTool URL</span>
           <span v-if="humanToolPreview" class="text-[10px] font-mono opacity-55">
-            {{ humanToolPreview.legacyCompat ? '旧版兼容' : (humanToolPreview.derivedFromMain ? '自动推导' : '自定义') }}
+            {{ humanToolPreview.derivedFromMain ? '自动推导' : '自定义' }}
           </span>
         </div>
         <code v-if="humanToolPreview" class="mt-1 block break-all text-[11px] leading-4 opacity-80">

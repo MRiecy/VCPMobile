@@ -13,7 +13,6 @@ export const SETTINGS_DEFAULTS: Settings = {
     "endpointMode": "standard",
     "humanToolToken": "",
     "humanToolUrl": "",
-    "humanToolLegacyCompat": false,
     "adminUsername": "",
     "adminPassword": "",
     "fileKey": ""

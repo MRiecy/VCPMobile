@@ -11,7 +11,7 @@ export const CONFIG_DOMAIN_LABELS: Record<ConfigDomain, string> = {
 const FIELD_LABELS: Record<SettingsFieldPath, string> = {
   'identity.userName': '用户名',
   'server.url': 'Chat 服务器地址', 'server.apiKey': 'Chat API Key', 'server.endpointMode': 'Chat 请求入口',
-  'server.humanToolToken': 'HumanTool 独立令牌', 'server.humanToolUrl': 'HumanTool 独立地址', 'server.humanToolLegacyCompat': '兼容旧版 HumanTool',
+  'server.humanToolToken': 'HumanTool 独立令牌', 'server.humanToolUrl': 'HumanTool 独立地址',
   'server.adminUsername': '管理员账号', 'server.adminPassword': '管理员密码', 'server.fileKey': '图床密钥',
   'log.url': '日志服务器地址', 'log.key': '日志鉴权 Key',
   'hub.standaloneMode': '单机模式', 'hub.url': '中枢地址', 'hub.token': '中枢访问令牌',

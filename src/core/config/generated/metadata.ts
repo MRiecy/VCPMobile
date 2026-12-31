@@ -76,17 +76,6 @@ export const SETTINGS_FIELDS: FieldDescriptor[] = [
   },
   {
     "domain": "server",
-    "path": "humanToolLegacyCompat",
-    "kind": "boolean",
-    "backup": true,
-    "secret": false,
-    "validationGroup": "humanToolLegacyCompat",
-    "effect": "nextRequest",
-    "options": [],
-    "required": false
-  },
-  {
-    "domain": "server",
     "path": "humanToolToken",
     "kind": "string",
     "backup": true,

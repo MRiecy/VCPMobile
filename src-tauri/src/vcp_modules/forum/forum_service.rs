@@ -272,7 +272,7 @@ async fn send_human_tool_json(
         .timeout(timeout)
         .send()
         .await
-        .map_err(|e| human_tool::describe_transport_error(&target.url, e.is_timeout(), target.legacy_compat))?;
+        .map_err(|e| human_tool::describe_transport_error(&target.url, e.is_timeout()))?;
 
     let status = resp.status();
     if let Some(len) = resp.content_length() {
@@ -292,11 +292,7 @@ async fn send_human_tool_json(
     }
 
     if !status.is_success() {
-        return Err(human_tool::describe_http_status_error(
-            status,
-            Some(&bytes),
-            target.legacy_compat,
-        ));
+        return Err(human_tool::describe_http_status_error(status, Some(&bytes)));
     }
 
     serde_json::from_slice(&bytes).map_err(|_| "服务器返回了不符合契约的 JSON".to_string())
@@ -304,7 +300,7 @@ async fn send_human_tool_json(
 
 /// 发帖。优先走补丁新增的 REST 端点 `POST /admin_api/forum/posts`（admin Basic）；
 /// 旧版服务器无此端点（404）时回退 `/v1/human/tool`（由 `infra::human_tool`
-/// 按独立令牌或显式旧版兼容策略路由）。
+/// 按独立令牌策略路由）。
 #[tauri::command]
 pub async fn forum_create_post<R: Runtime>(
     app_handle: AppHandle<R>,

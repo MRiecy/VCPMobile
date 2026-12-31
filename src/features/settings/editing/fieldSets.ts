@@ -12,7 +12,6 @@ export const CONNECTION_FIELDS = [
   "server.apiKey",
   "server.humanToolToken",
   "server.humanToolUrl",
-  "server.humanToolLegacyCompat",
   "log.url",
   "log.key",
   "hub.standaloneMode",

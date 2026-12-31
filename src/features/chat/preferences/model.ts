@@ -56,7 +56,7 @@ export interface ChatPreferences {
 }
 
 export const CHAT_PREFERENCE_DEFAULTS: ChatPreferences = {
-  presentationMode: 'bubble',
+  presentationMode: 'panel',
   smoothStreamingEnabled: false,
   messageHapticsEnabled: true,
   toolPresentation: 'inline',

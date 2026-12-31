@@ -2,18 +2,14 @@
 //! HTTP diagnostics, and zero-side-effect connectivity probe.
 //!
 //! Security boundary (VCPSafe / `localHumanTool.js`):
-//! - Default mode (`human_tool_legacy_compat == false`): strictly requires an
-//!   independent `human_tool_token` (`VcpToolKey`) and never falls back to the
-//!   main Chat `api_key`.
+//! - Strictly requires an independent `human_tool_token` (`VcpToolKey`) and never
+//!   falls back to the main Chat `api_key`.
 //! - When `human_tool_url` is blank:
 //!   - Direct server URL with an explicit non-default port (e.g. `:6005`) ->
 //!     `port + 2` at root `/v1/human/tool` (matching VCPToolBox's `PORT + 2`).
 //!   - Reverse-proxy URL with omitted/default 80/443 port (e.g. `https://vcp.example.com`)
 //!     -> same-origin `<service_base>/v1/human/tool`.
 //! - Explicit `human_tool_url` always overrides automatic derivation.
-//! - Explicit legacy compatibility mode (`human_tool_legacy_compat == true`):
-//!   opts into pre-VCPSafe servers where `/v1/human/tool` lives on the main
-//!   service base and authenticates with the main Chat `api_key`.
 
 use super::http_clients::{client, HttpProfile};
 use super::settings_manager::{ChatEndpointMode, Settings};
@@ -64,7 +60,6 @@ impl std::error::Error for HumanToolError {}
 pub struct HumanToolTarget {
     pub url: Url,
     pub token: String,
-    pub legacy_compat: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -72,7 +67,6 @@ pub struct HumanToolTarget {
 pub struct HumanToolEndpointPreview {
     pub final_url: String,
     pub derived_from_main: bool,
-    pub legacy_compat: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -114,14 +108,7 @@ pub fn resolve_human_tool_url(
     server_url: &str,
     endpoint_mode: ChatEndpointMode,
     human_tool_url: &str,
-    legacy_compat: bool,
 ) -> Result<(Url, bool), HumanToolError> {
-    if legacy_compat {
-        let mut base = resolve_service_base(server_url, endpoint_mode).map_err(map_endpoint_error)?;
-        append_url_segments(&mut base, &["v1", "human", "tool"]).map_err(map_endpoint_error)?;
-        return Ok((base, true));
-    }
-
     if !human_tool_url.trim().is_empty() {
         let explicit = normalize_explicit_human_tool_url(human_tool_url)?;
         return Ok((explicit, false));
@@ -171,50 +158,27 @@ fn validate_bearer_token(raw: &str, label: &str) -> Result<String, HumanToolErro
 }
 
 /// Resolve the complete HumanTool target (URL + Bearer credential) for a feature.
-/// Never silently falls back to the main Chat API Key in default isolated mode.
+/// Strictly requires an independent HumanTool token and never falls back to the main Chat API Key.
 pub fn resolve_human_tool_target(
     settings: &Settings,
     feature_label: &str,
 ) -> Result<HumanToolTarget, HumanToolError> {
-    let legacy_compat = settings.server.human_tool_legacy_compat;
     let (url, _) = resolve_human_tool_url(
         &settings.server.url,
         settings.server.endpoint_mode,
         &settings.server.human_tool_url,
-        legacy_compat,
     )?;
-
-    if legacy_compat {
-        if settings.server.api_key.trim().is_empty() {
-            return Err(HumanToolError::new(
-                HumanToolErrorKind::ConfigMissing,
-                format!(
-                    "{feature_label}已开启兼容旧版后端，但未配置主 API Key，请在 设置 → 服务器连接 中填写。"
-                ),
-            ));
-        }
-        let token = validate_bearer_token(&settings.server.api_key, "API Key")?;
-        return Ok(HumanToolTarget {
-            url,
-            token,
-            legacy_compat: true,
-        });
-    }
 
     if settings.server.human_tool_token.trim().is_empty() {
         return Err(HumanToolError::new(
             HumanToolErrorKind::ConfigMissing,
             format!(
-                "{feature_label}需要 HumanTool 独立令牌（VcpToolKey）。请在 设置 → 服务器连接 中填写；若后端尚未升级到 VCPSafe，可手动开启「兼容旧版后端」。"
+                "{feature_label}需要 HumanTool 独立令牌（VcpToolKey），请在 设置 → 服务器连接 中填写。"
             ),
         ));
     }
     let token = validate_bearer_token(&settings.server.human_tool_token, "HumanTool 独立令牌")?;
-    Ok(HumanToolTarget {
-        url,
-        token,
-        legacy_compat: false,
-    })
+    Ok(HumanToolTarget { url, token })
 }
 
 /// Build an authenticated `POST /v1/human/tool` request carrying plain-text `TOOL_REQUEST` body.
@@ -263,17 +227,11 @@ pub fn extract_error_detail(body: Option<&[u8]>) -> Option<String> {
 }
 
 /// Map HumanTool HTTP failure status codes to actionable user-facing guidance.
-pub fn describe_http_status_error(
-    status: StatusCode,
-    body: Option<&[u8]>,
-    legacy_compat: bool,
-) -> String {
+pub fn describe_http_status_error(status: StatusCode, body: Option<&[u8]>) -> String {
     let detail = extract_error_detail(body);
     match status {
         StatusCode::UNAUTHORIZED => {
-            if legacy_compat {
-                "旧版 HumanTool 鉴权失败（401），请检查主 API Key；若后端已升级到 VCPSafe，请关闭「兼容旧版后端」并填写独立令牌。".to_string()
-            } else if detail
+            if detail
                 .as_deref()
                 .is_some_and(|text| text.contains("Bearer token required"))
             {
@@ -286,11 +244,7 @@ pub fn describe_http_status_error(
             "后端拒绝执行该工具或子命令（403）。请检查后端 VCPSafe 保险库 humanTool 白名单（需放行 DailyNote/create、LightMemo、VCPForum/CreatePost 或设为 \"all\"）。".to_string()
         }
         StatusCode::NOT_FOUND => {
-            if legacy_compat {
-                "主服务未找到 /v1/human/tool（404）。后端可能已升级至新版 VCPSafe，请关闭「兼容旧版后端」并配置独立令牌。".to_string()
-            } else {
-                "目标地址未提供 /v1/human/tool（404）。请检查 HumanTool 独立地址、反代规则或后端是否已启用 humanTool 监听。".to_string()
-            }
+            "目标地址未提供 /v1/human/tool（404）。请检查 HumanTool 独立地址、反代规则或后端是否已启用 humanTool 监听。".to_string()
         }
         StatusCode::PAYLOAD_TOO_LARGE => {
             "请求内容超过新版 HumanTool 256KB 上限（413），请精简内容后重试。".to_string()
@@ -317,20 +271,16 @@ pub fn describe_http_status_error(
 }
 
 /// Map transport errors to actionable HumanTool guidance without leaking secrets.
-pub fn describe_transport_error(url: &Url, is_timeout: bool, legacy_compat: bool) -> String {
+pub fn describe_transport_error(url: &Url, is_timeout: bool) -> String {
     let endpoint = target_endpoint_label(url);
     if is_timeout {
         return format!(
             "连接 HumanTool 服务（{endpoint}）超时，请检查网络连通性、端口放行或反向代理配置。"
         );
     }
-    if legacy_compat {
-        format!("无法连接旧版 HumanTool 服务（{endpoint}），请检查主服务器地址与网络状态。")
-    } else {
-        format!(
-            "无法连接 HumanTool 服务（{endpoint}）。请检查后端 VCPSafe 是否已启用 humanTool 监听，以及独立端口或反代是否正确放行。"
-        )
-    }
+    format!(
+        "无法连接 HumanTool 服务（{endpoint}）。请检查后端 VCPSafe 是否已启用 humanTool 监听，以及独立端口或反代是否正确放行。"
+    )
 }
 
 /// Preview the effective HumanTool URL for live display in Settings.
@@ -339,44 +289,37 @@ pub fn preview_human_tool_endpoint(
     vcp_url: String,
     chat_endpoint_mode: ChatEndpointMode,
     human_tool_url: String,
-    human_tool_legacy_compat: bool,
 ) -> Result<HumanToolEndpointPreview, String> {
     let (url, derived_from_main) = resolve_human_tool_url(
         &vcp_url,
         chat_endpoint_mode,
         &human_tool_url,
-        human_tool_legacy_compat,
     )
     .map_err(|error| error.to_string())?;
     Ok(HumanToolEndpointPreview {
         final_url: url.to_string(),
         derived_from_main,
-        legacy_compat: human_tool_legacy_compat,
     })
 }
 
 /// Probe HumanTool endpoint reachability and Bearer credential validity without
 /// triggering any tool execution.
 ///
-/// Both `localHumanTool.js` and legacy `/v1/human/tool` verify the Bearer token
-/// before validating the request body; sending `{}` yields `401` on invalid
-/// tokens and `400` once authentication succeeds.
+/// `localHumanTool.js` verifies the Bearer token before validating the request
+/// body; sending `{}` yields `401` on invalid tokens and `400` once
+/// authentication succeeds.
 #[tauri::command]
 pub async fn test_human_tool_connection(
     vcp_url: String,
-    vcp_api_key: String,
     chat_endpoint_mode: ChatEndpointMode,
     human_tool_url: String,
     human_tool_token: String,
-    human_tool_legacy_compat: bool,
 ) -> Result<HumanToolTestResult, String> {
     let mut settings = Settings::default();
     settings.server.url = vcp_url;
-    settings.server.api_key = vcp_api_key;
     settings.server.endpoint_mode = chat_endpoint_mode;
     settings.server.human_tool_url = human_tool_url;
     settings.server.human_tool_token = human_tool_token;
-    settings.server.human_tool_legacy_compat = human_tool_legacy_compat;
 
     let target =
         resolve_human_tool_target(&settings, "HumanTool 测试").map_err(|error| error.to_string())?;
@@ -397,9 +340,7 @@ pub async fn test_human_tool_connection(
         .body("{}")
         .send()
         .await
-        .map_err(|error| {
-            describe_transport_error(&target.url, error.is_timeout(), target.legacy_compat)
-        })?;
+        .map_err(|error| describe_transport_error(&target.url, error.is_timeout()))?;
 
     let status = response.status();
     let body = response
@@ -413,20 +354,13 @@ pub async fn test_human_tool_connection(
     let (success, message) = match status {
         StatusCode::BAD_REQUEST | StatusCode::OK => (
             true,
-            if target.legacy_compat {
-                "连接成功！旧版主服务 HumanTool 端点可达且主 API Key 校验通过".to_string()
-            } else {
-                "连接成功！HumanTool 独立端点可达且令牌校验通过".to_string()
-            },
+            "连接成功！HumanTool 独立端点可达且令牌校验通过".to_string(),
         ),
         StatusCode::FORBIDDEN => (
             true,
             "端点可达且令牌有效（403：请注意后端白名单需放行对应工具）".to_string(),
         ),
-        _ => (
-            false,
-            describe_http_status_error(status, body_slice, target.legacy_compat),
-        ),
+        _ => (false, describe_http_status_error(status, body_slice)),
     };
 
     Ok(HumanToolTestResult {

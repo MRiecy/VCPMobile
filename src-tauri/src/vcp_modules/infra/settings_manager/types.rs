@@ -151,7 +151,6 @@ config_struct!(ServerConfig {
     endpoint_mode: ChatEndpointMode = ChatEndpointMode::default(),
     human_tool_token: String = String::new(),
     human_tool_url: String = String::new(),
-    human_tool_legacy_compat: bool = false,
     admin_username: String = String::new(),
     admin_password: String = String::new(),
     file_key: String = String::new(),
